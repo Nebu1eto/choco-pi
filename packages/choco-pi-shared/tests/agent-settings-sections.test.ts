@@ -295,9 +295,28 @@ describe("legacy project notices", () => {
     agentDir: string,
     projectFilePath: string,
     deliver: (notice: string) => boolean,
+    hasUI = true,
   ): LegacyProjectNoticeRequest {
-    return { agentDir, section: "advisor", label: "advisor", projectFilePath, deliver };
+    return { agentDir, section: "advisor", label: "advisor", projectFilePath, hasUI, deliver };
   }
+
+  test("a session without a UI neither shows nor claims the notice", async (context) => {
+    const { root, agentDir } = await createAgentDir(context);
+    const projectFilePath = path.join(root, "project", ".pi", "advisor.json");
+    const delivered: string[] = [];
+    const record = (notice: string): boolean => {
+      delivered.push(notice);
+      return true;
+    };
+    const headless = noticeRequest(agentDir, projectFilePath, record, false);
+    assert.equal(await announceLegacyProjectFile(headless), "not-delivered");
+    assert.deepEqual(delivered, []);
+    assert.equal(await readSection(agentDir, NOTICES_SECTION), undefined);
+    const interactive = noticeRequest(agentDir, projectFilePath, record);
+    assert.equal(await announceLegacyProjectFile(interactive), "announced");
+    assert.equal(await announceLegacyProjectFile(interactive), "already-announced");
+    assert.deepEqual(delivered, [formatLegacyProjectNotice(interactive)]);
+  });
 
   test("the acknowledgement is persisted only after a live delivery", async (context) => {
     const { root, agentDir } = await createAgentDir(context);

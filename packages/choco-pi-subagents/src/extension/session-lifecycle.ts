@@ -20,6 +20,7 @@ import {
   waitForBackgroundSettle,
 } from "@choco-pi/shared/print-settle-wait";
 import { readStopState } from "@choco-pi/shared/stop-control";
+import type { LegacyProjectNoticeDelivery } from "@choco-pi/shared/agent-settings";
 import { createMainCompactionActivity } from "../compaction-activity.ts";
 import { announceLegacyProjectSettings } from "../settings.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -30,16 +31,19 @@ function noticeDelivery(
   rt: SubagentsRuntime,
   ctx: ExtensionContext,
   generation: number,
-): (notice: string) => boolean {
-  return (notice) => {
-    if (generation !== rt.state.revivalGeneration) return false;
-    try {
-      ctx.ui.notify(notice, "warning");
-      return true;
-    } catch (error) {
-      console.warn("[choco-pi-subagents] Legacy settings notice failed:", error);
-      return false;
-    }
+): LegacyProjectNoticeDelivery {
+  return {
+    hasUI: ctx.hasUI,
+    deliver: (notice) => {
+      if (generation !== rt.state.revivalGeneration) return false;
+      try {
+        ctx.ui.notify(notice, "warning");
+        return true;
+      } catch (error) {
+        console.warn("[choco-pi-subagents] Legacy settings notice failed:", error);
+        return false;
+      }
+    },
   };
 }
 

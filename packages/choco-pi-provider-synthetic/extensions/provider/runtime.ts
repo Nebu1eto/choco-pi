@@ -169,10 +169,13 @@ class SyntheticProviderRuntime {
     }
     surfaceSyntheticWriteError(ctx);
     try {
-      await announceLegacyProjectSyntheticFile(this.agentDir, cwd, (notice) => {
-        if (!this.active || this.generation !== owner) return false;
-        ctx.ui.notify(notice, "info");
-        return true;
+      await announceLegacyProjectSyntheticFile(this.agentDir, cwd, {
+        hasUI,
+        deliver: (notice) => {
+          if (!this.active || this.generation !== owner) return false;
+          ctx.ui.notify(notice, "info");
+          return true;
+        },
       });
     } catch {
       return;

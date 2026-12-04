@@ -11,6 +11,7 @@ import {
   patchChocoPiSection,
   readChocoPiSectionResult,
   type LegacyConversion,
+  type LegacyProjectNoticeDelivery,
   type LegacyProjectNoticeOutcome,
   type SettingsObject,
   type SettingsPatch,
@@ -331,7 +332,7 @@ export async function loadSettings(agentDir: string = getAgentDir()): Promise<Su
 export async function announceLegacyProjectSettings(
   agentDir: string,
   cwd: string,
-  deliver: (notice: string) => boolean,
+  delivery: LegacyProjectNoticeDelivery,
 ): Promise<LegacyProjectNoticeOutcome | undefined> {
   const projectFilePath = legacyProjectSettingsPath(cwd);
   try {
@@ -341,7 +342,7 @@ export async function announceLegacyProjectSettings(
       section: SUBAGENTS_SETTINGS_SECTION,
       label: SETTINGS_LABEL,
       projectFilePath,
-      deliver,
+      ...delivery,
     });
   } catch (error) {
     warn(`Could not announce that ${projectFilePath} is no longer read: ${errorMessage(error)}`);

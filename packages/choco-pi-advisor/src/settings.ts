@@ -5,6 +5,7 @@ import {
   chocoPiSectionLocation,
   formatLegacyMigrationDiagnostic,
   type LegacyConversion,
+  type LegacyProjectNoticeDelivery,
   type LegacyProjectNoticeOutcome,
   migrateLegacySettings,
   readChocoPiSectionResult,
@@ -143,7 +144,7 @@ function convertLegacyAdvisorSettings(legacy: SettingsValue): LegacyConversion {
 export async function announceLegacyProjectAdvisorFile(
   agentDir: string,
   cwd: string,
-  deliver: (notice: string) => boolean,
+  delivery: LegacyProjectNoticeDelivery,
 ): Promise<LegacyProjectNoticeOutcome | "no-project-file"> {
   const projectFilePath = legacyProjectAdvisorSettingsPath(cwd);
   try {
@@ -156,6 +157,6 @@ export async function announceLegacyProjectAdvisorFile(
     section: ADVISOR_SETTINGS_SECTION,
     label: ADVISOR_SETTINGS_LABEL,
     projectFilePath,
-    deliver,
+    ...delivery,
   });
 }

@@ -112,12 +112,18 @@ export type LegacyProjectNoticeTarget = {
 };
 
 /**
- * Input of `announceLegacyProjectFile`. `deliver` shows the notice and returns `true` only when a live session
- * received it. It runs while the settings lock is held, so it must be synchronous and must not write agent settings.
+ * How a session shows the legacy project file notice. `hasUI` is the session's `ctx.hasUI`; without a UI nothing is
+ * shown or persisted, because `ctx.ui.notify` is a no-op there. `deliver` shows the notice and returns `true` only when
+ * a live session received it. It runs while the settings lock is held, so it must be synchronous and must not write
+ * agent settings.
  */
-export type LegacyProjectNoticeRequest = LegacyProjectNoticeTarget & {
+export type LegacyProjectNoticeDelivery = {
+  readonly hasUI: boolean;
   readonly deliver: (notice: string) => boolean;
 };
+
+/** Input of `announceLegacyProjectFile`. */
+export type LegacyProjectNoticeRequest = LegacyProjectNoticeTarget & LegacyProjectNoticeDelivery;
 
 /** Outcome of `announceLegacyProjectFile`. */
 export type LegacyProjectNoticeOutcome = "announced" | "already-announced" | "not-delivered";
@@ -371,12 +377,13 @@ export function formatLegacyProjectNotice(target: LegacyProjectNoticeTarget): st
 /**
  * Shows the legacy project file notice once per absolute path. The acknowledgement is persisted in
  * `chocoPi.legacyProjectNotices` (newest 100) only after `deliver` reports a live delivery, under the settings lock,
- * so a session that ends first leaves the notice for the next one. Throws `AgentSettingsInvalidError` or
- * `AgentSettingsLockError` without delivering when the settings file cannot be updated.
+ * so a session that ends first, or one without a UI, leaves the notice for the next one. Throws
+ * `AgentSettingsInvalidError` or `AgentSettingsLockError` without delivering when the settings file cannot be updated.
  */
 export async function announceLegacyProjectFile(
   request: LegacyProjectNoticeRequest,
 ): Promise<LegacyProjectNoticeOutcome> {
+  if (!request.hasUI) return "not-delivered";
   const projectFilePath = path.resolve(request.projectFilePath);
   if ((await legacyProjectNotices(request.agentDir)).includes(projectFilePath)) {
     return "already-announced";

@@ -198,8 +198,14 @@ test("a project .pi/subagents.json is announced once to a live session and never
     delivered.push(notice);
     return true;
   };
-  assert.equal(await announceLegacyProjectSettings(agentDir, cwd, deliver), "announced");
-  assert.equal(await announceLegacyProjectSettings(agentDir, cwd, deliver), "already-announced");
+  assert.equal(
+    await announceLegacyProjectSettings(agentDir, cwd, { hasUI: false, deliver }),
+    "not-delivered",
+  );
+  assert.equal(delivered.length, 0);
+  const live = { hasUI: true, deliver };
+  assert.equal(await announceLegacyProjectSettings(agentDir, cwd, live), "announced");
+  assert.equal(await announceLegacyProjectSettings(agentDir, cwd, live), "already-announced");
   assert.equal(delivered.length, 1);
   assert.match(
     delivered[0] ?? "",
@@ -215,11 +221,14 @@ test("a session that ends while the notice is pending leaves it for the next ses
   await writeFile(join(cwd, ".pi", "subagents.json"), "{}");
   let generation = 1;
   const delivered: string[] = [];
-  const deliveryFor = (owner: number) => (notice: string) => {
-    if (owner !== generation) return false;
-    delivered.push(notice);
-    return true;
-  };
+  const deliveryFor = (owner: number) => ({
+    hasUI: true,
+    deliver: (notice: string) => {
+      if (owner !== generation) return false;
+      delivered.push(notice);
+      return true;
+    },
+  });
 
   const pending = announceLegacyProjectSettings(agentDir, cwd, deliveryFor(1));
   generation = 2;

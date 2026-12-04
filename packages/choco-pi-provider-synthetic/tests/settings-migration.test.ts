@@ -120,16 +120,23 @@ test("a project synthetic.json is announced once and never read", async (t) => {
     shown.push(notice);
     return true;
   };
+  const live = { hasUI: true, deliver: show };
   assert.equal(
-    await announceLegacyProjectSyntheticFile(agentDir, cwd, () => false),
+    await announceLegacyProjectSyntheticFile(agentDir, cwd, { hasUI: true, deliver: () => false }),
     "not-delivered",
     "a notice no live session received is offered again",
   );
-  assert.equal(await announceLegacyProjectSyntheticFile(agentDir, cwd, show), "announced");
+  assert.equal(
+    await announceLegacyProjectSyntheticFile(agentDir, cwd, { hasUI: false, deliver: show }),
+    "not-delivered",
+    "a session without a UI leaves the notice for an interactive one",
+  );
+  assert.equal(shown.length, 0);
+  assert.equal(await announceLegacyProjectSyntheticFile(agentDir, cwd, live), "announced");
   assert.equal(shown.length, 1);
   assert.match(shown[0] ?? "", /is no longer read; Synthetic settings are global only: /);
   assert.ok(shown[0]?.startsWith(projectPath));
-  assert.equal(await announceLegacyProjectSyntheticFile(agentDir, cwd, show), "already-announced");
+  assert.equal(await announceLegacyProjectSyntheticFile(agentDir, cwd, live), "already-announced");
   assert.equal(shown.length, 1);
   assert.equal((await loadSyntheticConfig(agentDir)).config.webSearch, true);
 });

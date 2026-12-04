@@ -275,25 +275,37 @@ test("project advisor.json is ignored and announced once a live session shows it
       shown.push(notice);
       return true;
     };
+    const live = { hasUI: true, deliver: show };
     assert.equal(
-      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, live),
       "no-project-file",
     );
     const projectFile = join(dirs.project, ".pi", "advisor.json");
     await writeFile(projectFile, JSON.stringify({ enabled: true }));
     assert.equal(
-      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, () => false),
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, {
+        hasUI: true,
+        deliver: () => false,
+      }),
       "not-delivered",
     );
     assert.equal(
-      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, {
+        hasUI: false,
+        deliver: show,
+      }),
+      "not-delivered",
+    );
+    assert.deepEqual(shown, []);
+    assert.equal(
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, live),
       "announced",
     );
     assert.deepEqual(shown, [
       `${projectFile} is no longer read; advisor settings are global only: ${settingsPath(dirs.global)} -> chocoPi.advisor.`,
     ]);
     assert.equal(
-      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, live),
       "already-announced",
     );
     assert.equal(shown.length, 1);

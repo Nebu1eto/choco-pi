@@ -6,6 +6,7 @@ import {
   chocoPiSectionLocation,
   formatLegacyMigrationDiagnostic,
   type LegacyConversion,
+  type LegacyProjectNoticeDelivery,
   type LegacyProjectNoticeOutcome,
   migrateLegacySettings,
   patchChocoPiSection,
@@ -147,7 +148,7 @@ export async function findLegacyProjectSyntheticSettingsPath(
 export async function announceLegacyProjectSyntheticFile(
   agentDir: string,
   cwd: string,
-  deliver: (notice: string) => boolean,
+  delivery: LegacyProjectNoticeDelivery,
 ): Promise<LegacyProjectNoticeOutcome | "no-project-file"> {
   const projectFilePath = await findLegacyProjectSyntheticSettingsPath(cwd);
   if (projectFilePath === undefined) return "no-project-file";
@@ -159,6 +160,6 @@ export async function announceLegacyProjectSyntheticFile(
     section: SYNTHETIC_SETTINGS_SECTION,
     label: SYNTHETIC_SETTINGS_LABEL,
     projectFilePath,
-    deliver,
+    ...delivery,
   });
 }

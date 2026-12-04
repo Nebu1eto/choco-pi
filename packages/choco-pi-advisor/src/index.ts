@@ -98,10 +98,13 @@ async function loadSessionSettings(state: AdvisorState, ctx: ExtensionContext): 
   surfaceAdvisorWriteError(ctx);
   if (!hasUI) return;
   try {
-    await announceLegacyProjectAdvisorFile(state.agentDir, cwd, (notice) => {
-      if (!ownsGeneration(state, owner)) return false;
-      ctx.ui.notify(notice, "info");
-      return true;
+    await announceLegacyProjectAdvisorFile(state.agentDir, cwd, {
+      hasUI,
+      deliver: (notice) => {
+        if (!ownsGeneration(state, owner)) return false;
+        ctx.ui.notify(notice, "info");
+        return true;
+      },
     });
   } catch {
     return;

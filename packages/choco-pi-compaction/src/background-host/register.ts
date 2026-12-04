@@ -658,6 +658,7 @@ async function announceProjectSettingsFile(
       section: BACKGROUND_COMPACTION_SETTINGS_SECTION,
       label: BACKGROUND_COMPACTION_SETTINGS_LABEL,
       projectFilePath,
+      hasUI: ctx.hasUI,
       deliver: (notice) => current() && deliverNotice(ctx, notice, "warning"),
     });
   } catch {
