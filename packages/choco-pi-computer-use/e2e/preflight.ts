@@ -22,7 +22,7 @@ export interface PreflightResult {
 }
 
 function supportedPiVersion(version: string): boolean {
-  return /^1\.7\.(0|[1-9]\d*)$/.test(version);
+  return /^1\.8\.(0|[1-9]\d*)$/.test(version);
 }
 
 export class GateError extends Error {
