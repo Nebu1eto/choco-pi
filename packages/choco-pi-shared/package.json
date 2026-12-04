@@ -7,6 +7,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./background-work": "./src/background-work.ts",
     "./codex-compaction-contract": "./src/codex-compaction-contract.ts",
     "./codex-model": "./src/codex-model.ts",
     "./compaction-token-counter-slot": "./src/compaction-token-counter-slot.ts",

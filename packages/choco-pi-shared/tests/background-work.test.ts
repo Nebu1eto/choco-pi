@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import {
+  BACKGROUND_WORK_REGISTRY_KEY,
+  type BackgroundWorkItem,
+  type BackgroundWorkParticipant,
+  isBackgroundWorkChanged,
+  readBackgroundWork,
+  registerBackgroundWorkParticipant,
+} from "../src/background-work.ts";
+import { reinterpretHostValue, type RuntimeValue } from "../src/runtime-values.ts";
+
+function slotValue(): RuntimeValue {
+  const value: RuntimeValue = Object.getOwnPropertyDescriptor(
+    globalThis,
+    BACKGROUND_WORK_REGISTRY_KEY,
+  )?.value;
+  return value;
+}
+
+function participant(
+  name: string,
+  byRoot: Record<string, readonly BackgroundWorkItem[]>,
+): BackgroundWorkParticipant {
+  return { name, outstanding: (rootSessionId) => byRoot[rootSessionId] ?? [] };
+}
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
+});
+
+test("aggregates participants for one root and isolates other roots", () => {
+  const disposeAgents = registerBackgroundWorkParticipant(
+    participant("subagents", {
+      a: [
+        { kind: "subagent", id: "s1", label: "agent", startedAt: 30 },
+        { kind: "workflow", id: "w1", label: "flow", startedAt: 10 },
+      ],
+      b: [{ kind: "notification", id: "n1", label: "note", startedAt: 5 }],
+    }),
+  );
+  const disposeShells = registerBackgroundWorkParticipant(
+    participant("shells", { a: [{ kind: "shell", id: "sh1", label: "sh", startedAt: 20 }] }),
+  );
+  const a = readBackgroundWork("a");
+  assert.equal(a.total, 3);
+  assert.deepEqual(a.counts, { subagent: 1, workflow: 1, notification: 0, shell: 1 });
+  assert.equal(a.oldestStartedAt, 10);
+  assert.deepEqual(a.items.map((item) => item.id).sort(), ["s1", "sh1", "w1"]);
+  const b = readBackgroundWork("b");
+  assert.equal(b.total, 1);
+  assert.deepEqual(b.counts, { subagent: 0, workflow: 0, notification: 1, shell: 0 });
+  const empty = readBackgroundWork("c");
+  assert.deepEqual(empty, {
+    items: [],
+    total: 0,
+    counts: { subagent: 0, workflow: 0, notification: 0, shell: 0 },
+    oldestStartedAt: null,
+  });
+  disposeAgents();
+  disposeShells();
+});
+
+test("registering the same name replaces the previous participant", () => {
+  const first = participant("p", { a: [{ kind: "shell", id: "old", label: "", startedAt: 1 }] });
+  const second = participant("p", { a: [{ kind: "shell", id: "new", label: "", startedAt: 2 }] });
+  const disposeFirst = registerBackgroundWorkParticipant(first);
+  const disposeSecond = registerBackgroundWorkParticipant(second);
+  assert.deepEqual(
+    readBackgroundWork("a").items.map((item) => item.id),
+    ["new"],
+  );
+  disposeFirst();
+  assert.deepEqual(
+    readBackgroundWork("a").items.map((item) => item.id),
+    ["new"],
+  );
+  assert.ok(slotValue() instanceof Map);
+  disposeSecond();
+  assert.equal(slotValue(), undefined);
+  assert.equal(readBackgroundWork("a").total, 0);
+});
+
+test("disposer removes only its own participant and clears the slot when empty", () => {
+  const disposeOne = registerBackgroundWorkParticipant(
+    participant("one", { a: [{ kind: "subagent", id: "1", label: "", startedAt: 1 }] }),
+  );
+  const disposeTwo = registerBackgroundWorkParticipant(
+    participant("two", { a: [{ kind: "subagent", id: "2", label: "", startedAt: 2 }] }),
+  );
+  disposeOne();
+  disposeOne();
+  assert.deepEqual(
+    readBackgroundWork("a").items.map((item) => item.id),
+    ["2"],
+  );
+  assert.ok(slotValue() instanceof Map);
+  disposeTwo();
+  assert.equal(slotValue(), undefined);
+  assert.equal(
+    Object.getOwnPropertySymbols(globalThis).includes(BACKGROUND_WORK_REGISTRY_KEY),
+    false,
+  );
+});
+
+test("never clobbers a foreign slot value", () => {
+  const foreign = { owner: "someone-else" };
+  Object.defineProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY, {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: foreign,
+  });
+  const dispose = registerBackgroundWorkParticipant(
+    participant("p", { a: [{ kind: "shell", id: "x", label: "", startedAt: 1 }] }),
+  );
+  assert.equal(slotValue(), foreign);
+  assert.equal(readBackgroundWork("a").total, 0);
+  dispose();
+  assert.equal(slotValue(), foreign);
+});
+
+test("ignores throwing participants and malformed items", () => {
+  const malformed = reinterpretHostValue<readonly BackgroundWorkItem[]>([
+    { kind: "shell", id: "good", label: "ok", startedAt: 7 },
+    { kind: "shell", id: "", label: "empty id", startedAt: 1 },
+    { kind: "unknown", id: "bad-kind", label: "", startedAt: 1 },
+    { kind: "shell", id: "nan", label: "", startedAt: Number.NaN },
+    { kind: "shell", id: "inf", label: "", startedAt: Number.NEGATIVE_INFINITY },
+    { kind: "shell", id: "no-label", startedAt: 1 },
+    null,
+    "text",
+  ]);
+  const disposeThrowing = registerBackgroundWorkParticipant({
+    name: "throwing",
+    outstanding: () => {
+      throw new Error("boom");
+    },
+  });
+  const disposeNonArray = registerBackgroundWorkParticipant({
+    name: "non-array",
+    outstanding: () => reinterpretHostValue<readonly BackgroundWorkItem[]>({ length: 1 }),
+  });
+  const disposeMalformed = registerBackgroundWorkParticipant({
+    name: "malformed",
+    outstanding: () => malformed,
+  });
+  const snapshot = readBackgroundWork("a");
+  assert.deepEqual(snapshot.items, [{ kind: "shell", id: "good", label: "ok", startedAt: 7 }]);
+  assert.equal(snapshot.total, 1);
+  assert.equal(snapshot.oldestStartedAt, 7);
+  disposeThrowing();
+  disposeNonArray();
+  disposeMalformed();
+});
+
+test("isBackgroundWorkChanged validates the changed payload", () => {
+  assert.equal(isBackgroundWorkChanged({ rootSessionId: "x" }), true);
+  assert.equal(isBackgroundWorkChanged({ rootSessionId: "" }), false);
+  assert.equal(isBackgroundWorkChanged({ rootSessionId: 1 }), false);
+  assert.equal(isBackgroundWorkChanged({}), false);
+  assert.equal(isBackgroundWorkChanged(null), false);
+  assert.equal(isBackgroundWorkChanged("x"), false);
+});
