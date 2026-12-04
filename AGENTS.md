@@ -31,6 +31,8 @@ Cached recollection, summaries, excerpts, metadata, and navigation-only pages do
 - New or rewritten first-party executable code must be Node-erasable TypeScript, not JavaScript; migrate changed legacy logic.
 - Use non-blocking Node.js APIs whenever an asynchronous equivalent exists. Blocking filesystem and child-process APIs, including `*Sync` variants, are prohibited in new or rewritten code.
 - Required lint and typecheck gates must finish with zero errors. Pre-existing failures are not an exemption; report the blocker and request that scope rather than suppressing the failure.
+- Do not write code comments. The only exception is a doc comment on a public API interface that other packages or users consume. Express intent through names and structure instead.
+- Add a unit test only when it guards logic whose failure would matter and no existing test covers it: core behavior, a previously broken edge case, or a contract other code depends on. Do not add tests that restate the implementation, check trivial wiring, or only raise coverage.
 
 ## Lifecycle and verification
 
@@ -38,4 +40,5 @@ Cached recollection, summaries, excerpts, metadata, and navigation-only pages do
 - Settle lifecycle callbacks exactly once; contain only stale-context errors and rethrow unrelated failures.
 - Root code changes require `pnpm lint`, `pnpm fmt:check`, `pnpm typecheck` (the root and each package with a `tsconfig.json`), and `pnpm test` (`tests/` and `packages/*/tests/`) on the final state before completion; while working, run focused checks instead.
 - `pnpm test` does not run the formal validation tests in `tests/formal/`; `pnpm test --formal` adds them. Run them only for a change to `formal/`, `profile/skills/formal-verify/`, or `tests/formal/`. Run a model check (`check-all.ts`) only for a model whose files changed or that `drift.ts affected` names.
-- Prefer subagents for delegated work; spawn a dedicated Pi session or process only when the user explicitly asks.
+- After a change that affects runtime behavior passes the gates, verify it live in an isolated choco-pi profile before completion. Point `CHOCO_PI_HOME` at a fresh directory in scratch space, run `bin/choco-pi self setup` from this checkout, and copy `agent/auth.json` into the profile with mode `600`. Then exercise each changed path through real `bin/choco-pi` sessions, in print mode or the TUI as the change requires, with the cheapest capable model. Never use or modify the user's installed profile. Afterwards delete the profile, including the copied credentials, and report what was exercised and what could not be.
+- Prefer subagents for delegated work; spawn a dedicated Pi session or process only when the user explicitly asks or for the isolated-profile verification above.
