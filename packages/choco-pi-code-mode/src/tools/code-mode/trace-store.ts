@@ -32,7 +32,13 @@ export class CodeModeTraceStore {
     this.droppedCounts.delete(cellId);
   }
 
-  start(cellId: string, id: string, name: string, input: BoundaryValue): RuntimeToolTrace {
+  start(
+    cellId: string,
+    id: string,
+    name: string,
+    input: BoundaryValue,
+    label?: string,
+  ): RuntimeToolTrace {
     const traces = this.traces.get(cellId) ?? [];
     if (traces.length >= MAX_TRACE_COUNT) {
       traces.shift();
@@ -44,6 +50,7 @@ export class CodeModeTraceStore {
       input: sanitizeTraceInput(input, MAX_TRACE_INPUT_CHARS),
       status: "running",
     };
+    if (label !== undefined) trace.label = label;
     traces.push(trace);
     this.traces.set(cellId, traces);
     return trace;

@@ -5,7 +5,7 @@ import { isCustomToolDefinition, type DelegateRequestMessage } from "./host-prot
 import { CodeModeModelCalls, MODELS_TOOL_NAME } from "./model-globals.ts";
 import { runCodeModeToolPreflight } from "./nested-tool-preflight.ts";
 import { STORE_BRIDGE_TOOL_NAME } from "./session-store.ts";
-import { codeModeNameForToolIdentity } from "./tool-identity.ts";
+import { codeModeNameForToolIdentity, codeModeToolDisplayName } from "./tool-identity.ts";
 import { CodeModeTraceStore } from "./trace-store.ts";
 import { toolResultFromValue, truncateTraceText } from "./trace-values.ts";
 import type { CodeModeToolDefinition, RuntimeResponse, ToolExecutionContext } from "./types.ts";
@@ -215,6 +215,7 @@ export class CodeModeDelegateRuntime {
       `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
       tool.name,
       input,
+      codeModeToolDisplayName(tool.name, tool.label),
     );
     const invocationContext: ToolExecutionContext = {
       ...context,

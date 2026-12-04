@@ -108,6 +108,7 @@ export interface RuntimeToolResult {
 export interface RuntimeToolTrace {
   id: string;
   name: string;
+  label?: string | undefined;
   input: unknown;
   status: "running" | "done" | "error";
   result?: RuntimeToolResult | undefined;

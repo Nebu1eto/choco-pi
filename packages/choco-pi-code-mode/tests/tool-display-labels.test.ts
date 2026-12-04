@@ -6,6 +6,7 @@ import {
   createExtensionRuntime,
   createSyntheticSourceInfo,
   type ExtensionAPI,
+  SessionManager,
   type ToolDefinition,
   type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
@@ -20,7 +21,9 @@ import {
 } from "../src/tools/code-mode/call-rendering.ts";
 import { createCodeModeRenderTracker } from "../src/tools/code-mode/render-tracker.ts";
 import {
+  collectBridgedTools,
   collectBridgedToolsFromPi,
+  type RegisteredToolSource,
   type ToolCatalogEntry,
 } from "../src/tools/code-mode/registered-tool-bridge.ts";
 import { codeModeToolDisplayName } from "../src/tools/code-mode/tool-identity.ts";
@@ -31,6 +34,7 @@ import type {
   ProgrammaticCodeModeToolDefinition,
   RuntimeToolTrace,
 } from "../src/tools/code-mode/types.ts";
+import { createToolContextFixture } from "./tool-context-fixture.ts";
 
 const PLAIN_THEME = {
   fg: (_role: string, text: string) => text,
@@ -59,15 +63,41 @@ function agentTool(name: string, label: string): AgentTool {
   };
 }
 
-function catalogEntry(name: string, label?: string): ToolCatalogEntry {
+type Provenance = "builtin" | "extension" | "absent";
+
+function sourceInfoFor(name: string, provenance: Provenance) {
+  if (provenance === "builtin")
+    return createSyntheticSourceInfo(`builtin:${name}`, { source: "builtin" });
+  return provenance === "extension"
+    ? createSyntheticSourceInfo("test", { source: "test" })
+    : undefined;
+}
+
+function catalogEntry(
+  name: string,
+  label?: string,
+  provenance: Provenance = "extension",
+): ToolCatalogEntry {
   const entry = {
     name,
     description: `${name} tool`,
     parameters: PARAMETERS,
     exposure: "direct",
-    sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+    sourceInfo: sourceInfoFor(name, provenance),
   };
   return reinterpretHostValue<ToolCatalogEntry>(label === undefined ? entry : { ...entry, label });
+}
+
+function extensionTool(name: string, label: string): ToolDefinition {
+  return {
+    name,
+    label,
+    description: `${name} tool`,
+    parameters: PARAMETERS,
+    async execute() {
+      return { content: [{ type: "text", text: "nested output marker" }], details: undefined };
+    },
+  };
 }
 
 function syntheticTool(
@@ -171,19 +201,47 @@ test("authored labels stay verbatim while only fallbacks receive technical token
   assert.equal(codeModeToolDisplayName("__"), "__");
 });
 
-test("pinned Pi built-in placeholders get readable labels without overriding authored ones", () => {
-  const catalog = { getAllTools: () => PI_BUILTIN_NAMES.map((name) => catalogEntry(name)) };
+test("pinned Pi built-in placeholders get readable labels only with built-in provenance", () => {
+  const catalog = {
+    getAllTools: () => PI_BUILTIN_NAMES.map((name) => catalogEntry(name, undefined, "builtin")),
+  };
   const withRawRegistered = collectBridgedToolsFromPi(catalog, {
     registeredTools: PI_BUILTIN_NAMES.map((name) => agentTool(name, name)),
   });
   assert.deepEqual(displayNames(withRawRegistered), PI_BUILTIN_LABELS);
   assert.deepEqual(displayNames(collectBridgedToolsFromPi(catalog)), PI_BUILTIN_LABELS);
 
+  const sameNamed = collectBridgedToolsFromPi(
+    {
+      getAllTools: () => [
+        catalogEntry("read", "read", "extension"),
+        catalogEntry("ls", undefined, "absent"),
+        reinterpretHostValue<ToolCatalogEntry>({
+          ...catalogEntry("grep"),
+          sourceInfo: createSyntheticSourceInfo("builtin:grep", { source: "test" }),
+        }),
+      ],
+    },
+    { registeredTools: [agentTool("read", "read")] },
+  );
+  assert.deepEqual(displayNames(sameNamed), { read: "Read", ls: "Ls", grep: "Grep" });
+
+  const legacy = collectBridgedTools(
+    reinterpretHostValue<RegisteredToolSource>({
+      getAllRegisteredTools: () => [
+        { definition: extensionTool("read", "read"), sourceInfo: sourceInfoFor("read", "builtin") },
+        { definition: extensionTool("ls", "ls"), sourceInfo: sourceInfoFor("ls", "extension") },
+        { definition: extensionTool("find", "find") },
+      ],
+    }),
+  );
+  assert.deepEqual(displayNames(legacy), { read: "Read file", ls: "Ls", find: "Find" });
+
   const authored = collectBridgedToolsFromPi(
     {
       getAllTools: () => [
-        catalogEntry("bash"),
-        catalogEntry("read", "Read"),
+        catalogEntry("bash", undefined, "builtin"),
+        catalogEntry("read", "Read", "builtin"),
         catalogEntry("custom_raw", "custom_raw"),
       ],
     },
@@ -370,7 +428,8 @@ test("collapsed, expanded, and renderer-failure traces share one title with neut
     assert.deepEqual(collapsed, [title]);
     assert.equal(expanded[0], title);
     assert.equal(fallback[0], title);
-    assert.equal(renderTraces([trace], [empty], true)[0], "1. Search code patterns");
+    assert.deepEqual(renderTraces([trace], [empty], true).slice(0, 1), [title]);
+    assert.deepEqual(renderTraces([trace], [empty], false), [title]);
     assert.equal(renderTraces([trace], [custom], true)[0], "1. custom call header");
     for (const rendered of [expanded, fallback]) {
       assert.match(rendered.join("\n"), /foo\(\$A\)/);
@@ -391,4 +450,121 @@ test("collapsed, expanded, and renderer-failure traces share one title with neut
     ),
     ["1. • Run workflow · completed", "2. • Wait for UI condition · failed"],
   );
+});
+
+test("nested traces keep the execute-time label after a real exec; older traces fall back", async () => {
+  const runtime = createExtensionRuntime();
+  runtime.getSettings = () =>
+    reinterpretHostValue<ReturnType<ExtensionAPI["getSettings"]>>({ codemode: { mode: "on" } });
+  const catalog = [catalogEntry("lsp_diagnostics")];
+  runtime.getAllTools = () =>
+    reinterpretHostValue<ReturnType<ExtensionAPI["getAllTools"]>>(catalog);
+  const loadoutTool = agentTool("lsp_diagnostics", "Get LSP diagnostics");
+  const liveTool = agentTool("lsp_diagnostics", "Live diagnostics");
+  let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;
+  const extension = await loadExtensionFromFactory(
+    async (pi: ExtensionAPI) => {
+      registration = await registerCodeModeTools(pi, {
+        providesRenderers: true,
+        getTools: (_ctx, registeredTools) =>
+          collectBridgedToolsFromPi(
+            { getAllTools: () => catalog },
+            registeredTools ? { registeredTools } : {},
+          ),
+      });
+    },
+    process.cwd(),
+    createEventBus(),
+    runtime,
+    "code-mode-live-trace-labels",
+  );
+  try {
+    const execTool = extension.tools.get("exec")?.definition;
+    assert.ok(execTool?.prepareLoadout);
+    const { renderCall, renderResult } = execTool;
+    assert.ok(renderCall && renderResult);
+    type ExecRenderContext = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
+    const theme =
+      reinterpretHostValue<Parameters<NonNullable<ToolDefinition["renderResult"]>>[2]>(PLAIN_THEME);
+    const args = { code: 'await tools.lsp_diagnostics({ query: "test" });' };
+    const renderContext = (expanded: boolean) =>
+      reinterpretHostValue<ExecRenderContext>({
+        toolCallId: "live-exec",
+        args,
+        cwd: process.cwd(),
+        expanded,
+        isPartial: false,
+        executionStarted: !expanded,
+        showImages: false,
+        isError: false,
+        invalidate() {},
+      });
+    execTool.prepareLoadout(
+      reinterpretHostValue<ToolLoadout>({
+        declared: [{ name: "exec" }],
+        callable: [loadoutTool],
+        registered: [loadoutTool],
+      }),
+    );
+    assert.match(
+      renderCall(args, theme, renderContext(false)).render(120).join("\n"),
+      /Calls Get LSP diagnostics/,
+    );
+    const calls: string[] = [];
+    const context = createToolContextFixture({
+      cwd: process.cwd(),
+      sessionManager: SessionManager.inMemory(process.cwd()),
+      tools: [liveTool],
+      executeTool: async (name, input) => {
+        calls.push(`${name}:${JSON.stringify(input)}`);
+        return {
+          toolCall: { type: "toolCall", id: "nested-live", name, arguments: { query: "test" } },
+          result: { content: [{ type: "text", text: "nested output marker" }], details: undefined },
+          isError: false,
+        };
+      },
+    });
+    const result = await execTool.execute("live-exec", args, undefined, undefined, context);
+    assert.deepEqual(calls, ['lsp_diagnostics:{"query":"test"}']);
+    const [collapsed, expanded] = [false, true].map((isExpanded) =>
+      renderResult(
+        result,
+        { expanded: isExpanded, isPartial: false },
+        theme,
+        renderContext(isExpanded),
+      )
+        .render(120)
+        .map((line) => line.trimEnd()),
+    );
+    const title = "1. • Live diagnostics · completed";
+    assert.equal(
+      collapsed?.find((line) => line.startsWith("1. ")),
+      title,
+    );
+    assert.equal(
+      expanded?.find((line) => line.startsWith("1. ")),
+      title,
+    );
+    assert.match(expanded?.join("\n") ?? "", /nested output marker/);
+  } finally {
+    await registration?.shutdown();
+  }
+
+  const loadout = [syntheticTool("lsp_diagnostics", "Get LSP diagnostics")];
+  const older = doneTrace("lsp_diagnostics");
+  for (const expanded of [false, true]) {
+    assert.equal(
+      renderTraces([older], loadout, expanded)[0],
+      "1. • Get LSP diagnostics · completed",
+    );
+    assert.equal(
+      renderTraces([{ ...older, label: "lsp_diagnostics" }], loadout, expanded)[0],
+      "1. • Get LSP diagnostics · completed",
+    );
+    assert.equal(
+      renderTraces([{ ...older, label: "Live diagnostics" }], loadout, expanded)[0],
+      "1. • Live diagnostics · completed",
+    );
+  }
+  assert.equal(renderTraces([older], [], false)[0], "1. • LSP diagnostics · completed");
 });

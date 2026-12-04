@@ -52,6 +52,8 @@ export const UI_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const EDIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["edit", "write"]);
+const PI_BUILTIN_PATH_PREFIX = "builtin:";
+const PI_BUILTIN_SOURCE = "builtin";
 const PINNED_PI_BUILTIN_LABELS: ReadonlyMap<string, string> = new Map([
   ["read", "Read file"],
   ["find", "Find files"],
@@ -268,16 +270,24 @@ function computeBridgedToolUsage(definition: UsageDefinition): string {
   return "await " + access + "({" + params + "})";
 }
 
-function bridgedToolLabel(name: string, candidates: readonly (string | undefined)[]): string {
+function bridgedToolLabel(
+  name: string,
+  candidates: readonly (string | undefined)[],
+  sourceInfo: ToolInfo["sourceInfo"] | undefined,
+): string {
   for (const candidate of candidates) {
     const authored = authoredToolLabel(name, candidate);
     if (authored) return authored;
   }
-  return PINNED_PI_BUILTIN_LABELS.get(name) ?? name;
+  const builtin =
+    sourceInfo?.source === PI_BUILTIN_SOURCE &&
+    sourceInfo.path === `${PI_BUILTIN_PATH_PREFIX}${name}`;
+  return (builtin ? PINNED_PI_BUILTIN_LABELS.get(name) : undefined) ?? name;
 }
 
 function wrapBridgedDefinition(
   definition: ToolDefinition,
+  label: string,
   outputSchema?: BoundaryValue,
 ): ProgrammaticCodeModeToolDefinition {
   const nested = toNestedTool(
@@ -292,7 +302,7 @@ function wrapBridgedDefinition(
   const toolName = definition.name;
   return {
     ...nested,
-    label: bridgedToolLabel(toolName, [definition.label]),
+    label,
     ...conditionalProperties(outputSchema !== undefined, { outputSchema }),
     summary: definition.promptSnippet?.trim() || fallbackToolSummary(definition.description ?? ""),
     async invoke(input, context, signal) {
@@ -338,7 +348,11 @@ export function collectBridgedToolsFromPi(
           : undefined;
     const definition: ToolDefinition = {
       name: info.name,
-      label: bridgedToolLabel(info.name, [callableTool?.label, registeredTool?.label, info.label]),
+      label: bridgedToolLabel(
+        info.name,
+        [callableTool?.label, registeredTool?.label, info.label],
+        info.sourceInfo,
+      ),
       description: info.description ?? "",
       parameters: info.parameters,
       exposure,
@@ -363,7 +377,7 @@ export function collectBridgedToolsFromPi(
         );
       },
     };
-    bridged.push(wrapBridgedDefinition(definition, outputSchema));
+    bridged.push(wrapBridgedDefinition(definition, definition.label, outputSchema));
   }
   return bridged;
 }
@@ -387,7 +401,8 @@ export function collectBridgedTools(
       definition.outputSchema !== undefined && isBoundaryValue(definition.outputSchema)
         ? definition.outputSchema
         : undefined;
-    bridged.push(wrapBridgedDefinition(definition, outputSchema));
+    const label = bridgedToolLabel(definition.name, [definition.label], registered.sourceInfo);
+    bridged.push(wrapBridgedDefinition(definition, label, outputSchema));
   }
   return bridged;
 }

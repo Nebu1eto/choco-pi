@@ -4,7 +4,7 @@ import { parsePatchActions } from "../../patch/parser.ts";
 import { formatPatchTarget } from "../apply-patch/rendering.ts";
 import { type Component, Container, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { previewText, renderTextAndImages } from "./render-content.ts";
-import { codeModeToolDisplayName } from "./tool-identity.ts";
+import { authoredToolLabel, codeModeToolDisplayName } from "./tool-identity.ts";
 import { describedTitle, displayDescription } from "./display-description.ts";
 import type {
   CodeModeRenderContext,
@@ -68,10 +68,14 @@ function renderTrace(
   context: CodeModeRenderContext | undefined,
   emittedImages: Map<string, Set<string>>,
 ): Component[] {
-  const label = codeModeToolDisplayName(trace.name, tool?.label);
+  const recordedLabel = isStringValue(trace.label)
+    ? authoredToolLabel(trace.name, trace.label)
+    : undefined;
+  const label = recordedLabel ?? codeModeToolDisplayName(trace.name, tool?.label);
+  const title = traceTitle(trace, label, theme);
   if (!options.expanded) {
     return [
-      orderedTraceCall(renderCollapsedTraceCall(trace, label, theme, context), label, order, theme),
+      orderedTraceCall(renderCollapsedTraceCall(trace, title, theme, context), title, order, theme),
     ];
   }
   const renderedTrace = withoutEmittedImages(trace, emittedImages);
@@ -89,11 +93,11 @@ function renderTrace(
   try {
     call = programmatic?.renderCall
       ? programmatic.renderCall(trace.input, theme, renderContext)
-      : renderGenericTraceCall(trace, label, theme, options.expanded);
+      : renderGenericTraceCall(trace, title, theme, options.expanded);
   } catch {
-    call = renderGenericTraceCall(trace, label, theme, options.expanded);
+    call = renderGenericTraceCall(trace, title, theme, options.expanded);
   }
-  const components = [orderedTraceCall(call, label, order, theme)];
+  const components = [orderedTraceCall(call, title, order, theme)];
   let customResultRendered = false;
   if (renderedTrace.result && programmatic?.renderResult) {
     try {
@@ -121,11 +125,10 @@ function renderTrace(
 
 function renderCollapsedTraceCall(
   trace: RuntimeToolTrace,
-  label: string,
+  title: string,
   theme: CodeModeRenderTheme,
   context: CodeModeRenderContext | undefined,
 ): Component {
-  const title = traceTitle(trace, label, theme);
   const description = shortExecDescription(trace);
   if (description) return describedTitle(title, description, (text) => theme.fg("muted", text));
   const summary = shortApplyPatchTarget(trace, context?.cwd ?? process.cwd());
@@ -182,7 +185,7 @@ function orderedTraceCall(
   return {
     render(width: number): string[] {
       const lines = component.render(Math.max(1, width - prefixWidth));
-      if (lines.length === 0) return [`${prefix}${theme.fg("toolTitle", theme.bold(title))}`];
+      if (lines.length === 0) return [`${prefix}${title}`];
       const continuation = " ".repeat(prefixWidth);
       return lines.map((line, index) => `${index === 0 ? prefix : continuation}${line}`);
     },
@@ -215,11 +218,11 @@ function normalizeTraceResult(trace: RuntimeToolTrace): RuntimeToolTrace {
 
 function renderGenericTraceCall(
   trace: RuntimeToolTrace,
-  label: string,
+  title: string,
   theme: CodeModeRenderTheme,
   expanded: boolean,
 ): Text {
-  let text = traceTitle(trace, label, theme);
+  let text = title;
   const input = traceInputText(trace.input, expanded);
   if (input) text += `\n${theme.fg("dim", "  └ ")}${theme.fg("accent", input)}`;
   return new Text(text, 0, 0);
