@@ -17,6 +17,7 @@ export interface LSPDiagnostic {
   };
   code?: string | number;
   source?: string;
+  serverId?: string;
 }
 
 export interface LSPPullFailure {

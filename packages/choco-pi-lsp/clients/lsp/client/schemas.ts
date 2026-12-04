@@ -66,6 +66,7 @@ export const LspDiagnosticSchema = obj(
     range: obj({ start: LspPositionSchema, end: LspPositionSchema }, { open: true }),
     code: opt(union([str(), finiteNum()])),
     source: opt(str()),
+    serverId: opt(str()),
   },
   { open: true },
 );

@@ -309,6 +309,13 @@ export function primaryServerId(filePath: string): string | undefined {
   return getServersForFileWithConfig(filePath).find((s) => s.role !== "auxiliary")?.id;
 }
 
+export function diagnosticServerId(diagnostic: {
+  serverId?: string;
+  source?: string;
+}): string | undefined {
+  return diagnostic.serverId ?? diagnostic.source;
+}
+
 export function getServerInitOverride(
   serverId: string,
   filePath: string,

@@ -16,7 +16,11 @@ import {
   createWorkspaceDiagnosticsCacheContext,
   type WorkspaceDiagnosticsCacheContext,
 } from "../clients/lsp/workspace-diagnostics-cache.ts";
-import { getServersForFileWithConfig, primaryServerId } from "../clients/lsp/config.ts";
+import {
+  diagnosticServerId,
+  getServersForFileWithConfig,
+  primaryServerId,
+} from "../clients/lsp/config.ts";
 import { combineAbortSignals, withDeadline } from "../clients/deadline-utils.ts";
 import {
   applyAuxiliarySuppressions,
@@ -122,6 +126,7 @@ type FileDiag = {
   severity: number;
   message: string;
   source?: string;
+  serverId?: string;
   code?: string | number;
 };
 
@@ -561,7 +566,9 @@ async function collectWarmAttachedDiagnostics(
   if (!attached?.available) return undefined;
   const scopedDiagnostics =
     serverScope === "primary"
-      ? attached.response.diagnostics.filter((item) => item.source === primaryServerId(absPath))
+      ? attached.response.diagnostics.filter(
+          (item) => diagnosticServerId(item) === primaryServerId(absPath),
+        )
       : attached.response.diagnostics;
   const filtered = applyAuxiliarySuppressions(scopedDiagnostics, content, {
     fileRole: detectFileRole(absPath, content),
@@ -652,6 +659,7 @@ function diagnosticsToFileDiags(file: string, diagnostics: LSPDiagnostic[]): Fil
     severity: d.severity,
     message: d.message,
     source: d.source,
+    serverId: d.serverId,
     code: d.code,
   }));
 }
@@ -1053,8 +1061,8 @@ async function runFileDiagnostics(
   publishFileVerdict(check, collected, confirmed);
 
   const primaryId = primaryServerId(absPath);
-  const primaryDiags = limited.filter((d) => d.source === primaryId);
-  const auxiliaryDiags = limited.filter((d) => d.source !== primaryId);
+  const primaryDiags = limited.filter((d) => diagnosticServerId(d) === primaryId);
+  const auxiliaryDiags = limited.filter((d) => diagnosticServerId(d) !== primaryId);
   const { unconfirmedServerIds } = collected;
   const text = fileReportText({
     primaryLine: primaryStatusLine(collected, confirmed, primaryId, primaryDiags.length),
@@ -1269,8 +1277,8 @@ function summarizeBatchResults(
     total,
     truncated,
     display,
-    primaryDisplay: display.filter((d) => d.source === primaryIdByFile.get(d.file)),
-    auxiliaryDisplay: display.filter((d) => d.source !== primaryIdByFile.get(d.file)),
+    primaryDisplay: display.filter((d) => diagnosticServerId(d) === primaryIdByFile.get(d.file)),
+    auxiliaryDisplay: display.filter((d) => diagnosticServerId(d) !== primaryIdByFile.get(d.file)),
     clean,
     unconfirmed,
     timedOut,
@@ -1388,10 +1396,10 @@ function batchFileOutcomes(results: FileDiagnosticResult[]) {
     outcome: result.outcome,
     reason: result.inconclusiveReason ?? result.error ?? result.unavailable,
     primaryDiagnosticsCount: result.diagnostics.filter(
-      (diagnostic) => diagnostic.source === result.primaryServerId,
+      (diagnostic) => diagnosticServerId(diagnostic) === result.primaryServerId,
     ).length,
     auxiliaryDiagnosticsCount: result.diagnostics.filter(
-      (diagnostic) => diagnostic.source !== result.primaryServerId,
+      (diagnostic) => diagnosticServerId(diagnostic) !== result.primaryServerId,
     ).length,
   }));
 }

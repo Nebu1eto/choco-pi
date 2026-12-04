@@ -25,7 +25,7 @@ import { combineAbortSignals } from "../clients/deadline-utils.ts";
 import { getProjectIgnoreMatcher } from "../clients/file-utils.ts";
 import { isAtOrAboveHomeDir, normalizeFilePath } from "../clients/path-utils.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
-import { primaryServerId } from "../clients/lsp/config.ts";
+import { diagnosticServerId, primaryServerId } from "../clients/lsp/config.ts";
 import type { LSPDiagnostic } from "../clients/lsp/client.ts";
 import type { LSPWorkspaceUnconfirmedReason } from "../clients/lsp/index.ts";
 import { getFullScanWallClockMs } from "../clients/lsp/workspace-sweep-hold.ts";
@@ -964,7 +964,7 @@ function tallyLspPrimaryVsAuxiliary(results: WorkspaceLspDiagnosticResult[]) {
   for (const result of results) {
     const primaryId = primaryServerId(result.filePath);
     for (const diagnostic of result.diagnostics ?? []) {
-      if (diagnostic.source === primaryId) primary += 1;
+      if (diagnosticServerId(diagnostic) === primaryId) primary += 1;
       else auxiliary += 1;
     }
   }

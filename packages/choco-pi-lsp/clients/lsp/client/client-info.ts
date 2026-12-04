@@ -183,7 +183,7 @@ function documentApi(state: LSPClientState): DocumentApi {
 
 function diagnosticsApi(state: LSPClientState): DiagnosticsApi {
   return {
-    getDiagnostics: (filePath) => getMergedDiagnosticsForPath(state, normalizeMapKey(filePath)),
+    getDiagnostics: (filePath) => attributedDiagnosticsForPath(state, normalizeMapKey(filePath)),
     getDiagnosticBinding: (filePath) => state.diagnosticBindings.get(normalizeMapKey(filePath)),
     getDiagnosticsVersionForPath: (filePath) =>
       diagnosticsVersionForPath(state, normalizeMapKey(filePath)),
@@ -204,12 +204,22 @@ function snapshotAllDiagnostics(state: LSPClientState): Map<string, DiagnosticSn
   const result = new Map<string, DiagnosticSnapshot>();
   for (const key of trackedDiagnosticKeys(state)) {
     result.set(key, {
-      diags: getMergedDiagnosticsForPath(state, key),
+      diags: attributedDiagnosticsForPath(state, key),
       ts: latestDiagnosticTimestamp(state, key),
       binding: state.diagnosticBindings.get(key),
     });
   }
   return result;
+}
+
+function attributedDiagnosticsForPath(
+  state: LSPClientState,
+  normalizedPath: string,
+): LSPDiagnostic[] {
+  return getMergedDiagnosticsForPath(state, normalizedPath).map((diagnostic) => ({
+    ...diagnostic,
+    serverId: state.serverId,
+  }));
 }
 
 function pruneDiagnostics(
