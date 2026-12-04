@@ -453,101 +453,137 @@ test("collapsed, expanded, and renderer-failure traces share one title with neut
 });
 
 test("nested traces keep the execute-time label after a real exec; older traces fall back", async () => {
-  const runtime = createExtensionRuntime();
-  runtime.getSettings = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getSettings"]>>({ codemode: { mode: "on" } });
-  const catalog = [catalogEntry("lsp_diagnostics")];
-  runtime.getAllTools = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getAllTools"]>>(catalog);
-  const loadoutTool = agentTool("lsp_diagnostics", "Get LSP diagnostics");
-  const liveTool = agentTool("lsp_diagnostics", "Live diagnostics");
-  let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;
-  const extension = await loadExtensionFromFactory(
-    async (pi: ExtensionAPI) => {
-      registration = await registerCodeModeTools(pi, {
-        providesRenderers: true,
-        getTools: (_ctx, registeredTools) =>
-          collectBridgedToolsFromPi(
-            { getAllTools: () => catalog },
-            registeredTools ? { registeredTools } : {},
-          ),
-      });
+  for (const scenario of [
+    { loadoutLabel: "Get LSP diagnostics", liveLabel: "Live diagnostics", lateLabel: undefined },
+    {
+      loadoutLabel: "lsp_diagnostics",
+      liveLabel: "lsp_diagnostics",
+      lateLabel: "Get LSP diagnostics",
     },
-    process.cwd(),
-    createEventBus(),
-    runtime,
-    "code-mode-live-trace-labels",
-  );
-  try {
-    const execTool = extension.tools.get("exec")?.definition;
-    assert.ok(execTool?.prepareLoadout);
-    const { renderCall, renderResult } = execTool;
-    assert.ok(renderCall && renderResult);
-    type ExecRenderContext = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
-    const theme =
-      reinterpretHostValue<Parameters<NonNullable<ToolDefinition["renderResult"]>>[2]>(PLAIN_THEME);
-    const args = { code: 'await tools.lsp_diagnostics({ query: "test" });' };
-    const renderContext = (expanded: boolean) =>
-      reinterpretHostValue<ExecRenderContext>({
-        toolCallId: "live-exec",
-        args,
-        cwd: process.cwd(),
-        expanded,
-        isPartial: false,
-        executionStarted: !expanded,
-        showImages: false,
-        isError: false,
-        invalidate() {},
-      });
-    execTool.prepareLoadout(
-      reinterpretHostValue<ToolLoadout>({
-        declared: [{ name: "exec" }],
-        callable: [loadoutTool],
-        registered: [loadoutTool],
-      }),
-    );
-    assert.match(
-      renderCall(args, theme, renderContext(false)).render(120).join("\n"),
-      /Calls Get LSP diagnostics/,
-    );
-    const calls: string[] = [];
-    const context = createToolContextFixture({
-      cwd: process.cwd(),
-      sessionManager: SessionManager.inMemory(process.cwd()),
-      tools: [liveTool],
-      executeTool: async (name, input) => {
-        calls.push(`${name}:${JSON.stringify(input)}`);
-        return {
-          toolCall: { type: "toolCall", id: "nested-live", name, arguments: { query: "test" } },
-          result: { content: [{ type: "text", text: "nested output marker" }], details: undefined },
-          isError: false,
-        };
+  ]) {
+    const runtime = createExtensionRuntime();
+    runtime.getSettings = () =>
+      reinterpretHostValue<ReturnType<ExtensionAPI["getSettings"]>>({ codemode: { mode: "on" } });
+    const catalog = [catalogEntry("lsp_diagnostics")];
+    runtime.getAllTools = () =>
+      reinterpretHostValue<ReturnType<ExtensionAPI["getAllTools"]>>(catalog);
+    const loadoutTool = agentTool("lsp_diagnostics", scenario.loadoutLabel);
+    const liveTool = agentTool("lsp_diagnostics", scenario.liveLabel);
+    let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;
+    const extension = await loadExtensionFromFactory(
+      async (pi: ExtensionAPI) => {
+        registration = await registerCodeModeTools(pi, {
+          providesRenderers: true,
+          getTools: (_ctx, registeredTools) =>
+            collectBridgedToolsFromPi(
+              { getAllTools: () => catalog },
+              registeredTools ? { registeredTools } : {},
+            ),
+        });
       },
-    });
-    const result = await execTool.execute("live-exec", args, undefined, undefined, context);
-    assert.deepEqual(calls, ['lsp_diagnostics:{"query":"test"}']);
-    const [collapsed, expanded] = [false, true].map((isExpanded) =>
-      renderResult(
-        result,
-        { expanded: isExpanded, isPartial: false },
-        theme,
-        renderContext(isExpanded),
-      )
-        .render(120)
-        .map((line) => line.trimEnd()),
+      process.cwd(),
+      createEventBus(),
+      runtime,
+      "code-mode-live-trace-labels",
     );
-    const title = "1. • Live diagnostics · completed";
-    assert.equal(
-      collapsed?.find((line) => line.startsWith("1. ")),
-      title,
-    );
-    assert.equal(
-      expanded?.find((line) => line.startsWith("1. ")),
-      title,
-    );
-    assert.match(expanded?.join("\n") ?? "", /nested output marker/);
-  } finally {
-    await registration?.shutdown();
+    try {
+      const execTool = extension.tools.get("exec")?.definition;
+      assert.ok(execTool?.prepareLoadout);
+      const { renderCall, renderResult } = execTool;
+      assert.ok(renderCall && renderResult);
+      type ExecRenderContext = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
+      const theme =
+        reinterpretHostValue<Parameters<NonNullable<ToolDefinition["renderResult"]>>[2]>(
+          PLAIN_THEME,
+        );
+      const args = { code: 'await tools.lsp_diagnostics({ query: "test" });' };
+      const renderContext = (expanded: boolean) =>
+        reinterpretHostValue<ExecRenderContext>({
+          toolCallId: "live-exec",
+          args,
+          cwd: process.cwd(),
+          expanded,
+          isPartial: false,
+          executionStarted: !expanded,
+          showImages: false,
+          isError: false,
+          invalidate() {},
+        });
+      execTool.prepareLoadout(
+        reinterpretHostValue<ToolLoadout>({
+          declared: [{ name: "exec" }],
+          callable: [loadoutTool],
+          registered: [loadoutTool],
+        }),
+      );
+      assert.match(
+        renderCall(args, theme, renderContext(false)).render(120).join("\n"),
+        scenario.lateLabel ? /Calls LSP diagnostics/ : /Calls Get LSP diagnostics/,
+      );
+      const calls: string[] = [];
+      const context = createToolContextFixture({
+        cwd: process.cwd(),
+        sessionManager: SessionManager.inMemory(process.cwd()),
+        tools: [liveTool],
+        executeTool: async (name, input) => {
+          calls.push(`${name}:${JSON.stringify(input)}`);
+          return {
+            toolCall: { type: "toolCall", id: "nested-live", name, arguments: { query: "test" } },
+            result: {
+              content: [{ type: "text", text: "nested output marker" }],
+              details: undefined,
+            },
+            isError: false,
+          };
+        },
+      });
+      const result = await execTool.execute("live-exec", args, undefined, undefined, context);
+      assert.deepEqual(calls, ['lsp_diagnostics:{"query":"test"}']);
+      const [collapsed, expanded] = [false, true].map((isExpanded) =>
+        renderResult(
+          result,
+          { expanded: isExpanded, isPartial: false },
+          theme,
+          renderContext(isExpanded),
+        )
+          .render(120)
+          .map((line) => line.trimEnd()),
+      );
+      const title = scenario.lateLabel
+        ? "1. • LSP diagnostics · completed"
+        : "1. • Live diagnostics · completed";
+      assert.equal(
+        collapsed?.find((line) => line.startsWith("1. ")),
+        title,
+      );
+      assert.equal(
+        expanded?.find((line) => line.startsWith("1. ")),
+        title,
+      );
+      assert.match(expanded?.join("\n") ?? "", /nested output marker/);
+      if (scenario.lateLabel !== undefined) {
+        const lateTool = agentTool("lsp_diagnostics", scenario.lateLabel);
+        execTool.prepareLoadout(
+          reinterpretHostValue<ToolLoadout>({
+            declared: [{ name: "exec" }],
+            callable: [lateTool],
+            registered: [lateTool],
+          }),
+        );
+        const lateTitles = [false, true].map((expanded) =>
+          renderResult(result, { expanded, isPartial: false }, theme, renderContext(expanded))
+            .render(120)
+            .map((line) => line.trim())
+            .find((line) => line.startsWith("1. ")),
+        );
+        assert.deepEqual(lateTitles, [
+          "1. • Get LSP diagnostics · completed",
+          "1. • Get LSP diagnostics · completed",
+        ]);
+      }
+    } finally {
+      await registration?.shutdown();
+    }
   }
 
   const loadout = [syntheticTool("lsp_diagnostics", "Get LSP diagnostics")];
