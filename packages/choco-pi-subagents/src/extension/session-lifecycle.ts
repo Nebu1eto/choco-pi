@@ -37,6 +37,7 @@ export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
     if (rt.registry.ownsManagerRegistry) {
       rt.state.activeRootSessionId = startedSessionId;
       rt.stopControl.subscribeStopControl();
+      rt.backgroundWork.register();
     }
     if (!inChildSessionContext() && !isChildSessionId(startedSessionId)) {
       const change = describeScratchChange({
@@ -258,6 +259,7 @@ export function installSessionLifecycle(pi: ExtensionAPI, rt: SubagentsRuntime) 
     rt.state.rpcHandle?.unsubPing();
     rt.state.rpcHandle = undefined;
     rt.state.currentCtx = undefined;
+    rt.backgroundWork.dispose();
     rt.stopControl.unsubscribeStopControl();
     rt.state.activeRootSessionId = undefined;
     if (
@@ -277,8 +279,7 @@ export function installSessionLifecycle(pi: ExtensionAPI, rt: SubagentsRuntime) 
       rt.core.manager.abortAll();
     }
     rt.notifications.groupJoin.dispose();
-    for (const timer of rt.notifications.workflowNudges.values()) clearTimeout(timer);
-    rt.notifications.workflowNudges.clear();
+    rt.notifications.clearNudges();
     rt.views.sideConversations.dispose();
     rt.views.focus.dispose();
     rt.views.fleet.dispose();

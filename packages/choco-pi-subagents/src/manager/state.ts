@@ -677,6 +677,7 @@ export interface ManagerState {
   onComplete?: OnAgentComplete;
   onStart?: OnAgentStart;
   onCompact?: OnAgentCompact;
+  onActivity?: ManagerActivityListener;
   onSpawned?: (id: string) => void;
   maxConcurrent: number;
   readonly runner: AgentManagerRunner;
@@ -842,6 +843,7 @@ export function transition(
 ): void {
   record.status = status;
   scheduleJournal(mgr, record);
+  noteActivity(mgr, record);
 }
 
 export function publishTerminal(mgr: ManagerState, record: AgentRecord): void {
@@ -849,6 +851,13 @@ export function publishTerminal(mgr: ManagerState, record: AgentRecord): void {
   scheduleJournal(mgr, record);
   releaseTerminalWaiters(mgr, record);
   settleReplyWaitsForAgent(mgr, record.id, record.status);
+  noteActivity(mgr, record);
+}
+
+export type ManagerActivityListener = (record: AgentRecord) => void;
+
+export function noteActivity(mgr: ManagerState, record: AgentRecord): void {
+  mgr.onActivity?.(record);
 }
 
 export function markTerminalConsumed(mgr: ManagerState, record: AgentRecord): void {

@@ -107,6 +107,12 @@ export class GroupJoinManager {
     return this.agentToGroup.has(agentId);
   }
 
+  heldRecords(): AgentRecord[] {
+    return [...this.groups.values()].flatMap((group) =>
+      group.delivered ? [] : [...group.completedRecords.values()],
+    );
+  }
+
   dispose(): void {
     for (const group of this.groups.values()) {
       if (group.timeoutHandle) clearTimeout(group.timeoutHandle);

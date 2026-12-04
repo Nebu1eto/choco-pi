@@ -14,7 +14,9 @@ import {
   DEFAULT_AGENT_MANAGER_RUNNER,
   DEFAULT_MAX_CONCURRENT,
   createManagerState,
+  recordRoot,
   type AgentManagerRunner,
+  type ManagerActivityListener,
   type ManagerState,
   type OnAgentCompact,
   type OnAgentComplete,
@@ -78,6 +80,7 @@ import {
   getActiveCount,
   getScheduledActiveCount,
   hasRunning,
+  unsettledForRoot,
 } from "./manager/tree-status.ts";
 import { resume, canResumeDormant, resumeDormant } from "./manager/resume-execution.ts";
 import {
@@ -397,6 +400,18 @@ export class AgentManager {
 
   hasRunning(): boolean {
     return hasRunning(this.state);
+  }
+
+  unsettledForRoot(rootSessionId: string): AgentRecord[] {
+    return unsettledForRoot(this.state, rootSessionId);
+  }
+
+  rootOf(record: AgentRecord): string | undefined {
+    return recordRoot(this.state, record);
+  }
+
+  setActivityListener(listener: ManagerActivityListener | undefined): void {
+    this.state.onActivity = listener;
   }
 
   async suspendAll(): Promise<SuspendSummary> {

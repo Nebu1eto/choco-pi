@@ -25,6 +25,7 @@ import type { installBackgroundResume } from "./background-resume.ts";
 import type { installAgentTools } from "./agent-tool.ts";
 import type { installAgentsMenu } from "./agents-menu.ts";
 import type { installSettingsMenu } from "./settings-menu.ts";
+import type { installBackgroundWork } from "./background-work.ts";
 
 export interface SubagentsState {
   strictAgentFiles: boolean;
@@ -77,6 +78,7 @@ export interface SubagentsRuntime {
   readonly workflowTools: ReturnType<typeof installWorkflowTools>;
   readonly workflowResume: ReturnType<typeof installWorkflowResume>;
   readonly stopControl: ReturnType<typeof installStopIntegration>;
+  readonly backgroundWork: ReturnType<typeof installBackgroundWork>;
   readonly preferences: ReturnType<typeof installPreferenceState>;
   readonly background: ReturnType<typeof installBackgroundResume>;
   readonly agentTool: ReturnType<typeof installAgentTools>;

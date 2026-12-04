@@ -82,10 +82,12 @@ export function installWorkflowManager(pi: ExtensionAPI, rt: SubagentsRuntime) {
       pi.events.emit("subagents:workflow_completed", result);
       pi.appendEntry("subagents:workflow_record", result);
       scheduleCompletionNotice(result);
+      rt.backgroundWork.changed(workflowAdmissions.get(result.workflowId)?.root);
     },
     (event) => {
       const journal = journalEventOf(event);
       if (journal !== undefined) writeWorkflowJournal(event.workflowId, journal);
+      rt.backgroundWork.changed(workflowAdmissions.get(event.workflowId)?.root);
     },
   );
   rt.state.workflows = workflowManager;

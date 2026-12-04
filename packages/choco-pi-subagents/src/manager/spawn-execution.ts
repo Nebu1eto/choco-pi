@@ -46,6 +46,7 @@ import {
   type ManagerState,
   transition,
   publishTerminal,
+  noteActivity,
   markTerminalConsumed,
   recordRoot,
   requestCancellation,
@@ -218,6 +219,7 @@ export function spawnWith(
   let previousTombstoneId: string | undefined;
   mgr.agents.set(id, record);
   mgr.usageScopes.set(id, usageScope);
+  noteActivity(mgr, record);
   if (identity !== undefined) {
     mgr.dormant.delete(id);
     if (options.adoptWorktree !== undefined) {
@@ -292,6 +294,7 @@ export function spawnWith(
     const alias = record.alias;
     mgr.agents.delete(id);
     mgr.usageScopes.delete(id);
+    noteActivity(mgr, record);
     forgetJournalState(mgr, id);
     mgr.sessionClaims.delete(id);
     if (

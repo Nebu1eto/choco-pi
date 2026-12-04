@@ -34,6 +34,12 @@ interface NotificationGateOptions<Record extends NotificationRecord> {
   send(records: Record[]): void;
   onError(error: DeliveryFailure): void;
   isSteerPending?(sessionId: string): boolean;
+  onChange?(): void;
+}
+
+export interface PendingNotification {
+  key: string;
+  queuedAt: number;
 }
 
 export class NotificationGate<Record extends NotificationRecord> {
@@ -66,15 +72,22 @@ export class NotificationGate<Record extends NotificationRecord> {
     this.keys.set(key, Date.now());
     this.idleReadyAt = Date.now() + NUDGE_HOLD_MS;
     this.schedule(NUDGE_HOLD_MS);
+    this.options.onChange?.();
   }
 
   cancel(key: string): void {
-    this.keys.delete(key);
+    const removed = this.keys.delete(key);
     if (this.keys.size === 0) this.clearTimer();
+    if (removed) this.options.onChange?.();
   }
 
   hasPending(): boolean {
     return this.keys.size > 0;
+  }
+
+  pending(sessionId: string): PendingNotification[] {
+    if (this.sessionId !== sessionId) return [];
+    return [...this.keys].map(([key, queuedAt]) => ({ key, queuedAt }));
   }
 
   agentStart(): void {
@@ -93,11 +106,13 @@ export class NotificationGate<Record extends NotificationRecord> {
   }
 
   shutdown(): string[] {
+    const hadPending = this.sessionId !== undefined && this.keys.size > 0;
     this.sessionId = undefined;
     this.clearTimer();
     const keys = [...this.keys.keys()];
     this.keys.clear();
     this.streaming = false;
+    if (hadPending) this.options.onChange?.();
     return keys;
   }
 
@@ -149,11 +164,13 @@ export class NotificationGate<Record extends NotificationRecord> {
     } catch (error) {
       if (error instanceof Error && error.message.startsWith(STALE_CONTEXT_ERROR_PREFIX)) {
         this.sessionId = undefined;
+        this.options.onChange?.();
         return;
       }
       this.options.onError(error);
     }
     for (const [key] of readyKeys) this.keys.delete(key);
+    if (readyKeys.length > 0) this.options.onChange?.();
     if (this.keys.size > 0) {
       this.heldAt = Math.min(...this.keys.values());
       this.schedule(Math.max(0, this.idleReadyAt - Date.now()));

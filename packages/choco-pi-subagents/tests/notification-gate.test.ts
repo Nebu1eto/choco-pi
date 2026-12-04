@@ -249,3 +249,40 @@ test("non-stale failure discards only the ready batch and reschedules younger ke
   assert.equal(attempts.length, 2);
   assert.deepEqual(gate.shutdown(), []);
 });
+
+test("pending entries are scoped to the session and every removal path reports a change", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const records = new Map<string, RecordFixture>();
+  let changes = 0;
+  const gate = new NotificationGate({
+    resolve: (key) => records.get(key),
+    send: () => undefined,
+    isSteerPending: () => false,
+    onError: () => undefined,
+    onChange: () => {
+      changes += 1;
+    },
+  });
+  gate.start("session-a");
+  t.after(() => gate.shutdown());
+  records.set("consumed", { id: "consumed", resultConsumed: true });
+  gate.enqueue("consumed");
+  gate.enqueue("missing");
+  assert.equal(changes, 2);
+  assert.deepEqual(
+    gate.pending("session-a").map((entry) => entry.key),
+    ["consumed", "missing"],
+  );
+  assert.deepEqual(gate.pending("session-b"), []);
+  t.mock.timers.tick(200);
+  assert.deepEqual(gate.pending("session-a"), []);
+  assert.equal(changes, 3, "a flush that sends nothing still reports the drained queue");
+  gate.enqueue("later");
+  gate.cancel("later");
+  gate.cancel("later");
+  assert.equal(changes, 5);
+  gate.enqueue("held");
+  gate.shutdown();
+  assert.equal(changes, 7);
+  assert.deepEqual(gate.pending("session-a"), []);
+});

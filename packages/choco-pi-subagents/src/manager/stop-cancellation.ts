@@ -15,6 +15,7 @@ import {
   type ManagerState,
   transition,
   publishTerminal,
+  noteActivity,
   releaseTerminalWaiters,
   awaitTerminal,
   recordRoot,
@@ -250,6 +251,7 @@ export function removeRecord(
   }
   record.session = undefined;
   mgr.agents.delete(id);
+  noteActivity(mgr, record);
   if (dormant !== undefined) putDormant(mgr, dormant);
 }
 

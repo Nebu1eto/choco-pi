@@ -40,6 +40,7 @@ export function installBackgroundResume(pi: ExtensionAPI, rt: SubagentsRuntime) 
         }
       }
     }
+    rt.backgroundWork.changed();
   }
 
   async function startBackgroundResume(

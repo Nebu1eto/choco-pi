@@ -8,7 +8,12 @@ import {
 } from "../openai-sign-in.ts";
 import type { AgentRecord, AgentTombstone, MentionResolution } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
-import { occupiesPoolSlot, ownsUnsettledGeneration, type ManagerState } from "./state.ts";
+import {
+  occupiesPoolSlot,
+  ownsUnsettledGeneration,
+  recordRoot,
+  type ManagerState,
+} from "./state.ts";
 import { scheduleJournal } from "./revival-journal.ts";
 import { removeRecord } from "./stop-cancellation.ts";
 
@@ -138,6 +143,12 @@ export function getScheduledActiveCount(mgr: ManagerState): number {
 
 export function hasRunning(mgr: ManagerState): boolean {
   return [...mgr.agents.values()].some(ownsUnsettledGeneration);
+}
+
+export function unsettledForRoot(mgr: ManagerState, rootSessionId: string): AgentRecord[] {
+  return [...mgr.agents.values()].filter(
+    (record) => ownsUnsettledGeneration(record) && recordRoot(mgr, record) === rootSessionId,
+  );
 }
 
 export function setDaybreak(

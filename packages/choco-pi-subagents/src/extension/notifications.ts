@@ -61,28 +61,47 @@ export function installNotifications(pi: ExtensionAPI, rt: SubagentsRuntime) {
     },
     send: emitNudges,
     onError: (error) => console.error("[choco-pi-subagents] Notification delivery failed", error),
+    onChange: () => rt.backgroundWork.changed(),
   });
   const QUEUE_WAIT_POLL_MS = Math.floor(NUDGE_HOLD_MS / 4);
 
   const workflowNudges = new Map<string, ReturnType<typeof setTimeout>>();
+  const nudgeQueuedAt = new Map<string, number>();
   function scheduleNudge(key: string, send: () => void) {
     cancelNudge(key);
+    nudgeQueuedAt.set(key, Date.now());
     workflowNudges.set(
       key,
       setTimeout(() => {
         workflowNudges.delete(key);
+        nudgeQueuedAt.delete(key);
         try {
           send();
         } catch {}
+        rt.backgroundWork.changed();
       }, NUDGE_HOLD_MS),
     );
+    rt.backgroundWork.changed();
   }
 
   function cancelNudge(key: string) {
     notificationGate.cancel(key);
     const timer = workflowNudges.get(key);
     if (timer !== undefined) clearTimeout(timer);
-    workflowNudges.delete(key);
+    nudgeQueuedAt.delete(key);
+    if (workflowNudges.delete(key)) rt.backgroundWork.changed();
+  }
+
+  function pendingNudges(): { key: string; queuedAt: number }[] {
+    return [...nudgeQueuedAt].map(([key, queuedAt]) => ({ key, queuedAt }));
+  }
+
+  function clearNudges(): void {
+    for (const timer of workflowNudges.values()) clearTimeout(timer);
+    const hadNudges = workflowNudges.size > 0;
+    workflowNudges.clear();
+    nudgeQueuedAt.clear();
+    if (hadNudges) rt.backgroundWork.changed();
   }
 
   function emitNudges(records: AgentRecord[]) {
@@ -195,6 +214,8 @@ export function installNotifications(pi: ExtensionAPI, rt: SubagentsRuntime) {
     notificationGate,
     workflowNudges,
     scheduleNudge,
+    pendingNudges,
+    clearNudges,
     QUEUE_WAIT_POLL_MS,
   };
 }

@@ -18,6 +18,7 @@ import { installMentionInput } from "./extension/mention-input.ts";
 import { installFleetView } from "./extension/fleet-view.ts";
 import { installWorkflowManager } from "./extension/workflow-manager.ts";
 import { installStopIntegration } from "./extension/stop-integration.ts";
+import { installBackgroundWork } from "./extension/background-work.ts";
 import { installPreferenceState, installLoadedSettings } from "./extension/settings-state.ts";
 import { installBackgroundResume } from "./extension/background-resume.ts";
 import { installAgentTools } from "./extension/agent-tool.ts";
@@ -137,6 +138,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     get stopControl() {
       return stopControl;
     },
+    get backgroundWork() {
+      return backgroundWork;
+    },
     get preferences() {
       return preferences;
     },
@@ -175,6 +179,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const workflowRuntime = installWorkflowManager(pi, rt);
 
   const stopControl = installStopIntegration(pi, rt);
+
+  const backgroundWork = installBackgroundWork(pi, rt);
 
   const preferences = installPreferenceState(rt);
 
