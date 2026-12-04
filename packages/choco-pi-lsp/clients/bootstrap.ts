@@ -51,7 +51,7 @@ async function logBootstrapFailures(failures: { name: string; err: unknown }[]):
       await import("./install-diagnostics.ts");
     logExtension({
       subsystem: "bootstrap",
-      message: formatInstallDiagnostics(collectInstallDiagnostics(), failures[0]?.err),
+      message: formatInstallDiagnostics(await collectInstallDiagnostics(), failures[0]?.err),
       metadata: { kind: "install_diagnostics" },
     });
   } catch {}

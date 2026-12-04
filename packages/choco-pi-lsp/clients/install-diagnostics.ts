@@ -45,7 +45,34 @@ function safe<T>(fn: () => T, fallback: T): T {
   }
 }
 
-export function collectInstallDiagnostics(): InstallDiagnostics {
+async function safeAsync<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await fn();
+  } catch {
+    return fallback;
+  }
+}
+
+async function locateAstGrepCli(): Promise<boolean> {
+  const { getToolPath } = await import("./installer/tool-resolution.ts");
+  return (await getToolPath("ast-grep")) !== undefined;
+}
+
+async function locateGrammars(): Promise<boolean> {
+  const { vendoredGrammarsDir } = await import("./grammar-source.ts");
+  const { resolvePackagePath } = await import("./package-root.ts");
+  const { findGrammarsDir } = await import("./tree-sitter/grammar-loader.ts");
+  const dirs = [
+    safe(() => vendoredGrammarsDir(), ""),
+    safe(() => resolvePackagePath(import.meta.url, "grammars"), ""),
+    safe(() => findGrammarsDir(), ""),
+  ];
+  return dirs.some(
+    (dir) => dir !== "" && fs.existsSync(path.join(dir, "tree-sitter-typescript.wasm")),
+  );
+}
+
+export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
   const notes: string[] = [];
   const here = safe(() => path.dirname(fileURLToPath(import.meta.url)), "");
   const pkgDir = safe(() => path.resolve(here, ".."), here);
@@ -95,21 +122,10 @@ export function collectInstallDiagnostics(): InstallDiagnostics {
     }
   });
 
-  const astGrepCli = safe(() => {
-    const cliPkg = require.resolve("@ast-grep/cli/package.json");
-    const dir = path.dirname(cliPkg);
-    return ["ast-grep", "ast-grep.exe", "sg", "sg.exe"].some((b) =>
-      fs.existsSync(path.join(dir, b)),
-    );
-  }, false);
-
-  const grammars = safe(() => {
-    let dir = path.dirname(require.resolve("web-tree-sitter"));
-    while (path.basename(dir) !== "web-tree-sitter" && dir !== path.dirname(dir)) {
-      dir = path.dirname(dir);
-    }
-    return fs.existsSync(path.join(dir, "grammars", "tree-sitter-typescript.wasm"));
-  }, false);
+  const [astGrepCli, grammars] = await Promise.all([
+    safeAsync(locateAstGrepCli, false),
+    safeAsync(locateGrammars, false),
+  ]);
 
   if (deps.some((d) => !d.resolved)) {
     notes.push(
@@ -118,7 +134,7 @@ export function collectInstallDiagnostics(): InstallDiagnostics {
   }
   if (!astGrepCli || !grammars) {
     notes.push(
-      "ast-grep CLI and/or tree-sitter grammars are missing — pnpm/bun skip lifecycle scripts by default, so the postinstall that fetches them did not run.",
+      "ast-grep CLI and/or tree-sitter grammars were not found where the runtime looks for them. The ast-grep CLI is auto-installed on first use when installs are allowed; otherwise install it on PATH.",
     );
   }
 
@@ -138,7 +154,7 @@ export function collectInstallDiagnostics(): InstallDiagnostics {
 }
 
 export function formatInstallDiagnostics<T = undefined>(
-  diag: InstallDiagnostics = collectInstallDiagnostics(),
+  diag: InstallDiagnostics,
   cause?: T,
 ): string {
   const lines: string[] = [];
