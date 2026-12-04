@@ -21,6 +21,13 @@ import {
 
 const ROOT = "root-session";
 
+type RuntimeValue = {} | null | undefined;
+
+function hostFixture<Target>(value: RuntimeValue): Target {
+  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
+  return value as Target;
+}
+
 interface Report {
   requestId?: string;
   participant?: string;
@@ -92,7 +99,7 @@ async function activate() {
     hasPendingMessages: () => false,
     getContextUsage: () => undefined,
   };
-  const toolContext: ExtensionToolContext = Object.assign(Object.create(null), ctx);
+  const toolContext = hostFixture<ExtensionToolContext>(ctx);
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
     for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };

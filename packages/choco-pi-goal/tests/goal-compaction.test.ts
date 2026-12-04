@@ -10,6 +10,13 @@ import { createGoalUserInputRecord } from "../src/goal-user-input-record.ts";
 import { createGoalRecoveryMachine } from "../src/recovery-machine.ts";
 import { createStaleQueuedWorkGuard } from "../src/stale-queued-work-guard.ts";
 
+type RuntimeValue = {} | null | undefined;
+
+function hostFixture<Target>(value: RuntimeValue): Target {
+  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
+  return value as Target;
+}
+
 test("context-window detection uses only a safe active-model bound", () => {
   assert.equal(safeContextWindow(200_000), 200_000);
   assert.equal(safeContextWindow(Number.NaN), 0);
@@ -78,11 +85,9 @@ test("compaction keeps the active goal and its time usage and requests goal cont
   } satisfies GoalRuntimeSessionHandlerContext;
   const handlers = createSessionEventHandlers(deps);
 
-  const ctx: ExtensionContext = Object.assign(Object.create(null), {});
-  const withoutRetry: SessionCompactEvent = Object.assign(Object.create(null), {
-    willRetry: false,
-  });
-  const withRetry: SessionCompactEvent = Object.assign(Object.create(null), { willRetry: true });
+  const ctx = hostFixture<ExtensionContext>({});
+  const withoutRetry = hostFixture<SessionCompactEvent>({ willRetry: false });
+  const withRetry = hostFixture<SessionCompactEvent>({ willRetry: true });
   await handlers.onSessionCompact(withoutRetry, ctx);
   await handlers.onSessionCompact(withRetry, ctx);
 

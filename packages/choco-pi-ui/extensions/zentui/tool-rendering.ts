@@ -359,6 +359,7 @@ export function summarizeToolResult(
   name: string,
   result: ToolResultLike,
   expanded = false,
+  isError = false,
 ): string {
   const details = record(result.details);
   if (name === "tool_search") {
@@ -382,6 +383,7 @@ export function summarizeToolResult(
   if (name.startsWith("session_") && details)
     return summarizeRecord(details) || "Session operation complete";
   if (name.endsWith("goal")) {
+    if (isError) return semanticText(textContent(result), expanded) || "Goal tool failed";
     const goal = record(details?.["goal"]);
     if (!goal) return "No goal";
     const status = stringField(goal, "status");
@@ -415,7 +417,7 @@ function resultRenderer(name: string) {
     theme: Theme,
     context: RenderContextLike,
   ): Component => {
-    const summary = summarizeToolResult(name, result, options.expanded);
+    const summary = summarizeToolResult(name, result, options.expanded, context.isError === true);
     return new Text(theme.fg(context.isError ? "error" : "toolOutput", summary), 4, 0);
   };
 }

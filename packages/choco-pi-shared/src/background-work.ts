@@ -56,18 +56,29 @@ interface ParticipantCandidate {
   outstanding?: RuntimeValue;
 }
 
-function currentSlot(): RuntimeValue {
-  const value: RuntimeValue = Object.getOwnPropertyDescriptor(
-    globalThis,
-    BACKGROUND_WORK_REGISTRY_KEY,
-  )?.value;
-  return value;
+type RegistrySlot =
+  | { state: "absent" }
+  | { state: "registry"; registry: Map<RuntimeValue, RuntimeValue> }
+  | { state: "foreign" };
+
+function currentSlot(): RegistrySlot {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
+  if (descriptor === undefined) return { state: "absent" };
+  if (!("value" in descriptor)) return { state: "foreign" };
+  const value: RuntimeValue = descriptor.value;
+  if (value instanceof Map) return { state: "registry", registry: value };
+  return { state: "foreign" };
+}
+
+function currentRegistry(): Map<RuntimeValue, RuntimeValue> | undefined {
+  const slot = currentSlot();
+  return slot.state === "registry" ? slot.registry : undefined;
 }
 
 function ensureRegistry(): Map<RuntimeValue, RuntimeValue> | undefined {
   const slot = currentSlot();
-  if (slot instanceof Map) return slot;
-  if (slot !== undefined) return undefined;
+  if (slot.state === "registry") return slot.registry;
+  if (slot.state === "foreign") return undefined;
   const registry = new Map<RuntimeValue, RuntimeValue>();
   Object.defineProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY, {
     configurable: true,
@@ -86,9 +97,8 @@ export function registerBackgroundWorkParticipant(
   const name = participant.name;
   registry.set(name, participant);
   return () => {
-    const slot = currentSlot();
-    if (!(slot instanceof Map)) return;
-    const current: Map<RuntimeValue, RuntimeValue> = slot;
+    const current = currentRegistry();
+    if (current === undefined) return;
     if (current.get(name) === participant) current.delete(name);
     if (current.size === 0) Reflect.deleteProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
   };
@@ -96,10 +106,10 @@ export function registerBackgroundWorkParticipant(
 
 function participantItems(entry: RuntimeValue, rootSessionId: string): BackgroundWorkItem[] {
   if (entry === null || entry === undefined) return [];
-  const candidate: ParticipantCandidate = Object(entry);
-  const probe = candidate.outstanding;
-  if (!(probe instanceof Function)) return [];
   try {
+    const candidate: ParticipantCandidate = Object(entry);
+    const probe = candidate.outstanding;
+    if (!(probe instanceof Function)) return [];
     const reported: RuntimeValue = probe.call(candidate, rootSessionId);
     if (!Array.isArray(reported)) return [];
     const items: BackgroundWorkItem[] = [];
@@ -123,9 +133,8 @@ export function readBackgroundWork(rootSessionId: string): BackgroundWorkSnapsho
   } satisfies Record<BackgroundWorkKind, number>;
   const items: BackgroundWorkItem[] = [];
   let oldestStartedAt: number | null = null;
-  const slot = currentSlot();
-  if (slot instanceof Map) {
-    const registry: Map<RuntimeValue, RuntimeValue> = slot;
+  const registry = currentRegistry();
+  if (registry !== undefined) {
     for (const entry of registry.values()) {
       for (const item of participantItems(entry, rootSessionId)) {
         items.push(item);

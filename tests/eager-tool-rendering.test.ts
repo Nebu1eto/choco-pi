@@ -184,3 +184,43 @@ test(
     );
   },
 );
+
+test(
+  "goal tool errors show the error text instead of No goal",
+  { skip: SKIP_WITHOUT_ZENTUI },
+  async () => {
+    const rendering = await loadZentuiModule("tool-rendering.js");
+    // SAFETY: the compiled module exports the renderer decorator.
+    const decorate = rendering.decorateToolDefinition as (definition: RuntimeValue) => {
+      renderResult?: (
+        result: RuntimeValue,
+        options: RuntimeValue,
+        theme: RuntimeValue,
+        context: RuntimeValue,
+      ) => RuntimeValue;
+    };
+    const decorated = decorate({
+      name: "update_goal",
+      label: "update_goal",
+      description: "update_goal",
+      parameters: {},
+      execute: () => undefined,
+    });
+    const render = (isError: boolean, text: string, details: RuntimeValue) => {
+      // SAFETY: the decorator returns Pi components with render().
+      const component = decorated.renderResult?.(
+        { content: [{ type: "text", text }], details },
+        { expanded: false, isPartial: false },
+        THEME,
+        { isPartial: false, isError },
+      ) as { render: (width: number) => string[] };
+      return component.render(200).join("\n");
+    };
+
+    const failed = render(true, "Tool update_goal not found", {});
+    assert.match(failed, /<error>Tool update_goal not found<\/error>/);
+    assert.doesNotMatch(failed, /No goal/);
+    assert.match(render(true, "", {}), /<error>Goal tool failed<\/error>/);
+    assert.match(render(false, "", { goal: null }), /<toolOutput>No goal<\/toolOutput>/);
+  },
+);

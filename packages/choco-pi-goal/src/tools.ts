@@ -6,7 +6,10 @@ import type {
 import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 import { goalToolResponse, toToolText, type GoalToolResponse } from "./format.ts";
-import { MIN_USER_REQUEST_CHARS } from "./goal-user-input-record.ts";
+import {
+  hasMinimumUserRequestLength,
+  MIN_USER_REQUEST_NON_WHITESPACE_CHARS,
+} from "./goal-user-input-record.ts";
 import { hostParams } from "./schema-bridge.ts";
 import { createGoal } from "./state.ts";
 import { TOOL_PROMPT_GUIDELINES } from "./prompts.ts";
@@ -125,10 +128,10 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
           "status paused requires a non-empty reason naming the blocker only the user can resolve.",
         );
       }
-      const userRequest = params.user_request?.trim() ?? "";
-      if (objective !== undefined && [...userRequest].length < MIN_USER_REQUEST_CHARS) {
+      const userRequest = params.user_request ?? "";
+      if (objective !== undefined && !hasMinimumUserRequestLength(userRequest)) {
         throwToolError(
-          `objective changes require user_request: a verbatim quote (at least ${MIN_USER_REQUEST_CHARS} characters) of the user's message explicitly asking to change the goal. Do not change the objective unless the user asked.`,
+          `objective changes require user_request: a verbatim quote (at least ${MIN_USER_REQUEST_NON_WHITESPACE_CHARS} non-whitespace characters) of the user's message explicitly asking to change the goal. Do not change the objective unless the user asked.`,
         );
       }
 

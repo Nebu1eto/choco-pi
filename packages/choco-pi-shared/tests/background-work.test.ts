@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { afterEach, test } from "node:test";
+import { promisify } from "node:util";
 import {
   BACKGROUND_WORK_REGISTRY_KEY,
   type BackgroundWorkItem,
@@ -9,6 +11,8 @@ import {
   registerBackgroundWorkParticipant,
 } from "../src/background-work.ts";
 import { reinterpretHostValue, type RuntimeValue } from "../src/runtime-values.ts";
+
+const execFileAsync = promisify(execFile);
 
 function slotValue(): RuntimeValue {
   const value: RuntimeValue = Object.getOwnPropertyDescriptor(
@@ -161,4 +165,86 @@ test("isBackgroundWorkChanged validates the changed payload", () => {
   assert.equal(isBackgroundWorkChanged({}), false);
   assert.equal(isBackgroundWorkChanged(null), false);
   assert.equal(isBackgroundWorkChanged("x"), false);
+});
+
+test("a participant with a throwing outstanding getter contributes nothing", () => {
+  const disposeHealthy = registerBackgroundWorkParticipant(
+    participant("healthy", { a: [{ kind: "subagent", id: "ok", label: "", startedAt: 3 }] }),
+  );
+  const disposeThrowingGetter = registerBackgroundWorkParticipant({
+    name: "throwing-getter",
+    get outstanding(): BackgroundWorkParticipant["outstanding"] {
+      throw new Error("getter boom");
+    },
+  });
+  const snapshot = readBackgroundWork("a");
+  assert.deepEqual(
+    snapshot.items.map((item) => item.id),
+    ["ok"],
+  );
+  assert.equal(snapshot.total, 1);
+  disposeThrowingGetter();
+  disposeHealthy();
+});
+
+test("never redefines a configurable accessor or an undefined data slot", () => {
+  const hidden = new Map<string, BackgroundWorkParticipant>([
+    ["hidden", participant("hidden", { a: [{ kind: "shell", id: "h", label: "", startedAt: 1 }] })],
+  ]);
+  const getter = () => hidden;
+  Object.defineProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY, {
+    configurable: true,
+    enumerable: false,
+    get: getter,
+  });
+  const dispose = registerBackgroundWorkParticipant(
+    participant("p", { a: [{ kind: "shell", id: "x", label: "", startedAt: 1 }] }),
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get,
+    getter,
+  );
+  assert.equal(readBackgroundWork("a").total, 0);
+  dispose();
+  assert.equal(
+    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get,
+    getter,
+  );
+  assert.equal(hidden.size, 1);
+
+  Reflect.deleteProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
+  Object.defineProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY, {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: undefined,
+  });
+  const disposeUndefined = registerBackgroundWorkParticipant(
+    participant("p", { a: [{ kind: "shell", id: "x", label: "", startedAt: 1 }] }),
+  );
+  assert.equal(slotValue(), undefined);
+  assert.equal(readBackgroundWork("a").total, 0);
+  disposeUndefined();
+  assert.ok(Object.getOwnPropertySymbols(globalThis).includes(BACKGROUND_WORK_REGISTRY_KEY));
+});
+
+test("never redefines a non-configurable accessor (isolated child process)", async () => {
+  const moduleUrl = new URL("../src/background-work.ts", import.meta.url).href;
+  const script = [
+    `const work = await import(${JSON.stringify(moduleUrl)});`,
+    "const key = work.BACKGROUND_WORK_REGISTRY_KEY;",
+    "const getter = () => new Map();",
+    "Object.defineProperty(globalThis, key, { configurable: false, enumerable: false, get: getter });",
+    "const dispose = work.registerBackgroundWorkParticipant({ name: 'p', outstanding: () => [{ kind: 'shell', id: 'x', label: '', startedAt: 1 }] });",
+    "const total = work.readBackgroundWork('a').total;",
+    "dispose();",
+    "const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);",
+    "process.stdout.write(JSON.stringify({ total, sameGetter: descriptor.get === getter }));",
+  ].join("\n");
+  const { stdout } = await execFileAsync(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    script,
+  ]);
+  assert.deepEqual(JSON.parse(stdout), { total: 0, sameGetter: true });
 });

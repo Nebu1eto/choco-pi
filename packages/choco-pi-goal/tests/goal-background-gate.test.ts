@@ -20,6 +20,13 @@ import { extensionQueuedGoalWorkMessageId } from "../src/queued-goal-work.ts";
 import { CUSTOM_ENTRY_TYPE } from "../src/types.ts";
 
 const ROOT = "goal-gate-root";
+
+type RuntimeValue = {} | null | undefined;
+
+function hostFixture<Target>(value: RuntimeValue): Target {
+  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
+  return value as Target;
+}
 const MINUTE = 60_000;
 
 interface Sent {
@@ -146,7 +153,7 @@ async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
     getContextUsage: () => undefined,
     abort: () => {},
   };
-  const toolContext: ExtensionToolContext = Object.assign(Object.create(null), ctx);
+  const toolContext = hostFixture<ExtensionToolContext>(ctx);
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
     for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };

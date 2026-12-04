@@ -342,7 +342,7 @@ export function createGoalRuntimeController(
       return {
         ok: false,
         message:
-          "objective change rejected: user_request must be a verbatim quote of a message the user sent since the goal's objective was last set. Change the objective only when the user explicitly asks; otherwise keep pursuing the current objective.",
+          "objective change rejected: user_request must be a verbatim quote, exactly as written, of a message the user sent since the current objective revision; messages from before that revision do not count. Change the objective only when the user explicitly asks; otherwise keep pursuing the current objective.",
         goal,
       };
     }

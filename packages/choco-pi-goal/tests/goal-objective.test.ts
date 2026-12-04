@@ -16,6 +16,13 @@ import { CUSTOM_ENTRY_TYPE, type ThreadGoal } from "../src/types.ts";
 
 const ROOT = "goal-objective-session";
 
+type RuntimeValue = {} | null | undefined;
+
+function hostFixture<Target>(value: RuntimeValue): Target {
+  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
+  return value as Target;
+}
+
 interface Sent {
   via: "message" | "user";
   content: string;
@@ -129,8 +136,8 @@ async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) 
     getContextUsage: () => undefined,
     abort: () => {},
   };
-  const toolContext: ExtensionToolContext = Object.assign(Object.create(null), ctx);
-  const commandContext: ExtensionCommandContext = Object.assign(Object.create(null), ctx);
+  const toolContext = hostFixture<ExtensionToolContext>(ctx);
+  const commandContext = hostFixture<ExtensionCommandContext>(ctx);
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
     for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };
@@ -351,9 +358,12 @@ test("update_goal objective needs a verbatim genuine user request since the curr
     await assert.rejects(amend("switch the goal to the CLI"), /verbatim quote/);
 
     await session.userInput("Actually, switch the goal to the CLI please.");
-    await assert.rejects(amend("CLI"), /at least 4 characters/);
+    await assert.rejects(amend("C"), /at least 2 non-whitespace characters/);
+    await assert.rejects(amend(" C "), /at least 2 non-whitespace characters/);
     await assert.rejects(amend("switch the goal to the TUI"), /verbatim quote/);
-    await amend("  switch the goal to the CLI  ");
+    await assert.rejects(amend("  switch the goal to the CLI  "), /verbatim quote/);
+    await assert.rejects(amend("switch  the goal to the CLI"), /verbatim quote/);
+    await amend("switch the goal to the CLI");
 
     const goal = await session.currentGoal();
     assert.equal(goal?.objective, "Build the CLI");
@@ -362,6 +372,31 @@ test("update_goal objective needs a verbatim genuine user request since the curr
 
     await assert.rejects(amend("switch the goal to the CLI"), /verbatim quote/);
     assert.equal((await session.currentGoal())?.revision, 2);
+  } finally {
+    await session.shutdown();
+  }
+});
+
+test("update_goal objective accepts a short exact CJK request and rejects stale ones", async () => {
+  const session = await activate();
+  try {
+    await session.callTool("create_goal", { objective: "웹 UI 만들기" });
+    const amend = (objective: string, userRequest: string) =>
+      session.callTool("update_goal", { objective, user_request: userRequest });
+
+    await session.userInput("CLI로 바꿔");
+    await assert.rejects(amend("CLI 만들기", "바"), /at least 2 non-whitespace characters/);
+    await amend("CLI 만들기", "바꿔");
+    assert.equal((await session.currentGoal())?.revision, 2);
+
+    await assert.rejects(amend("TUI 만들기", "바꿔"), /since the current objective revision/);
+    await session.userInput("修正", "extension");
+    await assert.rejects(amend("TUI 만들기", "修正"), /verbatim quote/);
+    await session.userInput("修正");
+    await amend("TUI 만들기", "修正");
+    const goal = await session.currentGoal();
+    assert.equal(goal?.objective, "TUI 만들기");
+    assert.equal(goal?.revision, 3);
   } finally {
     await session.shutdown();
   }
