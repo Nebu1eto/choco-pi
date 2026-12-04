@@ -1,8 +1,6 @@
 import type { ThreadGoal } from "./types.ts";
 
 export const MIN_USER_REQUEST_NON_WHITESPACE_CHARS = 2;
-export const MAX_RECORDED_INPUTS = 200;
-export const MAX_RECORDED_INPUT_CHARS = 200_000;
 
 export interface GoalUserInputRecord {
   record(goal: ThreadGoal | null, text: string): void;
@@ -27,28 +25,16 @@ function revisionKey(goal: ThreadGoal | null): string | null {
 export function createGoalUserInputRecord(): GoalUserInputRecord {
   let key: string | null = null;
   let texts: string[] = [];
-  let totalChars = 0;
 
   const reset = (nextKey: string | null): void => {
     key = nextKey;
     texts = [];
-    totalChars = 0;
   };
 
   const syncKey = (goal: ThreadGoal | null): void => {
     const nextKey = revisionKey(goal);
     if (nextKey !== key) {
       reset(nextKey);
-    }
-  };
-
-  const dropOldest = (): void => {
-    while (
-      texts.length > 1 &&
-      (texts.length > MAX_RECORDED_INPUTS || totalChars > MAX_RECORDED_INPUT_CHARS)
-    ) {
-      const dropped = texts.shift();
-      totalChars -= dropped?.length ?? 0;
     }
   };
 
@@ -59,8 +45,6 @@ export function createGoalUserInputRecord(): GoalUserInputRecord {
         return;
       }
       texts.push(text);
-      totalChars += text.length;
-      dropOldest();
     },
     matches(goal, userRequest) {
       syncKey(goal);

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { type Tool, validateToolArguments } from "@earendil-works/pi-ai";
+import { registerGoalTools, type ToolHost } from "../packages/choco-pi-goal/src/tools.ts";
+import { summarizeToolResult } from "../packages/choco-pi-ui/extensions/zentui/tool-rendering.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { ALWAYS_ACTIVE_TOOL_NAMES } from "../profile/extensions/tool-search.ts";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "./zentui-build.ts";
@@ -185,42 +188,64 @@ test(
   },
 );
 
-test(
-  "goal tool errors show the error text instead of No goal",
-  { skip: SKIP_WITHOUT_ZENTUI },
-  async () => {
-    const rendering = await loadZentuiModule("tool-rendering.js");
-    // SAFETY: the compiled module exports the renderer decorator.
-    const decorate = rendering.decorateToolDefinition as (definition: RuntimeValue) => {
-      renderResult?: (
-        result: RuntimeValue,
-        options: RuntimeValue,
-        theme: RuntimeValue,
-        context: RuntimeValue,
-      ) => RuntimeValue;
-    };
-    const decorated = decorate({
-      name: "update_goal",
-      label: "update_goal",
-      description: "update_goal",
-      parameters: {},
-      execute: () => undefined,
+function createGoalValidationError(): string {
+  const registered: Tool[] = [];
+  const host: ToolHost = {
+    getGoal: () => null,
+    setGoal: () => {},
+    completeGoal: () => ({ ok: false, goal: null, message: "none" }),
+    pauseGoalForAgent: () => ({ ok: false, goal: null, message: "none" }),
+    amendObjectiveForAgent: () => ({ ok: false, goal: null, message: "none" }),
+  };
+  registerGoalTools(
+    {
+      registerTool(definition) {
+        registered.push({
+          name: definition.name,
+          description: definition.description,
+          parameters: definition.parameters,
+        });
+      },
+    },
+    host,
+  );
+  const createGoal = registered.find((tool) => tool.name === "create_goal");
+  assert.ok(createGoal);
+  try {
+    validateToolArguments(createGoal, {
+      type: "toolCall",
+      id: "call-1",
+      name: "create_goal",
+      arguments: {},
     });
-    const render = (isError: boolean, text: string, details: RuntimeValue) => {
-      // SAFETY: the decorator returns Pi components with render().
-      const component = decorated.renderResult?.(
-        { content: [{ type: "text", text }], details },
-        { expanded: false, isPartial: false },
-        THEME,
-        { isPartial: false, isError },
-      ) as { render: (width: number) => string[] };
-      return component.render(200).join("\n");
-    };
+  } catch (error) {
+    assert.ok(error instanceof Error);
+    return error.message;
+  }
+  assert.fail("create_goal accepted empty arguments");
+}
 
-    const failed = render(true, "Tool update_goal not found", {});
-    assert.match(failed, /<error>Tool update_goal not found<\/error>/);
-    assert.doesNotMatch(failed, /No goal/);
-    assert.match(render(true, "", {}), /<error>Goal tool failed<\/error>/);
-    assert.match(render(false, "", { goal: null }), /<toolOutput>No goal<\/toolOutput>/);
-  },
-);
+test("goal tool errors show the error text instead of a goal or JSON summary", () => {
+  const result = (text: string, details: RuntimeValue = {}) => ({
+    content: [{ type: "text", text }],
+    details,
+  });
+  const validationError = createGoalValidationError();
+  assert.match(validationError, /Received arguments:\n\{\}$/);
+
+  const collapsed = summarizeToolResult("create_goal", result(validationError), false, true);
+  assert.equal(collapsed, 'Validation failed for tool "create_goal":\n- objective: missing');
+  assert.equal(
+    summarizeToolResult("create_goal", result(validationError), true, true),
+    validationError,
+  );
+  assert.equal(
+    summarizeToolResult("update_goal", result("Tool update_goal not found"), false, true),
+    "Tool update_goal not found",
+  );
+  assert.equal(summarizeToolResult("update_goal", result(""), false, true), "Goal tool failed");
+  assert.equal(
+    summarizeToolResult("update_goal", result("", { goal: null }), false, false),
+    "No goal",
+  );
+});

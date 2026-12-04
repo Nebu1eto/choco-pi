@@ -355,6 +355,17 @@ function semanticText(text: string, expanded: boolean): string {
     .join("\n");
 }
 
+function errorText(text: string, expanded: boolean): string {
+  if (expanded) return text.trim();
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(0, 2)
+    .map((line) => compact(line, 140))
+    .join("\n");
+}
+
 export function summarizeToolResult(
   name: string,
   result: ToolResultLike,
@@ -383,7 +394,7 @@ export function summarizeToolResult(
   if (name.startsWith("session_") && details)
     return summarizeRecord(details) || "Session operation complete";
   if (name.endsWith("goal")) {
-    if (isError) return semanticText(textContent(result), expanded) || "Goal tool failed";
+    if (isError) return errorText(textContent(result), expanded) || "Goal tool failed";
     const goal = record(details?.["goal"]);
     if (!goal) return "No goal";
     const status = stringField(goal, "status");
