@@ -34,9 +34,10 @@ type FooterContextFixture = {
   cwd: string;
   model: { contextWindow: number };
   getContextUsage: () => { percent: number; contextWindow: number };
-  sessionManager: { getSessionName: () => string };
+  sessionManager: { getSessionName: () => string; getEntries?: () => UsageEntry[] };
   ui: { setFooter: (factory: FooterFactory) => void };
 };
+type UsageEntry = Parameters<typeof usageTotalsForEntries>[0][number];
 type FooterModule = {
   installFooter: (
     ctx: FooterContextFixture,
@@ -73,7 +74,17 @@ type UiModule = {
 };
 type StateModule = Pick<typeof import("../extensions/zentui/state.ts"), "createInitialState">;
 type GitModule = Pick<typeof import("../extensions/zentui/git.ts"), "emptyGitStatus">;
-type ZentuiTestModule = FooterModule | ConfigModule | UiModule | StateModule | GitModule;
+type FormatModule = Pick<
+  typeof import("../extensions/zentui/format.ts"),
+  "__usageTotalsAggregationPassCount"
+>;
+type ZentuiTestModule =
+  | FooterModule
+  | ConfigModule
+  | UiModule
+  | StateModule
+  | GitModule
+  | FormatModule;
 type BuildModule = {
   loadZentuiModule: (file: string) => Promise<ZentuiTestModule>;
   SKIP_WITHOUT_ZENTUI: false | string;
@@ -349,4 +360,107 @@ test("footer usage totals count usage entries without moving the latest cache hi
     latestCacheHitRate: 75,
     cost: 2.75,
   });
+});
+
+function isFooterModule(value: ZentuiTestModule): value is FooterModule {
+  return "installFooter" in value;
+}
+
+function isConfigModule(value: ZentuiTestModule): value is ConfigModule {
+  return "defaultConfig" in value;
+}
+
+function isStateModule(value: ZentuiTestModule): value is StateModule {
+  return "createInitialState" in value;
+}
+
+function isGitModule(value: ZentuiTestModule): value is GitModule {
+  return "emptyGitStatus" in value;
+}
+
+function isFormatModule(value: ZentuiTestModule): value is FormatModule {
+  return "__usageTotalsAggregationPassCount" in value;
+}
+
+type FooterThemeFixture = {
+  fg: (role: string, text: string) => string;
+  bold: (text: string) => string;
+};
+
+function isFooterTheme(value: FooterThemeFixture | Theme): value is Theme {
+  return "fg" in value && "bold" in value;
+}
+
+test("footer render picks up usage entries appended without an extension event", async (t) => {
+  const { loadZentuiModule, SKIP_WITHOUT_ZENTUI } = await loadBuild();
+  if (SKIP_WITHOUT_ZENTUI) {
+    t.skip(SKIP_WITHOUT_ZENTUI);
+    return;
+  }
+  const [footerRaw, configRaw, stateRaw, gitRaw, formatRaw] = await Promise.all([
+    loadZentuiModule("footer.js"),
+    loadZentuiModule("config.js"),
+    loadZentuiModule("state.js"),
+    loadZentuiModule("git.js"),
+    loadZentuiModule("format.js"),
+  ]);
+  assert.ok(isFooterModule(footerRaw));
+  assert.ok(isConfigModule(configRaw));
+  assert.ok(isStateModule(stateRaw));
+  assert.ok(isGitModule(gitRaw));
+  assert.ok(isFormatModule(formatRaw));
+  const { installFooter } = footerRaw;
+  const { defaultConfig } = configRaw;
+  const { createInitialState } = stateRaw;
+  const { emptyGitStatus } = gitRaw;
+  const { __usageTotalsAggregationPassCount } = formatRaw;
+  const config = structuredClone(defaultConfig);
+  config.components.footer.styles.starship.responsive = false;
+  config.components.footer.styles.starship.format = "$tokens :: $cost";
+  const usage = (input: number, total: number) => ({
+    input,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: { total },
+  });
+  const entries: UsageEntry[] = [
+    { type: "message", id: "a", message: { role: "assistant", usage: usage(10, 0.5) } },
+  ];
+  let footerFactory: FooterFactory | undefined;
+  const context: FooterContextFixture = {
+    cwd: "/repo",
+    model: { contextWindow: 1_000 },
+    getContextUsage: () => ({ percent: 25, contextWindow: 1_000 }),
+    sessionManager: { getSessionName: () => "Main", getEntries: () => [...entries] },
+    ui: {
+      setFooter: (factory: FooterFactory) => {
+        footerFactory = factory;
+      },
+    },
+  };
+  installFooter(context, createInitialState(emptyGitStatus()), () => config, {
+    setRequestRender: () => {},
+    scheduleProjectRefresh: () => {},
+    getLiveContext: () => ({ tokens: 250 }),
+  });
+  assert.ok(footerFactory);
+  const theme: FooterThemeFixture | Theme = {
+    fg: (_role: string, text: string) => text,
+    bold: (text: string) => text,
+  };
+  assert.ok(isFooterTheme(theme));
+  const component = footerFactory({ requestRender: () => {} }, theme, {
+    onBranchChange: () => () => {},
+    getExtensionStatuses: () => new Map(),
+  });
+  const render = () => component.render(240).map(stripTerminalSequences).join("\n");
+
+  assert.match(render(), /↑10 ↓1 :: \$0\.500/);
+  const passes = __usageTotalsAggregationPassCount();
+  assert.match(render(), /\$0\.500/);
+  assert.equal(__usageTotalsAggregationPassCount(), passes, "unchanged entries skip aggregation");
+
+  entries.push({ type: "usage", id: "s", usage: usage(200, 2) });
+  assert.match(render(), /↑210 ↓2 :: \$2\.500/);
 });

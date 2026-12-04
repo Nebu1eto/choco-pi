@@ -7,7 +7,9 @@ import {
   buildCostLabel,
   buildTokenLabel,
   formatProviderLabel,
-  getUsageTotals,
+  readUsageEntries,
+  type SessionEntry,
+  usageTotalsForEntries,
 } from "./format.ts";
 import type { GitStatusSummary } from "./git.ts";
 import type { PackageVersionResult } from "./package-version.ts";
@@ -30,6 +32,14 @@ export type FooterState = GitStatusSummary & {
   packageVersion?: PackageVersionResult;
   sessionStartEpoch?: number;
 };
+
+type UsageLabelSnapshot = {
+  count: number;
+  lastEntry: SessionEntry | undefined;
+  cacheHitIcon: string;
+};
+
+const usageLabelSnapshots = new WeakMap<FooterState, UsageLabelSnapshot>();
 
 export function createInitialState(gitDefaults: GitStatusSummary): FooterState {
   return {
@@ -60,23 +70,54 @@ export function modelLabelFor(
     : state.modelId || "no-model";
 }
 
+function applyUsageLabels(
+  state: FooterState,
+  entries: readonly SessionEntry[],
+  cacheHitIcon: string,
+): void {
+  const totals = usageTotalsForEntries(entries);
+  state.tokenLabel = buildTokenLabel(totals, cacheHitIcon);
+  state.cacheReadLabel = buildCacheReadLabel(totals.cacheRead);
+  state.cacheWriteLabel = buildCacheWriteLabel(totals.cacheWrite);
+  state.costLabel = buildCostLabel(totals);
+  usageLabelSnapshots.set(state, {
+    count: entries.length,
+    lastEntry: entries.at(-1),
+    cacheHitIcon,
+  });
+}
+
+export function refreshUsageLabels(
+  state: FooterState,
+  ctx: ExtensionContext,
+  cacheHitIcon: string,
+): void {
+  const entries = readUsageEntries(ctx);
+  if (!entries) return;
+  const snapshot = usageLabelSnapshots.get(state);
+  if (
+    snapshot?.count === entries.length &&
+    snapshot.lastEntry === entries.at(-1) &&
+    snapshot.cacheHitIcon === cacheHitIcon
+  ) {
+    return;
+  }
+  applyUsageLabels(state, entries, cacheHitIcon);
+}
+
 export function syncState(
   state: FooterState,
   ctx: ExtensionContext,
   cacheHitIcon: string,
   telemetry: FooterTelemetry = {},
 ): void {
-  const totals = getUsageTotals(ctx);
   const m = ctx.model;
   state.modelId = m?.id ?? "";
   state.modelName = m?.name ?? "";
   state.modelLabel = modelLabelFor(state, "id");
   state.providerLabel = formatProviderLabel(ctx.model?.provider);
   state.contextLabel = buildContextLabel(ctx);
-  state.tokenLabel = buildTokenLabel(totals, cacheHitIcon);
-  state.cacheReadLabel = buildCacheReadLabel(totals.cacheRead);
-  state.cacheWriteLabel = buildCacheWriteLabel(totals.cacheWrite);
-  state.costLabel = buildCostLabel(totals);
+  applyUsageLabels(state, readUsageEntries(ctx) ?? [], cacheHitIcon);
   state.subscription = telemetry.subscription === true;
   state.autoCompaction = telemetry.autoCompaction === true;
 }

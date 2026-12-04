@@ -76,7 +76,13 @@ import { installSelectorBorderStyle, removeSelectorBorderStyle } from "./selecto
 import { SessionLifecycle } from "./session-lifecycle.ts";
 import { createSessionTimerTick } from "./session-timer.ts";
 import { registerZentuiPreferencesProvider } from "./settings-command.ts";
-import { createInitialState, type FooterState, modelLabelFor, syncState } from "./state.ts";
+import {
+  createInitialState,
+  type FooterState,
+  modelLabelFor,
+  refreshUsageLabels,
+  syncState,
+} from "./state.ts";
 import { resolveFooterTelemetry } from "./telemetry.ts";
 import { installToolRendering } from "./tool-rendering.ts";
 import { PolishedEditor, selectionClipboard, WrappedPolishedEditor } from "./ui.ts";
@@ -302,6 +308,10 @@ export default function (pi: ExtensionAPI) {
     sessionLifecycle.isCurrent() ? pi.getThinkingLevel() : ("off" as const);
   const syncFooterState = (ctx: ExtensionContext) =>
     syncState(state, ctx, currentConfig.icons.cacheHit, resolveFooterTelemetry(ctx));
+  const currentCostLabel = (ctx: ExtensionContext): string => {
+    refreshUsageLabels(state, ctx, currentConfig.icons.cacheHit);
+    return state.costLabel;
+  };
   const ownsInstalledFooter = () =>
     Boolean(
       activeTuiContext &&
@@ -675,7 +685,7 @@ export default function (pi: ExtensionAPI) {
           dirty: state.dirty,
           ahead: state.ahead,
           behind: state.behind,
-          costLabel: state.costLabel,
+          costLabel: currentCostLabel(ctx),
           modelLabel: modelLabelFor(state, currentConfig.components.editor.modelLabel),
           thinkingLevel: getThinkingLevel(),
           contextPercent: getContextPercent(ctx),
@@ -719,7 +729,7 @@ export default function (pi: ExtensionAPI) {
           dirty: state.dirty,
           ahead: state.ahead,
           behind: state.behind,
-          costLabel: state.costLabel,
+          costLabel: currentCostLabel(ctx),
           modelLabel: modelLabelFor(state, currentConfig.components.editor.modelLabel),
           thinkingLevel: getThinkingLevel(),
           contextPercent: getContextPercent(ctx),

@@ -40,7 +40,7 @@ import {
 } from "./format.ts";
 import { resolveRuntimeSymbol } from "./icons.ts";
 import type { LiveContextOverride } from "./live-context.ts";
-import { type FooterState, modelLabelFor } from "./state.ts";
+import { type FooterState, modelLabelFor, refreshUsageLabels } from "./state.ts";
 import { renderStyleForSource } from "./style.ts";
 
 const separatorText = {
@@ -212,6 +212,7 @@ export function installFooter(
         if (width <= 0) return [""];
         const config = getConfig();
         const footer = config.components.footer;
+        refreshUsageLabels(state, ctx, config.icons.cacheHit);
         const focusedRuntime = readFocusedAgentRuntime();
         const footerModelLabel = modelLabelFor(focusedRuntime ?? state, footer.modelLabel);
         const footerProviderLabel = focusedRuntime

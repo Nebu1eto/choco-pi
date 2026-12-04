@@ -74,7 +74,7 @@ type SessionUsage = {
   cost?: BoundaryValue;
 };
 
-type SessionEntry = {
+export type SessionEntry = {
   type?: string;
   id?: string | number;
   timestamp?: string | number;
@@ -238,16 +238,15 @@ export function __resetUsageTotalsCacheForTests(): void {
   usageTotalsAggregationPassCount = 0;
 }
 
-export function getUsageTotals(ctx: ExtensionContext): UsageTotals {
+export function readUsageEntries(ctx: ExtensionContext): readonly SessionEntry[] | undefined {
   // SAFETY: the preceding runtime guard validates the members used through this structural view.
   const sessionManager = ctx.sessionManager as {
     getEntries?: () => readonly SessionEntry[];
-    getBranch: () => readonly SessionEntry[];
+    getBranch?: () => readonly SessionEntry[];
   };
-  const entries = isCallable(sessionManager.getEntries)
-    ? sessionManager.getEntries()
-    : sessionManager.getBranch();
-  return usageTotalsForEntries(entries);
+  if (isCallable(sessionManager.getEntries)) return sessionManager.getEntries();
+  if (isCallable(sessionManager.getBranch)) return sessionManager.getBranch();
+  return undefined;
 }
 
 export function usageTotalsForEntries(entries: readonly SessionEntry[]): UsageTotals {
