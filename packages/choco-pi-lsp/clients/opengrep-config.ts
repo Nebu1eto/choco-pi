@@ -1,6 +1,6 @@
 import { isString } from "./runtime-guards.ts";
 import * as path from "node:path";
-import { findLocalToolConfig } from "./path-utils.ts";
+import { findLocalToolConfig, findLocalToolConfigAsync } from "./path-utils.ts";
 
 export interface ResolvedOpengrepConfig {
   enabled: boolean;
@@ -24,6 +24,10 @@ export function findLocalOpengrepConfig(startDir: string): string | undefined {
   return findLocalToolConfig(startDir, LOCAL_OPENGREP_CONFIG_NAMES);
 }
 
+export function findLocalOpengrepConfigAsync(startDir: string): Promise<string | undefined> {
+  return findLocalToolConfigAsync(startDir, LOCAL_OPENGREP_CONFIG_NAMES);
+}
+
 function isRegistryOrAutoConfig(config: string): boolean {
   return config === "auto" || config.startsWith("p/") || config.startsWith("r/");
 }
@@ -39,11 +43,30 @@ export function normalizeOpengrepConfigArg(
   return path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
 }
 
+interface OpengrepConfigFlags {
+  enabled?: boolean;
+  config?: string | boolean | undefined;
+}
+
 export function resolveOpengrepConfig(
   cwd: string,
-  flags?: { enabled?: boolean; config?: string | boolean | undefined },
+  flags?: OpengrepConfigFlags,
 ): ResolvedOpengrepConfig {
-  const localConfig = findLocalOpengrepConfig(cwd);
+  return resolveOpengrepConfigFrom(cwd, findLocalOpengrepConfig(cwd), flags);
+}
+
+export async function resolveOpengrepConfigAsync(
+  cwd: string,
+  flags?: OpengrepConfigFlags,
+): Promise<ResolvedOpengrepConfig> {
+  return resolveOpengrepConfigFrom(cwd, await findLocalOpengrepConfigAsync(cwd), flags);
+}
+
+function resolveOpengrepConfigFrom(
+  cwd: string,
+  localConfig: string | undefined,
+  flags: OpengrepConfigFlags | undefined,
+): ResolvedOpengrepConfig {
   const flagConfig =
     isString(flags?.config) && flags.config.trim() ? flags.config.trim() : undefined;
 

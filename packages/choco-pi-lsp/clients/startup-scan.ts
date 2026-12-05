@@ -2,7 +2,7 @@ import { isFiniteNumber } from "./runtime-guards.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import { BoundedLruCache } from "./bounded-cache.ts";
-import { normalizeMapKey } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import { lazyEnvNumber } from "./env-utils.ts";
 import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
 import { isAtOrAboveHomeDir } from "./path-utils.ts";
@@ -134,8 +134,8 @@ const startupScanContextCache = new BoundedLruCache<string, StartupScanContext>(
 
 function startupScanCacheKey(cwd: string, options: StartupScanOptions): string {
   return [
-    normalizeMapKey(path.resolve(cwd)),
-    options.homeDir ? normalizeMapKey(path.resolve(options.homeDir)) : "",
+    normalizeFilePathLexical(path.resolve(cwd)),
+    options.homeDir ? normalizeFilePathLexical(path.resolve(options.homeDir)) : "",
     options.maxSourceFiles ?? "",
     options.maxScanEntries ?? "",
   ].join("|");

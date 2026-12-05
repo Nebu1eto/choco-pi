@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { type SpawnResult, safeSpawnAsync } from "./safe-spawn.ts";
-import { findLocalToolConfig } from "./path-utils.ts";
+import { findLocalToolConfig, findLocalToolConfigAsync } from "./path-utils.ts";
 import { incrementDegradationCount } from "./degradation-ledger.ts";
 import {
   type AvailabilityCause,
@@ -25,6 +25,10 @@ export const LOCAL_ZIZMOR_CONFIG_NAMES = [
 
 export function findLocalZizmorConfig(startDir: string): string | undefined {
   return findLocalToolConfig(startDir, LOCAL_ZIZMOR_CONFIG_NAMES);
+}
+
+export function findLocalZizmorConfigAsync(startDir: string): Promise<string | undefined> {
+  return findLocalToolConfigAsync(startDir, LOCAL_ZIZMOR_CONFIG_NAMES);
 }
 
 export function isZizmorAuditTarget(filePath: string): boolean {

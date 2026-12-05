@@ -3,7 +3,7 @@ import { finite, isString, type LspDictionaryValue } from "./runtime-guards.ts";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveOpengrepConfig } from "./opengrep-config.ts";
+import { type ResolvedOpengrepConfig, resolveOpengrepConfigAsync } from "./opengrep-config.ts";
 import { buildOpengrepScanArgs } from "./opengrep-runtime.ts";
 import { pathExists } from "./path-exists.ts";
 import { getScratchTreeDirNames } from "./scratch-tree-policy.ts";
@@ -69,8 +69,8 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
     super("opengrep", verbose);
   }
 
-  static resolveConfig(cwd: string): ReturnType<typeof resolveOpengrepConfig> {
-    return resolveOpengrepConfig(cwd, { enabled: true });
+  static resolveConfig(cwd: string): Promise<ResolvedOpengrepConfig> {
+    return resolveOpengrepConfigAsync(cwd, { enabled: true });
   }
 
   protected doEnsureAvailable(): Promise<boolean> {
@@ -95,7 +95,7 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
   private async runScan(cwd: string): Promise<OpengrepResult> {
     const scannedAt = new Date().toISOString();
     const bin = this.binaryPath ?? "opengrep";
-    const resolved = OpengrepClient.resolveConfig(cwd);
+    const resolved = await OpengrepClient.resolveConfig(cwd);
     const outDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-opengrep-"));
     const reportPath = path.join(outDir, "opengrep-report.json");
     try {

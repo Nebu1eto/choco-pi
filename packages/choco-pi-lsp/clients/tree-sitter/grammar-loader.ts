@@ -131,6 +131,7 @@ function grammarSourceDirs(core: TreeSitterClientInternals): string[] {
 }
 
 async function grammarSourceDirsAsync(core: TreeSitterClientInternals): Promise<string[]> {
+  await ensureConfiguredGrammarsDir(core);
   const dirs: string[] = [];
   addUniqueDir(dirs, await cachedVendoredGrammarsDirAsync(core));
   addUniqueDir(dirs, await bundledGrammarsDirAsync(core));
@@ -248,6 +249,18 @@ export async function findGrammarsDirAsync(): Promise<string> {
     return grammarsDir;
   }
   return "";
+}
+
+const configuredGrammarsDirResolutions = new WeakMap<TreeSitterClientInternals, Promise<void>>();
+
+function ensureConfiguredGrammarsDir(core: TreeSitterClientInternals): Promise<void> {
+  const existing = configuredGrammarsDirResolutions.get(core);
+  if (existing) return existing;
+  const resolution = findGrammarsDirAsync().then((dir) => {
+    if (!core.grammarsDir) core.grammarsDir = dir;
+  });
+  configuredGrammarsDirResolutions.set(core, resolution);
+  return resolution;
 }
 
 function grammarsWriteDir(): string | undefined {

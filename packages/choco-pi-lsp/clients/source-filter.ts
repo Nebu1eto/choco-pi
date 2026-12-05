@@ -11,7 +11,7 @@ import {
 import { isCodeKindFile, KIND_EXTENSIONS } from "./file-kinds.ts";
 import { logLatency } from "./latency-logger.ts";
 import { normalizeEphemeralMapKey } from "./path-utils.ts";
-import { isSlowFs, SLOW_FS_REDUCED_MAX_FILES } from "./slow-fs.ts";
+import { isSlowFsAsync, SLOW_FS_REDUCED_MAX_FILES } from "./slow-fs.ts";
 import {
   shouldRecurseIntoDir,
   walkTreeRecursiveAsync,
@@ -312,7 +312,7 @@ async function resolveCollectionConfig(
 ): Promise<ResolvedCollectionConfig> {
   const requestedMax = resolveFiniteCap(options?.maxFiles, DEFAULT_MAX_SOURCE_FILES);
   const maxFiles =
-    config?.clampForSlowFsSyncWalk === true && isSlowFs(rootDir)
+    config?.clampForSlowFsSyncWalk === true && (await isSlowFsAsync(rootDir))
       ? Math.min(requestedMax, SLOW_FS_REDUCED_MAX_FILES)
       : requestedMax;
   const ignoreMatcher = await loadProjectIgnoreMatcher(rootDir);

@@ -14,7 +14,10 @@ import {
   type PackageManifest,
 } from "./package-manifest.ts";
 import type { ProjectConventions } from "./project-conventions.ts";
-import { loadProjectSnapshotWithoutWordIndex } from "./project-snapshot.ts";
+import {
+  loadProjectSnapshotWithoutWordIndex,
+  loadProjectSnapshotWithoutWordIndexAsync,
+} from "./project-snapshot.ts";
 
 type GetRubocopCommandResultContract = {
   cmd: string;
@@ -1359,6 +1362,13 @@ export function getCachedProjectConventions(cwd: string): ProjectConventions | u
   return snapshot?.conventions;
 }
 
+export async function getCachedProjectConventionsAsync(
+  cwd: string,
+): Promise<ProjectConventions | undefined> {
+  const snapshot = await loadProjectSnapshotWithoutWordIndexAsync(cwd);
+  return snapshot?.conventions;
+}
+
 export function getLinterPolicyForCwd(filePath: string, cwd: string): LinterPolicy | undefined {
   const context: LinterPolicyContext = {
     hasEslintConfig: hasEslintConfig(cwd),
@@ -1385,12 +1395,37 @@ function selectLinterPolicy(
   context: LinterPolicyContext,
 ): LinterPolicy | undefined {
   const policy = getLinterPolicyForFile(filePath, context);
-  if (policy) {
-    const conventions = getCachedProjectConventions(cwd);
-    if (conventions && conventions.frameworks.length > 0) {
-      policy.frameworkHints = conventions.frameworks.map((f) => f.id);
-    }
+  if (policy) applyFrameworkHints(policy, getCachedProjectConventions(cwd));
+  logLinterSelection(filePath, cwd, context, policy);
+  return policy;
+}
+
+async function selectLinterPolicyAsync(
+  filePath: string,
+  cwd: string,
+  context: LinterPolicyContext,
+): Promise<LinterPolicy | undefined> {
+  const policy = getLinterPolicyForFile(filePath, context);
+  if (policy) applyFrameworkHints(policy, await getCachedProjectConventionsAsync(cwd));
+  logLinterSelection(filePath, cwd, context, policy);
+  return policy;
+}
+
+function applyFrameworkHints(
+  policy: LinterPolicy,
+  conventions: ProjectConventions | undefined,
+): void {
+  if (conventions && conventions.frameworks.length > 0) {
+    policy.frameworkHints = conventions.frameworks.map((f) => f.id);
   }
+}
+
+function logLinterSelection(
+  filePath: string,
+  cwd: string,
+  context: LinterPolicyContext,
+  policy: LinterPolicy | undefined,
+): void {
   logLatency({
     type: "phase",
     phase: "linter_selected",
@@ -1404,7 +1439,6 @@ function selectLinterPolicy(
       frameworkHints: policy?.frameworkHints ?? null,
     },
   });
-  return policy;
 }
 
 type AutofixPolicyBuilder = (context: AutofixPolicyContext) => AutofixPolicy | undefined;
@@ -1550,13 +1584,6 @@ function* packageJsonCandidates(cwd: string): Generator<string> {
   }
 }
 
-function findNearestPackageJsonPath(cwd: string): string | undefined {
-  for (const pkgPath of packageJsonCandidates(cwd)) {
-    if (fs.existsSync(pkgPath)) return pkgPath;
-  }
-  return undefined;
-}
-
 function readJsonObjectAt(filePath: string): PackageManifest | undefined {
   try {
     return parsePackageManifest(fs.readFileSync(filePath, "utf-8"));
@@ -1576,18 +1603,6 @@ function declaresAnyDependency(
   return dependencyNames.some((name) =>
     Boolean(manifestDependencyValue(manifest, name, ["devDependencies", "dependencies"])),
   );
-}
-
-export function hasNearestPackageJsonDependency(cwd: string, dependencyName: string): boolean {
-  const pkgPath = findNearestPackageJsonPath(cwd);
-  if (!pkgPath) return false;
-  return Boolean(manifestDependencyValue(readJsonObjectAt(pkgPath), dependencyName));
-}
-
-export function hasNearestPackageJsonField(cwd: string, fieldName: string): boolean {
-  const pkgPath = findNearestPackageJsonPath(cwd);
-  if (!pkgPath) return false;
-  return readJsonObjectAt(pkgPath)?.[fieldName] !== undefined;
 }
 
 function readTextFile(filePath: string): string | undefined {
@@ -1678,27 +1693,7 @@ export function getBiomeConfigPath(cwd: string): string | undefined {
   return undefined;
 }
 
-export function hasOxfmtConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (fs.existsSync(path.join(dir, "oxfmt.toml"))) return true;
-    if (fs.existsSync(path.join(dir, ".oxfmtrc.json"))) return true;
-    if (hasVitePlusConfig(dir)) return true;
-    const pkg = readExistingJsonObject(path.join(dir, "package.json"));
-    if (declaresAnyDependency(pkg, ["oxfmt", "@oxc-project/oxfmt"])) return true;
-  }
-  return false;
-}
-
 const OXFMT_SVELTE_TOML_TRUE = /(^|\n)\s*svelte\s*=\s*true\s*(\s*#.*)?(\r?\n|$)/;
-
-export function hasOxfmtSvelteConfig(cwd: string): boolean {
-  if (!hasNearestPackageJsonDependency(cwd, "svelte")) return false;
-  for (const dir of walkUpDirs(cwd)) {
-    if (readExistingJsonObject(path.join(dir, ".oxfmtrc.json"))?.svelte === true) return true;
-    if (fileContentMatches(path.join(dir, "oxfmt.toml"), OXFMT_SVELTE_TOML_TRUE)) return true;
-  }
-  return false;
-}
 
 function fileContentMatches(filePath: string, pattern: RegExp): boolean {
   if (!fs.existsSync(filePath)) return false;
@@ -1764,22 +1759,6 @@ export function hasMarkdownlintConfig(cwd: string): boolean {
   return findNearestContaining(cwd, MARKDOWNLINT_CONFIGS) !== undefined;
 }
 
-export function hasPrettierConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (anyFileExistsIn(dir, PRETTIER_CONFIGS)) return true;
-    const pkg = readPackageJsonRecord(dir);
-    if (pkg && Object.hasOwn(pkg, "prettier")) return true;
-  }
-  return false;
-}
-
-export function hasBlackConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (fileIncludes(path.join(dir, "pyproject.toml"), "[tool.black]")) return true;
-  }
-  return hasDependencyMention(cwd, ["requirements.txt", "Pipfile"], "black");
-}
-
 export function hasRuffConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
     if (anyFileExistsIn(dir, RUFF_PROJECT_CONFIGS)) return true;
@@ -1821,97 +1800,10 @@ export function hasTflintConfig(startDir: string): boolean {
   return findNearestContaining(startDir, [".tflint.hcl"]) !== undefined;
 }
 
-export function hasClangFormatConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".clang-format", "_clang-format"]) !== undefined;
-}
-
-export function hasPhpCsFixerConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".php-cs-fixer.php", ".php-cs-fixer.dist.php"]) !== undefined;
-}
-
-export function hasStyluaConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, ["stylua.toml", ".stylua.toml"]) !== undefined;
-}
-
-export function hasOcamlformatConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".ocamlformat"]) !== undefined;
-}
-
-export function hasGoogleJavaFormatConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".google-java-format", ".editorconfig"]) !== undefined;
-}
-
-export function hasCljfmtConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".cljfmt.edn", "cljfmt.edn", ".cljfmt"]) !== undefined;
-}
-
-export function hasCmakeFormatConfig(cwd: string): boolean {
-  return (
-    findNearestContaining(cwd, [
-      ".cmake-format",
-      ".cmake-format.yaml",
-      ".cmake-format.yml",
-      ".cmake-format.json",
-      ".cmake-format.py",
-      "cmake-format.yaml",
-      "cmake-format.yml",
-    ]) !== undefined
-  );
-}
-
 const PSSCRIPTANALYZER_SETTINGS_FILES = [
   "PSScriptAnalyzerSettings.psd1",
   "ScriptAnalyzerSettings.psd1",
 ];
-
-export function findPSScriptAnalyzerConfigPath(cwd: string): string | undefined {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const name of PSSCRIPTANALYZER_SETTINGS_FILES) {
-      const candidate = path.join(dir, name);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return undefined;
-}
-
-export function hasPSScriptAnalyzerConfig(cwd: string): boolean {
-  return findPSScriptAnalyzerConfigPath(cwd) !== undefined;
-}
-
-export function hasCsharpierConfig(cwd: string): boolean {
-  return (
-    findNearestContaining(cwd, [
-      ".csharpierrc",
-      ".csharpierrc.json",
-      ".csharpierrc.yaml",
-      ".csharpierrc.yml",
-    ]) !== undefined
-  );
-}
-
-export function hasOrmoluConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".ormolu"]) !== undefined;
-}
-
-export function hasTaploConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, ["taplo.toml", ".taplo.toml"]) !== undefined;
-}
-
-export function hasTerraformConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".terraform.lock.hcl"]) !== undefined;
-}
-
-export function hasSwiftformatConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".swiftformat"]) !== undefined;
-}
-
-export function hasFantomasConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".fantomasignore", ".editorconfig"]) !== undefined;
-}
-
-export function hasMixFormatConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, [".formatter.exs"]) !== undefined;
-}
 
 export function hasPhpstanConfig(cwd: string): boolean {
   return findNearestContaining(cwd, PHPSTAN_CONFIGS) !== undefined;
@@ -2125,10 +2017,6 @@ export function getSpotlessKotlinFormatter(cwd: string): SpotlessKotlinFormatter
   return undefined;
 }
 
-export function hasKtlintConfig(cwd: string): boolean {
-  return getSpotlessKotlinFormatter(cwd) === "ktlint";
-}
-
 const KTFMT_GRADLE_REFERENCE = /ktfmt|com\.facebook\.ktfmt/i;
 
 export function hasKtfmtConfig(cwd: string): boolean {
@@ -2174,13 +2062,6 @@ export function findCompiledClassesDir(cwd: string): string | undefined {
     }
   }
   return undefined;
-}
-
-export function hasStandardrbConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (fileIncludes(path.join(dir, "Gemfile"), "standard")) return true;
-  }
-  return false;
 }
 
 export function getRubocopCommand(cwd: string): GetRubocopCommandResultContract {
@@ -2757,5 +2638,5 @@ export async function getLinterPolicyForCwdAsync(
   filePath: string,
   cwd: string,
 ): Promise<LinterPolicy | undefined> {
-  return selectLinterPolicy(filePath, cwd, await loadLinterPolicyContext(filePath, cwd));
+  return selectLinterPolicyAsync(filePath, cwd, await loadLinterPolicyContext(filePath, cwd));
 }

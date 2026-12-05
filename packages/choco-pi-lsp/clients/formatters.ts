@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { BoundedLruCache } from "./bounded-cache.ts";
-import { normalizeMapKey } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import { TERRAGRUNT_FILENAMES } from "./file-kinds.ts";
 import { detectIndentation, hasDetectableIndentation } from "./dispatch/indent-detect.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -19,45 +19,45 @@ import {
   logAvailabilityDecision,
   startHostStallSampler,
 } from "./dispatch/runners/utils/availability-policy.ts";
-import { findGlobalBinary, findLocalBinUpwards } from "./package-manager.ts";
+import { findGlobalBinary, findLocalBinUpwardsAsync } from "./package-manager.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import { assertInstallAllowed } from "./project-trust.ts";
 import { tryLazyInstallForFormatter } from "./dispatch/runners/utils/lazy-installer.ts";
 import {
-  findPSScriptAnalyzerConfigPath,
+  findPSScriptAnalyzerConfigPathAsync,
   getAutoInstallToolIdForFormatter,
   getFormatterPolicyForFile,
   type FormatterPolicy,
   getSmartDefaultFormatterName,
-  hasBiomeConfig,
-  hasBlackConfig,
-  hasClangFormatConfig,
-  hasCljfmtConfig,
-  hasCmakeFormatConfig,
-  hasCsharpierConfig,
-  hasFantomasConfig,
-  hasGoogleJavaFormatConfig,
-  hasKtfmtConfig,
-  hasKtlintConfig,
-  hasMixFormatConfig,
-  hasNearestPackageJsonDependency,
-  hasNearestPackageJsonField,
-  hasOcamlformatConfig,
-  hasOrmoluConfig,
-  hasOxfmtConfig,
-  hasOxfmtSvelteConfig,
-  hasPhpCsFixerConfig,
-  hasPrettierConfig,
-  hasPSScriptAnalyzerConfig,
-  hasRubocopConfig,
-  hasRuffConfig,
-  hasSqlfluffConfig,
-  hasStandardrbConfig,
-  hasStyluaConfig,
-  hasSwiftformatConfig,
-  hasTaploConfig,
-  hasTerraformConfig,
-  hasVitePlusConfig,
+  hasBiomeConfigAsync,
+  hasBlackConfigAsync,
+  hasClangFormatConfigAsync,
+  hasCljfmtConfigAsync,
+  hasCmakeFormatConfigAsync,
+  hasCsharpierConfigAsync,
+  hasFantomasConfigAsync,
+  hasGoogleJavaFormatConfigAsync,
+  hasKtfmtConfigAsync,
+  hasKtlintConfigAsync,
+  hasMixFormatConfigAsync,
+  hasNearestPackageJsonDependencyAsync,
+  hasNearestPackageJsonFieldAsync,
+  hasOcamlformatConfigAsync,
+  hasOrmoluConfigAsync,
+  hasOxfmtConfigAsync,
+  hasOxfmtSvelteConfigAsync,
+  hasPhpCsFixerConfigAsync,
+  hasPrettierConfigAsync,
+  hasPSScriptAnalyzerConfigAsync,
+  hasRubocopConfigAsync,
+  hasRuffConfigAsync,
+  hasSqlfluffConfigAsync,
+  hasStandardrbConfigAsync,
+  hasStyluaConfigAsync,
+  hasSwiftformatConfigAsync,
+  hasTaploConfigAsync,
+  hasTerraformConfigAsync,
+  hasVitePlusConfigAsync,
   OXFMT_SUPPORTED_EXTENSIONS,
 } from "./tool-policy.ts";
 
@@ -408,45 +408,62 @@ async function resolveManagedSmartDefaultCommand(
   return [installed, ...args, filePath];
 }
 
-const EXPLICIT_FORMATTER_CONFIG_CHECKS = new Map<string, (cwd: string, ext: string) => boolean>([
-  ["biome", (cwd) => hasBiomeConfig(cwd)],
-  ["prettier", (cwd) => hasPrettierConfig(cwd) || hasNearestPackageJsonField(cwd, "prettier")],
+async function hasPrettierProjectConfig(cwd: string): Promise<boolean> {
+  return (
+    (await hasPrettierConfigAsync(cwd)) || (await hasNearestPackageJsonFieldAsync(cwd, "prettier"))
+  );
+}
+
+async function hasOxfmtProjectConfig(cwd: string): Promise<boolean> {
+  return (
+    (await hasOxfmtConfigAsync(cwd)) ||
+    (await hasVitePlusConfigAsync(cwd)) ||
+    (await hasNearestPackageJsonDependencyAsync(cwd, "oxfmt")) ||
+    (await hasNearestPackageJsonDependencyAsync(cwd, "@oxc-project/oxfmt"))
+  );
+}
+
+const EXPLICIT_FORMATTER_CONFIG_CHECKS = new Map<
+  string,
+  (cwd: string, ext: string) => Promise<boolean>
+>([
+  ["biome", hasBiomeConfigAsync],
+  ["prettier", hasPrettierProjectConfig],
   [
     "oxfmt",
-    (cwd, ext) =>
-      ext === ".svelte"
-        ? hasOxfmtSvelteConfig(cwd)
-        : hasOxfmtConfig(cwd) ||
-          hasVitePlusConfig(cwd) ||
-          hasNearestPackageJsonDependency(cwd, "oxfmt") ||
-          hasNearestPackageJsonDependency(cwd, "@oxc-project/oxfmt"),
+    (cwd, ext) => (ext === ".svelte" ? hasOxfmtSvelteConfigAsync(cwd) : hasOxfmtProjectConfig(cwd)),
   ],
-  ["ruff", (cwd) => hasRuffConfig(cwd)],
-  ["black", (cwd) => hasBlackConfig(cwd)],
-  ["sqlfluff", (cwd) => hasSqlfluffConfig(cwd)],
-  ["rubocop", (cwd) => hasRubocopConfig(cwd)],
-  ["standardrb", (cwd) => hasStandardrbConfig(cwd)],
-  ["clang-format", (cwd) => hasClangFormatConfig(cwd)],
-  ["php-cs-fixer", (cwd) => hasPhpCsFixerConfig(cwd)],
-  ["stylua", (cwd) => hasStyluaConfig(cwd)],
-  ["ocamlformat", (cwd) => hasOcamlformatConfig(cwd)],
-  ["google-java-format", (cwd) => hasGoogleJavaFormatConfig(cwd)],
-  ["ktfmt", (cwd) => hasKtfmtConfig(cwd)],
-  ["ktlint", (cwd) => hasKtlintConfig(cwd)],
-  ["cljfmt", (cwd) => hasCljfmtConfig(cwd)],
-  ["cmake-format", (cwd) => hasCmakeFormatConfig(cwd)],
-  ["psscriptanalyzer-format", (cwd) => hasPSScriptAnalyzerConfig(cwd)],
-  ["csharpier", (cwd) => hasCsharpierConfig(cwd)],
-  ["ormolu", (cwd) => hasOrmoluConfig(cwd)],
-  ["taplo", (cwd) => hasTaploConfig(cwd)],
-  ["terraform", (cwd) => hasTerraformConfig(cwd)],
-  ["swiftformat", (cwd) => hasSwiftformatConfig(cwd)],
-  ["fantomas", (cwd) => hasFantomasConfig(cwd)],
-  ["mix", (cwd) => hasMixFormatConfig(cwd)],
+  ["ruff", hasRuffConfigAsync],
+  ["black", hasBlackConfigAsync],
+  ["sqlfluff", hasSqlfluffConfigAsync],
+  ["rubocop", hasRubocopConfigAsync],
+  ["standardrb", hasStandardrbConfigAsync],
+  ["clang-format", hasClangFormatConfigAsync],
+  ["php-cs-fixer", hasPhpCsFixerConfigAsync],
+  ["stylua", hasStyluaConfigAsync],
+  ["ocamlformat", hasOcamlformatConfigAsync],
+  ["google-java-format", hasGoogleJavaFormatConfigAsync],
+  ["ktfmt", hasKtfmtConfigAsync],
+  ["ktlint", hasKtlintConfigAsync],
+  ["cljfmt", hasCljfmtConfigAsync],
+  ["cmake-format", hasCmakeFormatConfigAsync],
+  ["psscriptanalyzer-format", hasPSScriptAnalyzerConfigAsync],
+  ["csharpier", hasCsharpierConfigAsync],
+  ["ormolu", hasOrmoluConfigAsync],
+  ["taplo", hasTaploConfigAsync],
+  ["terraform", hasTerraformConfigAsync],
+  ["swiftformat", hasSwiftformatConfigAsync],
+  ["fantomas", hasFantomasConfigAsync],
+  ["mix", hasMixFormatConfigAsync],
 ]);
 
-function hasExplicitFormatterConfig(formatterName: string, cwd: string, ext: string): boolean {
-  return EXPLICIT_FORMATTER_CONFIG_CHECKS.get(formatterName)?.(cwd, ext) ?? false;
+function hasExplicitFormatterConfig(
+  formatterName: string,
+  cwd: string,
+  ext: string,
+): Promise<boolean> {
+  const check = EXPLICIT_FORMATTER_CONFIG_CHECKS.get(formatterName);
+  return check ? check(cwd, ext) : Promise.resolve(false);
 }
 
 export const FORMATTERS_WITH_EXPLICIT_CONFIG_CHECK = new Set<string>(
@@ -469,7 +486,7 @@ async function indentationArgs(
 ): Promise<string[] | null> {
   if (
     (await hasEditorConfig(cwd)) ||
-    hasExplicitFormatterConfig(tool, cwd, path.extname(filePath))
+    (await hasExplicitFormatterConfig(tool, cwd, path.extname(filePath)))
   ) {
     return [];
   }
@@ -541,9 +558,10 @@ export const biomeFormatter: FormatterInfo = {
     ".html",
     ".htm",
   ],
-  detect(cwd: string) {
-    return Promise.resolve(
-      hasBiomeConfig(cwd) || hasNearestPackageJsonDependency(cwd, "@biomejs/biome"),
+  async detect(cwd: string) {
+    return (
+      (await hasBiomeConfigAsync(cwd)) ||
+      (await hasNearestPackageJsonDependencyAsync(cwd, "@biomejs/biome"))
     );
   },
 };
@@ -587,11 +605,11 @@ export const prettierFormatter: FormatterInfo = {
     ".graphql",
     ".gql",
   ],
-  detect(cwd: string) {
-    return Promise.resolve(
-      hasPrettierConfig(cwd) ||
-        hasNearestPackageJsonDependency(cwd, "prettier") ||
-        hasNearestPackageJsonField(cwd, "prettier"),
+  async detect(cwd: string) {
+    return (
+      (await hasPrettierConfigAsync(cwd)) ||
+      (await hasNearestPackageJsonDependencyAsync(cwd, "prettier")) ||
+      (await hasNearestPackageJsonFieldAsync(cwd, "prettier"))
     );
   },
 };
@@ -601,7 +619,7 @@ export const oxfmtFormatter: FormatterInfo = {
   command: ["oxfmt", "$FILE"],
   ignoredFileExit: OXFMT_IGNORED_FILE_EXIT,
   async resolveCommand(filePath, cwd) {
-    if (hasVitePlusConfig(cwd)) {
+    if (await hasVitePlusConfigAsync(cwd)) {
       const localVp = await findInNodeModules("vp", cwd);
       if (localVp) return [localVp, "fmt", filePath, "--write"];
       const globalVp = await which("vp");
@@ -615,12 +633,7 @@ export const oxfmtFormatter: FormatterInfo = {
   },
   extensions: [...OXFMT_SUPPORTED_EXTENSIONS],
   detect(cwd: string) {
-    return Promise.resolve(
-      hasOxfmtConfig(cwd) ||
-        hasVitePlusConfig(cwd) ||
-        hasNearestPackageJsonDependency(cwd, "oxfmt") ||
-        hasNearestPackageJsonDependency(cwd, "@oxc-project/oxfmt"),
-    );
+    return hasOxfmtProjectConfig(cwd);
   },
 };
 
@@ -642,7 +655,7 @@ export const ruffFormatter: FormatterInfo = {
     return null;
   },
   async detect(cwd: string) {
-    if (hasRuffConfig(cwd)) return true;
+    if (await hasRuffConfigAsync(cwd)) return true;
     const { getToolPath } = await import("./installer/index.ts");
     const installed = await getToolPath("ruff");
     return Boolean(installed);
@@ -659,7 +672,7 @@ export const blackFormatter: FormatterInfo = {
     return null;
   },
   detect(cwd: string) {
-    return Promise.resolve(hasBlackConfig(cwd));
+    return hasBlackConfigAsync(cwd);
   },
 };
 
@@ -679,7 +692,7 @@ export const sqlfluffFormatter: FormatterInfo = {
     return null;
   },
   detect(cwd: string) {
-    return Promise.resolve(hasSqlfluffConfig(cwd));
+    return hasSqlfluffConfigAsync(cwd);
   },
 };
 
@@ -825,7 +838,7 @@ export const ktfmtFormatter: FormatterInfo = {
     return installed ? [installed, filePath] : null;
   },
   detect(cwd: string) {
-    return Promise.resolve(hasKtfmtConfig(cwd));
+    return hasKtfmtConfigAsync(cwd);
   },
 };
 
@@ -846,7 +859,7 @@ export const rubocopFormatter: FormatterInfo = {
     return null;
   },
   async detect(cwd: string) {
-    if (!hasRubocopConfig(cwd)) return false;
+    if (!(await hasRubocopConfigAsync(cwd))) return false;
     if ((await which("rubocop")) !== null) return true;
     await tryLazyInstallFormatterTool("rubocop", cwd);
     return (await which("rubocop")) !== null;
@@ -866,7 +879,7 @@ export const standardrbFormatter: FormatterInfo = {
     return null;
   },
   async detect(cwd: string) {
-    if (!hasStandardrbConfig(cwd)) return false;
+    if (!(await hasStandardrbConfigAsync(cwd))) return false;
     return (await which("standardrb")) !== null;
   },
 };
@@ -970,12 +983,12 @@ export const styluaFormatter: FormatterInfo = {
   name: "stylua",
   command: ["stylua", "$FILE"],
   extensions: [".lua"],
-  resolveCommand(filePath, cwd) {
-    const local = findLocalBinUpwards("stylua", cwd);
-    return Promise.resolve(local ? [local, filePath] : null);
+  async resolveCommand(filePath, cwd) {
+    const local = await findLocalBinUpwardsAsync("stylua", cwd);
+    return local ? [local, filePath] : null;
   },
   async detect(cwd: string) {
-    const local = findLocalBinUpwards("stylua", cwd);
+    const local = await findLocalBinUpwardsAsync("stylua", cwd);
     if (!local && (await which("stylua")) === null) return false;
     const configs = ["stylua.toml", ".stylua.toml"];
     const found = await findUp(configs, cwd);
@@ -1014,7 +1027,7 @@ export const googleJavaFormatFormatter: FormatterInfo = {
   extensions: [".java"],
   async detect(cwd: string) {
     if ((await which("google-java-format")) === null) return false;
-    return hasGoogleJavaFormatConfig(cwd);
+    return hasGoogleJavaFormatConfigAsync(cwd);
   },
 };
 
@@ -1024,7 +1037,7 @@ export const cljfmtFormatter: FormatterInfo = {
   extensions: [".clj", ".cljc", ".cljs"],
   async detect(cwd: string) {
     if ((await which("cljfmt")) === null) return false;
-    return hasCljfmtConfig(cwd);
+    return hasCljfmtConfigAsync(cwd);
   },
 };
 
@@ -1034,7 +1047,7 @@ export const cmakeFormatFormatter: FormatterInfo = {
   extensions: [".cmake"],
   async detect(cwd: string) {
     if ((await which("cmake-format")) === null) return false;
-    return hasCmakeFormatConfig(cwd);
+    return hasCmakeFormatConfigAsync(cwd);
   },
 };
 
@@ -1068,7 +1081,7 @@ export const psscriptanalyzerFormatFormatter: FormatterInfo = {
   async resolveCommand(filePath, cwd) {
     const pwsh = (await which("pwsh")) ?? (await which("powershell"));
     if (!pwsh) return null;
-    const settingsPath = findPSScriptAnalyzerConfigPath(cwd);
+    const settingsPath = await findPSScriptAnalyzerConfigPathAsync(cwd);
     return [pwsh, "-NoProfile", "-Command", psScriptAnalyzerCommand(filePath, settingsPath)];
   },
   async detect(_cwd: string) {
@@ -1295,9 +1308,12 @@ async function selectPolicyFormatter(
   lookup: FormatterLookup,
   policy: FormatterPolicy,
 ): Promise<FormatterInfo | undefined> {
-  const configured = lookup.candidates.filter((formatter) =>
-    hasExplicitFormatterConfig(formatter.name, lookup.cwd, lookup.ext),
-  );
+  const configured: FormatterInfo[] = [];
+  for (const formatter of lookup.candidates) {
+    if (await hasExplicitFormatterConfig(formatter.name, lookup.cwd, lookup.ext)) {
+      configured.push(formatter);
+    }
+  }
   if (configured.length > 0) return pickConfiguredFormatter(configured, policy.defaultFormatter);
   const smartDefaultName = getSmartDefaultFormatterName(lookup.filePath);
   return smartDefaultName ? selectSmartDefaultFormatter(lookup, smartDefaultName) : undefined;
@@ -1349,25 +1365,29 @@ interface SelectionHealth {
   readonly degradedSelection: boolean;
 }
 
-function formatterSelectionReason(
+async function anyCandidateHasExplicitConfig(lookup: FormatterLookup): Promise<boolean> {
+  for (const formatter of lookup.candidates) {
+    if (await hasExplicitFormatterConfig(formatter.name, lookup.cwd, lookup.ext)) return true;
+  }
+  return false;
+}
+
+async function formatterSelectionReason(
   lookup: FormatterLookup,
   selected: FormatterInfo | undefined,
   health: SelectionHealth,
-): string {
+): Promise<string> {
   if (health.poisonedByTransientProbe) return "probe-timeout";
   if (health.degradedSelection) return "preferred-unreachable";
   if (!selected) return "none";
   if (!lookup.policy) return "detect";
-  const explicit = lookup.candidates.some((f) =>
-    hasExplicitFormatterConfig(f.name, lookup.cwd, lookup.ext),
-  );
-  return explicit ? "explicit-config" : "smart-default";
+  return (await anyCandidateHasExplicitConfig(lookup)) ? "explicit-config" : "smart-default";
 }
 
-function recordFormatterSelection(
+async function recordFormatterSelection(
   lookup: FormatterLookup,
   selected: FormatterInfo | undefined,
-): boolean {
+): Promise<boolean> {
   const stalledCandidateCommands = [
     ...new Set(lookup.outcomes.flatMap((outcome) => outcome.stalledCommands)),
   ];
@@ -1377,6 +1397,7 @@ function recordFormatterSelection(
     degradedSelection: unreachablePreferred.length > 0,
   };
   const provisional = health.poisonedByTransientProbe || health.degradedSelection;
+  const reason = await formatterSelectionReason(lookup, selected, health);
   logLatency({
     type: "phase",
     phase: "formatter_selected",
@@ -1384,7 +1405,7 @@ function recordFormatterSelection(
     durationMs: 0,
     metadata: {
       formatter: selected?.name ?? null,
-      reason: formatterSelectionReason(lookup, selected, health),
+      reason,
       cwd: lookup.cwd,
       ...(provisional && {
         cached: false,
@@ -1402,7 +1423,7 @@ export async function getFormattersForFile(
 ): Promise<FormatterInfo[]> {
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath).toLowerCase();
-  const normalizedCwd = normalizeMapKey(cwd);
+  const normalizedCwd = normalizeFilePathLexical(cwd);
   const cacheKey = FILENAME_FORMATTER_BASENAMES.has(base)
     ? `${normalizedCwd}:${ext}:${base}`
     : `${normalizedCwd}:${ext}`;
@@ -1416,7 +1437,7 @@ export async function getFormattersForFile(
     ? await selectPolicyFormatter(lookup, policy)
     : await detectFirstAvailableFormatter(lookup);
   const enabled = selected ? [selected] : [];
-  if (recordFormatterSelection(lookup, selected)) return enabled;
+  if (await recordFormatterSelection(lookup, selected)) return enabled;
   cached.entries.set(
     cacheKey,
     enabled.map((f) => f.name),

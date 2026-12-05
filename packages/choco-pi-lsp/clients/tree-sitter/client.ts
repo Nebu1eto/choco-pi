@@ -5,12 +5,13 @@ import { getProjectTrustGeneration } from "../project-trust.ts";
 import { TreeCache } from "../tree-sitter-cache.ts";
 import { TreeSitterNavigator } from "../tree-sitter-navigator.ts";
 import { type TreeSitterQuery, TreeSitterQueryLoader } from "../tree-sitter-query-loader.ts";
-import { findGrammarsDir, init, resetLoadStateForSession } from "./grammar-loader.ts";
+import { init, resetLoadStateForSession } from "./grammar-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";
 import {
   extractInjections,
   getLanguage,
   isAvailable,
+  isAvailableAsync,
   isLanguageSupported,
   parseFile,
   withParsedTree,
@@ -87,7 +88,6 @@ function createTreeSitterClientInternals(
     reportedPostFilterFailures: new Set<string>(),
     textPredicatesInvalidLogged: false,
   };
-  core.grammarsDir = findGrammarsDir();
   core.verbose = verbose;
   core.onWasmAbort = onWasmAbort;
   return core;
@@ -162,6 +162,10 @@ export class TreeSitterClient {
 
   isAvailable(): boolean {
     return isAvailable(this.core);
+  }
+
+  isAvailableAsync(): Promise<boolean> {
+    return isAvailableAsync(this.core);
   }
 
   isLanguageSupported(languageId: string): Promise<boolean> {

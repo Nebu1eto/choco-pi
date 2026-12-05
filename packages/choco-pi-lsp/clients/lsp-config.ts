@@ -395,10 +395,6 @@ export async function getGlobalWidgetDefaultVisible(configPath?: string): Promis
   return (await readPiLensGlobalConfigAsync(configPath))?.widget?.visible !== false;
 }
 
-export function getGlobalActionableWarningMaxFixes(configPath?: string): number | undefined {
-  return loadPiLensGlobalConfig(configPath)?.actionableWarnings?.autoFix?.maxFixes;
-}
-
 export async function getGlobalActionableWarningMaxFixesAsync(
   configPath?: string,
 ): Promise<number | undefined> {

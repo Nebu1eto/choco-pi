@@ -64,7 +64,8 @@ export async function parseFileAndUse<T>(
     if (core.wasmAborted) return NOT_PARSED;
     dbg(core, `File content length: ${content.length}`);
 
-    const cachedTree = core.treeCache.get(filePath, content, languageId);
+    const cachedTree = await core.treeCache.getAsync(filePath, content, languageId);
+    if (core.wasmAborted) return NOT_PARSED;
     if (cachedTree) {
       dbg(core, `Using cached tree for ${filePath}`);
       tree = cachedTree;
@@ -83,7 +84,8 @@ export async function parseFileAndUse<T>(
       if (!parsedTree) throw new Error("tree-sitter parser returned no tree");
       tree = parsedTree;
       dbg(core, `Parsed, root node type: ${tree.rootNode.type}`);
-      core.treeCache.set(filePath, content, languageId, tree);
+      await core.treeCache.setAsync(filePath, content, languageId, tree);
+      if (core.wasmAborted) return NOT_PARSED;
     }
   } catch (err) {
     core.client.reportWasmAbort(err);
