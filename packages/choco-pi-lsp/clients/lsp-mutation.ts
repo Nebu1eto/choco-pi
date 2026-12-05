@@ -424,15 +424,23 @@ export function recordLspMutation(
   return emitLspMutationSummary(context, options, combined.files);
 }
 
-export async function recordLspMutationAsync(
+async function bookkeepRequestedMutationAsync(
   context: LspMutationContext,
-  options: LspMutationSummaryOptions = {},
-): Promise<LspMutationTelemetry> {
+  options: LspMutationSummaryOptions,
+): Promise<string[]> {
   const combined = combineResults(allResults(options));
   if (options.bookkeep !== false && combined.files.length > 0) {
     await bookkeepLspMutationAsync(context, combined.files, combined.fileDetails);
   }
-  return emitLspMutationSummary(context, options, combined.files);
+  return combined.files;
+}
+
+export async function recordLspMutationAsync(
+  context: LspMutationContext,
+  options: LspMutationSummaryOptions = {},
+): Promise<LspMutationTelemetry> {
+  const files = await bookkeepRequestedMutationAsync(context, options);
+  return emitLspMutationSummary(context, options, files);
 }
 
 function emitLspMutationSummary(
@@ -483,14 +491,15 @@ function emitLspMutationSummary(
   return telemetry;
 }
 
-export function recordLspMutationBatch(
+export async function recordLspMutationBatch(
   context: LspMutationContext,
   options: LspMutationSummaryOptions,
-): LspMutationTelemetry {
+): Promise<LspMutationTelemetry> {
+  const files = await bookkeepRequestedMutationAsync(context, options);
   const previous = context.emitSummary;
   context.emitSummary = true;
   try {
-    return recordLspMutation(context, options);
+    return emitLspMutationSummary(context, options, files);
   } finally {
     context.emitSummary = previous;
   }
@@ -500,5 +509,5 @@ export function recordLspMutationOutcome(
   context: LspMutationContext,
   status: "success" | "failed" | "skipped",
 ): LspMutationTelemetry {
-  return recordLspMutation(context, { status, requestedTotal: 0 });
+  return emitLspMutationSummary(context, { status, requestedTotal: 0 }, []);
 }

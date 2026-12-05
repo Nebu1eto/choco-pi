@@ -93,15 +93,17 @@ async function runDeferredMutationDrain(
 
 function registerCascadeReconcile(runtime: Runtime): void {
   registerCascadeTierReconcileTask(() => getLSPService(), {
-    onResolvedFound: ({ filePath, diagnostics }) => {
+    onResolvedFound: async ({ filePath, diagnostics }) => {
       const generation = runtime.sessionGeneration;
-      void buildResolvedFoundCascadeRunAsync(runtime.projectRoot, { filePath, diagnostics })
-        .then((run) => {
-          if (run && runtime.isCurrentSession(generation)) runtime.appendCascadeRun(run);
-        })
-        .catch((cause: unknown) => {
-          dbg(`cascade reconcile: resolved-found run failed for ${filePath}: ${String(cause)}`);
+      try {
+        const run = await buildResolvedFoundCascadeRunAsync(runtime.projectRoot, {
+          filePath,
+          diagnostics,
         });
+        if (run && runtime.isCurrentSession(generation)) runtime.appendCascadeRun(run);
+      } catch (cause) {
+        dbg(`cascade reconcile: resolved-found run failed for ${filePath}: ${String(cause)}`);
+      }
     },
     onResolvedClean: ({ filePath, publishedAt }) => {
       reconcileCascadeNeighborLspErrors(filePath, [], undefined, publishedAt);

@@ -8,7 +8,7 @@ import {
   type ActionableWarningRecord,
 } from "./actionable-warnings.ts";
 import {
-  recordFromCodeQualityDiagnostic,
+  recordFromCodeQualityDiagnosticAsync,
   type CodeQualityWarningRecord,
 } from "./code-quality-warnings.ts";
 import type { BiomeClient } from "./biome-client.ts";
@@ -910,7 +910,7 @@ export async function runFormatPhase(
 
   const formatService = getFormatService();
   try {
-    formatService.recordRead(filePath);
+    await formatService.recordReadAsync(filePath);
     const result = await formatService.formatFile(filePath);
     formattersUsed = result.formatters.map((f) => f.name);
     if (result.anyChanged) {
@@ -1344,9 +1344,14 @@ async function lintPipelinePhase(
   const actionableWarnings = actionableRecords.filter(
     (warning): warning is ActionableWarningRecord => Boolean(warning),
   );
-  const codeQualityWarnings = dispatchResult.warnings
-    .map((diagnostic) => recordFromCodeQualityDiagnostic(diagnostic, cwd))
-    .filter((warning): warning is CodeQualityWarningRecord => Boolean(warning));
+  const codeQualityRecords = await mapBounded(
+    dispatchResult.warnings,
+    FS_FAN_OUT_LIMIT,
+    (diagnostic) => recordFromCodeQualityDiagnosticAsync(diagnostic, cwd),
+  );
+  const codeQualityWarnings = codeQualityRecords.filter(
+    (warning): warning is CodeQualityWarningRecord => Boolean(warning),
+  );
   logShownDiagnostics(run.ctx, dispatchResult);
   if (autofix.fixedCount > 0) getDiagnosticTracker().trackAutoFixed(autofix.fixedCount);
   if (dispatchResult.resolvedCount > 0) {

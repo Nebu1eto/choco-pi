@@ -797,7 +797,7 @@ export async function applyConservativeActionableWarningFixes(
     await autofixWarning(run, warning, lspService, args);
   }
   run.summary.changedFiles = [...run.changedFiles];
-  recordAutofixBatch(run, args.mutationContext);
+  await recordAutofixBatch(run, args.mutationContext);
   return run.summary;
 }
 
@@ -896,13 +896,13 @@ function autofixBatchStatus(run: AutofixRun): "failed" | "success" | "skipped" {
   return run.appliedResults.length > 0 ? "success" : "skipped";
 }
 
-function recordAutofixBatch(
+async function recordAutofixBatch(
   run: AutofixRun,
   mutationContext: LspMutationContext | undefined,
-): void {
+): Promise<void> {
   if (!mutationContext) return;
   if (run.summary.considered === 0 && run.appliedResults.length === 0) return;
-  recordLspMutationBatch(mutationContext, {
+  await recordLspMutationBatch(mutationContext, {
     results: run.appliedResults,
     considered: run.summary.considered,
     completed: run.summary.applied,

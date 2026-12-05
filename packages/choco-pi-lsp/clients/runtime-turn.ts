@@ -9,7 +9,7 @@ import {
 import { logActionableWarningsEvent } from "./actionable-warnings-logger.ts";
 import {
   appendCodeQualityWarningsHistoryAsync,
-  buildCodeQualityWarningsReport,
+  buildCodeQualityWarningsReportAsync,
   formatCodeQualityWarningsAdvisory,
   writeCodeQualityWarningsReportAsync,
 } from "./code-quality-warnings.ts";
@@ -55,7 +55,7 @@ import {
   type AdvisoryProvenance,
 } from "./advisory-provenance.ts";
 import { sweepInlineBlockerFreshness } from "./blocker-freshness.ts";
-import { sweepInlineBlockerPastEof } from "./blocker-past-eof.ts";
+import { sweepInlineBlockerPastEofAsync } from "./blocker-past-eof.ts";
 import { STALE_LINE_MARKER } from "./stale-marker.ts";
 import {
   isPartialTurnEndFindingsCache,
@@ -521,7 +521,10 @@ async function sweepInlineBlockers(run: TurnEndRun): Promise<void> {
   const { cwd } = run;
   const { runtime } = run.deps;
   const blockerPastEofStart = Date.now();
-  const blockerPastEof = sweepInlineBlockerPastEof(runtime, cwd);
+  const blockerPastEof = await sweepInlineBlockerPastEofAsync(runtime, cwd, () =>
+    isCurrentRun(run),
+  );
+  if (!isCurrentRun(run)) return;
   logLatency({
     type: "phase",
     toolName: "turn_end",
@@ -1310,7 +1313,7 @@ async function writeCodeQualityWarnings(
   const { runtime, cacheManager, dbg } = run.deps;
   const startedAt = Date.now();
   try {
-    const qualityReport = buildCodeQualityWarningsReport({
+    const qualityReport = await buildCodeQualityWarningsReportAsync({
       cwd,
       sessionId: runtime.telemetrySessionId,
       turnIndex: runtime.turnIndex,
@@ -1320,6 +1323,7 @@ async function writeCodeQualityWarnings(
       projectSeqEnd: runtime.projectSeq,
       fileSeqByPath,
     });
+    if (!isCurrentRun(run)) return;
     await writeCodeQualityWarningsReportAsync(cacheManager, cwd, qualityReport);
     await appendCodeQualityWarningsHistoryAsync(cwd, qualityReport);
     const advisory = formatCodeQualityWarningsAdvisory(qualityReport);

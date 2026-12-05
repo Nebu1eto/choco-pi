@@ -1139,18 +1139,21 @@ export class ReadGuard {
 
   async importStateAsync(
     state: PersistedReadGuardState | undefined,
+    isCurrent: () => boolean = () => true,
   ): Promise<ImportStateResultContract> {
     const candidates = this.importCandidates(state);
     const decisions = await mapBounded(candidates, FS_FAN_OUT_LIMIT, async (candidate) =>
       this.decideImport(candidate, await readLines(candidate.filePath)),
     );
+    const result = { imported: 0, dropped: 0 };
+    if (!isCurrent()) return result;
     const importedFiles = candidates
       .filter((_candidate, index) => decisions[index].imported.length > 0)
       .map((candidate) => candidate.filePath);
     await mapBounded(importedFiles, FS_FAN_OUT_LIMIT, (filePath) =>
       this.fileTime.readAsync(filePath),
     );
-    const result = { imported: 0, dropped: 0 };
+    if (!isCurrent()) return result;
     for (const decision of decisions) {
       for (const record of decision.imported) this.storeRead(record, record.lineHashes);
       result.imported += decision.imported.length;

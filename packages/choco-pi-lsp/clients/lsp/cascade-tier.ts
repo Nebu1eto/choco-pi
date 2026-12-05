@@ -144,14 +144,17 @@ export interface ResolvedFoundNeighbor {
 }
 
 export interface CascadeTierReconcileOptions {
-  onResolvedFound?: (neighbor: ResolvedFoundNeighbor) => void;
+  onResolvedFound?: (neighbor: ResolvedFoundNeighbor) => Promise<void>;
   onResolvedClean?: (neighbor: { filePath: string; serverId: string; publishedAt: number }) => void;
 }
 
-function notifyReconcileOutcome(o: ReconcileOutcome, options: CascadeTierReconcileOptions): void {
+async function notifyReconcileOutcome(
+  o: ReconcileOutcome,
+  options: CascadeTierReconcileOptions,
+): Promise<void> {
   try {
     if (o.outcome === "resolved-found" && o.diagnostics?.length) {
-      options.onResolvedFound?.({
+      await options.onResolvedFound?.({
         filePath: o.filePath,
         serverId: o.serverId,
         diagnostics: o.diagnostics,
@@ -197,7 +200,7 @@ export function registerCascadeTierReconcileTask(
     const outcomes = await reconcileOutstandingCascadeTouches(getLspService());
     if (outcomes.length === 0) return;
 
-    for (const o of outcomes) notifyReconcileOutcome(o, options);
+    for (const o of outcomes) await notifyReconcileOutcome(o, options);
     const { resolvedFound, resolvedClean, unresolved, ageSumMs } = tallyReconcileOutcomes(outcomes);
     const avgAgeMs = Math.round(ageSumMs / outcomes.length);
 

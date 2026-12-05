@@ -28,7 +28,7 @@ import {
 import { combineAbortSignals, withDeadline } from "../clients/deadline-utils.ts";
 import {
   applyAuxiliarySuppressions,
-  retagAuxiliaryDiagnostics,
+  retagAuxiliaryDiagnosticsAsync,
 } from "../clients/dispatch/auxiliary-lsp.ts";
 import { detectFileRole } from "../clients/file-role.ts";
 import type { LSPDiagnostic } from "../clients/lsp/client.ts";
@@ -120,7 +120,7 @@ type BatchOptions = {
   nextWriteIndex?: () => number;
   serverScope?: "primary" | "all";
   cwd?: string;
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void;
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => Promise<void>;
 };
 
 type FileDiag = {
@@ -505,7 +505,7 @@ const LSP_DISABLED_TEXT =
 
 export function createLspDiagnosticsTool(
   nextWriteIndex?: () => number,
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => Promise<void>,
   getFlag?: (name: string) => boolean | string | undefined,
 ) {
   return {
@@ -760,7 +760,7 @@ export type ConfirmedNoBlockersInfo = {
   cwd: string;
 };
 
-function reconcileWidgetFromLspResult(
+async function reconcileWidgetFromLspResult(
   file: string,
   rawDiags: LSPDiagnostic[],
   confirmation: "clean" | "unconfirmed" | undefined,
@@ -769,14 +769,14 @@ function reconcileWidgetFromLspResult(
   content: string | undefined,
   boundMismatch = false,
   observedAt?: number,
-): LspReconcileVerdict {
+): Promise<LspReconcileVerdict> {
   const confirmed = (rawDiags.length > 0 || confirmation !== "unconfirmed") && !boundMismatch;
   if (!confirmed) return { confirmed: false, blocking: true };
   try {
     const diagnostics = convertLspDiagnostics(rawDiags, file, {
       scanOrigin: "lsp_diagnostics",
     });
-    const retagged = retagAuxiliaryDiagnostics(diagnostics, rawDiags, content ?? "", {
+    const retagged = await retagAuxiliaryDiagnosticsAsync(diagnostics, rawDiags, content ?? "", {
       cwd,
       fileRole: detectFileRole(file, content),
     });
@@ -794,7 +794,7 @@ interface FileCheck {
   serverScope: ServerScope;
   cwd: string;
   writeIndex: number | undefined;
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void;
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => Promise<void>;
 }
 
 interface ConfirmedFileDiagnostics {
@@ -858,12 +858,12 @@ async function confirmCollectedDiagnostics(
   return { effectiveRawDiags, confirmation, boundMismatch, coverageGapOnly };
 }
 
-function publishFileVerdict(
+async function publishFileVerdict(
   check: FileCheck,
   collected: DiagnosticsCollectionResult,
   confirmed: ConfirmedFileDiagnostics,
-): void {
-  const verdict = reconcileWidgetFromLspResult(
+): Promise<void> {
+  const verdict = await reconcileWidgetFromLspResult(
     check.file,
     confirmed.effectiveRawDiags,
     confirmed.confirmation,
@@ -873,7 +873,7 @@ function publishFileVerdict(
     confirmed.boundMismatch,
   );
   if (!verdict.confirmed || verdict.blocking) return;
-  check.onConfirmedNoBlockers?.({
+  await check.onConfirmedNoBlockers?.({
     filePath: check.file,
     writeIndex: check.writeIndex,
     coveredSources: coveredSourcesForCheck(
@@ -910,7 +910,7 @@ async function cachedFileDiagnosticResult(
   const confirmation: "clean" | undefined = cached.diagnostics.length === 0 ? "clean" : undefined;
   const cachedDiags = await demoteInferredForFile(file, cached.diagnostics, cwd, check.lspService);
   const filteredDiags = applySeverityFilter(cachedDiags, check.severity);
-  reconcileWidgetFromLspResult(
+  await reconcileWidgetFromLspResult(
     file,
     cachedDiags,
     confirmation,
@@ -945,7 +945,7 @@ async function collectFileDiagnosticResult(
   const health = lspHealthFor(lspService, file);
   const confirmed = await confirmCollectedDiagnostics(check, collected);
   const filteredDiags = applySeverityFilter(confirmed.effectiveRawDiags, severity);
-  publishFileVerdict(check, collected, confirmed);
+  await publishFileVerdict(check, collected, confirmed);
   if (slot && confirmed.confirmation !== "unconfirmed") {
     slot.cacheCtx.record(
       file,
@@ -1045,7 +1045,7 @@ async function runFileDiagnostics(
   nextWriteIndex?: () => number,
   serverScope: ServerScope = "all",
   cwd: string = process.cwd(),
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => Promise<void>,
 ) {
   const check: FileCheck = {
     file: absPath,
@@ -1065,7 +1065,7 @@ async function runFileDiagnostics(
   const truncated = total > MAX_DIAGNOSTICS;
   const limited = truncated ? filtered.slice(0, MAX_DIAGNOSTICS) : filtered;
   const unconfirmed = confirmed.confirmation === "unconfirmed";
-  publishFileVerdict(check, collected, confirmed);
+  await publishFileVerdict(check, collected, confirmed);
 
   const primaryId = primaryServerId(absPath);
   const primaryDiags = limited.filter((d) => diagnosticServerId(d) === primaryId);

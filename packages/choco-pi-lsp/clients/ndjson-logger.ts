@@ -205,7 +205,7 @@ function flushStateSync(state: NdjsonWriterState): void {
   const inFlightAtHead = inFlight?.every((item, index) => state.queue[index] === item) ?? false;
   const repairStart = inFlightAtHead ? inFlightRepairStart(state) : -1;
   if (state.syncRepairItems) {
-    state.syncRepairItems.push(...state.queue);
+    for (const queued of state.queue) state.syncRepairItems.push(queued);
   } else if (repairStart >= 0) {
     state.syncRepairItems = state.queue.slice(repairStart);
   }

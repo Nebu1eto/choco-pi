@@ -64,7 +64,7 @@ import type {
   ProjectDiagnosticsSnapshot,
 } from "../clients/project-diagnostics/types.ts";
 import {
-  getFileDiagnosticSummaries,
+  getFileDiagnosticSummariesAsync,
   type FileDiagnosticSummary,
   reconcileScanDiagnostics,
   reconcileStaleWidgetDependencyBlockers,
@@ -73,7 +73,7 @@ import {
 } from "../clients/widget-state.ts";
 import { logLatency } from "../clients/latency-logger.ts";
 import { convertLspDiagnostics } from "../clients/dispatch/utils/lsp-diagnostics.ts";
-import { retagAuxiliaryDiagnostics } from "../clients/dispatch/auxiliary-lsp.ts";
+import { retagAuxiliaryDiagnosticsAsync } from "../clients/dispatch/auxiliary-lsp.ts";
 import { detectFileRole } from "../clients/file-role.ts";
 import { STALE_LINE_MARKER } from "../clients/stale-marker.ts";
 import { makeProgressReporter } from "./scan-progress.ts";
@@ -626,7 +626,7 @@ async function formatDeltaMode(
     cwd,
     policyMap,
   );
-  const summaries = getFileDiagnosticSummaries();
+  const summaries = await getFileDiagnosticSummariesAsync();
   const ignoreFile = await loadCurrentIgnoreFilter(
     cwd,
     collectFilePaths([actionable?.files, quality?.files, projectDelta?.diagnostics, summaries]),
@@ -1317,16 +1317,16 @@ async function partitionLspSweep(
   };
 }
 
-function recordConfirmedLspDiagnostics(
+async function recordConfirmedLspDiagnostics(
   run: FullModeRun,
   confirmed: WorkspaceLspDiagnosticResult[],
-) {
+): Promise<void> {
   for (const result of confirmed) {
     try {
       const diagnostics = convertLspDiagnostics(result.diagnostics, result.filePath, {
         scanOrigin: "lens_diagnostics_full",
       });
-      const retagged = retagAuxiliaryDiagnostics(diagnostics, result.diagnostics, "", {
+      const retagged = await retagAuxiliaryDiagnosticsAsync(diagnostics, result.diagnostics, "", {
         cwd: run.cwd,
         fileRole: detectFileRole(result.filePath),
       });
@@ -1349,7 +1349,7 @@ async function mergeFullModeFindings(
   const { cwd } = run;
   const policyMap = loadProjectRulePolicyMap(cwd);
   const deltaReport = await loadProjectDiagnosticsDeltaReportAsync(cwd);
-  const widgetSummaries = getFileDiagnosticSummaries();
+  const widgetSummaries = await getFileDiagnosticSummariesAsync();
   const includeFile = await loadRunIncludeFile(
     run,
     collectFilePaths([
@@ -1628,7 +1628,7 @@ async function formatFullMode(
   const run = createFullModeRun(cwd, lspService, cacheManager, options);
   const inputs = await collectFullScanInputs(run, runWorkspaceDiagnostics);
   const partition = await partitionLspSweep(run, inputs.rawLspResults);
-  recordConfirmedLspDiagnostics(run, partition.confirmed);
+  await recordConfirmedLspDiagnostics(run, partition.confirmed);
   const findings = await mergeFullModeFindings(run, inputs, partition.confirmed);
   const result = await formatAllMode(
     cwd,
@@ -1815,7 +1815,7 @@ function issueTotalsSummary(visibleCount: number, totals: IssueTotals): string {
 async function formatAllMode(
   cwd: string,
   severity: string,
-  summaries: FileDiagnosticSummary[] = getFileDiagnosticSummaries(),
+  summaries?: FileDiagnosticSummary[],
   detailOverrides: ProtocolDictionary = { mode: "all" },
   staleDropped = 0,
   pathsScope?: PathsScope,
@@ -1823,7 +1823,12 @@ async function formatAllMode(
 ): Promise<DiagnosticsToolResult> {
   const staleNote = staleOmissionNote(staleDropped, dependencyDemoted);
   const isFullMode = detailOverrides.mode === "full";
-  const visibleSummaries = await visibleSessionSummaries(cwd, summaries, isFullMode, pathsScope);
+  const visibleSummaries = await visibleSessionSummaries(
+    cwd,
+    summaries ?? (await getFileDiagnosticSummariesAsync()),
+    isFullMode,
+    pathsScope,
+  );
   const withIssues = visibleSummaries.filter((s) => hasIssuesAtSeverity(s, severity));
 
   if (withIssues.length === 0) {

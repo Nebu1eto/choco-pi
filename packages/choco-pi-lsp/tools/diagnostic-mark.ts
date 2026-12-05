@@ -12,7 +12,7 @@ import {
   type Disposition,
 } from "../clients/diagnostic-dispositions.ts";
 import { insertSuppressComment } from "../clients/dispatch/suppress-writer.ts";
-import { getFileDiagnostics, type WidgetDiagnostic } from "../clients/widget-state.ts";
+import { getFileDiagnosticsAsync, type WidgetDiagnostic } from "../clients/widget-state.ts";
 
 const DISPOSITIONS = ["false-positive", "suppress", "defer", "flagged"] as const;
 
@@ -22,16 +22,16 @@ function isBlank(text: string | undefined): boolean {
   return text === undefined || text.trim().length === 0;
 }
 
-function widgetCrossCheck(
+async function widgetCrossCheck(
   absPath: string,
   tool: string | undefined,
   rule: string | undefined,
   message: string,
   callerLine: number,
-): { line: number; ambiguous: boolean } | undefined {
+): Promise<{ line: number; ambiguous: boolean } | undefined> {
   let diagnostics: WidgetDiagnostic[] | undefined;
   try {
-    diagnostics = getFileDiagnostics(absPath);
+    diagnostics = await getFileDiagnosticsAsync(absPath);
   } catch {
     return undefined;
   }
@@ -73,19 +73,19 @@ function fuzzyReanchor(
 
 type LineVerification = { line: number; reanchored: boolean; note?: string } | { error: string };
 
-function verifyLine(
+async function verifyLine(
   content: string,
   absPath: string,
   tool: string | undefined,
   rule: string | undefined,
   message: string,
   callerLine: number,
-): LineVerification {
+): Promise<LineVerification> {
   const lines = content.split(/\r?\n/);
 
   let widgetResult: { line: number; ambiguous: boolean } | undefined;
   try {
-    widgetResult = widgetCrossCheck(absPath, tool, rule, message, callerLine);
+    widgetResult = await widgetCrossCheck(absPath, tool, rule, message, callerLine);
   } catch {
     widgetResult = undefined;
   }
@@ -189,18 +189,18 @@ function parseMarkRequest(
   };
 }
 
-function resolveMarkLine(
+async function resolveMarkLine(
   content: string,
   absPath: string,
   request: DiagnosticMarkRequest,
   cwd: string,
-): { line: number; note?: string } | { error: string } {
+): Promise<{ line: number; note?: string } | { error: string }> {
   const refusal = (detail: string) =>
     `Refusing to suppress at ${path.relative(cwd, absPath)}:${request.line} — ${detail}`;
   const suppressing = request.disposition === "suppress";
   let verification: LineVerification;
   try {
-    verification = verifyLine(
+    verification = await verifyLine(
       content,
       absPath,
       request.tool,
@@ -256,7 +256,7 @@ async function markDiagnostic(
   if ("error" in target) return toolError(target.error);
   const { content } = target;
 
-  const resolved = resolveMarkLine(content, absPath, request, cwd);
+  const resolved = await resolveMarkLine(content, absPath, request, cwd);
   if ("error" in resolved) return toolError(resolved.error);
   const verifiedLine = resolved.line;
 

@@ -48,8 +48,8 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
     ),
     createLspDiagnosticsTool(
       () => runtime.nextWriteIndex(),
-      ({ filePath, writeIndex, coveredSources, cwd }) => {
-        void retireInlineBlockerAndResyncGuardAsync({
+      async ({ filePath, writeIndex, coveredSources, cwd }) => {
+        const retired = await retireInlineBlockerAndResyncGuardAsync({
           runtime,
           cacheManager,
           cwd,
@@ -57,16 +57,11 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
           writeIndex,
           coveredSources,
           lensGuardEnabled: getLensFlag("lens-guard") === true,
-        })
-          .then((retired) => {
-            if (!retired) return;
-            dbg(
-              `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
-            );
-          })
-          .catch((cause: unknown) => {
-            dbg(`inline_blocker: retire failed for ${filePath}: ${String(cause)}`);
-          });
+        });
+        if (!retired) return;
+        dbg(
+          `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
+        );
       },
       (name: string) => getLensFlag(name),
     ),

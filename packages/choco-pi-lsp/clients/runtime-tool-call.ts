@@ -33,7 +33,7 @@ import { pathExists } from "./path-exists.ts";
 import {
   type HostPathVariantResolution,
   isExternalOrVendorFile,
-  resolveHostPathVariants,
+  resolveHostPathVariantsAsync,
   resolveHostToolPath,
 } from "./path-utils.ts";
 import { EXPANSION_BUDGET_MS, EXPANSION_LIMIT_LINES, tryExpandRead } from "./read-expansion.ts";
@@ -126,13 +126,13 @@ function requestedEditCount(toolName: string, event: LspBoundaryValue): number {
   return Array.isArray(edits) ? edits.length : 1;
 }
 
-function resolveToolCallFilePath(
+async function resolveToolCallFilePath(
   rawFilePath: string | undefined,
   cwd: string | undefined,
   projectRoot: string,
-): HostPathVariantResolution | undefined {
+): Promise<HostPathVariantResolution | undefined> {
   if (!rawFilePath) return undefined;
-  return resolveHostPathVariants(resolveHostToolPath(rawFilePath, cwd ?? projectRoot));
+  return resolveHostPathVariantsAsync(resolveHostToolPath(rawFilePath, cwd ?? projectRoot));
 }
 
 interface ReadToolInput {
@@ -425,12 +425,16 @@ async function evaluateGitCommitGuard(deps: ToolCallDeps): Promise<ToolCallBlock
   return { block: true, reason: guard.reason };
 }
 
-function resolveTargetPath(
+async function resolveTargetPath(
   deps: ToolCallDeps,
   toolName: string,
-): HostPathVariantResolution | undefined {
+): Promise<HostPathVariantResolution | undefined> {
   const rawFilePath = getToolCallRawFilePath(toolName, deps.event);
-  const resolution = resolveToolCallFilePath(rawFilePath, deps.ctx.cwd, deps.runtime.projectRoot);
+  const resolution = await resolveToolCallFilePath(
+    rawFilePath,
+    deps.ctx.cwd,
+    deps.runtime.projectRoot,
+  );
   if (resolution?.variant) {
     deps.dbg(
       `tool_call: path resolved via host ${resolution.variant} variant → ${resolution.path}`,
@@ -1247,7 +1251,8 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     if (gitBlock) return gitBlock;
   }
 
-  const resolution = resolveTargetPath(deps, toolName);
+  const resolution = await resolveTargetPath(deps, toolName);
+  if (!runtime.isCurrentSession(generation)) return undefined;
   if (!deps.getFlag("no-lsp")) {
     await initializeLspConfig(deps, resolution?.path);
     if (!runtime.isCurrentSession(generation)) return undefined;

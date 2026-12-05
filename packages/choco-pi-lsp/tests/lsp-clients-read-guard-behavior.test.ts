@@ -249,3 +249,34 @@ test("a recent own edit downgrades a stale range block to a warning", async () =
     assert.equal(summary.totalBlocks, 0);
   });
 });
+
+test("importStateAsync stores no reads once its owner is no longer current", async () => {
+  await withFiles(async (write) => {
+    const source = await write("g.ts", LINES);
+    const reader = createReadGuard("import-source");
+    await reader.recordReadAsync({
+      filePath: source,
+      requestedOffset: 1,
+      requestedLimit: 20,
+      effectiveOffset: 1,
+      effectiveLimit: 20,
+      expandedByLsp: false,
+      turnIndex: 1,
+      writeIndex: 0,
+      timestamp: READ_AT,
+    });
+    const persisted = reader.exportState();
+
+    const stale = createReadGuard("import-stale");
+    assert.deepEqual(await stale.importStateAsync(persisted, () => false), {
+      imported: 0,
+      dropped: 0,
+    });
+    assert.deepEqual(stale.exportState().reads, []);
+
+    const current = createReadGuard("import-current");
+    const imported = await current.importStateAsync(persisted, () => true);
+    assert.equal(imported.imported, 1);
+    assert.equal(current.exportState().reads.length, 1);
+  });
+});

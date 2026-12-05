@@ -242,7 +242,7 @@ async function adoptForkedWidgetState(
   const pendingReadGuard = activationState.pendingForkReadGuard;
   activationState.pendingForkReadGuard = undefined;
   const forkReadImport = pendingReadGuard
-    ? await runtime.readGuard.importStateAsync(pendingReadGuard)
+    ? await runtime.readGuard.importStateAsync(pendingReadGuard, () => start.isOwner())
     : undefined;
   if (!start.isOwner()) return;
   if (stableSessionId) {
@@ -300,7 +300,9 @@ async function rehydratePersistedWidgetState(
   if (!start.isOwner()) return;
   const dropped = persisted.widget.files.length - fresh.files.length;
   importWidgetState(fresh);
-  const readImport = await activation.runtime.readGuard.importStateAsync(persisted.readGuard);
+  const readImport = await activation.runtime.readGuard.importStateAsync(persisted.readGuard, () =>
+    start.isOwner(),
+  );
   if (!start.isOwner()) return;
   dbg(
     `session_start: ${reasonLabel} ${stableSessionId} — rehydrated ${fresh.files.length} file(s)` +
