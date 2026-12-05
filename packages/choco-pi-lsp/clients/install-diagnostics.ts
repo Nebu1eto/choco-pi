@@ -1,9 +1,10 @@
 import { createRequire } from "node:module";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { hasErrorCode, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
+import { pathExists } from "./path-exists.ts";
 
 const require = createRequire(import.meta.url);
 const ISSUES_URL = "https://github.com/apmantza/choco-pi-lsp/issues";
@@ -69,15 +70,19 @@ async function locateGrammars(): Promise<boolean> {
     safe(() => resolvePackagePath(import.meta.url, "grammars"), ""),
     safe(() => findGrammarsDir(), ""),
   ];
-  return dirs.some(
-    (dir) => dir !== "" && fs.existsSync(path.join(dir, "tree-sitter-typescript.wasm")),
+  const presence = await Promise.all(
+    dirs.map(
+      async (dir) =>
+        dir !== "" && (await pathExists(path.join(dir, "tree-sitter-typescript.wasm"))),
+    ),
   );
+  return presence.includes(true);
 }
 
-function findPackageRoot(pkgDir: string): string {
+async function findPackageRoot(pkgDir: string): Promise<string> {
   let root = pkgDir;
   for (let i = 0; i < 6; i++) {
-    if (safe(() => fs.existsSync(path.join(root, "package.json")), false)) break;
+    if (await pathExists(path.join(root, "package.json"))) break;
     const up = path.dirname(root);
     if (up === root) break;
     root = up;
@@ -85,10 +90,10 @@ function findPackageRoot(pkgDir: string): string {
   return root;
 }
 
-function readPackageVersion(root: string): string {
-  return safe(() => {
+async function readPackageVersion(root: string): Promise<string> {
+  return safeAsync(async () => {
     const pj: LspBoundaryValue = JSON.parse(
-      fs.readFileSync(path.join(root, "package.json"), "utf8"),
+      await fs.readFile(path.join(root, "package.json"), "utf8"),
     );
     return isObjectRecord(pj) && isString(pj.version) ? pj.version : "unknown";
   }, "unknown");
@@ -106,15 +111,15 @@ function runtimeLabel(): string {
   return bunVersion ? `bun ${bunVersion}` : `node ${process.versions.node}`;
 }
 
-function detectPackageManager(
+async function detectPackageManager(
   root: string,
   pkgRealDir: string,
   behindSymlink: boolean,
-): InstallDiagnostics["packageManager"] {
+): Promise<InstallDiagnostics["packageManager"]> {
   if (pkgRealDir.includes(`${path.sep}.pnpm${path.sep}`) || behindSymlink) {
     return "pnpm-symlinked";
   }
-  if (safe(() => fs.existsSync(path.join(root, "node_modules", "typescript")), false)) {
+  if (await pathExists(path.join(root, "node_modules", "typescript"))) {
     return "nested";
   }
   return "npm-hoisted";
@@ -152,13 +157,13 @@ function installNotes(deps: DepStatus[], astGrepCli: boolean, grammars: boolean)
 export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
   const here = safe(() => path.dirname(fileURLToPath(import.meta.url)), "");
   const pkgDir = safe(() => path.resolve(here, ".."), here);
-  const root = findPackageRoot(pkgDir);
-  const piLensVersion = readPackageVersion(root);
+  const root = await findPackageRoot(pkgDir);
+  const piLensVersion = await readPackageVersion(root);
   const runtime = runtimeLabel();
   const platform = `${process.platform}-${process.arch}`;
-  const pkgRealDir = safe(() => fs.realpathSync(root), root);
+  const pkgRealDir = await safeAsync(() => fs.realpath(root), root);
   const behindSymlink = pkgRealDir !== root;
-  const packageManager = detectPackageManager(root, pkgRealDir, behindSymlink);
+  const packageManager = await detectPackageManager(root, pkgRealDir, behindSymlink);
   const deps = CRITICAL_DEPS.map(resolveDependency);
   const [astGrepCli, grammars] = await Promise.all([
     safeAsync(locateAstGrepCli, false),

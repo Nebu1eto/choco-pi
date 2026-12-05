@@ -1,7 +1,7 @@
 export const STALE_HEARTBEAT_MS = 6 * 60 * 60 * 1000;
 
 import { spawn as nodeSpawn } from "node:child_process";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { type AtomicStageSweepResult, sweepOwnStagingFiles } from "./atomic-write-staging.ts";
@@ -13,6 +13,7 @@ import {
   readInstanceRegistry,
 } from "./instance-registry.ts";
 import { logLatency } from "./latency-logger.ts";
+import { pathExists } from "./path-exists.ts";
 import { isFiniteNumber, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 const isWindows = process.platform === "win32";
@@ -163,9 +164,9 @@ function windowsExe(name: string): string {
   return path.join(process.env.SystemRoot ?? String.raw`C:\Windows`, "System32", name);
 }
 
-function posixPsPath(): string {
-  if (fs.existsSync("/bin/ps")) return "/bin/ps";
-  if (fs.existsSync("/usr/bin/ps")) return "/usr/bin/ps";
+async function posixPsPath(): Promise<string> {
+  if (await pathExists("/bin/ps")) return "/bin/ps";
+  if (await pathExists("/usr/bin/ps")) return "/usr/bin/ps";
   return "/bin/ps";
 }
 
@@ -247,10 +248,14 @@ async function queryCommandLines(pids: number[]): Promise<Map<number, string>> {
     );
     return windowsCommandLines(out);
   }
-  const out = await spawnCollectStdout(posixPsPath(), ["-p", valid.join(","), "-o", "pid=,args="], {
-    shell: false,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
+  const out = await spawnCollectStdout(
+    await posixPsPath(),
+    ["-p", valid.join(","), "-o", "pid=,args="],
+    {
+      shell: false,
+      stdio: ["ignore", "pipe", "ignore"],
+    },
+  );
   return posixCommandLines(out);
 }
 
@@ -393,7 +398,7 @@ async function enumerateManagedProcesses(): Promise<OsProcessInfo[]> {
     );
     return parsedProcesses(out, parseWindowsProcessLine);
   }
-  const out = await spawnCollectStdout(posixPsPath(), ["-eo", "pid=,ppid=,args="], {
+  const out = await spawnCollectStdout(await posixPsPath(), ["-eo", "pid=,ppid=,args="], {
     shell: false,
     stdio: ["ignore", "pipe", "ignore"],
   });
@@ -506,7 +511,7 @@ export async function sweepOrphans(): Promise<void> {
 export async function pruneDeadInstances(deadPids: Set<number>): Promise<void> {
   const target = path.join(getGlobalPiLensDir(), "instances.json");
   try {
-    const raw = await fs.promises.readFile(target, "utf-8");
+    const raw = await fs.readFile(target, "utf-8");
     const parsed: LspBoundaryValue = JSON.parse(raw);
     if (!isObjectRecord(parsed) || !Array.isArray(parsed.instances)) return;
     const instances: LspBoundaryValue[] = parsed.instances;
@@ -514,7 +519,7 @@ export async function pruneDeadInstances(deadPids: Set<number>): Promise<void> {
       (entry) => !(isObjectRecord(entry) && isFiniteNumber(entry.pid) && deadPids.has(entry.pid)),
     );
     if (remaining.length === instances.length) return;
-    await fs.promises.mkdir(getGlobalPiLensDir(), { recursive: true });
+    await fs.mkdir(getGlobalPiLensDir(), { recursive: true });
     await writeFileAtomicAsync(target, JSON.stringify({ instances: remaining }));
   } catch {}
 }

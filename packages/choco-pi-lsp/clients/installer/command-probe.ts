@@ -1,8 +1,9 @@
 import { errorCode } from "@choco-pi/shared/value-guards";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
+import { pathExists } from "../path-exists.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { debugLog, installerPlatform } from "./installer-env.ts";
 
@@ -22,21 +23,19 @@ export function resetPathWalkMemo(): void {
 }
 
 export function isCommandAvailable(command: string, _args?: string[]): Promise<boolean> {
-  return new Promise((resolve) => {
-    resolve(isCommandOnPath(command));
-  });
+  return isCommandOnPath(command);
 }
 
-function isNonEmptyFile(candidate: string): boolean {
+async function isNonEmptyFile(candidate: string): Promise<boolean> {
   try {
-    const stat = statSync(candidate);
-    return stat.isFile() && stat.size > 0;
+    const candidateStat = await stat(candidate);
+    return candidateStat.isFile() && candidateStat.size > 0;
   } catch {
     return false;
   }
 }
 
-function isCommandOnPath(command: string): boolean {
+async function isCommandOnPath(command: string): Promise<boolean> {
   const isWindows = installerPlatform() === "win32";
   const pathEnv =
     nonEmpty(process.env.PATH) ?? nonEmpty(process.env.Path) ?? process.env.path ?? "";
@@ -48,7 +47,8 @@ function isCommandOnPath(command: string): boolean {
 
   for (const dir of dirs) {
     if (!dir) continue;
-    if (names.some((name) => isNonEmptyFile(path.join(dir, name)))) return true;
+    const found = await Promise.all(names.map((name) => isNonEmptyFile(path.join(dir, name))));
+    if (found.includes(true)) return true;
   }
 
   return false;
@@ -56,12 +56,7 @@ function isCommandOnPath(command: string): boolean {
 
 export async function isSpawnableCommand(command: string): Promise<boolean> {
   if (/[\\/]/.test(command)) {
-    try {
-      const stat = statSync(command);
-      return stat.isFile() && stat.size > 0;
-    } catch {
-      return false;
-    }
+    return isNonEmptyFile(command);
   }
   const memoKey = `${command}:${hashSync(process.env.PATH ?? "")}`;
   if (pathWalkMemo.has(memoKey)) return pathWalkMemo.get(memoKey) ?? false;
@@ -88,29 +83,29 @@ export function extractVersionToken(output: string): string | undefined {
 
 export const lastManagedInstallVersion = new Map<string, string>();
 
+async function versionProbeTarget(
+  binPath: string,
+): Promise<{ execPath: string; useShell: boolean }> {
+  const isWindows = installerPlatform() === "win32";
+  const hasKnownWindowsExt = /\.(cmd|exe|ps1)$/i.test(binPath);
+  const execPath = isWindows && !hasKnownWindowsExt ? `${binPath}.cmd` : binPath;
+  if (!isWindows || !/\.ps1$/i.test(execPath)) {
+    return { execPath, useShell: isWindows && /\.(cmd|bat)$/i.test(execPath) };
+  }
+  const cmdSibling = `${execPath.slice(0, -4)}.cmd`;
+  return (await pathExists(cmdSibling))
+    ? { execPath: cmdSibling, useShell: true }
+    : { execPath, useShell: false };
+}
+
 export async function verifyToolBinary(
   binPath: string,
   onVersionOutput?: (output: string) => void,
   onTransient?: () => void,
   timeoutMs = 10000,
 ): Promise<boolean> {
+  const { execPath, useShell } = await versionProbeTarget(binPath);
   return new Promise((resolve) => {
-    const isWindows = installerPlatform() === "win32";
-    const hasKnownWindowsExt = /\.(cmd|exe|ps1)$/i.test(binPath);
-
-    let execPath = isWindows && !hasKnownWindowsExt ? `${binPath}.cmd` : binPath;
-    let useShell = isWindows && /\.(cmd|bat)$/i.test(execPath);
-
-    if (isWindows && /\.ps1$/i.test(execPath)) {
-      const cmdSibling = `${execPath.slice(0, -4)}.cmd`;
-      if (existsSync(cmdSibling)) {
-        execPath = cmdSibling;
-        useShell = true;
-      } else {
-        useShell = false;
-      }
-    }
-
     const spawnCmd = useShell ? `"${execPath}" --version` : execPath;
     let proc: ReturnType<typeof spawn>;
     try {

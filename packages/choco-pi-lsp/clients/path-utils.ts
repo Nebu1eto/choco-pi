@@ -1,9 +1,12 @@
 import { type Dirent, existsSync, realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { minimatch } from "./deps/minimatch.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
+import { pathExists } from "./path-exists.ts";
 
 export function isWindowsPath(filePath: string): boolean {
   return /^[A-Za-z]:/.test(filePath) || filePath.startsWith("\\");
@@ -45,9 +48,55 @@ export function normalizeFilePath(filePath: string): string {
     try {
       return resolveNonExisting(filePath);
     } catch {
-      const resolved = win32.normalize(win32.resolve(filePath));
-      return resolved.replace(/\\/g, "/").toLowerCase();
+      return lexicalWin32Key(filePath);
     }
+  }
+}
+
+function lexicalWin32Key(filePath: string): string {
+  return win32.normalize(win32.resolve(filePath)).replace(/\\/g, "/").toLowerCase();
+}
+
+function needsWin32Canonicalization(filePath: string): boolean {
+  return process.platform === "win32" || isWindowsPath(filePath.replace(/\\/g, "/"));
+}
+
+export function normalizeFilePathLexical(filePath: string): string {
+  if (!needsWin32Canonicalization(filePath)) return filePath.replace(/\\/g, "/");
+  return lexicalWin32Key(filePath);
+}
+
+export async function normalizeFilePathAsync(filePath: string): Promise<string> {
+  if (!needsWin32Canonicalization(filePath)) return filePath.replace(/\\/g, "/");
+  try {
+    return (await realpath(filePath)).replace(/\\/g, "/");
+  } catch {
+    return (await resolveNonExistingAsync(filePath)) ?? lexicalWin32Key(filePath);
+  }
+}
+
+function joinCanonicalTail(canonical: string, nonExistentParts: readonly string[]): string {
+  const base = canonical.replace(/\\/g, "/");
+  if (nonExistentParts.length === 0) return base;
+  const tail = [...nonExistentParts].reverse().join("/").toLowerCase();
+  return base.endsWith("/") ? base + tail : `${base}/${tail}`;
+}
+
+async function resolveNonExistingAsync(filePath: string): Promise<string | undefined> {
+  let current = win32.resolve(filePath);
+  const nonExistentParts: string[] = [];
+  for (;;) {
+    if (await pathExists(current)) {
+      try {
+        return joinCanonicalTail(await realpath(current), nonExistentParts);
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = win32.dirname(current);
+    if (parent === current) return undefined;
+    nonExistentParts.push(win32.basename(current));
+    current = parent;
   }
 }
 
@@ -143,6 +192,23 @@ export function findNearestContaining(
   return undefined;
 }
 
+async function firstPresentIndex(dir: string, names: readonly string[]): Promise<number> {
+  const present = await mapBounded(names, FS_FAN_OUT_LIMIT, (name) =>
+    pathExists(path.join(dir, name)),
+  );
+  return present.indexOf(true);
+}
+
+export async function findNearestContainingAsync(
+  startDir: string,
+  candidates: readonly string[],
+): Promise<string | undefined> {
+  for (const dir of walkUpDirs(startDir)) {
+    if ((await firstPresentIndex(dir, candidates)) >= 0) return dir;
+  }
+  return undefined;
+}
+
 export function findLocalToolConfig(
   startDir: string,
   names: readonly string[],
@@ -156,23 +222,34 @@ export function findLocalToolConfig(
   return undefined;
 }
 
+export async function findLocalToolConfigAsync(
+  startDir: string,
+  names: readonly string[],
+): Promise<string | undefined> {
+  for (const dir of walkUpDirs(startDir || process.cwd())) {
+    const index = await firstPresentIndex(dir, names);
+    if (index >= 0) return path.join(dir, names[index]);
+  }
+  return undefined;
+}
+
 export interface FindNearestMarkerRootOptions {
   boundaries?: readonly string[];
   homeDir?: string;
 }
 
-export function findNearestMarkerRoot(
+export async function findNearestMarkerRoot(
   startDir: string,
   markers: readonly string[],
   options: FindNearestMarkerRootOptions = {},
-): string | null {
+): Promise<string | null> {
   const boundaries = options.boundaries ?? [];
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   let current = path.resolve(startDir);
   for (let depth = 0; depth < 64; depth++) {
     if (isAtOrAboveHomeDir(current, homeDir)) return null;
-    if (markers.some((m) => existsSync(path.join(current, m)))) return current;
-    if (boundaries.some((m) => existsSync(path.join(current, m)))) return null;
+    if ((await firstPresentIndex(current, markers)) >= 0) return current;
+    if ((await firstPresentIndex(current, boundaries)) >= 0) return null;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;

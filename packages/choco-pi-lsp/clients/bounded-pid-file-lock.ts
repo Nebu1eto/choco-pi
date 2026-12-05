@@ -3,6 +3,7 @@ import { compile, obj, str } from "@earendil-works/pi-schema";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import fsp from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 const QuarantineLockOwnerSchema = obj(
@@ -244,5 +245,68 @@ export function acquireBoundedPidFileLock(
       if (Date.now() >= deadline) return giveUpOnContention(options);
       Atomics.wait(waitArray, 0, 0, options.retryMs);
     }
+  }
+}
+
+async function clearedDeadOwnerLockAsync(lockPath: string): Promise<boolean> {
+  try {
+    const [pidText] = (await fsp.readFile(lockPath, "utf8")).split(":", 1);
+    if (ownerPidIsLive(Number.parseInt(pidText ?? "", 10))) return false;
+    await fsp.unlink(lockPath);
+    return true;
+  } catch (lockError) {
+    return hasErrorCode(lockError) && lockError.code === "ENOENT";
+  }
+}
+
+async function createTokenLockFile(lockPath: string, token: string): Promise<boolean> {
+  let handle: FileHandle;
+  try {
+    handle = await fsp.open(lockPath, "wx");
+  } catch (error) {
+    if (hasErrorCode(error) && error.code === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    await handle.writeFile(token, "utf8");
+  } finally {
+    await handle.close();
+  }
+  return true;
+}
+
+function tokenLockRelease(lockPath: string, token: string): () => Promise<void> {
+  return async () => {
+    try {
+      if ((await fsp.readFile(lockPath, "utf8")) === token) {
+        await fsp.unlink(lockPath);
+      }
+    } catch {}
+  };
+}
+
+export async function acquireBoundedPidFileLockAsync(
+  lockPath: string,
+  options: BoundedPidFileLockOptions & { onContention?: "throw" },
+): Promise<() => Promise<void>>;
+export async function acquireBoundedPidFileLockAsync(
+  lockPath: string,
+  options: BoundedPidFileLockOptions & {
+    onContention: "skip-log";
+    logContention: () => void;
+  },
+): Promise<(() => Promise<void>) | null>;
+export async function acquireBoundedPidFileLockAsync(
+  lockPath: string,
+  options: BoundedPidFileLockOptions &
+    ({ onContention?: "throw" } | { onContention: "skip-log"; logContention: () => void }),
+): Promise<(() => Promise<void>) | null> {
+  const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
+  const deadline = Date.now() + options.waitMs;
+  for (;;) {
+    if (await createTokenLockFile(lockPath, token)) return tokenLockRelease(lockPath, token);
+    if (await clearedDeadOwnerLockAsync(lockPath)) continue;
+    if (Date.now() >= deadline) return giveUpOnContention(options);
+    await new Promise((resolve) => setTimeout(resolve, options.retryMs));
   }
 }

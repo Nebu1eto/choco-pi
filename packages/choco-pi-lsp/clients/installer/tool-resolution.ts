@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { allAvailableGlobalBinDirs } from "../package-manager.ts";
+import { pathExists } from "../path-exists.ts";
 import {
   extractVersionToken,
   isCommandAvailable,
@@ -34,14 +34,17 @@ export async function getArchiveTreeBundlePath(tool: ToolDefinition): Promise<st
   }
 }
 
-function firstExistingBinary(pkgDir: string, binaries: string[]): string | undefined {
+async function firstExistingBinary(
+  pkgDir: string,
+  binaries: string[],
+): Promise<string | undefined> {
   const isWin = installerPlatform() === "win32";
   for (const bin of binaries) {
     const names = isWin ? [`${bin}.exe`, bin] : [bin];
-    const found = names
-      .map((name) => path.join(pkgDir, name))
-      .find((candidate) => existsSync(candidate));
-    if (found) return found;
+    for (const name of names) {
+      const candidate = path.join(pkgDir, name);
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return undefined;
 }
@@ -56,14 +59,19 @@ function platformPackageDir(mainPackage: string, platformPkg: string): string {
   }
 }
 
-export function resolvePlatformPackageBinary(tool: ToolDefinition): string | undefined {
+export async function resolvePlatformPackageBinary(
+  tool: ToolDefinition,
+): Promise<string | undefined> {
   const spec = tool.platformPackage;
   if (!spec || !tool.packageName) return undefined;
   const suffix = spec.suffixes[`${installerPlatform()}-${process.arch}`];
   if (!suffix) return undefined;
   const platformPkg = `${spec.base ?? tool.packageName}-${suffix}`;
   try {
-    return firstExistingBinary(platformPackageDir(tool.packageName, platformPkg), spec.binaries);
+    return await firstExistingBinary(
+      platformPackageDir(tool.packageName, platformPkg),
+      spec.binaries,
+    );
   } catch {}
   return undefined;
 }
@@ -148,7 +156,7 @@ async function findPlatformPackageBinary(
   onTransient: () => void,
 ): Promise<string | undefined> {
   if (!tool.platformPackage) return undefined;
-  const platformBin = resolvePlatformPackageBinary(tool);
+  const platformBin = await resolvePlatformPackageBinary(tool);
   if (platformBin && (await verifyToolBinary(platformBin, undefined, onTransient))) {
     logSessionStart(`auto-install ${toolId}: resolved platform-package binary at ${platformBin}`);
     return platformBin;

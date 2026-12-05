@@ -1,5 +1,6 @@
 import { manifestStringField, parsePackageManifest } from "./package-manifest.ts";
 import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -11,6 +12,7 @@ import {
   startHostStallSampler,
 } from "./dispatch/runners/utils/availability-policy.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
+import { pathExists } from "./path-exists.ts";
 
 type ExecArgsResultContract = { command: string; args: string[] };
 
@@ -26,31 +28,32 @@ function isNodePackageManager(value: string): value is NodePackageManager {
   return value === "npm" || value === "pnpm" || value === "yarn" || value === "bun";
 }
 
-export function detectNodePackageManager(targetPath: string): NodePackageManager | undefined {
-  if (
-    fs.existsSync(path.join(targetPath, "bun.lockb")) ||
-    fs.existsSync(path.join(targetPath, "bun.lock"))
-  ) {
-    return "bun";
-  }
-  if (fs.existsSync(path.join(targetPath, "pnpm-lock.yaml"))) {
-    return "pnpm";
-  }
-  if (fs.existsSync(path.join(targetPath, "yarn.lock"))) {
-    return "yarn";
-  }
-  if (fs.existsSync(path.join(targetPath, "package-lock.json"))) {
-    return "npm";
-  }
-  return readPackageManagerField(targetPath);
+const LOCKFILE_MANAGERS: readonly (readonly [string, NodePackageManager])[] = [
+  ["bun.lockb", "bun"],
+  ["bun.lock", "bun"],
+  ["pnpm-lock.yaml", "pnpm"],
+  ["yarn.lock", "yarn"],
+  ["package-lock.json", "npm"],
+];
+
+export async function detectNodePackageManager(
+  targetPath: string,
+): Promise<NodePackageManager | undefined> {
+  const present = await Promise.all(
+    LOCKFILE_MANAGERS.map(([lockfile]) => pathExists(path.join(targetPath, lockfile))),
+  );
+  const lockfileManager = LOCKFILE_MANAGERS.find((_, index) => present[index]);
+  return lockfileManager ? lockfileManager[1] : readPackageManagerField(targetPath);
 }
 
-function readPackageManagerField(targetPath: string): NodePackageManager | undefined {
+async function readPackageManagerField(
+  targetPath: string,
+): Promise<NodePackageManager | undefined> {
   try {
     const pkgPath = path.join(targetPath, "package.json");
-    if (!fs.existsSync(pkgPath)) return undefined;
+    if (!(await pathExists(pkgPath))) return undefined;
 
-    const pkg = parsePackageManifest(fs.readFileSync(pkgPath, "utf-8"));
+    const pkg = parsePackageManifest(await readFile(pkgPath, "utf-8"));
     const packageManager = manifestStringField(pkg, "packageManager");
     if (packageManager === undefined) return undefined;
     const name = packageManager.split("@")[0].trim().toLowerCase();
@@ -155,7 +158,7 @@ export function _resetPackageManagerCache(): void {
 export async function resolveNodePackageManager(
   cwd: string = process.cwd(),
 ): Promise<NodePackageManager> {
-  const declared = detectNodePackageManager(cwd);
+  const declared = await detectNodePackageManager(cwd);
   if (declared && (await isAvailable(declared))) {
     return declared;
   }
@@ -262,10 +265,13 @@ function globalBinQuery(pm: NodePackageManager): string[] {
   return pm === "pnpm" ? ["bin", "-g"] : ["global", "bin"];
 }
 
-function existingBinaryIn(binDir: string, candidates: readonly string[]): string | undefined {
+async function existingBinaryIn(
+  binDir: string,
+  candidates: readonly string[],
+): Promise<string | undefined> {
   for (const name of candidates) {
     const full = path.join(binDir, name);
-    if (fs.existsSync(full)) return full;
+    if (await pathExists(full)) return full;
   }
   return undefined;
 }
@@ -294,7 +300,7 @@ export async function findGlobalBinary(
     : [command];
   try {
     for (const binDir of await allAvailableGlobalBinDirs()) {
-      const found = existingBinaryIn(binDir, candidates);
+      const found = await existingBinaryIn(binDir, candidates);
       if (found) return found;
     }
   } catch {}
@@ -322,10 +328,30 @@ export function findLocalBinUpwards(
   return undefined;
 }
 
+export async function findLocalBinUpwardsAsync(
+  tool: string,
+  startDir: string,
+  windowsExt = ".cmd",
+): Promise<string | undefined> {
+  const names = onWindows() ? [`${tool}${windowsExt}`, tool] : [tool];
+  let dir = path.resolve(startDir);
+  const root = path.parse(dir).root;
+  for (;;) {
+    const found = await existingBinaryIn(path.join(dir, "node_modules", ".bin"), names);
+    if (found) return found;
+    const parent = path.dirname(dir);
+    if (dir === root || parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
 export async function findNodeToolBinary(
   tool: string,
   cwd: string,
   windowsExt = ".cmd",
 ): Promise<string | undefined> {
-  return findLocalBinUpwards(tool, cwd, windowsExt) ?? (await findGlobalBinary(tool, windowsExt));
+  return (
+    (await findLocalBinUpwardsAsync(tool, cwd, windowsExt)) ??
+    (await findGlobalBinary(tool, windowsExt))
+  );
 }

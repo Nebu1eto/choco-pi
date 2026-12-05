@@ -1,26 +1,19 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const packageRootCache = new Map<string, string>();
+const LSP_PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+function isInsideLspPackage(modulePath: string): boolean {
+  const relative = path.relative(LSP_PACKAGE_ROOT, modulePath);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
 
 export function getPackageRoot(importMetaUrl: string): string {
-  const cached = packageRootCache.get(importMetaUrl);
-  if (cached) return cached;
-
-  let current = path.dirname(fileURLToPath(importMetaUrl));
-  while (true) {
-    if (fs.existsSync(path.join(current, "package.json"))) {
-      packageRootCache.set(importMetaUrl, current);
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      packageRootCache.set(importMetaUrl, current);
-      return current;
-    }
-    current = parent;
+  const modulePath = fileURLToPath(importMetaUrl);
+  if (!isInsideLspPackage(modulePath)) {
+    throw new Error(`getPackageRoot: ${modulePath} is outside the choco-pi-lsp package`);
   }
+  return LSP_PACKAGE_ROOT;
 }
 
 export function resolvePackagePath(importMetaUrl: string, ...segments: string[]): string {

@@ -10,6 +10,8 @@ import { logCascade } from "./cascade-logger.ts";
 import type { CodeQualityWarningRecord } from "./code-quality-warnings.ts";
 import type { FileComplexity } from "./complexity-client.ts";
 import { normalizeMapKey, pathsEqual } from "./path-utils.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
+import { pathExists } from "./path-exists.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
 import { BoundedLruCache } from "./bounded-cache.ts";
 import { ReadGuard } from "./read-guard.ts";
@@ -209,6 +211,19 @@ export class RuntimeCoordinator {
 
   updateGitGuardStatus(hasBlockers: boolean, output: string): void {
     this._gitGuardHasBlockers = hasBlockers || this.getInlineBlockersSnapshot().length > 0;
+    this.applyGitGuardSummary(output, () => this.getInlineBlockersSnapshot());
+  }
+
+  async updateGitGuardStatusAsync(hasBlockers: boolean, output: string): Promise<void> {
+    const blockers = await this.getInlineBlockersSnapshotAsync();
+    this._gitGuardHasBlockers = hasBlockers || blockers.length > 0;
+    this.applyGitGuardSummary(output, () => blockers);
+  }
+
+  private applyGitGuardSummary(
+    output: string,
+    inlineBlockers: () => readonly InlineBlockerRecord[],
+  ): void {
     if (!this._gitGuardHasBlockers) {
       this._gitGuardSummary = "";
       return;
@@ -217,7 +232,7 @@ export class RuntimeCoordinator {
       .split("\n")
       .map((line) => line.trim())
       .find((line) => line.length > 0);
-    const summaries = this.getInlineBlockersSnapshot()
+    const summaries = inlineBlockers()
       .map((entry) => entry.summary.trim())
       .filter(Boolean);
     this._gitGuardSummary = (summaries[0] ?? firstLine ?? "Unresolved blockers detected").slice(
@@ -645,8 +660,25 @@ export class RuntimeCoordinator {
     return [...this._pendingInlineBlockers.values()];
   }
 
-  consumeInlineBlockers(): InlineBlockerRecord[] {
-    const entries = this.getInlineBlockersSnapshot();
+  async reconcileInlineBlockersAsync(): Promise<void> {
+    const entries = [...this._pendingInlineBlockers.entries()];
+    const present = await mapBounded(entries, FS_FAN_OUT_LIMIT, ([displayPath]) =>
+      pathExists(displayPath),
+    );
+    for (const [index, [displayPath, value]] of entries.entries()) {
+      if (present[index] || this._pendingInlineBlockers.get(displayPath) !== value) continue;
+      this._pendingInlineBlockers.delete(displayPath);
+    }
+  }
+
+  async getInlineBlockersSnapshotAsync(): Promise<InlineBlockerRecord[]> {
+    await this.reconcileInlineBlockersAsync();
+    return [...this._pendingInlineBlockers.values()];
+  }
+
+  async consumeInlineBlockers(): Promise<InlineBlockerRecord[]> {
+    await this.reconcileInlineBlockersAsync();
+    const entries = [...this._pendingInlineBlockers.values()];
     this._pendingInlineBlockers.clear();
     return entries;
   }

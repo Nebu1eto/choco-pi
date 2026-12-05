@@ -323,6 +323,19 @@ export function deregisterInstance(): void {
   writeRegistrySync({ instances: remaining });
 }
 
+async function deregisterInstanceNow(): Promise<void> {
+  if (!isInstanceRegistryEnabled()) return;
+  const pid = process.pid;
+  const file = await readRegistryAsync();
+  const remaining = file.instances.filter((entry) => entry.pid !== pid);
+  if (remaining.length === file.instances.length) return;
+  await writeRegistryAsync({ instances: remaining });
+}
+
+export function deregisterInstanceAsync(): Promise<void> {
+  return queueRegistryChildMutation(deregisterInstanceNow);
+}
+
 export interface InstanceFootprint {
   pid: number;
   projectRoot: string;

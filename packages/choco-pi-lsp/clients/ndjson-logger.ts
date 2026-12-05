@@ -189,7 +189,7 @@ function applyQueueItemSync(state: NdjsonWriterState, item: QueueItem): void {
     if (item.kind === "truncate") {
       fs.writeFileSync(state.file, "");
     } else {
-      rotateIfNeeded(state);
+      rotateIfNeededSync(state);
       fs.appendFileSync(state.file, item.line);
     }
   });
@@ -264,7 +264,7 @@ async function ensureDirAsync(state: NdjsonWriterState): Promise<void> {
   } catch {}
 }
 
-function rotateIfNeeded(state: NdjsonWriterState): void {
+function rotateIfNeededSync(state: NdjsonWriterState): void {
   if (state.maxBytes === undefined) return;
   try {
     const size = fs.statSync(state.file).size;
@@ -277,13 +277,26 @@ function rotateIfNeeded(state: NdjsonWriterState): void {
   } catch {}
 }
 
+async function rotateIfNeededAsync(state: NdjsonWriterState): Promise<void> {
+  if (state.maxBytes === undefined) return;
+  try {
+    const { size } = await fs.promises.stat(state.file);
+    if (size < state.maxBytes) return;
+    const backup = state.backupPath ?? `${state.file}.1`;
+    try {
+      await fs.promises.rm(backup, { force: true });
+    } catch {}
+    await fs.promises.rename(state.file, backup);
+  } catch {}
+}
+
 async function applyQueueItemAsync(state: NdjsonWriterState, item: QueueItem): Promise<void> {
   await ensureDirAsync(state);
   try {
     if (item.kind === "truncate") {
       await fs.promises.writeFile(state.file, "");
     } else {
-      rotateIfNeeded(state);
+      await rotateIfNeededAsync(state);
       await fs.promises.appendFile(state.file, item.line);
     }
   } catch {}
@@ -309,7 +322,7 @@ async function writePendingBatch(
       await fs.promises.writeFile(state.file, "");
       return;
     }
-    rotateIfNeeded(state);
+    await rotateIfNeededAsync(state);
     await fs.promises.appendFile(state.file, queuedLines(pending));
   } catch {}
 }
