@@ -568,7 +568,7 @@ const helmRenderRunner: RunnerDefinition = {
     if (!isHelmRenderEnabled(workspaceRoot)) return SKIPPED;
 
     const startDir = path.dirname(path.resolve(ctx.filePath));
-    const discovered = findNearestDirWithMarker(startDir, "chartYamlPath");
+    const discovered = await findNearestDirWithMarker(startDir, "chartYamlPath");
     if (!discovered) return SKIPPED;
     const chartRoot = path.resolve(discovered);
     if (!isWithin(workspaceRoot, chartRoot)) return SKIPPED;

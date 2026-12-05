@@ -26,7 +26,7 @@ export function dispatchContextFor(
   workspace: DispatchWorkspace,
   flags: Record<string, boolean> = {},
   facts: FactStore = new FactStore(),
-): DispatchContext {
+): Promise<DispatchContext> {
   return createDispatchContext(
     workspace.filePath,
     workspace.dir,

@@ -217,7 +217,7 @@ async function scanFactRulesFile(
   facts.clearFileFactsFor(filePath);
   facts.setFileFact(filePath, "file.content", content);
   await loadDispatchProjectConfig(filePath, session.cwd);
-  const ctx = createDispatchContext(filePath, session.cwd, session.pi, facts, false);
+  const ctx = await createDispatchContext(filePath, session.cwd, session.pi, facts, false);
   try {
     await runProviders(ctx);
     for (const diagnostic of evaluateRules(ctx)) {

@@ -40,7 +40,10 @@ export function shouldRecurseIntoDir(
 
 export type WalkDisposition = "recurse" | "skip" | "stop";
 
-export type WalkVisitor = (entry: fs.Dirent, fullPath: string) => WalkDisposition;
+export type WalkVisitor = (
+  entry: fs.Dirent,
+  fullPath: string,
+) => WalkDisposition | Promise<WalkDisposition>;
 
 export interface StackWalkOptions {
   shouldStop?: () => boolean;
@@ -52,28 +55,26 @@ export interface AsyncStackWalkOptions extends StackWalkOptions {
   enterDirectory?: (dir: string) => Promise<void>;
 }
 
-function* walkTreeStackSteps(
-  rootDir: string,
+type StackDirectoryOutcome = { stopped: true } | { stopped: false; subDirs: string[] };
+
+async function visitStackDirectory(
+  dir: string,
   visit: WalkVisitor,
-  shouldStop?: () => boolean,
-): Generator<string | undefined, boolean, fs.Dirent[] | undefined> {
-  const stack: string[] = [rootDir];
-  while (stack.length > 0) {
-    if (shouldStop?.()) return false;
-    const dir = stack.pop();
-    if (dir === undefined) continue;
-    const entries = (yield dir) ?? [];
-    const subDirs: string[] = [];
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      const disposition = visit(entry, fullPath);
-      if (disposition === "stop") return true;
-      if (disposition === "recurse") subDirs.push(fullPath);
-      yield undefined;
-    }
-    for (let i = subDirs.length - 1; i >= 0; i--) stack.push(subDirs[i]);
+  opts: AsyncStackWalkOptions,
+  deadline: ReturnType<typeof createDeadline>,
+): Promise<StackDirectoryOutcome> {
+  await opts.enterDirectory?.(dir);
+  const entries = await readDirEntriesSafeAsync(dir);
+  deadline.reset();
+  const subDirs: string[] = [];
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    const disposition = await visit(entry, fullPath);
+    if (disposition === "stop") return { stopped: true };
+    if (disposition === "recurse") subDirs.push(fullPath);
+    if (deadline.expired()) await yieldIfOverBudget(deadline);
   }
-  return false;
+  return { stopped: false, subDirs };
 }
 
 export async function walkTreeStackAsync(
@@ -82,20 +83,17 @@ export async function walkTreeStackAsync(
   opts: AsyncStackWalkOptions,
 ): Promise<boolean> {
   await opts.beforeWalk?.();
-  const steps = walkTreeStackSteps(rootDir, visit, opts.shouldStop);
   const deadline = createDeadline(opts.budgetMs ?? 8);
-  let step = steps.next();
-  while (!step.done) {
-    if (step.value !== undefined) {
-      await opts.enterDirectory?.(step.value);
-      step = steps.next(await readDirEntriesSafeAsync(step.value));
-      deadline.reset();
-      continue;
-    }
-    if (deadline.expired()) await yieldIfOverBudget(deadline);
-    step = steps.next();
+  const stack: string[] = [rootDir];
+  while (stack.length > 0) {
+    if (opts.shouldStop?.()) return false;
+    const dir = stack.pop();
+    if (dir === undefined) continue;
+    const outcome = await visitStackDirectory(dir, visit, opts, deadline);
+    if (outcome.stopped) return true;
+    for (let i = outcome.subDirs.length - 1; i >= 0; i--) stack.push(outcome.subDirs[i]);
   }
-  return step.value;
+  return false;
 }
 
 export async function walkTreeRecursiveAsync(
@@ -107,7 +105,7 @@ export async function walkTreeRecursiveAsync(
     await enterDirectory?.(currentDir);
     for (const entry of await readDirEntriesSafeAsync(currentDir)) {
       const fullPath = path.join(currentDir, entry.name);
-      const disposition = visit(entry, fullPath);
+      const disposition = await visit(entry, fullPath);
       if (disposition === "stop") return true;
       if (disposition === "recurse" && (await scan(fullPath))) return true;
     }

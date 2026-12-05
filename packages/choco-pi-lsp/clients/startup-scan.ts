@@ -8,7 +8,7 @@ import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-util
 import { isAtOrAboveHomeDir } from "./path-utils.ts";
 import { getStartupScanMaxSourceFilesDerived } from "./project-scale.ts";
 import { shouldRecurseIntoDir, walkTreeStackAsync, type WalkVisitor } from "./source-walker.ts";
-import { getDirectoryMarkers } from "./workspace-topology.ts";
+import { loadDirectoryMarkers } from "./workspace-topology.ts";
 
 export const PROJECT_ROOT_MARKERS = [
   ".git",
@@ -71,10 +71,10 @@ export function isStartupScanVerdictFresh(
   return now - verdict.computedAt < getStartupScanVerdictTtlMs();
 }
 
-export function findNearestProjectRoot(startDir: string): string | null {
+export async function findNearestProjectRoot(startDir: string): Promise<string | null> {
   let current = path.resolve(startDir);
   while (true) {
-    const entryNames = getDirectoryMarkers(current).entryNames;
+    const { entryNames } = await loadDirectoryMarkers(current);
     if (PROJECT_ROOT_MARKERS.some((marker) => entryNames.has(marker))) {
       return current;
     }
@@ -191,7 +191,7 @@ export async function resolveStartupScanContextAsync(
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const maxSourceFiles = options.maxSourceFiles ?? getStartupScanMaxSourceFilesDerived(resolvedCwd);
   const maxScanEntries = options.maxScanEntries ?? getStartupScanMaxEntries();
-  const projectRoot = findNearestProjectRoot(resolvedCwd);
+  const projectRoot = await findNearestProjectRoot(resolvedCwd);
 
   let result: StartupScanContext;
   if (!projectRoot) {

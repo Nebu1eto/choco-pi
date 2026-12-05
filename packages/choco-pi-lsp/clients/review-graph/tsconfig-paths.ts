@@ -2,11 +2,11 @@ import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { isObjectRecord, readObjectProperty, type LspDictionaryValue } from "../runtime-guards.ts";
 import { manifestStringField, parsePackageManifest } from "../package-manifest.ts";
-import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import { BoundedLruCache } from "../bounded-cache.ts";
 import * as path from "node:path";
-import { findGoverningTsconfigDir, getDirectoryMarkers } from "../workspace-topology.ts";
+import { findGoverningTsconfigDir, loadDirectoryMarkers } from "../workspace-topology.ts";
 
 export interface TsconfigPathMatcher {
   pattern: string;
@@ -14,6 +14,16 @@ export interface TsconfigPathMatcher {
   suffix: string;
   targets: string[];
 }
+
+export interface TsconfigImportContext {
+  readonly matchers: readonly TsconfigPathMatcher[];
+  readonly referencedProjects: ReadonlyMap<string, string>;
+}
+
+export const EMPTY_TSCONFIG_IMPORT_CONTEXT: TsconfigImportContext = {
+  matchers: [],
+  referencedProjects: new Map(),
+};
 
 interface TsconfigFields {
   extendsPath: string | undefined;
@@ -32,8 +42,9 @@ interface ParsedConfig {
   references: string[];
 }
 
-const cache = new BoundedLruCache<string, TsconfigPathMatcher[]>(64);
-const referencesCache = new BoundedLruCache<string, Map<string, string>>(64);
+const contextCache = new BoundedLruCache<string, TsconfigImportContext>(64);
+const contextLoads = new Map<string, Promise<TsconfigImportContext>>();
+let contextCacheEpoch = 0;
 
 interface JsoncScan {
   output: string;
@@ -89,10 +100,10 @@ function parseJsonc(content: string): RuntimeValue {
   return parsed;
 }
 
-function configSignature(configPath: string): string {
+async function configSignature(configPath: string): Promise<string> {
   try {
-    const stat = fs.statSync(configPath);
-    return `${stat.mtimeMs}:${stat.size}`;
+    const stats = await stat(configPath);
+    return `${stats.mtimeMs}:${stats.size}`;
   } catch {
     return "missing";
   }
@@ -115,10 +126,10 @@ function referencePathsOf(references: LspDictionaryValue): string[] {
   });
 }
 
-function readTsconfigFields(configPath: string): TsconfigFields | undefined {
+async function readTsconfigFields(configPath: string): Promise<TsconfigFields | undefined> {
   let json: LspDictionaryValue;
   try {
-    json = parseJsonc(fs.readFileSync(configPath, "utf8"));
+    json = parseJsonc(await readFile(configPath, "utf8"));
   } catch {
     return undefined;
   }
@@ -134,29 +145,31 @@ function readTsconfigFields(configPath: string): TsconfigFields | undefined {
   };
 }
 
-function configDependencyPaths(configPath: string): string[] {
+async function configDependencyPaths(configPath: string): Promise<string[]> {
   const paths = new Set<string>();
-  const visit = (currentPath: string): void => {
+  const visit = async (currentPath: string): Promise<void> => {
     const normalized = path.resolve(currentPath);
     if (paths.has(normalized)) return;
     paths.add(normalized);
-    const fields = readTsconfigFields(normalized);
+    const fields = await readTsconfigFields(normalized);
     if (!fields) return;
     const parent = fields.extendsPath ? resolveExtends(normalized, fields.extendsPath) : undefined;
-    if (parent) visit(parent);
+    if (parent) await visit(parent);
     for (const referencePath of fields.referencePaths) {
-      const referenced = resolveReferenceConfig(normalized, referencePath);
-      if (referenced) visit(referenced);
+      const referenced = await resolveReferenceConfig(normalized, referencePath);
+      if (referenced) await visit(referenced);
     }
   };
-  visit(configPath);
+  await visit(configPath);
   return [...paths].sort((a, b) => a.localeCompare(b));
 }
 
-function dependencySignature(configPath: string): string {
-  return configDependencyPaths(configPath)
-    .map((dependency) => `${dependency}:${configSignature(dependency)}`)
-    .join("|");
+async function dependencySignature(configPath: string): Promise<string> {
+  const dependencies = await configDependencyPaths(configPath);
+  const signatures = await Promise.all(
+    dependencies.map((dependency) => configSignature(dependency)),
+  );
+  return dependencies.map((dependency, index) => `${dependency}:${signatures[index]}`).join("|");
 }
 
 function resolveExtends(configPath: string, value: string): string | undefined {
@@ -177,19 +190,22 @@ function inheritedConfig(
   normalized: string,
   fields: TsconfigFields,
   seen: Set<string>,
-): ParsedConfig | undefined {
-  if (!fields.extendsPath) return undefined;
+): Promise<ParsedConfig | undefined> {
+  if (!fields.extendsPath) return Promise.resolve(undefined);
   const parentPath = resolveExtends(normalized, fields.extendsPath);
-  return parentPath ? readConfig(parentPath, seen) : undefined;
+  return parentPath ? readConfig(parentPath, seen) : Promise.resolve(undefined);
 }
 
-function readConfig(configPath: string, seen: Set<string>): ParsedConfig | undefined {
+async function readConfig(
+  configPath: string,
+  seen: Set<string>,
+): Promise<ParsedConfig | undefined> {
   const normalized = path.resolve(configPath);
   if (seen.has(normalized)) return undefined;
   seen.add(normalized);
-  const fields = readTsconfigFields(normalized);
+  const fields = await readTsconfigFields(normalized);
   if (!fields) return undefined;
-  const inherited = inheritedConfig(normalized, fields, seen);
+  const inherited = await inheritedConfig(normalized, fields, seen);
   const configDir = path.dirname(normalized);
   const baseUrl =
     fields.baseUrl === undefined
@@ -207,13 +223,15 @@ function readConfig(configPath: string, seen: Set<string>): ParsedConfig | undef
   };
 }
 
-function resolveReferenceConfig(configPath: string, value: string): string | undefined {
+async function resolveReferenceConfig(
+  configPath: string,
+  value: string,
+): Promise<string | undefined> {
   const target = path.resolve(path.dirname(configPath), value);
   try {
-    if (fs.statSync(target).isDirectory()) {
-      return getDirectoryMarkers(target).tsconfigPath;
-    }
-    if (fs.statSync(target).isFile()) return target;
+    const stats = await stat(target);
+    if (stats.isDirectory()) return (await loadDirectoryMarkers(target)).tsconfigPath;
+    if (stats.isFile()) return target;
   } catch {
     return undefined;
   }
@@ -229,7 +247,18 @@ function includeRoot(configDir: string, pattern: string): string | undefined {
   return path.extname(resolved) ? path.dirname(resolved) : resolved;
 }
 
-function firstSourceEntry(configPath: string, parsed: ParsedConfig): string | undefined {
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function firstSourceEntry(
+  configPath: string,
+  parsed: ParsedConfig,
+): Promise<string | undefined> {
   const configDir = path.dirname(configPath);
   const roots = [
     ...(parsed.rootDir ? [parsed.rootDir] : []),
@@ -245,17 +274,15 @@ function firstSourceEntry(configPath: string, parsed: ParsedConfig): string | un
     path.join(configDir, "index.tsx"),
   ];
   for (const candidate of candidates) {
-    try {
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {}
+    if (await isRegularFile(candidate)) return candidate;
   }
   return undefined;
 }
 
-function readPackageName(packageJsonPath: string): string | undefined {
+async function readPackageName(packageJsonPath: string): Promise<string | undefined> {
   try {
     return manifestStringField(
-      parsePackageManifest(fs.readFileSync(packageJsonPath, "utf8")),
+      parsePackageManifest(await readFile(packageJsonPath, "utf8")),
       "name",
     );
   } catch {
@@ -263,46 +290,40 @@ function readPackageName(packageJsonPath: string): string | undefined {
   }
 }
 
-function collectReferencedProjects(
+async function referencedProjectEntry(
+  referencedConfig: string,
+): Promise<{ packageName: string; entry: string } | undefined> {
+  const referenced = await readConfig(referencedConfig, new Set());
+  if (!referenced) return undefined;
+  const { packageJsonPath } = await loadDirectoryMarkers(path.dirname(referencedConfig));
+  const entry = await firstSourceEntry(referencedConfig, referenced);
+  const packageName = packageJsonPath && entry ? await readPackageName(packageJsonPath) : undefined;
+  return entry && packageName !== undefined ? { packageName, entry } : undefined;
+}
+
+async function collectReferencedProjects(
   configPath: string,
   result: Map<string, string>,
   visited: Set<string>,
-): void {
+): Promise<void> {
   const normalized = path.resolve(configPath);
   if (visited.has(normalized)) return;
   visited.add(normalized);
-  const parsed = readConfig(normalized, new Set());
+  const parsed = await readConfig(normalized, new Set());
   if (!parsed) return;
   for (const reference of parsed.references) {
-    const referencedConfig = resolveReferenceConfig(normalized, reference);
+    const referencedConfig = await resolveReferenceConfig(normalized, reference);
     if (!referencedConfig) continue;
-    const referenced = readConfig(referencedConfig, new Set());
-    if (referenced) {
-      const packageJsonPath = getDirectoryMarkers(path.dirname(referencedConfig)).packageJsonPath;
-      const entry = firstSourceEntry(referencedConfig, referenced);
-      const packageName = packageJsonPath && entry ? readPackageName(packageJsonPath) : undefined;
-      if (entry && packageName !== undefined && !result.has(packageName)) {
-        result.set(packageName, entry);
-      }
+    const project = await referencedProjectEntry(referencedConfig);
+    if (project && !result.has(project.packageName)) {
+      result.set(project.packageName, project.entry);
     }
-    collectReferencedProjects(referencedConfig, result, visited);
+    await collectReferencedProjects(referencedConfig, result, visited);
   }
 }
 
-export function parseTsconfigPaths(cwd: string, homeDir = os.homedir()): TsconfigPathMatcher[] {
-  const normalizedCwd = path.resolve(cwd);
-  const configDir = findGoverningTsconfigDir(normalizedCwd, homeDir);
-  const configPath = configDir ? path.join(configDir, "tsconfig.json") : "";
-  const signature = configPath ? dependencySignature(configPath) : "missing";
-  const key = `${normalizedCwd}|${configPath}|${signature}`;
-  const cached = cache.get(key);
-  if (cached) return cached;
-  if (!configDir) {
-    cache.set(key, []);
-    return [];
-  }
-  const parsed = readConfig(path.join(configDir, "tsconfig.json"), new Set());
-  const matchers = Object.entries(parsed?.paths ?? {})
+function pathMatchers(parsed: ParsedConfig | undefined): TsconfigPathMatcher[] {
+  return Object.entries(parsed?.paths ?? {})
     .filter(
       (entry): entry is [string, string[]] =>
         Array.isArray(entry[1]) && entry[1].every((target) => isRuntimeString(target)),
@@ -317,12 +338,50 @@ export function parseTsconfigPaths(cwd: string, homeDir = os.homedir()): Tsconfi
       };
     })
     .sort((a, b) => b.prefix.length - a.prefix.length);
-  cache.set(key, matchers);
-  return matchers;
 }
 
-export function aliasedImportTargets(specifier: string, importerDir: string): string[] {
-  for (const matcher of parseTsconfigPaths(importerDir)) {
+async function readImportContext(configPath: string): Promise<TsconfigImportContext> {
+  const referencedProjects = new Map<string, string>();
+  const [parsed] = await Promise.all([
+    readConfig(configPath, new Set()),
+    collectReferencedProjects(configPath, referencedProjects, new Set()),
+  ]);
+  return { matchers: pathMatchers(parsed), referencedProjects };
+}
+
+async function computeImportContext(
+  normalizedImporterDir: string,
+  homeDir: string,
+): Promise<TsconfigImportContext> {
+  const epoch = contextCacheEpoch;
+  const configDir = await findGoverningTsconfigDir(normalizedImporterDir, homeDir);
+  if (!configDir) return EMPTY_TSCONFIG_IMPORT_CONTEXT;
+  const configPath = path.join(configDir, "tsconfig.json");
+  const key = `${normalizedImporterDir}|${configPath}|${await dependencySignature(configPath)}`;
+  const cached = contextCache.get(key);
+  if (cached) return cached;
+  const context = await readImportContext(configPath);
+  if (epoch === contextCacheEpoch) contextCache.set(key, context);
+  return context;
+}
+
+export function loadTsconfigImportContext(
+  importerDir: string,
+  homeDir = os.homedir(),
+): Promise<TsconfigImportContext> {
+  const normalizedImporterDir = path.resolve(importerDir);
+  const loadKey = `${normalizedImporterDir}|${homeDir}`;
+  const inFlight = contextLoads.get(loadKey);
+  if (inFlight) return inFlight;
+  const load = computeImportContext(normalizedImporterDir, homeDir).finally(() => {
+    if (contextLoads.get(loadKey) === load) contextLoads.delete(loadKey);
+  });
+  contextLoads.set(loadKey, load);
+  return load;
+}
+
+export function aliasedImportTargets(specifier: string, context: TsconfigImportContext): string[] {
+  for (const matcher of context.matchers) {
     if (!specifier.startsWith(matcher.prefix) || !specifier.endsWith(matcher.suffix)) continue;
     const wildcard = specifier.slice(
       matcher.prefix.length,
@@ -336,25 +395,13 @@ export function aliasedImportTargets(specifier: string, importerDir: string): st
 
 export function referencedProjectImportTarget(
   specifier: string,
-  importerDir: string,
+  context: TsconfigImportContext,
 ): string | undefined {
-  const normalizedImporterDir = path.resolve(importerDir);
-  const governingDir = findGoverningTsconfigDir(normalizedImporterDir);
-  const governingPath = governingDir ? path.join(governingDir, "tsconfig.json") : "";
-  const key = `${normalizedImporterDir}|${governingPath}|${governingPath ? dependencySignature(governingPath) : "missing"}`;
-  let projects = referencesCache.get(key);
-  if (!projects) {
-    projects = new Map();
-    const configDir = governingDir;
-    if (configDir) {
-      collectReferencedProjects(path.join(configDir, "tsconfig.json"), projects, new Set());
-    }
-    referencesCache.set(key, projects);
-  }
-  return projects.get(specifier);
+  return context.referencedProjects.get(specifier);
 }
 
 export function clearTsconfigPathsCache(): void {
-  cache.clear();
-  referencesCache.clear();
+  contextCacheEpoch += 1;
+  contextLoads.clear();
+  contextCache.clear();
 }

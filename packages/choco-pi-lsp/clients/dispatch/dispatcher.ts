@@ -189,7 +189,7 @@ function readFilePrefix(filePath: string, maxBytes = 4096): string | undefined {
   }
 }
 
-export function createDispatchContext(
+export async function createDispatchContext(
   filePath: string,
   cwd: string,
   pi: PiAgentAPI,
@@ -200,10 +200,10 @@ export function createDispatchContext(
   writeIndex?: number,
   telemetryModel?: string,
   telemetryProvider?: string,
-): DispatchContext {
+): Promise<DispatchContext> {
   const absoluteFilePath = resolveRunnerPath(cwd, filePath);
   const normalizedProjectRoot = normalizeMapKey(path.resolve(projectRoot ?? cwd));
-  const normalizedCwd = normalizeMapKey(resolveLanguageRootForFile(absoluteFilePath, cwd));
+  const normalizedCwd = normalizeMapKey(await resolveLanguageRootForFile(absoluteFilePath, cwd));
   const normalizedFilePath = normalizeMapKey(absoluteFilePath);
   const kind = detectFileKind(normalizedFilePath);
   const fileRole = detectFileRole(normalizedFilePath, readFilePrefix(normalizedFilePath));
@@ -1009,7 +1009,7 @@ export async function dispatchLint(
   registry: RunnerRegistryContract,
 ): Promise<string> {
   await loadDispatchProjectConfig(filePath, cwd);
-  const ctx = createDispatchContext(filePath, cwd, pi, facts, true);
+  const ctx = await createDispatchContext(filePath, cwd, pi, facts, true);
 
   if (!ctx.kind) return "";
   const runners = registry.getForKind(ctx.kind, ctx.filePath);

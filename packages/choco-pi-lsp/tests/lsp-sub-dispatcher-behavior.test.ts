@@ -48,7 +48,8 @@ test("dispatch merges group results, normalizes paths, and formats blockers and 
   t.after(() => rm(workspace.dir, { recursive: true, force: true }));
   const calls: Array<[string, string, number]> = [];
 
-  const result = await dispatchForFile(dispatchContextFor(workspace), GROUPS, registry, (id, r) => {
+  const ctx = await dispatchContextFor(workspace);
+  const result = await dispatchForFile(ctx, GROUPS, registry, (id, r) => {
     calls.push([id, r.status, r.diagnostics.length]);
   });
 
@@ -114,7 +115,7 @@ test("dispatch merges group results, normalizes paths, and formats blockers and 
 test("dispatch delta mode hides diagnostics already in the session baseline", async (t) => {
   const workspace = await createDispatchWorkspace();
   t.after(() => rm(workspace.dir, { recursive: true, force: true }));
-  const ctx = dispatchContextFor(workspace);
+  const ctx = await dispatchContextFor(workspace);
 
   await dispatchForFile(ctx, GROUPS, registry);
   const repeat = await dispatchForFile(ctx, GROUPS, registry);
@@ -131,7 +132,7 @@ test("dispatch delta mode hides diagnostics already in the session baseline", as
 test("dispatch without delta mode reports every diagnostic again", async (t) => {
   const workspace = await createDispatchWorkspace();
   t.after(() => rm(workspace.dir, { recursive: true, force: true }));
-  const ctx = dispatchContextFor(workspace, { "no-delta": true });
+  const ctx = await dispatchContextFor(workspace, { "no-delta": true });
 
   await dispatchForFile(ctx, GROUPS, registry);
   const repeat = await dispatchForFile(ctx, GROUPS, registry);
@@ -144,7 +145,7 @@ test("dispatch without delta mode reports every diagnostic again", async (t) => 
 test("dispatch skips generated files entirely", async (t) => {
   const workspace = await createDispatchWorkspace("bundle.generated.ts");
   t.after(() => rm(workspace.dir, { recursive: true, force: true }));
-  const ctx = { ...dispatchContextFor(workspace), fileRole: "generated" as const };
+  const ctx = { ...(await dispatchContextFor(workspace)), fileRole: "generated" as const };
   let ran = false;
   const result = await dispatchForFile(
     ctx,

@@ -17,7 +17,7 @@ import {
 } from "../shared-extraction-ir.ts";
 import { addEdge, addNode, rebuildIndexes } from "./graph-state.ts";
 import { addJsTsFile, ensureReviewGraphFacts, upsertChangedSymbols } from "./js-ts-file.ts";
-import { loadModuleGraphForImports } from "../import-resolvers.ts";
+import { loadImportResolution } from "../import-resolvers.ts";
 import {
   addLspFallbackSymbols,
   addTreeSitterFile,
@@ -173,13 +173,13 @@ async function addJsTsFileToGraph(update: FileGraphUpdate): Promise<void> {
     }
     const normalized = normalizeMapKey(file);
     const imports = facts.getFileFact(normalized, "file.imports") ?? [];
-    const moduleGraph = await loadModuleGraphForImports(
+    const importResolution = await loadImportResolution(
       cwd,
       "typescript",
       normalized,
       imports.map((entry) => entry.source),
     );
-    addJsTsFile(graph, cwd, file, facts, moduleGraph, update.ignoredIds);
+    addJsTsFile(graph, cwd, file, facts, importResolution, update.ignoredIds);
   } finally {
     if (!dispatchOwnsContent) facts.deleteFileFact(file, "file.content");
   }
@@ -213,13 +213,13 @@ async function addTreeSitterFileToGraph(update: FileGraphUpdate, kind: FileKind)
       : undefined;
   const extracted =
     irExtracted ?? (await extractTreeSitterSymbols(file, languageId, contentOverride));
-  const moduleGraph = await loadModuleGraphForImports(
+  const importResolution = await loadImportResolution(
     cwd,
     languageId,
     file,
     extracted.imports.map((entry) => entry.source),
   );
-  addTreeSitterFile(graph, cwd, file, languageId, extracted, moduleGraph, ignoredIds);
+  addTreeSitterFile(graph, cwd, file, languageId, extracted, importResolution, ignoredIds);
   if (extracted.symbols.length === 0) {
     await addLspSymbolFallback(update, languageId);
   }

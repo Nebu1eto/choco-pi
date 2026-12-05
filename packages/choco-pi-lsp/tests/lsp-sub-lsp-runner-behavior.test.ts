@@ -63,7 +63,7 @@ async function runOnPythonFile(
     const filePath = path.join(dir, "module.py");
     await writeFile(filePath, content);
     const pi = { getFlag: (flag: string) => flags[flag] };
-    return await lspRunner.run(createDispatchContext(filePath, dir, pi, new FactStore()));
+    return await lspRunner.run(await createDispatchContext(filePath, dir, pi, new FactStore()));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

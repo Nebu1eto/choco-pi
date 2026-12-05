@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { access, readdir } from "node:fs/promises";
 import * as path from "node:path";
 import {
   CODE_KINDS,
@@ -99,13 +99,41 @@ const ROOT_MARKERS_BY_KIND: RootMarkersByKindValues = {
   fsharp: DOTNET_FSHARP_ROOT_MARKERS,
 };
 
-function hasProjectMarker(projectRoot: string, marker: string): boolean {
-  if (!marker.includes("*")) return fs.existsSync(path.join(projectRoot, marker));
+async function pathExists(filePath: string): Promise<boolean> {
   try {
-    return direntsHaveMarkerGlobMatch(fs.readdirSync(projectRoot, { withFileTypes: true }), marker);
+    await access(filePath);
+    return true;
   } catch {
     return false;
   }
+}
+
+async function hasProjectMarker(projectRoot: string, marker: string): Promise<boolean> {
+  if (!marker.includes("*")) return pathExists(path.join(projectRoot, marker));
+  try {
+    return direntsHaveMarkerGlobMatch(await readdir(projectRoot, { withFileTypes: true }), marker);
+  } catch {
+    return false;
+  }
+}
+
+async function hasAnyProjectMarker(
+  projectRoot: string,
+  markers: readonly string[],
+): Promise<boolean> {
+  for (const marker of markers) {
+    if (await hasProjectMarker(projectRoot, marker)) return true;
+  }
+  return false;
+}
+
+async function configuredProjectKinds(projectRoot: string): Promise<FileKind[]> {
+  const kinds: FileKind[] = [];
+  for (const [kind, markers] of Object.entries(PROJECT_MARKERS_BY_KIND)) {
+    if (!markers || !isKnownFileKind(kind)) continue;
+    if (await hasAnyProjectMarker(projectRoot, markers)) kinds.push(kind);
+  }
+  return kinds;
 }
 
 const languageProfileCache = new BoundedLruCache<string, ProjectLanguageProfile>(32);
@@ -126,28 +154,22 @@ export async function detectProjectLanguageProfile(
   const cached = languageProfileCache.get(normalizeMapKey(projectRoot));
   if (cached) return cached;
   const files = await collectProfileSourceFiles(projectRoot);
-  const result = computeProjectLanguageProfile(projectRoot, files);
+  const result = await computeProjectLanguageProfile(projectRoot, files);
   languageProfileCache.set(normalizeMapKey(projectRoot), result);
   return result;
 }
 
-function computeProjectLanguageProfile(
+async function computeProjectLanguageProfile(
   projectRoot: string,
   files: readonly string[],
-): ProjectLanguageProfile {
+): Promise<ProjectLanguageProfile> {
   const present = fileKindFlags(() => false);
   const counts: Partial<Record<FileKind, number>> = {};
   const configured: Partial<Record<FileKind, boolean>> = {};
 
-  for (const [kind, markers] of Object.entries(PROJECT_MARKERS_BY_KIND)) {
-    if (!markers || !isKnownFileKind(kind)) continue;
-    for (const marker of markers) {
-      if (hasProjectMarker(projectRoot, marker)) {
-        present[kind] = true;
-        configured[kind] = true;
-        break;
-      }
-    }
+  for (const kind of await configuredProjectKinds(projectRoot)) {
+    present[kind] = true;
+    configured[kind] = true;
   }
 
   for (const file of files) {
@@ -199,7 +221,10 @@ export function getDefaultStartupTools(profile: ProjectLanguageProfile): string[
   return [...tools];
 }
 
-export function resolveLanguageRootForFile(filePath: string, workspaceRoot: string): string {
+export async function resolveLanguageRootForFile(
+  filePath: string,
+  workspaceRoot: string,
+): Promise<string> {
   const absoluteFilePath = path.resolve(filePath);
   const startDir = path.dirname(absoluteFilePath);
   const kind = detectFileKind(absoluteFilePath);
@@ -210,7 +235,7 @@ export function resolveLanguageRootForFile(filePath: string, workspaceRoot: stri
     return path.resolve(workspaceRoot);
   }
 
-  const found = findNearestDirWithAnyBasename(startDir, markers);
+  const found = await findNearestDirWithAnyBasename(startDir, markers);
   if (!found) return path.resolve(workspaceRoot);
 
   const workspace = path.resolve(workspaceRoot);
@@ -327,7 +352,7 @@ export async function detectProjectLanguageProfileAsync(
   const cached = languageProfileCache.get(normalizeMapKey(projectRoot));
   if (cached) return cached;
   const files = await collectSourceFilesForWarmup(projectRoot);
-  const result = computeProjectLanguageProfile(projectRoot, files);
+  const result = await computeProjectLanguageProfile(projectRoot, files);
   languageProfileCache.set(normalizeMapKey(projectRoot), result);
   return result;
 }

@@ -81,10 +81,10 @@ async function createWorkspace(): Promise<string> {
   return dir;
 }
 
-function runOn(dir: string, name: string, options: RunOptions = {}): Promise<RunnerResult> {
+async function runOn(dir: string, name: string, options: RunOptions = {}): Promise<RunnerResult> {
   const filePath = path.join(dir, name);
   const facts = new FactStore();
-  const ctx = createDispatchContext(
+  const ctx = await createDispatchContext(
     filePath,
     dir,
     { getFlag: () => undefined },

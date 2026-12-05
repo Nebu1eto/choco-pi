@@ -121,9 +121,9 @@ interface SessionStartDeps {
 
 type StartupMode = "full" | "minimal" | "quick";
 
-function resolveSnapshotRoot(cwd: string): string {
+async function resolveSnapshotRoot(cwd: string): Promise<string> {
   const resolvedCwd = path.resolve(cwd);
-  const nearest = findNearestProjectRoot(resolvedCwd);
+  const nearest = await findNearestProjectRoot(resolvedCwd);
   if (!nearest || isAtOrAboveHomeDir(nearest)) {
     return resolvedCwd;
   }
@@ -972,12 +972,13 @@ async function buildStartupCodebaseModel(
   const { buildCodebaseModel, saveCodebaseModel, DEFAULT_CODEBASE_MODEL_TOKEN_BUDGET } =
     await import("./codebase-model.ts");
   if (!isCurrentScanTask(tasks) || !runtime.callGraph) return;
-  const model = buildCodebaseModel(
+  const model = await buildCodebaseModel(
     runtime.callGraph,
     analysisRoot,
     DEFAULT_CODEBASE_MODEL_TOKEN_BUDGET,
     callGraphIdentity,
   );
+  if (!isCurrentScanTask(tasks)) return;
   saveCodebaseModel(snapshotRoot, model);
   const top3 = model.entries
     .slice(0, 3)
@@ -1181,7 +1182,8 @@ async function runBackgroundWarmup(
   const startupScanModule = await import("./startup-scan.ts");
   const languageProfileModule = await import("./language-profile.ts");
   if (!isSessionOwner(deps, owner)) return;
-  const warmupSnapshotRoot = resolveSnapshotRoot(warmupCwd);
+  const warmupSnapshotRoot = await resolveSnapshotRoot(warmupCwd);
+  if (!isSessionOwner(deps, owner)) return;
   const scan = await resolveWarmupScanContext(deps, owner, {
     startupScanModule,
     warmupSnapshotRoot,
@@ -1534,7 +1536,8 @@ async function loadSessionSnapshot(
   owner: SessionOwner,
 ): Promise<LoadedSessionSnapshot | undefined> {
   const startedAt = Date.now();
-  const snapshotRoot = resolveSnapshotRoot(owner.cwd);
+  const snapshotRoot = await resolveSnapshotRoot(owner.cwd);
+  if (!isSessionOwner(deps, owner)) return undefined;
   const sequence = await readSessionSequence(deps, owner, snapshotRoot, startedAt);
   if (!sequence || !isSessionOwner(deps, owner)) return undefined;
   const freshSnapshot = loadFreshSnapshot(deps, owner.cwd, snapshotRoot, sequence);

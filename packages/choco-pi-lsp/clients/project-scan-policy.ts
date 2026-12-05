@@ -5,7 +5,10 @@ import {
   loadProjectIgnoreMatcher,
   type ProjectIgnoreMatcher,
 } from "./file-utils.ts";
-import { isGeneratedArtifactDirectoryName, isGeneratedOrArtifact } from "./generated-artifacts.ts";
+import {
+  inspectGeneratedOrArtifact,
+  isGeneratedArtifactDirectoryName,
+} from "./generated-artifacts.ts";
 import {
   collectSourceFiles,
   collectSourceFilesAsync,
@@ -46,10 +49,10 @@ export async function shouldSkipProjectPath(
 
   return (
     options.includeGenerated !== true &&
-    isGeneratedOrArtifact(filePath, {
+    (await inspectGeneratedOrArtifact(filePath, {
       readContentHeader: options.inspectGeneratedHeaders !== false,
       includeDeclarations: options.includeDeclarationFiles !== true,
-    })
+    }))
   );
 }
 

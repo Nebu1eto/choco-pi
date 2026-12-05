@@ -193,7 +193,7 @@ function scheduleAstGrepWarningScan(
     astGrepWarnDebounceTimers.delete(filePath);
     try {
       await loadDispatchProjectConfig(filePath, cwd);
-      const ctx = createDispatchContext(filePath, cwd, pi, sessionFacts, false);
+      const ctx = await createDispatchContext(filePath, cwd, pi, sessionFacts, false);
       if (ctx.kind !== "jsts") return;
 
       const group: RunnerGroup = {
@@ -244,7 +244,7 @@ function detectFactRuleId(diagnostic: {
 }
 
 function trackSessionSlopStats(
-  ctx: ReturnType<typeof createDispatchContext>,
+  ctx: Awaited<ReturnType<typeof createDispatchContext>>,
   diagnostics: DispatchResult["diagnostics"],
 ): void {
   const lineCount = ctx.facts.getFileFact(ctx.filePath, "file.lineCount");
@@ -289,7 +289,7 @@ const SPOTBUGS_SUPPORTED_KINDS = new Set<FileKind>(["java", "kotlin"]);
 function withSpotbugsGroup(
   kind: FileKind,
   groups: RunnerGroup[],
-  ctx: ReturnType<typeof createDispatchContext>,
+  ctx: Awaited<ReturnType<typeof createDispatchContext>>,
 ): RunnerGroup[] {
   if (!SPOTBUGS_SUPPORTED_KINDS.has(kind)) return groups;
   if (!ctx.pi.getFlag("lens-spotbugs")) return groups;
@@ -2000,7 +2000,7 @@ export async function dispatchLint(
   projectRoot?: string,
 ): Promise<string> {
   await loadDispatchProjectConfig(filePath, cwd, projectRoot);
-  const ctx = createDispatchContext(
+  const ctx = await createDispatchContext(
     filePath,
     cwd,
     pi,
@@ -2038,7 +2038,7 @@ export async function dispatchLintWithResult(
   },
 ): Promise<DispatchResult> {
   await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
-  const ctx = createDispatchContext(
+  const ctx = await createDispatchContext(
     filePath,
     cwd,
     pi,
@@ -2121,7 +2121,7 @@ export async function dispatchLintDetailed(
   };
 
   await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
-  const ctx = createDispatchContext(
+  const ctx = await createDispatchContext(
     filePath,
     cwd,
     pi,

@@ -7,6 +7,7 @@ import {
 } from "../package-manifest.ts";
 
 import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import {
   isExcludedDirName,
@@ -14,7 +15,7 @@ import {
   type ProjectIgnoreMatcher,
 } from "../file-utils.ts";
 import { normalizeMapKey } from "../path-utils.ts";
-import { getWorkspaceManifestMarkers } from "../workspace-topology.ts";
+import { loadWorkspaceManifestMarkers } from "../workspace-topology.ts";
 
 export interface WorkspaceModule {
   name: string;
@@ -51,26 +52,32 @@ const SOURCE_EXTS = new Set([
   ".hpp",
 ]);
 
-function readPackageJson(filePath: string): PackageManifest | undefined {
+async function readPackageJson(filePath: string): Promise<PackageManifest | undefined> {
   try {
-    return parsePackageManifest(fs.readFileSync(filePath, "utf-8"));
+    return parsePackageManifest(await readFile(filePath, "utf-8"));
   } catch {
     return undefined;
   }
 }
 
-function detectWorkspaceType(cwd: string): WorkspaceType | null {
-  const markers = getWorkspaceManifestMarkers(cwd);
+async function readTextFile(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function detectWorkspaceType(cwd: string): Promise<WorkspaceType | null> {
+  const markers = await loadWorkspaceManifestMarkers(cwd);
   if (markers.hasPnpmWorkspaceYaml) return "pnpm";
   if (markers.hasGoWork) return "go";
   if (markers.hasCargoToml) {
-    try {
-      const content = fs.readFileSync(path.join(cwd, "Cargo.toml"), "utf-8");
-      if (content.includes("[workspace]")) return "cargo";
-    } catch {}
+    const content = await readTextFile(path.join(cwd, "Cargo.toml"));
+    if (content?.includes("[workspace]")) return "cargo";
   }
   if (markers.hasPackageJson) {
-    const pkgJson = readPackageJson(path.join(cwd, "package.json"));
+    const pkgJson = await readPackageJson(path.join(cwd, "package.json"));
     const workspaces = normalizeWorkspacePatterns(pkgJson?.workspaces);
     if (workspaces.length > 0) return "npm";
   }
@@ -230,8 +237,11 @@ function extractTomlString(content: string, key: string): string | undefined {
   return undefined;
 }
 
-function moduleFromPackageJson(cwd: string, pkgRoot: string): WorkspaceModule | null {
-  const pkgJson = readPackageJson(path.join(pkgRoot, "package.json"));
+async function moduleFromPackageJson(
+  cwd: string,
+  pkgRoot: string,
+): Promise<WorkspaceModule | null> {
+  const pkgJson = await readPackageJson(path.join(pkgRoot, "package.json"));
   const name = manifestStringField(pkgJson, "name");
   if (!pkgJson || !name) return null;
   const main = manifestStringField(pkgJson, "main");
@@ -252,25 +262,20 @@ async function modulesForWorkspacePatterns(
   const expanded = await Promise.all(
     patterns.map((pattern) => expandWorkspacePattern(cwd, pattern)),
   );
-  return expanded
-    .flat()
-    .map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot))
-    .filter((mod): mod is WorkspaceModule => mod !== null);
+  const modules = await Promise.all(
+    expanded.flat().map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot)),
+  );
+  return modules.filter((mod): mod is WorkspaceModule => mod !== null);
 }
 
-function scanPnpmModules(cwd: string): Promise<WorkspaceModule[]> {
-  let patterns: string[] = [];
-  try {
-    const content = fs.readFileSync(path.join(cwd, "pnpm-workspace.yaml"), "utf-8");
-    patterns = extractYamlList(content, "packages");
-  } catch {
-    return Promise.resolve([]);
-  }
-  return modulesForWorkspacePatterns(cwd, patterns);
+async function scanPnpmModules(cwd: string): Promise<WorkspaceModule[]> {
+  const content = await readTextFile(path.join(cwd, "pnpm-workspace.yaml"));
+  if (content === undefined) return [];
+  return modulesForWorkspacePatterns(cwd, extractYamlList(content, "packages"));
 }
 
-function scanNpmModules(cwd: string): Promise<WorkspaceModule[]> {
-  const pkgJson = readPackageJson(path.join(cwd, "package.json"));
+async function scanNpmModules(cwd: string): Promise<WorkspaceModule[]> {
+  const pkgJson = await readPackageJson(path.join(cwd, "package.json"));
   return modulesForWorkspacePatterns(cwd, normalizeWorkspacePatterns(pkgJson?.workspaces));
 }
 
@@ -283,17 +288,11 @@ function cargoDependencyNames(content: string): string[] {
   return deps;
 }
 
-function readCargoMember(cwd: string, member: string): WorkspaceModule | undefined {
+async function readCargoMember(cwd: string, member: string): Promise<WorkspaceModule | undefined> {
   const pkgRoot = path.resolve(cwd, member);
-  let name: string;
-  let deps: string[];
-  try {
-    const content = fs.readFileSync(path.join(pkgRoot, "Cargo.toml"), "utf-8");
-    name = extractTomlString(content, "name") ?? "";
-    deps = cargoDependencyNames(content);
-  } catch {
-    return undefined;
-  }
+  const content = await readTextFile(path.join(pkgRoot, "Cargo.toml"));
+  if (content === undefined) return undefined;
+  const name = extractTomlString(content, "name") ?? "";
   if (!name) return undefined;
   return {
     name,
@@ -301,58 +300,40 @@ function readCargoMember(cwd: string, member: string): WorkspaceModule | undefin
     relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
     entrypoints: ["src/lib.rs", "src/main.rs"],
     internalDeps: [],
-    externalDeps: deps,
+    externalDeps: cargoDependencyNames(content),
   };
 }
 
-function scanCargoModules(cwd: string): WorkspaceModule[] {
-  let members: string[] = [];
-  try {
-    const content = fs.readFileSync(path.join(cwd, "Cargo.toml"), "utf-8");
-    members = extractTomlArray(content, "members");
-  } catch {
-    return [];
-  }
-
-  const modules: WorkspaceModule[] = [];
-  for (const member of members) {
-    const module = readCargoMember(cwd, member);
-    if (module) modules.push(module);
-  }
-  return modules;
+async function scanCargoModules(cwd: string): Promise<WorkspaceModule[]> {
+  const content = await readTextFile(path.join(cwd, "Cargo.toml"));
+  if (content === undefined) return [];
+  const members = extractTomlArray(content, "members");
+  const modules = await Promise.all(members.map((member) => readCargoMember(cwd, member)));
+  return modules.filter((mod): mod is WorkspaceModule => mod !== undefined);
 }
 
-function scanGoModules(cwd: string): WorkspaceModule[] {
-  let dirs: string[] = [];
-  try {
-    const content = fs.readFileSync(path.join(cwd, "go.work"), "utf-8");
-    dirs = [...content.matchAll(/(?:^|\s)(\.\/?[^\s)]+)/gm)].map((m) => m[1]);
-  } catch {
-    return [];
-  }
+async function readGoMember(cwd: string, dir: string): Promise<WorkspaceModule | undefined> {
+  const pkgRoot = path.resolve(cwd, dir);
+  const content = await readTextFile(path.join(pkgRoot, "go.mod"));
+  if (content === undefined) return undefined;
+  const name = /^module\s+(\S+)/m.exec(content)?.[1] ?? "";
+  if (!name) return undefined;
+  return {
+    name,
+    root: normalizeMapKey(pkgRoot),
+    relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
+    entrypoints: ["."],
+    internalDeps: [],
+    externalDeps: [],
+  };
+}
 
-  const modules: WorkspaceModule[] = [];
-  for (const dir of dirs) {
-    const pkgRoot = path.resolve(cwd, dir);
-    let name = "";
-    try {
-      const content = fs.readFileSync(path.join(pkgRoot, "go.mod"), "utf-8");
-      const match = /^module\s+(\S+)/m.exec(content);
-      if (match) name = match[1];
-    } catch {
-      continue;
-    }
-    if (!name) continue;
-    modules.push({
-      name,
-      root: normalizeMapKey(pkgRoot),
-      relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
-      entrypoints: ["."],
-      internalDeps: [],
-      externalDeps: [],
-    });
-  }
-  return modules;
+async function scanGoModules(cwd: string): Promise<WorkspaceModule[]> {
+  const content = await readTextFile(path.join(cwd, "go.work"));
+  if (content === undefined) return [];
+  const dirs = [...content.matchAll(/(?:^|\s)(\.\/?[^\s)]+)/gm)].map((m) => m[1]);
+  const modules = await Promise.all(dirs.map((dir) => readGoMember(cwd, dir)));
+  return modules.filter((mod): mod is WorkspaceModule => mod !== undefined);
 }
 
 function resolveInternalDeps(modules: WorkspaceModule[]): void {
@@ -390,7 +371,7 @@ export async function loadModuleGraph(cwd: string): Promise<ModuleGraph | null> 
   }
   const epoch = moduleGraphCacheEpoch;
 
-  const type = detectWorkspaceType(cwd);
+  const type = await detectWorkspaceType(cwd);
   if (!type) return null;
 
   let modules: WorkspaceModule[] = [];
@@ -402,10 +383,10 @@ export async function loadModuleGraph(cwd: string): Promise<ModuleGraph | null> 
       modules = await scanNpmModules(cwd);
       break;
     case "cargo":
-      modules = scanCargoModules(cwd);
+      modules = await scanCargoModules(cwd);
       break;
     case "go":
-      modules = scanGoModules(cwd);
+      modules = await scanGoModules(cwd);
       break;
   }
 

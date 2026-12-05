@@ -475,6 +475,19 @@ function sharedMutationIgnoreCheck(filePath: string, workspaceRoot: string): Pro
   return check;
 }
 
+interface MutationPlacement {
+  ignoredByProject: boolean;
+  dispatchCwd: string;
+}
+
+async function resolveMutationPlacement(run: MutationRun): Promise<MutationPlacement> {
+  const [ignoredByProject, dispatchCwd] = await Promise.all([
+    sharedMutationIgnoreCheck(run.filePath, run.workspaceRoot),
+    resolveLanguageRootForFile(run.filePath, run.workspaceRoot),
+  ]);
+  return { ignoredByProject, dispatchCwd };
+}
+
 function appendSyntheticBlocks(
   content: ToolResultContent,
   budget: { bytes: number },
@@ -738,7 +751,7 @@ function beginAnalysis(
   run: MutationRun,
   autofixMode: AutofixMode,
   initialStateHash: string,
-  ignoredByProject: boolean,
+  placement: MutationPlacement,
 ): MutationAnalysis | undefined {
   const { deps, filePath, workspaceRoot } = run;
   const { runtime, dbg } = deps;
@@ -747,11 +760,11 @@ function beginAnalysis(
   if (!deps.getFlag("no-read-guard")) runtime.readGuard.recordWritten(filePath);
   const toolResultStart = Date.now();
   dbg(`tool_result: tracking turn state for ${run.event.toolName} on ${filePath}`);
-  if (ignoredByProject) {
+  if (placement.ignoredByProject) {
     dbg(`tool_result: skipping gitignored file ${filePath}`);
     return undefined;
   }
-  const dispatchCwd = resolveLanguageRootForFile(filePath, workspaceRoot);
+  const { dispatchCwd } = placement;
   const turnStateCwd = path.resolve(workspaceRoot);
   dbg(
     `tool_result: resolved dispatch cwd ${dispatchCwd} for ${filePath} (turnState cwd ${turnStateCwd})`,
@@ -1308,7 +1321,7 @@ async function analyzeMutation(
 ): Promise<ToolResultReturn> {
   if (isHostToolResultFailure(run.event)) return reportHostFailure(run);
   const generation = run.deps.runtime.sessionGeneration;
-  const ignoredByProject = await sharedMutationIgnoreCheck(run.filePath, run.workspaceRoot);
+  const placement = await resolveMutationPlacement(run);
   if (!run.deps.runtime.isCurrentSession(generation)) return;
   const autofixMode = resolveAutofixMode(run);
   const debounced = debounceMutation(run, autofixMode);
@@ -1324,7 +1337,7 @@ async function analyzeMutation(
   }
   if (wasAnalyzedThisTurn(run, initialStateHash)) return;
 
-  const analysis = beginAnalysis(run, autofixMode, initialStateHash, ignoredByProject);
+  const analysis = beginAnalysis(run, autofixMode, initialStateHash, placement);
   if (!analysis) return;
   const modifiedRanges = trackModifiedRanges(run, analysis.turnStateCwd);
   recordTurnStateTracking(run, analysis, modifiedRanges);

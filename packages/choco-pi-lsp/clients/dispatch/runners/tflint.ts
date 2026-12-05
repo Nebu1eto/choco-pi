@@ -13,9 +13,9 @@ const tflint = createAvailabilityChecker("tflint", ".exe");
 
 const TFLINT_CONFIG = ".tflint.hcl";
 
-function findTflintConfig(fileDir: string): string | null {
+async function findTflintConfig(fileDir: string): Promise<string | null> {
   if (process.env.TFLINT_CONFIG_FILE) return null;
-  const dir = findNearestDirWithAnyBasename(fileDir, [TFLINT_CONFIG]);
+  const dir = await findNearestDirWithAnyBasename(fileDir, [TFLINT_CONFIG]);
   return dir ? path.join(dir, TFLINT_CONFIG) : null;
 }
 
@@ -96,7 +96,7 @@ const tflintRunner: RunnerDefinition = {
     const absPath = path.resolve(cwd, ctx.filePath);
     const fileDir = path.dirname(absPath);
     const args = ["--format=json", "--no-color", `--filter=${path.basename(absPath)}`];
-    const configPath = findTflintConfig(fileDir);
+    const configPath = await findTflintConfig(fileDir);
     if (configPath) args.push(`--config=${configPath}`);
 
     const result = await safeSpawnAsync(cmd, args, {

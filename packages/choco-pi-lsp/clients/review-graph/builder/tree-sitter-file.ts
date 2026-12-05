@@ -18,7 +18,7 @@ import {
 import { withTreeSitterRoot } from "../../tree-sitter-shared.ts";
 import { buildSymbolId } from "../symbol-id.ts";
 import type { ReviewGraph } from "../types.ts";
-import type { ModuleGraph } from "../workspace-modules.ts";
+import type { ImportResolution } from "../import-resolvers.ts";
 import type {
   ReviewGraphExtractionStatus,
   ReviewGraphStructuralIr,
@@ -226,7 +226,7 @@ interface TreeSitterFileContext {
   hintPath: string;
   fileNodeId: string;
   languageId: string;
-  moduleGraph: ModuleGraph | null;
+  importResolution: ImportResolution;
 }
 
 function addTreeSitterSymbols(
@@ -348,7 +348,7 @@ function addTreeSitterImportEdges(
       file.filePath,
       file.languageId,
       imp.source,
-      file.moduleGraph,
+      file.importResolution,
     ).filter((target) => !ignoredIds?.has(target));
     if (resolved.length > 0) {
       addResolvedImportEdges(file, imp, resolved);
@@ -364,7 +364,7 @@ export function addTreeSitterFile(
   filePath: string,
   languageId: string,
   extracted: ExtractedSymbols,
-  moduleGraph: ModuleGraph | null,
+  importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
 ): void {
   const normalized = normalizeMapKey(filePath);
@@ -376,7 +376,7 @@ export function addTreeSitterFile(
     hintPath: toProjectRelativePath(normalized, cwd),
     fileNodeId: `file:${normalized}`,
     languageId,
-    moduleGraph,
+    importResolution,
   };
   addNode(graph, {
     id: file.fileNodeId,

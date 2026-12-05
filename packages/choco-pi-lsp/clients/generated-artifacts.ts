@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { open, stat, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { isWindowsPath } from "./path-utils.ts";
 import { BoundedLruCache } from "./bounded-cache.ts";
@@ -66,9 +66,12 @@ const DECLARATION_FILE_PATTERNS = [/\.d\.ts$/i, /\.d\.mts$/i, /\.d\.cts$/i];
 
 export interface GeneratedArtifactOptions {
   content?: string;
+  includeDeclarations?: boolean;
+}
+
+export interface GeneratedArtifactInspectionOptions extends GeneratedArtifactOptions {
   readContentHeader?: boolean;
   maxHeaderBytes?: number;
-  includeDeclarations?: boolean;
 }
 
 function pathSegments(filePath: string): string[] {
@@ -120,35 +123,38 @@ export function _resetGeneratedArtifactCaches(): void {
   headerVerdictMemo.clear();
 }
 
-function readFileHeader(filePath: string, maxBytes = DEFAULT_HEADER_BYTES): string | undefined {
-  let fd: number | undefined;
+async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
+  if (!handle) return;
   try {
-    fd = fs.openSync(filePath, "r");
+    await handle.close();
+  } catch {}
+}
+
+async function readFileHeader(filePath: string, maxBytes: number): Promise<string | undefined> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, "r");
     const buffer = Buffer.alloc(Math.max(0, maxBytes));
-    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return buffer.toString("utf8", 0, bytesRead);
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
+    await closeQuietly(handle);
   }
 }
 
-function fileHeaderLooksGenerated(filePath: string, maxBytes: number): boolean {
+async function fileHeaderLooksGenerated(filePath: string, maxBytes: number): Promise<boolean> {
   let key: string;
   try {
-    const st = fs.statSync(filePath);
+    const st = await stat(filePath);
     key = `${st.mtimeMs}:${st.size}:${maxBytes}:${filePath}`;
   } catch {
     return false;
   }
   const cached = headerVerdictMemo.get(key);
   if (cached !== undefined) return cached;
-  const header = readFileHeader(filePath, maxBytes);
+  const header = await readFileHeader(filePath, maxBytes);
   const verdict = header !== undefined && hasGeneratedArtifactContent(header);
   headerVerdictMemo.set(key, verdict);
   return verdict;
@@ -183,14 +189,32 @@ export function classifyGeneratedOrArtifactDetailed(
     return { verdict: weakNameMatch ? "override" : "clean" };
   }
 
-  if (options.readContentHeader) {
-    if (fileHeaderLooksGenerated(filePath, options.maxHeaderBytes ?? DEFAULT_HEADER_BYTES)) {
-      return { verdict: "generated", evidence: "content" };
-    }
-    return { verdict: weakNameMatch ? "override" : "clean" };
-  }
-
   return weakNameMatch ? { verdict: "generated", evidence: "name-only" } : { verdict: "clean" };
+}
+
+export async function inspectGeneratedOrArtifactDetailed(
+  filePath: string,
+  options: GeneratedArtifactInspectionOptions = {},
+): Promise<GeneratedArtifactClassification> {
+  const classification = classifyGeneratedOrArtifactDetailed(filePath, options);
+  if (
+    !options.readContentHeader ||
+    options.content !== undefined ||
+    classification.evidence === "strong"
+  ) {
+    return classification;
+  }
+  if (await fileHeaderLooksGenerated(filePath, options.maxHeaderBytes ?? DEFAULT_HEADER_BYTES)) {
+    return { verdict: "generated", evidence: "content" };
+  }
+  return { verdict: hasWeakGeneratedFileNamePattern(filePath) ? "override" : "clean" };
+}
+
+export async function inspectGeneratedOrArtifact(
+  filePath: string,
+  options: GeneratedArtifactInspectionOptions = {},
+): Promise<boolean> {
+  return (await inspectGeneratedOrArtifactDetailed(filePath, options)).verdict === "generated";
 }
 
 export function classifyGeneratedOrArtifact(

@@ -1,10 +1,11 @@
 import { isFiniteNumber } from "./runtime-guards.ts";
-import * as fs from "node:fs";
+import type * as fs from "node:fs";
+import { access } from "node:fs/promises";
 import * as path from "node:path";
 import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
 import {
-  classifyGeneratedOrArtifactDetailed,
   type GeneratedArtifactClassification,
+  inspectGeneratedOrArtifactDetailed,
   isDeclarationFile,
 } from "./generated-artifacts.ts";
 import { isCodeKindFile, KIND_EXTENSIONS } from "./file-kinds.ts";
@@ -36,12 +37,21 @@ export function createArtifactProbeCache(): ArtifactProbeCache {
   return new Map();
 }
 
-function probeExists(filePath: string, cache?: ArtifactProbeCache): boolean {
-  if (!cache) return fs.existsSync(filePath);
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function probeExists(filePath: string, cache?: ArtifactProbeCache): Promise<boolean> {
+  if (!cache) return pathExists(filePath);
   const key = normalizeEphemeralMapKey(filePath);
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
-  const result = fs.existsSync(filePath);
+  const result = await pathExists(filePath);
   cache.set(key, result);
   return result;
 }
@@ -189,28 +199,30 @@ function classifySkipGeneratedOrArtifact(
     SourceCollectionOptions,
     "includeGenerated" | "includeDeclarationFiles" | "inspectGeneratedHeaders"
   >,
-): GeneratedArtifactClassification {
+): Promise<GeneratedArtifactClassification> {
   const includeDeclarations = options?.includeDeclarationFiles === true;
   if (options?.includeGenerated === true) {
-    return !includeDeclarations && isDeclarationFile(filePath)
-      ? { verdict: "generated", evidence: "strong" }
-      : { verdict: "clean" };
+    return Promise.resolve(
+      !includeDeclarations && isDeclarationFile(filePath)
+        ? { verdict: "generated", evidence: "strong" }
+        : { verdict: "clean" },
+    );
   }
 
-  return classifyGeneratedOrArtifactDetailed(filePath, {
+  return inspectGeneratedOrArtifactDetailed(filePath, {
     readContentHeader: options?.inspectGeneratedHeaders !== false,
     includeDeclarations: !includeDeclarations,
   });
 }
 
-function shouldSkipGeneratedOrArtifact(
+async function shouldSkipGeneratedOrArtifact(
   filePath: string,
   options?: Pick<
     SourceCollectionOptions,
     "includeGenerated" | "includeDeclarationFiles" | "inspectGeneratedHeaders"
   >,
-): boolean {
-  return classifySkipGeneratedOrArtifact(filePath, options).verdict === "generated";
+): Promise<boolean> {
+  return (await classifySkipGeneratedOrArtifact(filePath, options)).verdict === "generated";
 }
 
 function getBasename(filePath: string): string {
@@ -222,12 +234,12 @@ function getDir(filePath: string): string {
   return path.dirname(filePath);
 }
 
-export function findSourceSibling(
+export async function findSourceSibling(
   filePath: string,
   probeCache?: ArtifactProbeCache,
-): string | null {
+): Promise<string | null> {
   for (const candidate of sourceTwinCandidates(filePath)) {
-    if (probeExists(candidate, probeCache)) return candidate;
+    if (await probeExists(candidate, probeCache)) return candidate;
   }
 
   const ext = path.extname(filePath).toLowerCase();
@@ -236,7 +248,7 @@ export function findSourceSibling(
   for (const [sourceExt, shadowedExts] of Object.entries(SOURCE_PRECEDENCE)) {
     if (!sourceExtsForCompiledExt(sourceExt).length && shadowedExts.includes(ext)) {
       const siblingPath = path.join(dir, base + sourceExt);
-      if (probeExists(siblingPath, probeCache)) return siblingPath;
+      if (await probeExists(siblingPath, probeCache)) return siblingPath;
     }
   }
   return null;
@@ -248,26 +260,29 @@ function sourceExtsForCompiledExt(sourceExt: string): string[] {
     : [];
 }
 
-export function isBuildArtifact(filePath: string, probeCache?: ArtifactProbeCache): boolean {
-  return findSourceSibling(filePath, probeCache) !== null;
+export async function isBuildArtifact(
+  filePath: string,
+  probeCache?: ArtifactProbeCache,
+): Promise<boolean> {
+  return (await findSourceSibling(filePath, probeCache)) !== null;
 }
 
-export function filterSourceFiles(
+export async function filterSourceFiles(
   filePaths: string[],
   options?: Pick<
     SourceCollectionOptions,
     "includeGenerated" | "includeDeclarationFiles" | "inspectGeneratedHeaders"
   >,
-): string[] {
+): Promise<string[]> {
   const keep: string[] = [];
   const skipReasons = new Map<string, string>();
   const probeCache = createArtifactProbeCache();
 
   for (const filePath of filePaths) {
-    const sourceSibling = findSourceSibling(filePath, probeCache);
+    const sourceSibling = await findSourceSibling(filePath, probeCache);
     if (sourceSibling) {
       skipReasons.set(filePath, sourceSibling);
-    } else if (shouldSkipGeneratedOrArtifact(filePath, options)) {
+    } else if (await shouldSkipGeneratedOrArtifact(filePath, options)) {
       skipReasons.set(filePath, "generated-or-artifact");
     } else {
       keep.push(filePath);
@@ -338,28 +353,28 @@ function classifyDirectoryEntry(
 }
 
 function countGeneratedSkip(
-  classification: ReturnType<typeof classifySkipGeneratedOrArtifact>,
+  classification: GeneratedArtifactClassification,
   skipCounters: SourceWalkSkipCounters,
 ): void {
   skipCounters.generatedOrArtifactSkips += 1;
   if (classification.evidence === "name-only") skipCounters.generatedNameOnlySkips += 1;
 }
 
-function classifyFileEntry(
+async function classifyFileEntry(
   entry: fs.Dirent,
   fullPath: string,
   cfg: ResolvedCollectionConfig,
   probeCache?: ArtifactProbeCache,
   skipCounters?: SourceWalkSkipCounters,
-): ClassifyEntryResultContract {
+): Promise<ClassifyEntryResultContract> {
   if (cfg.ignoreMatcher.isIgnored(fullPath, false)) return {};
   const ext = path.extname(entry.name).toLowerCase();
   if (!cfg.extensions.has(ext)) return {};
-  if (isBuildArtifact(fullPath, probeCache)) {
+  if (await isBuildArtifact(fullPath, probeCache)) {
     if (skipCounters) skipCounters.buildArtifactSkips += 1;
     return {};
   }
-  const classification = classifySkipGeneratedOrArtifact(fullPath, cfg.options);
+  const classification = await classifySkipGeneratedOrArtifact(fullPath, cfg.options);
   if (classification.verdict === "generated") {
     if (skipCounters) countGeneratedSkip(classification, skipCounters);
     return {};
@@ -376,10 +391,12 @@ function classifyEntry(
   cfg: ResolvedCollectionConfig,
   probeCache?: ArtifactProbeCache,
   skipCounters?: SourceWalkSkipCounters,
-): ClassifyEntryResultContract {
-  if (entry.isDirectory()) return classifyDirectoryEntry(entry, fullPath, cfg, skipCounters);
+): Promise<ClassifyEntryResultContract> {
+  if (entry.isDirectory()) {
+    return Promise.resolve(classifyDirectoryEntry(entry, fullPath, cfg, skipCounters));
+  }
   if (entry.isFile()) return classifyFileEntry(entry, fullPath, cfg, probeCache, skipCounters);
-  return {};
+  return Promise.resolve({});
 }
 
 interface EntryBudget {
@@ -414,10 +431,10 @@ export async function collectSourceFilesWithBudget(
 
   await walkTreeRecursiveAsync(
     rootDir,
-    (entry, fullPath) => {
+    async (entry, fullPath) => {
       if (kept.isFull()) return "stop";
       if (!chargeEntryBudget(budget)) return "stop";
-      const { recurseInto, keepFile } = classifyEntry(
+      const { recurseInto, keepFile } = await classifyEntry(
         entry,
         fullPath,
         cfg,
@@ -469,10 +486,10 @@ export async function collectSourceFilesWithBudgetAsync(
 
   await walkTreeStackAsync(
     rootDir,
-    (entry, fullPath) => {
+    async (entry, fullPath) => {
       options?.onEntryVisited?.();
       if (!chargeEntryBudget(budget)) return "stop";
-      const { recurseInto, keepFile } = classifyEntry(
+      const { recurseInto, keepFile } = await classifyEntry(
         entry,
         fullPath,
         cfg,

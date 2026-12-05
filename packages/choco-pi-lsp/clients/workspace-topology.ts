@@ -1,6 +1,7 @@
 import { type LspDictionaryValue } from "./runtime-guards.ts";
 import { idleEvictionTimersSuspended, registerIdleTimerRelease } from "./idle-timer-release.ts";
-import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
+import { access, readdir, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logLatency } from "./latency-logger.ts";
@@ -40,6 +41,8 @@ type WalkCacheEntry = {
   idleTimer?: ReturnType<typeof setTimeout>;
 };
 const walkCache = new Map<string, WalkCacheEntry>();
+const dirMarkerLoads = new Map<string, Promise<DirectoryMarkers>>();
+let topologyEpoch = 0;
 const TOPOLOGY_MAX_DIR_ENTRIES = 256;
 const TOPOLOGY_MAX_WALK_ENTRIES = 512;
 const TOPOLOGY_IDLE_EVICT_MS_DEFAULT = 20 * 60_000;
@@ -89,6 +92,8 @@ function touchWalk(key: string, entry: WalkCacheEntry): void {
 }
 
 export function resetWorkspaceTopology(): void {
+  topologyEpoch += 1;
+  dirMarkerLoads.clear();
   for (const key of dirMarkerCache.keys()) deleteDirMarker(key);
   for (const key of walkCache.keys()) deleteWalk(key);
 }
@@ -108,68 +113,102 @@ export function releaseWorkspaceTopologyIdleTimers(): void {
   }
 }
 
-function safeDirMtimeMs(dir: string): number {
+async function safeDirMtimeMs(dir: string): Promise<number> {
   try {
-    return fs.statSync(dir).mtimeMs;
+    return (await stat(dir)).mtimeMs;
   } catch {
     return -1;
   }
 }
 
-function safeIsFile(filePath: string): boolean {
+async function safeIsFile(filePath: string): Promise<boolean> {
   try {
-    return fs.statSync(filePath).isFile();
+    return (await stat(filePath)).isFile();
   } catch {
     return false;
   }
 }
 
-export function getDirectoryMarkers(dir: string): DirectoryMarkers {
-  const resolvedDir = path.resolve(dir);
-  const dirMtimeMs = safeDirMtimeMs(resolvedDir);
-  const cached = dirMarkerCache.get(resolvedDir);
-  if (cached?.dirMtimeMs === dirMtimeMs) {
-    touchDirMarker(resolvedDir, cached);
-    return cached.markers;
-  }
-
-  let entries: fs.Dirent[] = [];
+async function pathExists(filePath: string): Promise<boolean> {
   try {
-    entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+    await access(filePath);
+    return true;
   } catch {
-    entries = [];
+    return false;
   }
+}
+
+async function readDirEntries(dir: string): Promise<Dirent[]> {
+  try {
+    return await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+async function resolveMarkerPath(
+  dir: string,
+  present: ReadonlySet<string>,
+  basename: string,
+): Promise<string | undefined> {
+  if (!present.has(basename)) return undefined;
+  const candidate = path.join(dir, basename);
+  return (await safeIsFile(candidate)) ? candidate : undefined;
+}
+
+async function buildDirectoryMarkers(
+  dir: string,
+  dirMtimeMs: number,
+  entries: readonly Dirent[],
+): Promise<DirectoryMarkers> {
   const present = new Set(entries.map((e) => e.name));
   const fileNames = new Set(
     entries.filter((entry) => entry.isFile() || entry.isSymbolicLink()).map((entry) => entry.name),
   );
-
-  const resolveMarker = (basename: string): string | undefined => {
-    if (!present.has(basename)) return undefined;
-    const candidate = path.join(resolvedDir, basename);
-    return safeIsFile(candidate) ? candidate : undefined;
-  };
-
-  const piLensConfigPath =
-    resolveMarker(CHOCO_PI_LSP_CONFIG_BASENAMES[0]) ??
-    resolveMarker(CHOCO_PI_LSP_CONFIG_BASENAMES[1]);
-
-  const markers: DirectoryMarkers = {
-    dir: resolvedDir,
+  const [
+    lensConfigPath,
+    legacyLensConfigPath,
+    tsconfigPath,
+    packageJsonPath,
+    pnpmWorkspaceYamlPath,
+    cargoTomlPath,
+    goWorkPath,
+    chartYamlPath,
+  ] = await Promise.all(
+    [
+      CHOCO_PI_LSP_CONFIG_BASENAMES[0],
+      CHOCO_PI_LSP_CONFIG_BASENAMES[1],
+      "tsconfig.json",
+      "package.json",
+      "pnpm-workspace.yaml",
+      "Cargo.toml",
+      "go.work",
+      "Chart.yaml",
+    ].map((basename) => resolveMarkerPath(dir, present, basename)),
+  );
+  return {
+    dir,
     dirMtimeMs,
     entryNames: present,
     entryFileNames: fileNames,
-    piLensConfigPath,
-    tsconfigPath: resolveMarker("tsconfig.json"),
-    packageJsonPath: resolveMarker("package.json"),
-    pnpmWorkspaceYamlPath: resolveMarker("pnpm-workspace.yaml"),
-    cargoTomlPath: resolveMarker("Cargo.toml"),
-    goWorkPath: resolveMarker("go.work"),
-    chartYamlPath: resolveMarker("Chart.yaml"),
+    piLensConfigPath: lensConfigPath ?? legacyLensConfigPath,
+    tsconfigPath,
+    packageJsonPath,
+    pnpmWorkspaceYamlPath,
+    cargoTomlPath,
+    goWorkPath,
+    chartYamlPath,
   };
-  const entry: DirCacheEntry = { dirMtimeMs, markers, lastUsedAt: Date.now() };
-  dirMarkerCache.set(resolvedDir, entry);
-  touchDirMarker(resolvedDir, entry);
+}
+
+function storeDirectoryMarkers(markers: DirectoryMarkers): void {
+  const entry: DirCacheEntry = {
+    dirMtimeMs: markers.dirMtimeMs,
+    markers,
+    lastUsedAt: Date.now(),
+  };
+  dirMarkerCache.set(markers.dir, entry);
+  touchDirMarker(markers.dir, entry);
   while (dirMarkerCache.size > TOPOLOGY_MAX_DIR_ENTRIES) {
     const victim = [...dirMarkerCache.entries()].sort(
       ([, a], [, b]) => a.lastUsedAt - b.lastUsedAt,
@@ -177,29 +216,73 @@ export function getDirectoryMarkers(dir: string): DirectoryMarkers {
     if (!victim) break;
     deleteDirMarker(victim[0]);
   }
+}
+
+async function readDirectoryMarkers(resolvedDir: string, epoch: number): Promise<DirectoryMarkers> {
+  const dirMtimeMs = await safeDirMtimeMs(resolvedDir);
+  const cached = dirMarkerCache.get(resolvedDir);
+  if (cached?.dirMtimeMs === dirMtimeMs) {
+    touchDirMarker(resolvedDir, cached);
+    return cached.markers;
+  }
+  const entries = await readDirEntries(resolvedDir);
+  const markers = await buildDirectoryMarkers(resolvedDir, dirMtimeMs, entries);
+  if (epoch === topologyEpoch) storeDirectoryMarkers(markers);
   return markers;
+}
+
+export function loadDirectoryMarkers(dir: string): Promise<DirectoryMarkers> {
+  const resolvedDir = path.resolve(dir);
+  const inFlight = dirMarkerLoads.get(resolvedDir);
+  if (inFlight) return inFlight;
+  const load = readDirectoryMarkers(resolvedDir, topologyEpoch).finally(() => {
+    if (dirMarkerLoads.get(resolvedDir) === load) dirMarkerLoads.delete(resolvedDir);
+  });
+  dirMarkerLoads.set(resolvedDir, load);
+  return load;
 }
 
 function walkCacheKey(startDir: string, markerKey: string): string {
   return `${path.resolve(startDir)}\0${markerKey}`;
 }
 
-function walkStillFresh(dirMtimes: Array<{ dir: string; mtimeMs: number }>): boolean {
-  return dirMtimes.every(({ dir, mtimeMs }) => safeDirMtimeMs(dir) === mtimeMs);
+async function walkStillFresh(
+  dirMtimes: ReadonlyArray<{ dir: string; mtimeMs: number }>,
+): Promise<boolean> {
+  const current = await Promise.all(dirMtimes.map(({ dir }) => safeDirMtimeMs(dir)));
+  return dirMtimes.every(({ mtimeMs }, index) => current[index] === mtimeMs);
 }
 
-function walkToNearestMatch(
-  startDir: string,
-  cacheSuffix: string,
-  matches: (markers: DirectoryMarkers) => boolean,
+interface NearestMatchWalk {
+  startDir: string;
+  cacheSuffix: string;
+  matches: (markers: DirectoryMarkers) => Promise<boolean>;
+  capMetadata: Record<string, LspDictionaryValue>;
+  homeDir: string;
+}
 
-  capMetadata: Record<string, LspDictionaryValue>,
-  homeDir: string,
-): string | undefined {
-  const key = walkCacheKey(startDir, cacheSuffix);
+function storeWalk(
+  key: string,
+  found: string | undefined,
+  dirMtimes: WalkCacheEntry["dirMtimes"],
+): void {
+  const entry: WalkCacheEntry = { dir: found, dirMtimes, lastUsedAt: Date.now() };
+  walkCache.set(key, entry);
+  touchWalk(key, entry);
+  while (walkCache.size > TOPOLOGY_MAX_WALK_ENTRIES) {
+    const victim = [...walkCache.entries()].sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt)[0];
+    if (!victim) break;
+    deleteWalk(victim[0]);
+  }
+}
+
+async function walkToNearestMatch(walk: NearestMatchWalk): Promise<string | undefined> {
+  const { startDir, matches, capMetadata, homeDir } = walk;
+  const epoch = topologyEpoch;
+  const key = walkCacheKey(startDir, walk.cacheSuffix);
   const cached = walkCache.get(key);
-  if (cached && walkStillFresh(cached.dirMtimes)) {
-    touchWalk(key, cached);
+  if (cached && (await walkStillFresh(cached.dirMtimes))) {
+    if (walkCache.get(key) === cached) touchWalk(key, cached);
     return cached.dir;
   }
 
@@ -218,23 +301,16 @@ function walkToNearestMatch(
       });
       break;
     }
-    const markers = getDirectoryMarkers(dir);
+    const markers = await loadDirectoryMarkers(dir);
     dirMtimes.push({ dir, mtimeMs: markers.dirMtimeMs });
-    if (matches(markers)) {
+    if (await matches(markers)) {
       found = dir;
       break;
     }
     depth += 1;
   }
 
-  const entry: WalkCacheEntry = { dir: found, dirMtimes, lastUsedAt: Date.now() };
-  walkCache.set(key, entry);
-  touchWalk(key, entry);
-  while (walkCache.size > TOPOLOGY_MAX_WALK_ENTRIES) {
-    const victim = [...walkCache.entries()].sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt)[0];
-    if (!victim) break;
-    deleteWalk(victim[0]);
-  }
+  if (epoch === topologyEpoch) storeWalk(key, found, dirMtimes);
   return found;
 }
 
@@ -242,47 +318,57 @@ export function findNearestDirWithMarker(
   startDir: string,
   markerKey: keyof Omit<DirectoryMarkers, "dir" | "dirMtimeMs" | "entryNames" | "entryFileNames">,
   homeDir: string = os.homedir(),
-): string | undefined {
-  return walkToNearestMatch(
+): Promise<string | undefined> {
+  return walkToNearestMatch({
     startDir,
-    markerKey,
-    (markers) => Boolean(markers[markerKey]),
-    { markerKey },
+    cacheSuffix: markerKey,
+    matches: (markers) => Promise.resolve(Boolean(markers[markerKey])),
+    capMetadata: { markerKey },
     homeDir,
-  );
+  });
 }
 
-function hasBasenameMarker(markers: DirectoryMarkers, basename: string): boolean {
+function hasBasenameMarker(markers: DirectoryMarkers, basename: string): Promise<boolean> {
   if (basename.includes("/") || basename.includes("\\")) {
-    return fs.existsSync(path.join(markers.dir, basename));
+    return pathExists(path.join(markers.dir, basename));
   }
   if (basename.includes("*")) {
-    return [...markers.entryFileNames].some((entryName) =>
-      nameMatchesMarkerGlob(entryName, basename),
+    return Promise.resolve(
+      [...markers.entryFileNames].some((entryName) => nameMatchesMarkerGlob(entryName, basename)),
     );
   }
-  return markers.entryNames.has(basename);
+  return Promise.resolve(markers.entryNames.has(basename));
+}
+
+async function hasAnyBasenameMarker(
+  markers: DirectoryMarkers,
+  basenames: readonly string[],
+): Promise<boolean> {
+  for (const basename of basenames) {
+    if (await hasBasenameMarker(markers, basename)) return true;
+  }
+  return false;
 }
 
 export function findNearestDirWithAnyBasename(
   startDir: string,
   basenames: readonly string[],
   homeDir: string = os.homedir(),
-): string | undefined {
-  if (basenames.length === 0) return undefined;
-  return walkToNearestMatch(
+): Promise<string | undefined> {
+  if (basenames.length === 0) return Promise.resolve(undefined);
+  return walkToNearestMatch({
     startDir,
-    `any:${basenames.join(String.fromCodePoint(1))}`,
-    (markers) => basenames.some((basename) => hasBasenameMarker(markers, basename)),
-    { basenames },
+    cacheSuffix: `any:${basenames.join(String.fromCodePoint(1))}`,
+    matches: (markers) => hasAnyBasenameMarker(markers, basenames),
+    capMetadata: { basenames },
     homeDir,
-  );
+  });
 }
 
 export function findGoverningTsconfigDir(
   startDir: string,
   homeDir: string = os.homedir(),
-): string | undefined {
+): Promise<string | undefined> {
   return findNearestDirWithMarker(startDir, "tsconfigPath", homeDir);
 }
 
@@ -293,8 +379,8 @@ export interface WorkspaceManifestMarkers {
   hasPackageJson: boolean;
 }
 
-export function getWorkspaceManifestMarkers(dir: string): WorkspaceManifestMarkers {
-  const markers = getDirectoryMarkers(dir);
+export async function loadWorkspaceManifestMarkers(dir: string): Promise<WorkspaceManifestMarkers> {
+  const markers = await loadDirectoryMarkers(dir);
   return {
     hasPnpmWorkspaceYaml: markers.pnpmWorkspaceYamlPath !== undefined,
     hasGoWork: markers.goWorkPath !== undefined,

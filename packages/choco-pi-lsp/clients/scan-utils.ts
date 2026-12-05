@@ -23,9 +23,9 @@ export function parseAstGrepJson(raw: string): LspBoundaryValue[] {
   });
 }
 
-export function shouldIgnoreFile(filePath: string, isTsProject: boolean): boolean {
+export async function shouldIgnoreFile(filePath: string, isTsProject: boolean): Promise<boolean> {
   const relPath = filePath.replace(/\\/g, "/");
-  if (isTsProject && isBuildArtifact(filePath)) return true;
+  if (isTsProject && (await isBuildArtifact(filePath))) return true;
 
   const isJs = relPath.endsWith(".js") || relPath.endsWith(".mjs") || relPath.endsWith(".cjs");
   if (isTsProject && isJs) return true;

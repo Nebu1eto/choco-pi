@@ -15,8 +15,8 @@ import {
   resolveAliasedImport,
   resolveProjectReferenceImport,
   resolveWorkspacePackageImport,
+  type ImportResolution,
 } from "../import-resolvers.ts";
-import type { ModuleGraph } from "../workspace-modules.ts";
 import { buildQualifiedName } from "../../symbol-containment.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
 import { buildSymbolId } from "../symbol-id.ts";
@@ -26,16 +26,14 @@ import { CHANGED_SYMBOLS_PREFIX } from "./workspace-cache.ts";
 
 function resolveBareImport(
   cwd: string,
-  filePath: string,
   source: string,
-  moduleGraph: ModuleGraph | null,
+  importResolution: ImportResolution,
 ): string[] {
-  const fromDir = path.dirname(filePath);
-  const aliased = resolveAliasedImport(cwd, source, fromDir);
+  const aliased = resolveAliasedImport(cwd, source, importResolution.tsconfig);
   if (aliased.length) return aliased;
-  const referenced = resolveProjectReferenceImport(cwd, source, fromDir);
+  const referenced = resolveProjectReferenceImport(cwd, source, importResolution.tsconfig);
   if (referenced.length) return referenced;
-  return resolveWorkspacePackageImport(cwd, source, moduleGraph);
+  return resolveWorkspacePackageImport(cwd, source, importResolution.moduleGraph);
 }
 
 function isOutsideRoot(root: string, candidate: string): boolean {
@@ -49,11 +47,11 @@ function localImportToFile(
   cwd: string,
   filePath: string,
   source: string,
-  moduleGraph: ModuleGraph | null,
+  importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
 ): string | undefined {
   if (!source.startsWith(".")) {
-    return resolveBareImport(cwd, filePath, source, moduleGraph).find(
+    return resolveBareImport(cwd, source, importResolution).find(
       (normalized) => !ignoredIds?.has(normalized),
     );
   }
@@ -188,12 +186,18 @@ function importedNamesByFile(
   cwd: string,
   normalized: string,
   imports: ImportEntry[],
-  moduleGraph: ModuleGraph | null,
+  importResolution: ImportResolution,
   ignoredIds: ReadonlySet<string> | undefined,
 ): Map<string, string> {
   const importedNameToFile = new Map<string, string>();
   for (const entry of imports) {
-    const localFile = localImportToFile(cwd, normalized, entry.source, moduleGraph, ignoredIds);
+    const localFile = localImportToFile(
+      cwd,
+      normalized,
+      entry.source,
+      importResolution,
+      ignoredIds,
+    );
     if (!localFile) continue;
     for (const name of entry.names) importedNameToFile.set(name, localFile);
     if (entry.defaultName) importedNameToFile.set(entry.defaultName, localFile);
@@ -385,7 +389,7 @@ export function addJsTsFile(
   cwd: string,
   filePath: string,
   facts: FactStore,
-  moduleGraph: ModuleGraph | null,
+  importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
 ): void {
   const normalized = normalizeMapKey(filePath);
@@ -400,11 +404,23 @@ export function addJsTsFile(
   const imports = facts.getFileFact(normalized, "file.imports") ?? [];
   const functions = facts.getFileFact(normalized, "file.functionSummaries") ?? [];
   for (const entry of imports) {
-    const localFile = localImportToFile(cwd, normalized, entry.source, moduleGraph, ignoredIds);
+    const localFile = localImportToFile(
+      cwd,
+      normalized,
+      entry.source,
+      importResolution,
+      ignoredIds,
+    );
     addImportEdge(graph, file.fileNodeId, entry.source, localFile);
   }
 
-  const importedNameToFile = importedNamesByFile(cwd, normalized, imports, moduleGraph, ignoredIds);
+  const importedNameToFile = importedNamesByFile(
+    cwd,
+    normalized,
+    imports,
+    importResolution,
+    ignoredIds,
+  );
   const methodsByQualifiedName = addFunctionSymbols(graph, file, functions);
   for (const fn of functions) {
     addFunctionCallEdges({
