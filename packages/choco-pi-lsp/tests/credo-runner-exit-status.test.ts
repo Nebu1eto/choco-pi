@@ -3,7 +3,10 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createDispatchContext } from "../clients/dispatch/dispatcher.ts";
+import {
+  createDispatchContext,
+  resolveDispatchLanguageRoot,
+} from "../clients/dispatch/dispatcher.ts";
 import { FactStore } from "../clients/dispatch/fact-store.ts";
 import credoRunner from "../clients/dispatch/runners/credo.ts";
 import type { RunnerResult } from "../clients/dispatch/types.ts";
@@ -47,8 +50,9 @@ async function runCredoWithFakeMix(stdout: string, exitCode: number): Promise<Ru
     await writeFile(filePath, "defmodule App do\nend\n");
     process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
     const pi = { getFlag: (): boolean => false };
+    const languageRoot = await resolveDispatchLanguageRoot(filePath, projectDir);
     return await credoRunner.run(
-      await createDispatchContext(filePath, projectDir, pi, new FactStore()),
+      createDispatchContext(filePath, projectDir, pi, new FactStore(), { languageRoot }),
     );
   } finally {
     process.env.PATH = originalPath;

@@ -218,28 +218,40 @@ function storeDirectoryMarkers(markers: DirectoryMarkers): void {
   }
 }
 
-async function readDirectoryMarkers(resolvedDir: string, epoch: number): Promise<DirectoryMarkers> {
-  const dirMtimeMs = await safeDirMtimeMs(resolvedDir);
-  const cached = dirMarkerCache.get(resolvedDir);
-  if (cached?.dirMtimeMs === dirMtimeMs) {
-    touchDirMarker(resolvedDir, cached);
-    return cached.markers;
-  }
+async function readDirectoryMarkers(
+  resolvedDir: string,
+  dirMtimeMs: number,
+  epoch: number,
+): Promise<DirectoryMarkers> {
   const entries = await readDirEntries(resolvedDir);
   const markers = await buildDirectoryMarkers(resolvedDir, dirMtimeMs, entries);
   if (epoch === topologyEpoch) storeDirectoryMarkers(markers);
   return markers;
 }
 
-export function loadDirectoryMarkers(dir: string): Promise<DirectoryMarkers> {
-  const resolvedDir = path.resolve(dir);
-  const inFlight = dirMarkerLoads.get(resolvedDir);
+function joinDirectoryMarkerLoad(
+  resolvedDir: string,
+  dirMtimeMs: number,
+): Promise<DirectoryMarkers> {
+  const loadKey = `${resolvedDir}\0${dirMtimeMs}`;
+  const inFlight = dirMarkerLoads.get(loadKey);
   if (inFlight) return inFlight;
-  const load = readDirectoryMarkers(resolvedDir, topologyEpoch).finally(() => {
-    if (dirMarkerLoads.get(resolvedDir) === load) dirMarkerLoads.delete(resolvedDir);
+  const load = readDirectoryMarkers(resolvedDir, dirMtimeMs, topologyEpoch).finally(() => {
+    if (dirMarkerLoads.get(loadKey) === load) dirMarkerLoads.delete(loadKey);
   });
-  dirMarkerLoads.set(resolvedDir, load);
+  dirMarkerLoads.set(loadKey, load);
   return load;
+}
+
+export async function loadDirectoryMarkers(dir: string): Promise<DirectoryMarkers> {
+  const resolvedDir = path.resolve(dir);
+  const dirMtimeMs = await safeDirMtimeMs(resolvedDir);
+  const cached = dirMarkerCache.get(resolvedDir);
+  if (cached?.dirMtimeMs === dirMtimeMs) {
+    touchDirMarker(resolvedDir, cached);
+    return cached.markers;
+  }
+  return joinDirectoryMarkerLoad(resolvedDir, dirMtimeMs);
 }
 
 function walkCacheKey(startDir: string, markerKey: string): string {

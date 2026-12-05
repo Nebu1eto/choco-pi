@@ -8,11 +8,13 @@ import {
   clearCoverageNoticeState,
   clearLatencyReports,
   createDispatchContext,
+  type DispatchContextOptions,
   type DispatchLatencyReport,
   dispatchForFile,
   loadDispatchProjectConfig,
   formatLatencyReport,
   getLatencyReports,
+  resolveDispatchLanguageRoot,
   type RunnerLatency,
   RunnerRegistry,
   type RunnerResultSink,
@@ -20,6 +22,7 @@ import {
 import { FactStore } from "./fact-store.ts";
 import { TOOL_PLANS } from "./plan.ts";
 import type {
+  DispatchContext,
   DispatchResult,
   ModifiedRange,
   PiAgentAPI,
@@ -147,6 +150,45 @@ export function applyProjectLensConfig(cwd: string): PiLensProjectConfig {
 }
 
 const sessionFacts = new FactStore();
+let dispatchSessionEpoch = 0;
+
+function captureDispatchOwner(): () => boolean {
+  const epoch = dispatchSessionEpoch;
+  return () => epoch === dispatchSessionEpoch;
+}
+
+function emptyDispatchResult(): DispatchResult {
+  return {
+    diagnostics: [],
+    blockers: [],
+    warnings: [],
+    baselineWarningCount: 0,
+    fixed: [],
+    resolvedCount: 0,
+    output: "",
+    blockerOutput: "",
+    hasBlockers: false,
+  };
+}
+
+interface SessionDispatchRequest {
+  filePath: string;
+  cwd: string;
+  pi: PiAgentAPI;
+  options: Omit<DispatchContextOptions, "languageRoot">;
+}
+
+async function loadSessionDispatchContext(
+  request: SessionDispatchRequest,
+  isCurrent: () => boolean,
+): Promise<DispatchContext | undefined> {
+  const { filePath, cwd, pi, options } = request;
+  await loadDispatchProjectConfig(filePath, cwd, options.projectRoot);
+  if (!isCurrent()) return undefined;
+  const languageRoot = await resolveDispatchLanguageRoot(filePath, cwd);
+  if (!isCurrent()) return undefined;
+  return createDispatchContext(filePath, cwd, pi, sessionFacts, { ...options, languageRoot });
+}
 const cascadeDiagnosticBaselines = new Map<string, import("./types.ts").Diagnostic[]>();
 const sessionRunnerRegistry = new RunnerRegistry();
 registerDefaultRunners(sessionRunnerRegistry);
@@ -188,13 +230,16 @@ function scheduleAstGrepWarningScan(
 ): void {
   const existing = astGrepWarnDebounceTimers.get(filePath);
   if (existing) clearTimeout(existing);
+  const isCurrent = captureDispatchOwner();
 
   const runScan = async (): Promise<void> => {
     astGrepWarnDebounceTimers.delete(filePath);
     try {
-      await loadDispatchProjectConfig(filePath, cwd);
-      const ctx = await createDispatchContext(filePath, cwd, pi, sessionFacts, false);
-      if (ctx.kind !== "jsts") return;
+      const ctx = await loadSessionDispatchContext(
+        { filePath, cwd, pi, options: { blockingOnly: false } },
+        isCurrent,
+      );
+      if (ctx?.kind !== "jsts") return;
 
       const group: RunnerGroup = {
         mode: "all",
@@ -202,7 +247,7 @@ function scheduleAstGrepWarningScan(
         filterKinds: ["jsts"],
       };
       const result = await dispatchForFile(ctx, [group], sessionRunnerRegistry);
-      if (result.diagnostics.length === 0) return;
+      if (!isCurrent() || result.diagnostics.length === 0) return;
 
       const logger = getDiagnosticLogger();
       for (const d of result.diagnostics) {
@@ -355,6 +400,7 @@ export function getDispatchGroupsForKind(kind: FileKind, pi: PiAgentAPI): Runner
 }
 
 export function resetDispatchBaselines(cwd?: string): void {
+  dispatchSessionEpoch += 1;
   if (cwd) applyProjectLensConfig(cwd);
   resetAstGrepUnsupportedLanguageLog();
   resetAstGrepNapiLoadState();
@@ -1999,16 +2045,12 @@ export async function dispatchLint(
   modifiedRanges?: ModifiedRange[],
   projectRoot?: string,
 ): Promise<string> {
-  await loadDispatchProjectConfig(filePath, cwd, projectRoot);
-  const ctx = await createDispatchContext(
-    filePath,
-    cwd,
-    pi,
-    sessionFacts,
-    true,
-    modifiedRanges,
-    projectRoot,
+  const isCurrent = captureDispatchOwner();
+  const ctx = await loadSessionDispatchContext(
+    { filePath, cwd, pi, options: { blockingOnly: true, modifiedRanges, projectRoot } },
+    isCurrent,
   );
+  if (!ctx) return "";
   sessionFacts.clearFileFactsFor(ctx.filePath);
 
   const kind = ctx.kind;
@@ -2018,7 +2060,9 @@ export async function dispatchLint(
   if (groups.length === 0) return "";
 
   await runProviders(ctx);
+  if (!isCurrent()) return "";
   const result = await dispatchForFile(ctx, groups, sessionRunnerRegistry);
+  if (!isCurrent()) return "";
   trackSessionSlopStats(ctx, result.diagnostics);
   return result.output;
 }
@@ -2037,53 +2081,29 @@ export async function dispatchLintWithResult(
     telemetryProvider?: string;
   },
 ): Promise<DispatchResult> {
-  await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
-  const ctx = await createDispatchContext(
-    filePath,
-    cwd,
-    pi,
-    sessionFacts,
-    options?.blockingOnly ?? true,
-    modifiedRanges,
-    options?.projectRoot,
-    options?.writeIndex,
-    options?.telemetryModel,
-    options?.telemetryProvider,
+  const isCurrent = captureDispatchOwner();
+  const ctx = await loadSessionDispatchContext(
+    {
+      filePath,
+      cwd,
+      pi,
+      options: { ...options, blockingOnly: options?.blockingOnly ?? true, modifiedRanges },
+    },
+    isCurrent,
   );
+  if (!ctx) return emptyDispatchResult();
   sessionFacts.clearFileFactsFor(ctx.filePath);
 
   const kind = ctx.kind;
-  if (!kind) {
-    return {
-      diagnostics: [],
-      blockers: [],
-      warnings: [],
-      baselineWarningCount: 0,
-      fixed: [],
-      resolvedCount: 0,
-      output: "",
-      blockerOutput: "",
-      hasBlockers: false,
-    };
-  }
+  if (!kind) return emptyDispatchResult();
 
   const groups = withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
-  if (groups.length === 0) {
-    return {
-      diagnostics: [],
-      blockers: [],
-      warnings: [],
-      baselineWarningCount: 0,
-      fixed: [],
-      resolvedCount: 0,
-      output: "",
-      blockerOutput: "",
-      hasBlockers: false,
-    };
-  }
+  if (groups.length === 0) return emptyDispatchResult();
 
   await runProviders(ctx);
+  if (!isCurrent()) return emptyDispatchResult();
   const result = await dispatchForFile(ctx, groups, sessionRunnerRegistry);
+  if (!isCurrent()) return emptyDispatchResult();
   trackSessionSlopStats(ctx, result.diagnostics);
 
   if (kind === "jsts" && logContext) {
@@ -2108,35 +2128,20 @@ export async function dispatchLintDetailed(
     projectRoot?: string;
   },
 ): Promise<{ result: DispatchResult; runners: RunnerOutcome[] }> {
-  const empty: DispatchResult = {
-    diagnostics: [],
-    blockers: [],
-    warnings: [],
-    baselineWarningCount: 0,
-    fixed: [],
-    resolvedCount: 0,
-    output: "",
-    blockerOutput: "",
-    hasBlockers: false,
-  };
-
-  await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
-  const ctx = await createDispatchContext(
-    filePath,
-    cwd,
-    pi,
-    sessionFacts,
-    options?.blockingOnly ?? false,
-    options?.modifiedRanges,
-    options?.projectRoot,
+  const isCurrent = captureDispatchOwner();
+  const empty = { result: emptyDispatchResult(), runners: [] };
+  const ctx = await loadSessionDispatchContext(
+    { filePath, cwd, pi, options: { ...options, blockingOnly: options?.blockingOnly ?? false } },
+    isCurrent,
   );
+  if (!ctx) return empty;
   sessionFacts.clearFileFactsFor(ctx.filePath);
 
   const kind = ctx.kind;
-  if (!kind) return { result: empty, runners: [] };
+  if (!kind) return empty;
 
   const groups = withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
-  if (groups.length === 0) return { result: empty, runners: [] };
+  if (groups.length === 0) return empty;
 
   const runners: RunnerOutcome[] = [];
   const sink: RunnerResultSink = (runnerId, result) => {
@@ -2144,7 +2149,9 @@ export async function dispatchLintDetailed(
   };
 
   await runProviders(ctx);
+  if (!isCurrent()) return empty;
   const result = await dispatchForFile(ctx, groups, sessionRunnerRegistry, sink);
+  if (!isCurrent()) return empty;
   trackSessionSlopStats(ctx, result.diagnostics);
 
   return { result, runners };

@@ -11,6 +11,7 @@ import {
   loadTsconfigImportContext,
   referencedProjectImportTarget,
   type TsconfigImportContext,
+  withReferencedProjects,
 } from "./tsconfig-paths.ts";
 import { loadModuleGraph, type ModuleGraph, type WorkspaceModule } from "./workspace-modules.ts";
 
@@ -35,18 +36,16 @@ export async function loadImportResolution(
   if (!JS_TS_IMPORT_LANGUAGES.has(languageId)) return NO_IMPORT_RESOLUTION;
   const bareSources = [...sources].filter((source) => !source.startsWith("."));
   if (bareSources.length === 0) return NO_IMPORT_RESOLUTION;
-  const tsconfig = await loadTsconfigImportContext(path.dirname(filePath));
-  const fallback = bareSources.some((source) => reachesWorkspaceFallback(cwd, tsconfig, source));
+  const pathContext = await loadTsconfigImportContext(path.dirname(filePath));
+  const unaliased = bareSources.filter(
+    (source) => resolveAliasedImport(cwd, source, pathContext).length === 0,
+  );
+  if (unaliased.length === 0) return { moduleGraph: null, tsconfig: pathContext };
+  const tsconfig = await withReferencedProjects(pathContext);
+  const fallback = unaliased.some(
+    (source) => resolveProjectReferenceImport(cwd, source, tsconfig).length === 0,
+  );
   return { moduleGraph: fallback ? await loadModuleGraph(cwd) : null, tsconfig };
-}
-
-function reachesWorkspaceFallback(
-  cwd: string,
-  tsconfig: TsconfigImportContext,
-  source: string,
-): boolean {
-  if (resolveAliasedImport(cwd, source, tsconfig).length > 0) return false;
-  return resolveProjectReferenceImport(cwd, source, tsconfig).length === 0;
 }
 
 function isWithin(cwd: string, p: string): boolean {

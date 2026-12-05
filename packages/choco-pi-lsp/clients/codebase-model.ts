@@ -8,11 +8,7 @@ import { parseSymbolKey } from "./call-graph.ts";
 import type { CallGraphCacheIdentity } from "./call-graph.ts";
 import { detectFileRole } from "./file-role.ts";
 import { isExternalOrVendorFile } from "./path-utils.ts";
-import {
-  createArtifactProbeCache,
-  isBuildArtifact,
-  type ArtifactProbeCache,
-} from "./source-filter.ts";
+import { createArtifactProbeCache, isBuildArtifact } from "./source-filter.ts";
 import type { FunctionCallGraph, SymbolKey } from "./call-graph.ts";
 
 export interface ModelEntry {
@@ -82,7 +78,7 @@ function estimateTokens(entry: Omit<ModelEntry, "tokens">): number {
   return Math.ceil(text.length / 4) + 5;
 }
 
-const BUILD_ARTIFACT_PROBE_BATCH = 64;
+const BUILD_ARTIFACT_PROBE_CONCURRENCY = 8;
 
 function isExcludedByRoleOrLocation(filePath: string, cwd: string): boolean {
   const fileRole = detectFileRole(filePath);
@@ -91,33 +87,34 @@ function isExcludedByRoleOrLocation(filePath: string, cwd: string): boolean {
 
 type RankedCallee = [SymbolKey, number];
 
-type ModelComposition =
-  | { kind: "complete"; model: CodebaseModel }
-  | { kind: "pending"; files: string[] };
+function rankCallees(graph: FunctionCallGraph): RankedCallee[] {
+  return [...graph.inDegree.entries()]
+    .filter(([, score]) => score >= MIN_IN_DEGREE)
+    .sort(([, a], [, b]) => b - a);
+}
 
-function pendingBuildArtifactFiles(
-  ranked: readonly RankedCallee[],
-  startIndex: number,
-  cwd: string,
-  verdicts: ReadonlyMap<string, boolean>,
-): string[] {
+function buildArtifactCandidates(ranked: readonly RankedCallee[], cwd: string): string[] {
   const files = new Set<string>();
-  for (let i = startIndex; i < ranked.length && files.size < BUILD_ARTIFACT_PROBE_BATCH; i++) {
-    const { filePath } = parseSymbolKey(ranked[i][0]);
-    if (verdicts.has(filePath) || isExcludedByRoleOrLocation(filePath, cwd)) continue;
-    files.add(filePath);
+  for (const [calleeKey] of ranked) {
+    const { filePath } = parseSymbolKey(calleeKey);
+    if (!files.has(filePath) && !isExcludedByRoleOrLocation(filePath, cwd)) files.add(filePath);
   }
   return [...files];
 }
 
-async function loadBuildArtifactVerdicts(
-  files: readonly string[],
-  verdicts: Map<string, boolean>,
-  probeCache: ArtifactProbeCache,
-): Promise<void> {
-  for (const filePath of files) {
-    verdicts.set(filePath, await isBuildArtifact(filePath, probeCache));
+async function loadBuildArtifacts(files: readonly string[]): Promise<ReadonlySet<string>> {
+  const probeCache = createArtifactProbeCache();
+  const artifacts = new Set<string>();
+  for (let start = 0; start < files.length; start += BUILD_ARTIFACT_PROBE_CONCURRENCY) {
+    const batch = files.slice(start, start + BUILD_ARTIFACT_PROBE_CONCURRENCY);
+    const verdicts = await Promise.all(
+      batch.map((filePath) => isBuildArtifact(filePath, probeCache)),
+    );
+    batch.forEach((filePath, index) => {
+      if (verdicts[index]) artifacts.add(filePath);
+    });
   }
+  return artifacts;
 }
 
 function relatedSymbolNames(keys: Set<string> | undefined): string[] {
@@ -146,36 +143,32 @@ function modelEntryDraft(
   };
 }
 
-function composeCodebaseModel(
-  graph: FunctionCallGraph,
-  cwd: string,
-  budget: number,
-  identity: CallGraphCacheIdentity | undefined,
-  verdicts: ReadonlyMap<string, boolean>,
-): ModelComposition {
+interface ModelComposition {
+  graph: FunctionCallGraph;
+  cwd: string;
+  budget: number;
+  identity: CallGraphCacheIdentity | undefined;
+  ranked: readonly RankedCallee[];
+  buildArtifacts: ReadonlySet<string>;
+}
+
+function composeCodebaseModel(composition: ModelComposition): CodebaseModel {
+  const { graph, cwd, budget, identity, ranked, buildArtifacts } = composition;
   const modelIdentity = identity ?? {
     reviewGraphVersion: graph.builtAt || "call-graph-unknown",
     reviewGraphSignature: graph.builtAt || "call-graph-unknown",
   };
-  const ranked: RankedCallee[] = [...graph.inDegree.entries()]
-    .filter(([, score]) => score >= MIN_IN_DEGREE)
-    .sort(([, a], [, b]) => b - a);
-
   const entries: ModelEntry[] = [];
   let totalTokens = 0;
   const seenNames = new Set<string>();
 
-  for (const [index, [calleeKey, inDegree]] of ranked.entries()) {
+  for (const [calleeKey, inDegree] of ranked) {
     if (totalTokens >= budget) break;
 
     const parsedCallee = parseSymbolKey(calleeKey);
     const name = parsedCallee.symbolName ?? calleeKey;
     if (isExcludedByRoleOrLocation(parsedCallee.filePath, cwd)) continue;
-    const buildArtifact = verdicts.get(parsedCallee.filePath);
-    if (buildArtifact === undefined) {
-      return { kind: "pending", files: pendingBuildArtifactFiles(ranked, index, cwd, verdicts) };
-    }
-    if (buildArtifact) continue;
+    if (buildArtifacts.has(parsedCallee.filePath)) continue;
     if (seenNames.has(name)) continue;
     seenNames.add(name);
 
@@ -195,17 +188,14 @@ function composeCodebaseModel(
   );
 
   return {
-    kind: "complete",
-    model: {
-      version: CODEBASE_MODEL_VERSION,
-      reviewGraphVersion: modelIdentity.reviewGraphVersion,
-      reviewGraphSignature: modelIdentity.reviewGraphSignature,
-      generatedAt: new Date().toISOString(),
-      totalSymbols: graph.inDegree.size,
-      totalFiles: allFiles.size,
-      entries,
-      totalTokens,
-    },
+    version: CODEBASE_MODEL_VERSION,
+    reviewGraphVersion: modelIdentity.reviewGraphVersion,
+    reviewGraphSignature: modelIdentity.reviewGraphSignature,
+    generatedAt: new Date().toISOString(),
+    totalSymbols: graph.inDegree.size,
+    totalFiles: allFiles.size,
+    entries,
+    totalTokens,
   };
 }
 
@@ -215,13 +205,9 @@ export async function buildCodebaseModel(
   budget = DEFAULT_CODEBASE_MODEL_TOKEN_BUDGET,
   identity?: CallGraphCacheIdentity,
 ): Promise<CodebaseModel> {
-  const verdicts = new Map<string, boolean>();
-  const probeCache = createArtifactProbeCache();
-  for (;;) {
-    const composition = composeCodebaseModel(graph, cwd, budget, identity, verdicts);
-    if (composition.kind === "complete") return composition.model;
-    await loadBuildArtifactVerdicts(composition.files, verdicts, probeCache);
-  }
+  const ranked = rankCallees(graph);
+  const buildArtifacts = await loadBuildArtifacts(buildArtifactCandidates(ranked, cwd));
+  return composeCodebaseModel({ graph, cwd, budget, identity, ranked, buildArtifacts });
 }
 
 function cacheFilePath(cwd: string): string {

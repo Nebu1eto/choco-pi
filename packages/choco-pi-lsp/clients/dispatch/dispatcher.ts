@@ -189,21 +189,32 @@ function readFilePrefix(filePath: string, maxBytes = 4096): string | undefined {
   }
 }
 
-export async function createDispatchContext(
+export interface DispatchContextOptions {
+  languageRoot: string;
+  blockingOnly?: boolean;
+  modifiedRanges?: import("./types.ts").ModifiedRange[];
+  projectRoot?: string;
+  writeIndex?: number;
+  telemetryModel?: string;
+  telemetryProvider?: string;
+}
+
+export function resolveDispatchLanguageRoot(filePath: string, cwd: string): Promise<string> {
+  return resolveLanguageRootForFile(resolveRunnerPath(cwd, filePath), cwd);
+}
+
+export function createDispatchContext(
   filePath: string,
   cwd: string,
   pi: PiAgentAPI,
   facts: FactStore,
-  blockingOnly?: boolean,
-  modifiedRanges?: import("./types.ts").ModifiedRange[],
-  projectRoot?: string,
-  writeIndex?: number,
-  telemetryModel?: string,
-  telemetryProvider?: string,
-): Promise<DispatchContext> {
+  options: DispatchContextOptions,
+): DispatchContext {
+  const { blockingOnly, modifiedRanges, projectRoot, writeIndex } = options;
+  const { telemetryModel, telemetryProvider } = options;
   const absoluteFilePath = resolveRunnerPath(cwd, filePath);
   const normalizedProjectRoot = normalizeMapKey(path.resolve(projectRoot ?? cwd));
-  const normalizedCwd = normalizeMapKey(await resolveLanguageRootForFile(absoluteFilePath, cwd));
+  const normalizedCwd = normalizeMapKey(options.languageRoot);
   const normalizedFilePath = normalizeMapKey(absoluteFilePath);
   const kind = detectFileKind(normalizedFilePath);
   const fileRole = detectFileRole(normalizedFilePath, readFilePrefix(normalizedFilePath));
@@ -1009,7 +1020,8 @@ export async function dispatchLint(
   registry: RunnerRegistryContract,
 ): Promise<string> {
   await loadDispatchProjectConfig(filePath, cwd);
-  const ctx = await createDispatchContext(filePath, cwd, pi, facts, true);
+  const languageRoot = await resolveDispatchLanguageRoot(filePath, cwd);
+  const ctx = createDispatchContext(filePath, cwd, pi, facts, { languageRoot, blockingOnly: true });
 
   if (!ctx.kind) return "";
   const runners = registry.getForKind(ctx.kind, ctx.filePath);

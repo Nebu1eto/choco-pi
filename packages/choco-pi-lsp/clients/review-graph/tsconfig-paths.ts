@@ -17,11 +17,15 @@ export interface TsconfigPathMatcher {
 
 export interface TsconfigImportContext {
   readonly matchers: readonly TsconfigPathMatcher[];
-  readonly referencedProjects: ReadonlyMap<string, string>;
+  readonly configPath: string | undefined;
+  readonly cacheKey: string | undefined;
+  readonly referencedProjects: ReadonlyMap<string, string> | undefined;
 }
 
 export const EMPTY_TSCONFIG_IMPORT_CONTEXT: TsconfigImportContext = {
   matchers: [],
+  configPath: undefined,
+  cacheKey: undefined,
   referencedProjects: new Map(),
 };
 
@@ -42,8 +46,10 @@ interface ParsedConfig {
   references: string[];
 }
 
-const contextCache = new BoundedLruCache<string, TsconfigImportContext>(64);
+const matchersCache = new BoundedLruCache<string, TsconfigPathMatcher[]>(64);
+const referencesCache = new BoundedLruCache<string, ReadonlyMap<string, string>>(64);
 const contextLoads = new Map<string, Promise<TsconfigImportContext>>();
+const referenceLoads = new Map<string, Promise<ReadonlyMap<string, string>>>();
 let contextCacheEpoch = 0;
 
 interface JsoncScan {
@@ -340,29 +346,28 @@ function pathMatchers(parsed: ParsedConfig | undefined): TsconfigPathMatcher[] {
     .sort((a, b) => b.prefix.length - a.prefix.length);
 }
 
-async function readImportContext(configPath: string): Promise<TsconfigImportContext> {
-  const referencedProjects = new Map<string, string>();
-  const [parsed] = await Promise.all([
-    readConfig(configPath, new Set()),
-    collectReferencedProjects(configPath, referencedProjects, new Set()),
-  ]);
-  return { matchers: pathMatchers(parsed), referencedProjects };
+async function loadPathMatchers(
+  configPath: string,
+  cacheKey: string,
+): Promise<TsconfigPathMatcher[]> {
+  const cached = matchersCache.get(cacheKey);
+  if (cached) return cached;
+  const epoch = contextCacheEpoch;
+  const matchers = pathMatchers(await readConfig(configPath, new Set()));
+  if (epoch === contextCacheEpoch) matchersCache.set(cacheKey, matchers);
+  return matchers;
 }
 
 async function computeImportContext(
   normalizedImporterDir: string,
   homeDir: string,
 ): Promise<TsconfigImportContext> {
-  const epoch = contextCacheEpoch;
   const configDir = await findGoverningTsconfigDir(normalizedImporterDir, homeDir);
   if (!configDir) return EMPTY_TSCONFIG_IMPORT_CONTEXT;
   const configPath = path.join(configDir, "tsconfig.json");
-  const key = `${normalizedImporterDir}|${configPath}|${await dependencySignature(configPath)}`;
-  const cached = contextCache.get(key);
-  if (cached) return cached;
-  const context = await readImportContext(configPath);
-  if (epoch === contextCacheEpoch) contextCache.set(key, context);
-  return context;
+  const cacheKey = `${normalizedImporterDir}|${configPath}|${await dependencySignature(configPath)}`;
+  const matchers = await loadPathMatchers(configPath, cacheKey);
+  return { matchers, configPath, cacheKey, referencedProjects: undefined };
 }
 
 export function loadTsconfigImportContext(
@@ -378,6 +383,42 @@ export function loadTsconfigImportContext(
   });
   contextLoads.set(loadKey, load);
   return load;
+}
+
+async function collectReferencedProjectMap(
+  configPath: string,
+  cacheKey: string,
+): Promise<ReadonlyMap<string, string>> {
+  const epoch = contextCacheEpoch;
+  const projects = new Map<string, string>();
+  await collectReferencedProjects(configPath, projects, new Set());
+  if (epoch === contextCacheEpoch) referencesCache.set(cacheKey, projects);
+  return projects;
+}
+
+function loadReferencedProjectMap(
+  configPath: string,
+  cacheKey: string,
+): Promise<ReadonlyMap<string, string>> {
+  const cached = referencesCache.get(cacheKey);
+  if (cached) return Promise.resolve(cached);
+  const inFlight = referenceLoads.get(cacheKey);
+  if (inFlight) return inFlight;
+  const load = collectReferencedProjectMap(configPath, cacheKey).finally(() => {
+    if (referenceLoads.get(cacheKey) === load) referenceLoads.delete(cacheKey);
+  });
+  referenceLoads.set(cacheKey, load);
+  return load;
+}
+
+export async function withReferencedProjects(
+  context: TsconfigImportContext,
+): Promise<TsconfigImportContext> {
+  const { configPath, cacheKey } = context;
+  if (context.referencedProjects || configPath === undefined || cacheKey === undefined) {
+    return context;
+  }
+  return { ...context, referencedProjects: await loadReferencedProjectMap(configPath, cacheKey) };
 }
 
 export function aliasedImportTargets(specifier: string, context: TsconfigImportContext): string[] {
@@ -397,11 +438,13 @@ export function referencedProjectImportTarget(
   specifier: string,
   context: TsconfigImportContext,
 ): string | undefined {
-  return context.referencedProjects.get(specifier);
+  return context.referencedProjects?.get(specifier);
 }
 
 export function clearTsconfigPathsCache(): void {
   contextCacheEpoch += 1;
   contextLoads.clear();
-  contextCache.clear();
+  referenceLoads.clear();
+  matchersCache.clear();
+  referencesCache.clear();
 }

@@ -3,7 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createDispatchContext } from "../clients/dispatch/dispatcher.ts";
+import {
+  createDispatchContext,
+  resolveDispatchLanguageRoot,
+} from "../clients/dispatch/dispatcher.ts";
 import { FactStore } from "../clients/dispatch/fact-store.ts";
 import treeSitterRunner from "../clients/dispatch/runners/tree-sitter.ts";
 import type { Diagnostic, RunnerResult } from "../clients/dispatch/types.ts";
@@ -84,14 +87,11 @@ async function createWorkspace(): Promise<string> {
 async function runOn(dir: string, name: string, options: RunOptions = {}): Promise<RunnerResult> {
   const filePath = path.join(dir, name);
   const facts = new FactStore();
-  const ctx = await createDispatchContext(
-    filePath,
-    dir,
-    { getFlag: () => undefined },
-    facts,
-    options.blockingOnly,
-    options.modifiedRanges,
-  );
+  const ctx = createDispatchContext(filePath, dir, { getFlag: () => undefined }, facts, {
+    languageRoot: await resolveDispatchLanguageRoot(filePath, dir),
+    blockingOnly: options.blockingOnly,
+    modifiedRanges: options.modifiedRanges,
+  });
   if (options.contentFact !== undefined) {
     facts.setFileFact(ctx.filePath, "file.content", options.contentFact);
   }

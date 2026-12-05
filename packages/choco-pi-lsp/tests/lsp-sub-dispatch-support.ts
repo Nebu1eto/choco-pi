@@ -1,7 +1,11 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createDispatchContext, RunnerRegistry } from "../clients/dispatch/dispatcher.ts";
+import {
+  createDispatchContext,
+  resolveDispatchLanguageRoot,
+  RunnerRegistry,
+} from "../clients/dispatch/dispatcher.ts";
 import { FactStore } from "../clients/dispatch/fact-store.ts";
 import type {
   Diagnostic,
@@ -22,7 +26,7 @@ export async function createDispatchWorkspace(fileName = "module.ts"): Promise<D
   return { dir, filePath };
 }
 
-export function dispatchContextFor(
+export async function dispatchContextFor(
   workspace: DispatchWorkspace,
   flags: Record<string, boolean> = {},
   facts: FactStore = new FactStore(),
@@ -32,6 +36,7 @@ export function dispatchContextFor(
     workspace.dir,
     { getFlag: (flag: string) => flags[flag] },
     facts,
+    { languageRoot: await resolveDispatchLanguageRoot(workspace.filePath, workspace.dir) },
   );
 }
 

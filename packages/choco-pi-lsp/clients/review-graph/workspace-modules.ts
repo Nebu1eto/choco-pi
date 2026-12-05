@@ -35,6 +35,23 @@ export interface ModuleGraph {
 type WorkspaceType = "pnpm" | "npm" | "cargo" | "go";
 
 const MAX_WORKSPACE_CANDIDATES = 5_000;
+const MANIFEST_READ_CONCURRENCY = 8;
+
+async function mapManifestsInOrder<T, R>(
+  items: readonly T[],
+  read: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const settled: Array<{ index: number; value: R }> = [];
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    for (let index = nextIndex++; index < items.length; index = nextIndex++) {
+      settled.push({ index, value: await read(items[index]) });
+    }
+  };
+  const workerCount = Math.min(MANIFEST_READ_CONCURRENCY, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return settled.sort((a, b) => a.index - b.index).map((entry) => entry.value);
+}
 
 const SOURCE_EXTS = new Set([
   ".ts",
@@ -262,8 +279,8 @@ async function modulesForWorkspacePatterns(
   const expanded = await Promise.all(
     patterns.map((pattern) => expandWorkspacePattern(cwd, pattern)),
   );
-  const modules = await Promise.all(
-    expanded.flat().map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot)),
+  const modules = await mapManifestsInOrder(expanded.flat(), (pkgRoot) =>
+    moduleFromPackageJson(cwd, pkgRoot),
   );
   return modules.filter((mod): mod is WorkspaceModule => mod !== null);
 }
@@ -308,7 +325,7 @@ async function scanCargoModules(cwd: string): Promise<WorkspaceModule[]> {
   const content = await readTextFile(path.join(cwd, "Cargo.toml"));
   if (content === undefined) return [];
   const members = extractTomlArray(content, "members");
-  const modules = await Promise.all(members.map((member) => readCargoMember(cwd, member)));
+  const modules = await mapManifestsInOrder(members, (member) => readCargoMember(cwd, member));
   return modules.filter((mod): mod is WorkspaceModule => mod !== undefined);
 }
 
@@ -332,7 +349,7 @@ async function scanGoModules(cwd: string): Promise<WorkspaceModule[]> {
   const content = await readTextFile(path.join(cwd, "go.work"));
   if (content === undefined) return [];
   const dirs = [...content.matchAll(/(?:^|\s)(\.\/?[^\s)]+)/gm)].map((m) => m[1]);
-  const modules = await Promise.all(dirs.map((dir) => readGoMember(cwd, dir)));
+  const modules = await mapManifestsInOrder(dirs, (dir) => readGoMember(cwd, dir));
   return modules.filter((mod): mod is WorkspaceModule => mod !== undefined);
 }
 
