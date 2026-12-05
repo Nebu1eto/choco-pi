@@ -1,12 +1,13 @@
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, bool, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
-import * as fs from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AstGrepRuleManager } from "./ast-grep-rule-manager.ts";
 import type { AstGrepDiagnostic, AstGrepMatch, RuleDescription } from "./ast-grep-types.ts";
 import { resolvePackagePath } from "./package-root.ts";
+import { pathExists } from "./path-exists.ts";
 import {
   SgRunner,
   type SgExecutionOptions,
@@ -268,21 +269,31 @@ function parseOutlineOutput(raw: string): AstGrepOutlineResult {
 }
 
 export class AstGrepClient {
-  private readonly ruleDir: string;
+  private readonly ruleDirOverride: string;
+  private readonly projectRuleDir: string;
   private readonly log: (msg: string) => void;
-  private readonly ruleManager: AstGrepRuleManager;
+  private ruleManager: Promise<AstGrepRuleManager> | undefined;
   private readonly runner: SgRunner;
 
   constructor(ruleDir?: string, verbose = false) {
-    const projectRuleDir = path.join(process.cwd(), "rules");
-    this.ruleDir =
-      (ruleDir ?? "") ||
-      (fs.existsSync(projectRuleDir)
-        ? projectRuleDir
-        : resolvePackagePath(import.meta.url, "rules"));
+    this.ruleDirOverride = ruleDir ?? "";
+    this.projectRuleDir = path.join(process.cwd(), "rules");
     this.log = verbose ? createSubsystemLogger("ast-grep") : () => {};
-    this.ruleManager = new AstGrepRuleManager(this.ruleDir, this.log);
     this.runner = new SgRunner(verbose);
+  }
+
+  private async resolveRuleDir(): Promise<string> {
+    if (this.ruleDirOverride) return this.ruleDirOverride;
+    return (await pathExists(this.projectRuleDir))
+      ? this.projectRuleDir
+      : resolvePackagePath(import.meta.url, "rules");
+  }
+
+  private loadRuleManager(): Promise<AstGrepRuleManager> {
+    this.ruleManager ??= this.resolveRuleDir().then(
+      (ruleDir) => new AstGrepRuleManager(ruleDir, this.log),
+    );
+    return this.ruleManager;
   }
 
   ensureAvailable(): Promise<boolean> {
@@ -391,10 +402,10 @@ export class AstGrepClient {
     lang: string,
     options: { includeAnonymous?: boolean } = {},
   ): Promise<{ output?: string; error?: string }> {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "choco-pi-lsp-ast-dump-"));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-ast-dump-"));
     const tmpFile = path.join(tmpDir, `snippet.${lang.replace(/[^a-z0-9_-]/gi, "") || "txt"}`);
     try {
-      fs.writeFileSync(tmpFile, source, "utf-8");
+      await writeFile(tmpFile, source, "utf-8");
       const mode = options.includeAnonymous ? "cst" : "ast";
       const result = await this.runner.execRaw([
         "run",
@@ -416,7 +427,7 @@ export class AstGrepClient {
           `ast-grep did not return a debug AST for language ${lang}`,
       };
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await rm(tmpDir, { recursive: true, force: true });
     }
   }
 
@@ -433,15 +444,15 @@ export class AstGrepClient {
     if (validationError) return { valid: false, error: validationError };
 
     const snippet = validationSnippetFor(lang);
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "choco-pi-lsp-sg-validate-"));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-sg-validate-"));
     const tmpFile = path.join(tmpDir, `snippet.${snippet.ext}`);
     try {
-      fs.writeFileSync(tmpFile, snippet.source, "utf-8");
+      await writeFile(tmpFile, snippet.source, "utf-8");
       const args = patternValidationArgs(pattern, lang, tmpFile, options);
       return interpretPatternValidation(await this.runner.execRaw(args, 10_000, options));
     } finally {
       try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+        await rm(tmpDir, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -455,9 +466,9 @@ export class AstGrepClient {
 
     const language = /^\s*language:\s*([^\s#]+)/im.exec(ruleYaml)?.[1] ?? "typescript";
     const snippet = validationSnippetFor(language);
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "choco-pi-lsp-sg-rule-"));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-sg-rule-"));
     try {
-      fs.writeFileSync(path.join(tmpDir, `snippet.${snippet.ext}`), snippet.source, "utf-8");
+      await writeFile(path.join(tmpDir, `snippet.${snippet.ext}`), snippet.source, "utf-8");
       const result = await this.tempScanDetailed(tmpDir, ruleYaml, options);
       if (result.failure || result.error) {
         return {
@@ -472,7 +483,7 @@ export class AstGrepClient {
       return { valid: false, error: String(err) };
     } finally {
       try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+        await rm(tmpDir, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -746,7 +757,8 @@ message: found
     return output;
   }
 
-  getRuleDescription(ruleId: string): RuleDescription | undefined {
-    return this.ruleManager.loadRuleDescriptions().get(ruleId);
+  async getRuleDescription(ruleId: string): Promise<RuleDescription | undefined> {
+    const ruleManager = await this.loadRuleManager();
+    return (await ruleManager.loadRuleDescriptions()).get(ruleId);
   }
 }

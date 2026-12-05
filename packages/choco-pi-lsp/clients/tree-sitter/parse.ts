@@ -1,5 +1,14 @@
 import * as fs from "node:fs";
-import { findGrammarsDir, getParser, loadLanguage, resolveGrammarFile } from "./grammar-loader.ts";
+import { readFile } from "node:fs/promises";
+import { pathExists } from "../path-exists.ts";
+import {
+  findGrammarsDir,
+  findGrammarsDirAsync,
+  getParser,
+  loadLanguage,
+  resolveGrammarFile,
+  resolveGrammarFileAsync,
+} from "./grammar-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";
 import { dbg, recordParserCounter } from "./runtime.ts";
 import {
@@ -51,7 +60,8 @@ export async function parseFileAndUse<T>(
 
   let tree: TreeSitterTree;
   try {
-    const content = contentOverride ?? fs.readFileSync(filePath, "utf-8");
+    const content = contentOverride ?? (await readFile(filePath, "utf-8"));
+    if (core.wasmAborted) return NOT_PARSED;
     dbg(core, `File content length: ${content.length}`);
 
     const cachedTree = core.treeCache.get(filePath, content, languageId);
@@ -149,6 +159,14 @@ export function isAvailable(core: TreeSitterClientInternals): boolean {
   const dir = findGrammarsDir();
   core.grammarsDir = dir;
   return !!dir && fs.existsSync(dir);
+}
+
+export async function isAvailableAsync(core: TreeSitterClientInternals): Promise<boolean> {
+  if (core.wasmAborted) return false;
+  if (await resolveGrammarFileAsync(core, "tree-sitter-typescript.wasm")) return true;
+  const dir = await findGrammarsDirAsync();
+  core.grammarsDir = dir;
+  return !!dir && (await pathExists(dir));
 }
 
 export async function isLanguageSupported(

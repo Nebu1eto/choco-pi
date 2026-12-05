@@ -114,36 +114,79 @@ export function getRuntimeLensFlagOverride(name: string): boolean | string | und
   return runtimeFlagOverrides.get(name);
 }
 
+function configDocumentFromText(text: string): Record<string, LspDictionaryValue> {
+  const parsed: LspBoundaryValue = JSON.parse(text);
+  return asConfigObject(parsed) ?? {};
+}
+
+function readConfigDocument(configPath: string): Record<string, LspDictionaryValue> {
+  try {
+    return configDocumentFromText(fs.readFileSync(configPath, "utf-8"));
+  } catch {
+    return {};
+  }
+}
+
+async function readConfigDocumentAsync(
+  configPath: string,
+): Promise<Record<string, LspDictionaryValue>> {
+  try {
+    return configDocumentFromText(await fsPromises.readFile(configPath, "utf-8"));
+  } catch {
+    return {};
+  }
+}
+
+function assignConfigKey(
+  raw: Record<string, LspDictionaryValue>,
+  configKey: string,
+  value: boolean,
+): void {
+  const segments = configKey.split(".");
+  let target: MutableConfigDictionary = raw;
+  for (const segment of segments.slice(0, -1)) {
+    const existing = asConfigObject(target[segment]);
+    if (existing) {
+      target = existing;
+    } else {
+      const next: Record<string, LspDictionaryValue> = {};
+      target[segment] = next;
+      target = next;
+    }
+  }
+  target[segments[segments.length - 1]] = value;
+}
+
+function serializeConfigDocument(raw: Record<string, LspDictionaryValue>): string {
+  return `${JSON.stringify(raw, null, 2)}\n`;
+}
+
 export function persistPiLensGlobalConfigKey(
   configKey: string,
   value: boolean,
   configPath = getPiLensGlobalConfigPath(),
 ): boolean {
   try {
-    let raw: Record<string, LspDictionaryValue> = {};
-    try {
-      const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-      if (parsed && isObjectRecord(parsed) && !Array.isArray(parsed)) {
-        raw = parsed;
-      }
-    } catch {}
-    const segments = configKey.split(".");
-
-    let target: MutableConfigDictionary = raw;
-    for (const segment of segments.slice(0, -1)) {
-      const existing = asConfigObject(target[segment]);
-      if (existing) {
-        target = existing;
-      } else {
-        const next: Record<string, LspDictionaryValue> = {};
-        target[segment] = next;
-
-        target = next;
-      }
-    }
-    target[segments[segments.length - 1]] = value;
+    const raw = readConfigDocument(configPath);
+    assignConfigKey(raw, configKey, value);
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+    fs.writeFileSync(configPath, serializeConfigDocument(raw), "utf-8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function persistPiLensGlobalConfigKeyAsync(
+  configKey: string,
+  value: boolean,
+  configPath = getPiLensGlobalConfigPath(),
+): Promise<boolean> {
+  try {
+    const raw = await readConfigDocumentAsync(configPath);
+    assignConfigKey(raw, configKey, value);
+    await fsPromises.mkdir(path.dirname(configPath), { recursive: true });
+    await fsPromises.writeFile(configPath, serializeConfigDocument(raw), "utf-8");
     return true;
   } catch {
     return false;
@@ -290,6 +333,17 @@ export function loadPiLensGlobalConfig(
   }
 }
 
+export async function readPiLensGlobalConfigAsync(
+  configPath = getPiLensGlobalConfigPath(),
+): Promise<PiLensGlobalConfig | undefined> {
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(await fsPromises.readFile(configPath, "utf-8"));
+    return parsePiLensGlobalConfig(parsed, configPath);
+  } catch {
+    return undefined;
+  }
+}
+
 const asyncGlobalConfigCache = new Map<string, Promise<PiLensGlobalConfig | undefined>>();
 
 function parsePiLensGlobalConfigContents(
@@ -337,17 +391,18 @@ export async function loadGlobalIgnorePatterns(
   }
 }
 
-export function getGlobalWidgetDefaultVisible(configPath?: string): boolean {
-  return loadPiLensGlobalConfig(configPath)?.widget?.visible !== false;
+export async function getGlobalWidgetDefaultVisible(configPath?: string): Promise<boolean> {
+  return (await readPiLensGlobalConfigAsync(configPath))?.widget?.visible !== false;
 }
 
 export function getGlobalActionableWarningMaxFixes(configPath?: string): number | undefined {
   return loadPiLensGlobalConfig(configPath)?.actionableWarnings?.autoFix?.maxFixes;
 }
 
-export function isAutomaticTypeAcquisitionEnabled(configPath?: string): boolean {
-  if (process.env.CHOCO_PI_LSP_TYPE_ACQUISITION === "1") return true;
-  return typeAcquisitionEnabledFromConfig(loadPiLensGlobalConfig(configPath));
+export async function getGlobalActionableWarningMaxFixesAsync(
+  configPath?: string,
+): Promise<number | undefined> {
+  return (await readPiLensGlobalConfigAsync(configPath))?.actionableWarnings?.autoFix?.maxFixes;
 }
 
 export async function isAutomaticTypeAcquisitionEnabledAsync(

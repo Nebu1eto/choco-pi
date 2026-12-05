@@ -7,16 +7,22 @@ import {
   getAutofixPolicyForFile,
   getLinterPolicyForFile,
   getSpotlessKotlinFormatter,
+  getSpotlessKotlinFormatterAsync,
   hasEslintConfig,
+  hasEslintConfigAsync,
   hasKtfmtConfig,
+  hasKtfmtConfigAsync,
   hasMypyConfig,
+  hasMypyConfigAsync,
   hasSqlfluffConfig,
+  hasSqlfluffConfigAsync,
   hasYamllintConfig,
+  hasYamllintConfigAsync,
 } from "../clients/tool-policy.ts";
 
 async function withProject(
   files: Record<string, string>,
-  run: (root: string) => void,
+  run: (root: string) => void | Promise<void>,
 ): Promise<void> {
   const root = await mkdtemp(path.join(tmpdir(), "lsp-tool-policy-"));
   try {
@@ -25,7 +31,7 @@ async function withProject(
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, content);
     }
-    run(root);
+    await run(root);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -104,26 +110,36 @@ test("autofix policy picks one safe tool per language", () => {
 });
 
 test("sectioned config files count only when they declare the tool", async () => {
-  await withProject({ "pyproject.toml": "[tool.black]\n", "setup.cfg": "[mypy]\n" }, (root) => {
-    assert.equal(hasSqlfluffConfig(root), false);
-    assert.equal(hasMypyConfig(root), true);
-    assert.equal(hasYamllintConfig(root), false);
-  });
-  await withProject({ "requirements.txt": "SQLFluff==3\nyamllint\n" }, (root) => {
+  await withProject(
+    { "pyproject.toml": "[tool.black]\n", "setup.cfg": "[mypy]\n" },
+    async (root) => {
+      assert.equal(hasSqlfluffConfig(root), false);
+      assert.equal(hasMypyConfig(root), true);
+      assert.equal(hasYamllintConfig(root), false);
+      assert.equal(await hasSqlfluffConfigAsync(root), false);
+      assert.equal(await hasMypyConfigAsync(root), true);
+      assert.equal(await hasYamllintConfigAsync(root), false);
+    },
+  );
+  await withProject({ "requirements.txt": "SQLFluff==3\nyamllint\n" }, async (root) => {
     assert.equal(hasSqlfluffConfig(root), true);
     assert.equal(hasYamllintConfig(root), true);
+    assert.equal(await hasSqlfluffConfigAsync(root), true);
+    assert.equal(await hasYamllintConfigAsync(root), true);
   });
 });
 
 test("eslint config is found in files or the package.json eslintConfig field", async () => {
   await withProject(
     { "package.json": JSON.stringify({ eslintConfig: { root: true } }) },
-    (root) => {
+    async (root) => {
       assert.equal(hasEslintConfig(path.join(root, "src")), true);
+      assert.equal(await hasEslintConfigAsync(path.join(root, "src")), true);
     },
   );
-  await withProject({ "package.json": "{ not json" }, (root) => {
+  await withProject({ "package.json": "{ not json" }, async (root) => {
     assert.equal(hasEslintConfig(root), false);
+    assert.equal(await hasEslintConfigAsync(root), false);
   });
 });
 
@@ -137,8 +153,10 @@ test("spotless kotlin blocks decide the formatter, ignoring comments and strings
     "  }",
     "}",
   ].join("\n");
-  await withProject({ "build.gradle.kts": gradle }, (root) => {
+  await withProject({ "build.gradle.kts": gradle }, async (root) => {
     assert.equal(getSpotlessKotlinFormatter(root), "ktfmt");
     assert.equal(hasKtfmtConfig(root), true);
+    assert.equal(await getSpotlessKotlinFormatterAsync(root), "ktfmt");
+    assert.equal(await hasKtfmtConfigAsync(root), true);
   });
 });

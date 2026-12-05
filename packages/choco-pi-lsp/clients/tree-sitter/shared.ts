@@ -10,6 +10,7 @@ import {
   type LspBoundaryValue,
 } from "../runtime-guards.ts";
 import * as fs from "node:fs";
+import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query, Tree } from "../deps/web-tree-sitter.ts";
 import { LANGUAGE_TO_GRAMMAR } from "../grammar-source.ts";
@@ -125,6 +126,15 @@ export function grammarFileStamp(filePath: string): string | undefined {
   try {
     const stat = fs.statSync(filePath);
     return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function grammarFileStampAsync(filePath: string): Promise<string | undefined> {
+  try {
+    const stats = await stat(filePath);
+    return stats.isFile() ? `${stats.size}:${stats.mtimeMs}` : undefined;
   } catch {
     return undefined;
   }

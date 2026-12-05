@@ -1,11 +1,11 @@
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { finite, isString, type LspDictionaryValue } from "./runtime-guards.ts";
-import * as fs from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { mkdtempSync } from "node:fs";
 import { resolveOpengrepConfig } from "./opengrep-config.ts";
 import { buildOpengrepScanArgs } from "./opengrep-runtime.ts";
+import { pathExists } from "./path-exists.ts";
 import { getScratchTreeDirNames } from "./scratch-tree-policy.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import { SecurityScanClient } from "./security-scan-client.ts";
@@ -96,7 +96,7 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
     const scannedAt = new Date().toISOString();
     const bin = this.binaryPath ?? "opengrep";
     const resolved = OpengrepClient.resolveConfig(cwd);
-    const outDir = mkdtempSync(path.join(os.tmpdir(), "choco-pi-lsp-opengrep-"));
+    const outDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-opengrep-"));
     const reportPath = path.join(outDir, "opengrep-report.json");
     try {
       const result = await safeSpawnAsync(
@@ -119,7 +119,7 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
         };
       }
 
-      if (!fs.existsSync(reportPath)) {
+      if (!(await pathExists(reportPath))) {
         return {
           ...EMPTY_RESULT,
           scannedAt,
@@ -127,7 +127,7 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
         };
       }
 
-      const findings = parseOpengrepReport(fs.readFileSync(reportPath, "utf-8"));
+      const findings = parseOpengrepReport(await readFile(reportPath, "utf-8"));
       return {
         success: true,
         findings,
@@ -141,7 +141,7 @@ export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
       };
     } finally {
       try {
-        fs.rmSync(outDir, { recursive: true, force: true });
+        await rm(outDir, { recursive: true, force: true });
       } catch {}
     }
   }

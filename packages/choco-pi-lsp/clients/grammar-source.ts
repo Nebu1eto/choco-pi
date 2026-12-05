@@ -1,8 +1,9 @@
 import { compile, map, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
 import { getPackageRoot } from "./package-root.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
@@ -232,6 +233,27 @@ export function fileHasWasmMagic(filePath: string): boolean {
   }
 }
 
+export async function fileHasWasmMagicAsync(filePath: string): Promise<boolean> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, "r");
+    const head = Buffer.alloc(WASM_MAGIC.length);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    return bytesRead === head.length && hasWasmMagic(head);
+  } catch {
+    return false;
+  } finally {
+    await closeQuietly(handle);
+  }
+}
+
+async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
+  if (!handle) return;
+  try {
+    await handle.close();
+  } catch {}
+}
+
 const HTML_PREFIXES = ["<!doctype html", "<html", "<head", "<?xml"];
 
 export function describeNonWasmBody(bytes: Uint8Array): string {
@@ -282,27 +304,30 @@ export interface GrammarManifest {
 }
 
 let manifestOverride: GrammarManifest | null | undefined;
-let cachedManifest: GrammarManifest | null | undefined;
+let manifestLoad: Promise<GrammarManifest | null> | undefined;
 
 function grammarManifestPath(): string {
   return path.join(getPackageRoot(import.meta.url), "scripts", "grammars.lock.json");
 }
 
-function resolveGrammarManifest(): GrammarManifest | null {
-  if (manifestOverride !== undefined) return manifestOverride;
-  if (cachedManifest !== undefined) return cachedManifest;
+async function readGrammarManifest(): Promise<GrammarManifest | null> {
   try {
-    const raw = fs.readFileSync(grammarManifestPath(), "utf-8");
+    const raw = await readFile(grammarManifestPath(), "utf-8");
     const parsed: LspBoundaryValue = JSON.parse(raw);
-    cachedManifest = isGrammarManifest(parsed) ? parsed : null;
+    return isGrammarManifest(parsed) ? parsed : null;
   } catch {
-    cachedManifest = null;
+    return null;
   }
-  return cachedManifest;
 }
 
-function loadGrammarManifest(): GrammarManifest | null {
-  const manifest = resolveGrammarManifest();
+function resolveGrammarManifest(): Promise<GrammarManifest | null> {
+  if (manifestOverride !== undefined) return Promise.resolve(manifestOverride);
+  manifestLoad ??= readGrammarManifest();
+  return manifestLoad;
+}
+
+async function loadGrammarManifest(): Promise<GrammarManifest | null> {
+  const manifest = await resolveGrammarManifest();
   if (manifest === null) {
     recordDegradationOnce({
       kind: "grammar-blocked",
@@ -335,7 +360,7 @@ export async function downloadGrammarDetailed(
 ): Promise<GrammarDownloadResult> {
   if (isVendoredGrammar(filename)) return vendoredGrammarRefusal(filename);
   try {
-    fs.mkdirSync(destDir, { recursive: true });
+    await mkdir(destDir, { recursive: true });
     const res = await fetch(grammarSourceUrl(filename));
     if (!res.ok) {
       const retryable = res.status !== 404 && res.status !== 410;
@@ -358,7 +383,7 @@ export async function downloadGrammarDetailed(
         };
       }
     }
-    const expectedHash = loadGrammarManifest()?.grammars[filename];
+    const expectedHash = (await loadGrammarManifest())?.grammars[filename];
     if (expectedHash) {
       const actualHash = sha256Hex(data);
       if (actualHash !== expectedHash) {
@@ -371,7 +396,7 @@ export async function downloadGrammarDetailed(
         };
       }
     }
-    writeFileAtomic(path.join(destDir, filename), data, { bestEffort: false });
+    await writeFileAtomicAsync(path.join(destDir, filename), data, { bestEffort: false });
     return { ok: true, retryable: true };
   } catch {
     return { ok: false, retryable: true };

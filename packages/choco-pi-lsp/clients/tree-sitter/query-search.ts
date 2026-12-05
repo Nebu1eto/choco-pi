@@ -433,13 +433,13 @@ function regexLineMatch(file: string, lineIndex: number, match: RegExpExecArray)
   };
 }
 
-function appendLineMatches(
+async function appendLineMatches(
   file: string,
   regex: RegExp,
   matches: StructuralMatch[],
   maxResults: number,
-): void {
-  const lines = fs.readFileSync(file, "utf-8").split("\n");
+): Promise<void> {
+  const lines = (await fs.promises.readFile(file, "utf-8")).split("\n");
   for (let i = 0; i < lines.length; i++) {
     regex.lastIndex = 0;
     const match = regex.exec(lines[i]);
@@ -449,11 +449,11 @@ function appendLineMatches(
   }
 }
 
-export function regexStructuralSearch(
+export async function regexStructuralSearch(
   pattern: string,
   files: string[],
   options: { maxResults?: number } = {},
-): StructuralMatch[] {
+): Promise<StructuralMatch[]> {
   const matches: StructuralMatch[] = [];
   const maxResults = options.maxResults ?? 50;
 
@@ -469,7 +469,7 @@ export function regexStructuralSearch(
     for (const file of files) {
       if (matches.length >= maxResults) break;
       try {
-        appendLineMatches(file, regex, matches, maxResults);
+        await appendLineMatches(file, regex, matches, maxResults);
       } catch {}
     }
   } catch {}

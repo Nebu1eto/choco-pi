@@ -2,11 +2,12 @@ import { assignOptionalProperties } from "./optional-properties.ts";
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
-import * as fs from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { loadProjectIgnoreGlobs } from "./file-utils.ts";
 import { findGlobalBinary } from "./package-manager.ts";
+import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync, type SpawnResult } from "./safe-spawn.ts";
 import { createSingleFlight } from "./single-flight.ts";
 import {
@@ -436,7 +437,7 @@ export class SgRunner {
 
   private async probeExistingCommand(candidate: string): Promise<boolean> {
     try {
-      return fs.existsSync(candidate) && (await this.probeCommand(candidate, []));
+      return (await pathExists(candidate)) && (await this.probeCommand(candidate, []));
     } catch {
       return false;
     }
@@ -452,7 +453,7 @@ export class SgRunner {
       if (!prefix) return undefined;
       for (const name of ["ast-grep", "sg"]) {
         const candidate = path.join(prefix, "bin", name);
-        if (fs.existsSync(candidate) && (await this.probeCommand(candidate, []))) {
+        if ((await pathExists(candidate)) && (await this.probeCommand(candidate, []))) {
           return candidate;
         }
       }
@@ -630,20 +631,23 @@ export class SgRunner {
     };
   }
 
-  private prepareTempScan(ruleId: string, ruleYaml: string): PrepareTempScanResultContract {
+  private async prepareTempScan(
+    ruleId: string,
+    ruleYaml: string,
+  ): Promise<PrepareTempScanResultContract> {
     const sessionDir = path.join(os.tmpdir(), `choco-pi-lsp-temp-${ruleId}-${Date.now()}`);
     const rulesSubdir = path.join(sessionDir, "rules");
     const configFile = path.join(sessionDir, ".sgconfig.yml");
-    fs.mkdirSync(rulesSubdir, { recursive: true });
-    fs.writeFileSync(configFile, `ruleDirs:\n  - ./rules\n`);
-    fs.writeFileSync(path.join(rulesSubdir, `${ruleId}.yml`), ruleYaml);
+    await mkdir(rulesSubdir, { recursive: true });
+    await writeFile(configFile, `ruleDirs:\n  - ./rules\n`);
+    await writeFile(path.join(rulesSubdir, `${ruleId}.yml`), ruleYaml);
 
     return { sessionDir, configFile };
   }
 
-  private cleanupTempScan(sessionDir: string): void {
+  private async cleanupTempScan(sessionDir: string): Promise<void> {
     try {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
+      await rm(sessionDir, { recursive: true, force: true });
     } catch (err) {
       this.log(`Cleanup failed: ${err instanceof Error ? err.message : undefined}`);
     }
@@ -689,7 +693,7 @@ export class SgRunner {
     timeout = DEFAULT_EXEC_TIMEOUT_MS,
     options: SgExecutionOptions = {},
   ): Promise<SgScanResult> {
-    const { sessionDir, configFile } = this.prepareTempScan(ruleId, ruleYaml);
+    const { sessionDir, configFile } = await this.prepareTempScan(ruleId, ruleYaml);
     try {
       const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
       const { cmd: sgCmd, args: sgPre } = getSgCommand();
@@ -706,7 +710,7 @@ export class SgRunner {
       );
       return this.interpretScanResult(result, ["scan"]);
     } finally {
-      this.cleanupTempScan(sessionDir);
+      await this.cleanupTempScan(sessionDir);
     }
   }
 
@@ -729,7 +733,7 @@ export class SgRunner {
     timeout = DEFAULT_EXEC_TIMEOUT_MS,
     options: SgExecutionOptions = {},
   ): Promise<{ matches: SgMatch[]; error?: string }> {
-    const { sessionDir, configFile } = this.prepareTempScan(ruleId, ruleYaml);
+    const { sessionDir, configFile } = await this.prepareTempScan(ruleId, ruleYaml);
     try {
       const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
       const { cmd: sgCmd, args: sgPre } = getSgCommand();
@@ -771,7 +775,7 @@ export class SgRunner {
     } catch (err) {
       return { matches: [], error: String(err) };
     } finally {
-      this.cleanupTempScan(sessionDir);
+      await this.cleanupTempScan(sessionDir);
     }
   }
 

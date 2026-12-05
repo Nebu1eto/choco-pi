@@ -1,6 +1,7 @@
-import * as fs from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { RuleDescription } from "./ast-grep-types.ts";
+import { pathExists } from "./path-exists.ts";
 
 function parseRuleMessage(content: string): string | undefined {
   const msgMatch =
@@ -11,8 +12,15 @@ function parseRuleMessage(content: string): string | undefined {
   return (msgMatch[3] || msgMatch[2] || msgMatch[1]).trim();
 }
 
+async function findFirstExistingPath(candidates: readonly string[]): Promise<string | undefined> {
+  for (const candidate of candidates) {
+    if (await pathExists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export class AstGrepRuleManager {
-  private ruleDescriptions: Map<string, RuleDescription> | null = null;
+  private ruleDescriptions: Promise<Map<string, RuleDescription>> | null = null;
   private readonly ruleDir: string;
   private readonly log: (msg: string) => void;
 
@@ -21,9 +29,12 @@ export class AstGrepRuleManager {
     this.log = log;
   }
 
-  loadRuleDescriptions(): Map<string, RuleDescription> {
-    if (this.ruleDescriptions !== null) return this.ruleDescriptions;
+  loadRuleDescriptions(): Promise<Map<string, RuleDescription>> {
+    this.ruleDescriptions ??= this.readRuleDescriptions();
+    return this.ruleDescriptions;
+  }
 
+  private async readRuleDescriptions(): Promise<Map<string, RuleDescription>> {
     const descriptions = new Map<string, RuleDescription>();
     const possiblePaths = [
       path.join(this.ruleDir, "ast-grep-rules", "rules"),
@@ -31,20 +42,19 @@ export class AstGrepRuleManager {
       this.ruleDir,
     ];
 
-    const rulesPath = possiblePaths.find((p) => fs.existsSync(p));
+    const rulesPath = await findFirstExistingPath(possiblePaths);
 
     if (!rulesPath) {
       this.log(`Rule descriptions: no rules directory found in ${possiblePaths.join(", ")}`);
-      this.ruleDescriptions = descriptions;
       return descriptions;
     }
 
     try {
-      const files = fs.readdirSync(rulesPath).filter((f) => f.endsWith(".yml"));
+      const files = (await readdir(rulesPath)).filter((f) => f.endsWith(".yml"));
       this.log(`Loaded ${files.length} rule descriptions from ${rulesPath}`);
       for (const file of files) {
         const filePath = path.join(rulesPath, file);
-        const content = fs.readFileSync(filePath, "utf-8");
+        const content = await readFile(filePath, "utf-8");
         const rule = this.parseRuleYaml(content);
         if (rule) {
           descriptions.set(rule.id, rule);
@@ -56,7 +66,6 @@ export class AstGrepRuleManager {
       );
     }
 
-    this.ruleDescriptions = descriptions;
     return descriptions;
   }
 

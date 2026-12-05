@@ -1,6 +1,7 @@
 import { createSubsystemLogger } from "./extension-log.ts";
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
+import { pathExists } from "./path-exists.ts";
 import {
   firstChildOfType,
   withTreeSitterRoot,
@@ -415,8 +416,8 @@ export class ComplexityClient {
 
     let content: string;
     try {
-      if (!fs.existsSync(absolutePath)) return null;
-      content = fs.readFileSync(absolutePath, "utf-8");
+      if (!(await pathExists(absolutePath))) return null;
+      content = await readFile(absolutePath, "utf-8");
     } catch (err) {
       this.log(`Read error for ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
       return null;

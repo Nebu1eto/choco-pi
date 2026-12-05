@@ -1,10 +1,13 @@
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { TERRAGRUNT_FILENAMES } from "./file-kinds.ts";
 import { logLatency } from "./latency-logger.ts";
 import { resolvePackagePath } from "./package-root.ts";
-import { findNearestContaining, walkUpDirs } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
+import { findNearestContaining, findNearestContainingAsync, walkUpDirs } from "./path-utils.ts";
 import {
   manifestDependencyValue,
   parsePackageManifest,
@@ -1373,6 +1376,14 @@ export function getLinterPolicyForCwd(filePath: string, cwd: string): LinterPoli
     hasKtfmtConfig: hasKtfmtConfig(cwd),
     hasTflintConfig: hasTflintConfig(path.dirname(path.resolve(cwd, filePath))),
   };
+  return selectLinterPolicy(filePath, cwd, context);
+}
+
+function selectLinterPolicy(
+  filePath: string,
+  cwd: string,
+  context: LinterPolicyContext,
+): LinterPolicy | undefined {
   const policy = getLinterPolicyForFile(filePath, context);
   if (policy) {
     const conventions = getCachedProjectConventions(cwd);
@@ -1527,16 +1538,21 @@ function* walkUpDirsUntilPackageJson(cwd: string): Generator<string> {
   }
 }
 
-function findNearestPackageJsonPath(cwd: string): string | undefined {
+function* packageJsonCandidates(cwd: string): Generator<string> {
   let dir = cwd;
   const root = path.parse(dir).root;
   while (true) {
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) return pkgPath;
-    if (dir === root) break;
+    yield path.join(dir, "package.json");
+    if (dir === root) return;
     const parent = path.dirname(dir);
-    if (parent === dir) break;
+    if (parent === dir) return;
     dir = parent;
+  }
+}
+
+function findNearestPackageJsonPath(cwd: string): string | undefined {
+  for (const pkgPath of packageJsonCandidates(cwd)) {
+    if (fs.existsSync(pkgPath)) return pkgPath;
   }
   return undefined;
 }
@@ -2059,7 +2075,15 @@ function readSpotlessKotlinConfig(gradlePath: string): SpotlessKotlinConfigCache
   const mtime = fs.statSync(gradlePath).mtimeMs;
   const cached = spotlessKotlinConfigCache.get(gradlePath);
   if (cached?.mtime === mtime) return cached;
-  const source = stripGradleCommentsAndStrings(fs.readFileSync(gradlePath, "utf-8"));
+  return cacheSpotlessKotlinConfig(gradlePath, mtime, fs.readFileSync(gradlePath, "utf-8"));
+}
+
+function cacheSpotlessKotlinConfig(
+  gradlePath: string,
+  mtime: number,
+  gradleText: string,
+): SpotlessKotlinConfigCacheEntry {
+  const source = stripGradleCommentsAndStrings(gradleText);
   spotlessGradleReadCount += 1;
   const kotlinBodies = namedGradleBlockBodies(source, "spotless").flatMap((spotless) =>
     namedGradleBlockBodies(spotless, "kotlin"),
@@ -2225,4 +2249,513 @@ export function getJstsLintPolicyForCwd(cwd: string): JstsLintPolicy {
     hasOxlintConfig: hasOxlintConfig(cwd),
     hasBiomeConfig: hasBiomeConfig(cwd),
   });
+}
+
+async function readTextFileAsync(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function readJsonObjectAtAsync(filePath: string): Promise<PackageManifest | undefined> {
+  const text = await readTextFileAsync(filePath);
+  if (text === undefined) return undefined;
+  try {
+    return parsePackageManifest(text);
+  } catch {
+    return undefined;
+  }
+}
+
+async function fileIncludesAsync(filePath: string, needle: string): Promise<boolean> {
+  return (await readTextFileAsync(filePath))?.includes(needle) === true;
+}
+
+async function fileMentionsCaseInsensitiveAsync(
+  filePath: string,
+  lowercaseNeedle: string,
+): Promise<boolean> {
+  return (await readTextFileAsync(filePath))?.toLowerCase().includes(lowercaseNeedle) === true;
+}
+
+async function fileContentMatchesAsync(filePath: string, pattern: RegExp): Promise<boolean> {
+  const text = await readTextFileAsync(filePath);
+  return text !== undefined && pattern.test(text);
+}
+
+async function someBounded<T>(
+  items: readonly T[],
+  predicate: (item: T) => Promise<boolean>,
+): Promise<boolean> {
+  return (await mapBounded(items, FS_FAN_OUT_LIMIT, predicate)).includes(true);
+}
+
+async function firstExistingPath(candidates: readonly string[]): Promise<string | undefined> {
+  const present = await mapBounded(candidates, FS_FAN_OUT_LIMIT, pathExists);
+  const index = present.indexOf(true);
+  return index >= 0 ? candidates[index] : undefined;
+}
+
+function anyFileExistsInAsync(dir: string, fileNames: readonly string[]): Promise<boolean> {
+  return someBounded(fileNames, (fileName) => pathExists(path.join(dir, fileName)));
+}
+
+async function readPackageJsonRecordAsync(
+  dir: string,
+): Promise<Record<string, LspBoundaryValue> | undefined> {
+  const text = await readTextFileAsync(path.join(dir, "package.json"));
+  if (text === undefined) return undefined;
+  try {
+    const pkg: LspBoundaryValue = JSON.parse(text);
+    return isObjectRecord(pkg) ? pkg : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function* walkUpDirsUntilPackageJsonAsync(cwd: string): AsyncGenerator<string> {
+  for (const dir of walkUpDirs(cwd)) {
+    yield dir;
+    if (await pathExists(path.join(dir, "package.json"))) return;
+  }
+}
+
+async function findNearestPackageJsonPathAsync(cwd: string): Promise<string | undefined> {
+  for (const pkgPath of packageJsonCandidates(cwd)) {
+    if (await pathExists(pkgPath)) return pkgPath;
+  }
+  return undefined;
+}
+
+export async function hasNearestPackageJsonDependencyAsync(
+  cwd: string,
+  dependencyName: string,
+): Promise<boolean> {
+  const pkgPath = await findNearestPackageJsonPathAsync(cwd);
+  if (!pkgPath) return false;
+  return Boolean(manifestDependencyValue(await readJsonObjectAtAsync(pkgPath), dependencyName));
+}
+
+export async function hasNearestPackageJsonFieldAsync(
+  cwd: string,
+  fieldName: string,
+): Promise<boolean> {
+  const pkgPath = await findNearestPackageJsonPathAsync(cwd);
+  if (!pkgPath) return false;
+  return (await readJsonObjectAtAsync(pkgPath))?.[fieldName] !== undefined;
+}
+
+async function configFileDeclaresToolAsync(
+  configPath: string,
+  requiredSection: string | undefined,
+): Promise<boolean> {
+  if (!(await pathExists(configPath))) return false;
+  return requiredSection === undefined || (await fileIncludesAsync(configPath, requiredSection));
+}
+
+async function hasSectionedConfigAsync(
+  cwd: string,
+  configFiles: readonly string[],
+  requiredSections: ReadonlyMap<string, string>,
+): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    const declared = await someBounded(configFiles, (configFile) =>
+      configFileDeclaresToolAsync(path.join(dir, configFile), requiredSections.get(configFile)),
+    );
+    if (declared) return true;
+  }
+  return false;
+}
+
+async function hasDependencyMentionAsync(
+  cwd: string,
+  dependencyFiles: readonly string[],
+  dependencyName: string,
+): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    const mentioned = await someBounded(dependencyFiles, (dependencyFile) =>
+      fileMentionsCaseInsensitiveAsync(path.join(dir, dependencyFile), dependencyName),
+    );
+    if (mentioned) return true;
+  }
+  return false;
+}
+
+export async function hasEslintConfigAsync(cwd: string): Promise<boolean> {
+  for await (const dir of walkUpDirsUntilPackageJsonAsync(cwd)) {
+    if (await anyFileExistsInAsync(dir, ESLINT_CONFIGS)) return true;
+    if ((await readPackageJsonRecordAsync(dir))?.eslintConfig) return true;
+  }
+  return false;
+}
+
+export async function getBiomeConfigPathAsync(cwd: string): Promise<string | undefined> {
+  for (const dir of walkUpDirs(cwd)) {
+    const found = await firstExistingPath([
+      path.join(dir, "biome.jsonc"),
+      path.join(dir, "biome.json"),
+    ]);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export async function hasBiomeConfigAsync(cwd: string): Promise<boolean> {
+  return (await getBiomeConfigPathAsync(cwd)) !== undefined;
+}
+
+export async function hasVitePlusConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await pathExists(path.join(dir, "vite-plus.json"))) return true;
+    const pkg = await readJsonObjectAtAsync(path.join(dir, "package.json"));
+    if (declaresAnyDependency(pkg, ["vite-plus", "@voidzero-dev/vite-plus-core"])) return true;
+    const mentionsVitePlus = await someBounded(VITE_CONFIGS, (cfg) =>
+      fileContentMatchesAsync(path.join(dir, cfg), /vite-plus/),
+    );
+    if (mentionsVitePlus) return true;
+  }
+  return false;
+}
+
+export async function hasOxfmtConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, ["oxfmt.toml", ".oxfmtrc.json"])) return true;
+    if (await hasVitePlusConfigAsync(dir)) return true;
+    const pkg = await readJsonObjectAtAsync(path.join(dir, "package.json"));
+    if (declaresAnyDependency(pkg, ["oxfmt", "@oxc-project/oxfmt"])) return true;
+  }
+  return false;
+}
+
+export async function hasOxfmtSvelteConfigAsync(cwd: string): Promise<boolean> {
+  if (!(await hasNearestPackageJsonDependencyAsync(cwd, "svelte"))) return false;
+  for (const dir of walkUpDirs(cwd)) {
+    if ((await readJsonObjectAtAsync(path.join(dir, ".oxfmtrc.json")))?.svelte === true) {
+      return true;
+    }
+    if (await fileContentMatchesAsync(path.join(dir, "oxfmt.toml"), OXFMT_SVELTE_TOML_TRUE)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function hasStylelintConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, STYLELINT_CONFIGS)) return true;
+    if ((await readPackageJsonRecordAsync(dir))?.stylelint) return true;
+  }
+  return false;
+}
+
+export async function hasSqlfluffConfigAsync(cwd: string): Promise<boolean> {
+  return (
+    (await hasSectionedConfigAsync(cwd, SQLFLUFF_CONFIGS, SQLFLUFF_CONFIG_SECTIONS)) ||
+    (await hasDependencyMentionAsync(cwd, PYTHON_DEPENDENCY_FILES, "sqlfluff"))
+  );
+}
+
+export async function hasRubocopConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, RUBOCOP_CONFIGS)) return true;
+    if (await fileIncludesAsync(path.join(dir, "Gemfile"), "rubocop")) return true;
+  }
+  return false;
+}
+
+export function hasMypyConfigAsync(cwd: string): Promise<boolean> {
+  return hasSectionedConfigAsync(cwd, MYPY_CONFIGS, MYPY_CONFIG_SECTIONS);
+}
+
+export async function hasYamllintConfigAsync(cwd: string): Promise<boolean> {
+  return (
+    (await hasSectionedConfigAsync(cwd, YAMLLINT_CONFIGS, YAMLLINT_CONFIG_SECTIONS)) ||
+    (await hasDependencyMentionAsync(cwd, PYTHON_DEPENDENCY_FILES, "yamllint"))
+  );
+}
+
+async function hasNearestConfigAsync(cwd: string, names: readonly string[]): Promise<boolean> {
+  return (await findNearestContainingAsync(cwd, names)) !== undefined;
+}
+
+export function hasMarkdownlintConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, MARKDOWNLINT_CONFIGS);
+}
+
+export async function hasPrettierConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, PRETTIER_CONFIGS)) return true;
+    const pkg = await readPackageJsonRecordAsync(dir);
+    if (pkg && Object.hasOwn(pkg, "prettier")) return true;
+  }
+  return false;
+}
+
+export async function hasBlackConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await fileIncludesAsync(path.join(dir, "pyproject.toml"), "[tool.black]")) return true;
+  }
+  return hasDependencyMentionAsync(cwd, ["requirements.txt", "Pipfile"], "black");
+}
+
+export async function hasRuffConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, RUFF_PROJECT_CONFIGS)) return true;
+    if (await fileIncludesAsync(path.join(dir, "pyproject.toml"), "[tool.ruff]")) return true;
+  }
+  return false;
+}
+
+export async function markdownlintConfigArgsAsync(cwd: string): Promise<string[]> {
+  return configArgsWithFallback(
+    await hasMarkdownlintConfigAsync(cwd),
+    ["--config"],
+    "config/markdownlint/core.json",
+  );
+}
+
+export async function ruffConfigArgsAsync(cwd: string): Promise<string[]> {
+  return configArgsWithFallback(
+    await hasRuffConfigAsync(cwd),
+    ["--config"],
+    "config/ruff/core.toml",
+  );
+}
+
+export async function biomeConfigArgsAsync(cwd: string): Promise<string[]> {
+  if (await getBiomeConfigPathAsync(cwd)) return [];
+  return ["--config-path=" + resolvePackagePath(import.meta.url, "config/biome/core.jsonc")];
+}
+
+export function hasGolangciConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, GOLANGCI_CONFIGS);
+}
+
+export function hasTflintConfigAsync(startDir: string): Promise<boolean> {
+  return hasNearestConfigAsync(startDir, [".tflint.hcl"]);
+}
+
+export function hasClangFormatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".clang-format", "_clang-format"]);
+}
+
+export function hasPhpCsFixerConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".php-cs-fixer.php", ".php-cs-fixer.dist.php"]);
+}
+
+export function hasStyluaConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, ["stylua.toml", ".stylua.toml"]);
+}
+
+export function hasOcamlformatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".ocamlformat"]);
+}
+
+export function hasGoogleJavaFormatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".google-java-format", ".editorconfig"]);
+}
+
+export function hasCljfmtConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".cljfmt.edn", "cljfmt.edn", ".cljfmt"]);
+}
+
+export function hasCmakeFormatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [
+    ".cmake-format",
+    ".cmake-format.yaml",
+    ".cmake-format.yml",
+    ".cmake-format.json",
+    ".cmake-format.py",
+    "cmake-format.yaml",
+    "cmake-format.yml",
+  ]);
+}
+
+export async function findPSScriptAnalyzerConfigPathAsync(
+  cwd: string,
+): Promise<string | undefined> {
+  for (const dir of walkUpDirs(cwd)) {
+    const found = await firstExistingPath(
+      PSSCRIPTANALYZER_SETTINGS_FILES.map((name) => path.join(dir, name)),
+    );
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export async function hasPSScriptAnalyzerConfigAsync(cwd: string): Promise<boolean> {
+  return (await findPSScriptAnalyzerConfigPathAsync(cwd)) !== undefined;
+}
+
+export function hasCsharpierConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [
+    ".csharpierrc",
+    ".csharpierrc.json",
+    ".csharpierrc.yaml",
+    ".csharpierrc.yml",
+  ]);
+}
+
+export function hasOrmoluConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".ormolu"]);
+}
+
+export function hasTaploConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, ["taplo.toml", ".taplo.toml"]);
+}
+
+export function hasTerraformConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".terraform.lock.hcl"]);
+}
+
+export function hasSwiftformatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".swiftformat"]);
+}
+
+export function hasFantomasConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".fantomasignore", ".editorconfig"]);
+}
+
+export function hasMixFormatConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, [".formatter.exs"]);
+}
+
+export function hasPhpstanConfigAsync(cwd: string): Promise<boolean> {
+  return hasNearestConfigAsync(cwd, PHPSTAN_CONFIGS);
+}
+
+export async function hasDetektConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, DETEKT_CONFIGS)) return true;
+  }
+  return false;
+}
+
+async function readSpotlessKotlinConfigAsync(
+  gradlePath: string,
+): Promise<SpotlessKotlinConfigCacheEntry | undefined> {
+  try {
+    const { mtimeMs } = await stat(gradlePath);
+    const cached = spotlessKotlinConfigCache.get(gradlePath);
+    if (cached?.mtime === mtimeMs) return cached;
+    return cacheSpotlessKotlinConfig(gradlePath, mtimeMs, await readFile(gradlePath, "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function spotlessFormatterOf(
+  config: SpotlessKotlinConfigCacheEntry | undefined,
+): SpotlessKotlinFormatter | undefined {
+  if (config?.ktlintConfig) return "ktlint";
+  if (config?.ktfmtConfig) return "ktfmt";
+  return undefined;
+}
+
+export async function getSpotlessKotlinFormatterAsync(
+  cwd: string,
+): Promise<SpotlessKotlinFormatter | undefined> {
+  for (const dir of walkUpDirs(cwd)) {
+    for (const gradle of KOTLIN_GRADLE_FILES) {
+      const gradlePath = path.join(dir, gradle);
+      if (!(await pathExists(gradlePath))) continue;
+      const formatter = spotlessFormatterOf(await readSpotlessKotlinConfigAsync(gradlePath));
+      if (formatter) return formatter;
+    }
+  }
+  return undefined;
+}
+
+export async function hasKtlintConfigAsync(cwd: string): Promise<boolean> {
+  return (await getSpotlessKotlinFormatterAsync(cwd)) === "ktlint";
+}
+
+export async function hasKtfmtConfigAsync(cwd: string): Promise<boolean> {
+  const spotlessFormatter = await getSpotlessKotlinFormatterAsync(cwd);
+  if (spotlessFormatter) return spotlessFormatter === "ktfmt";
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, KTFMT_CONFIG_FILES)) return true;
+    const gradleMentionsKtfmt = await someBounded(KTFMT_GRADLE_FILES, (gradle) =>
+      fileContentMatchesAsync(path.join(dir, gradle), KTFMT_GRADLE_REFERENCE),
+    );
+    if (gradleMentionsKtfmt) return true;
+  }
+  return false;
+}
+
+export async function hasJavaBuildDescriptorAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await anyFileExistsInAsync(dir, JAVA_BUILD_DESCRIPTORS)) return true;
+  }
+  return false;
+}
+
+export async function findCompiledClassesDirAsync(cwd: string): Promise<string | undefined> {
+  for (const dir of walkUpDirs(cwd)) {
+    const found = await firstExistingPath(COMPILED_CLASSES_DIRS.map((rel) => path.join(dir, rel)));
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export async function hasStandardrbConfigAsync(cwd: string): Promise<boolean> {
+  for (const dir of walkUpDirs(cwd)) {
+    if (await fileIncludesAsync(path.join(dir, "Gemfile"), "standard")) return true;
+  }
+  return false;
+}
+
+export async function getRubocopCommandAsync(
+  cwd: string,
+): Promise<GetRubocopCommandResultContract> {
+  if (await fileIncludesAsync(path.join(cwd, "Gemfile"), "rubocop")) {
+    return { cmd: "bundle", args: ["exec", "rubocop"] };
+  }
+  return { cmd: "rubocop", args: [] };
+}
+
+export async function hasOxlintConfigAsync(cwd: string): Promise<boolean> {
+  for await (const dir of walkUpDirsUntilPackageJsonAsync(cwd)) {
+    if (await anyFileExistsInAsync(dir, OXLINT_CONFIGS)) return true;
+  }
+  return hasVitePlusConfigAsync(cwd);
+}
+
+export async function getJstsLintPolicyForCwdAsync(cwd: string): Promise<JstsLintPolicy> {
+  return getJstsLintPolicy({
+    hasEslintConfig: await hasEslintConfigAsync(cwd),
+    hasOxlintConfig: await hasOxlintConfigAsync(cwd),
+    hasBiomeConfig: await hasBiomeConfigAsync(cwd),
+  });
+}
+
+async function loadLinterPolicyContext(
+  filePath: string,
+  cwd: string,
+): Promise<LinterPolicyContext> {
+  return {
+    hasEslintConfig: await hasEslintConfigAsync(cwd),
+    hasOxlintConfig: await hasOxlintConfigAsync(cwd),
+    hasBiomeConfig: await hasBiomeConfigAsync(cwd),
+    hasStylelintConfig: await hasStylelintConfigAsync(cwd),
+    hasSqlfluffConfig: await hasSqlfluffConfigAsync(cwd),
+    hasRubocopConfig: await hasRubocopConfigAsync(cwd),
+    hasYamllintConfig: await hasYamllintConfigAsync(cwd),
+    hasMarkdownlintConfig: await hasMarkdownlintConfigAsync(cwd),
+    hasGolangciConfig: await hasGolangciConfigAsync(cwd),
+    hasPhpstanConfig: await hasPhpstanConfigAsync(cwd),
+    hasMypyConfig: await hasMypyConfigAsync(cwd),
+    hasDetektConfig: await hasDetektConfigAsync(cwd),
+    hasKtfmtConfig: await hasKtfmtConfigAsync(cwd),
+    hasTflintConfig: await hasTflintConfigAsync(path.dirname(path.resolve(cwd, filePath))),
+  };
+}
+
+export async function getLinterPolicyForCwdAsync(
+  filePath: string,
+  cwd: string,
+): Promise<LinterPolicy | undefined> {
+  return selectLinterPolicy(filePath, cwd, await loadLinterPolicyContext(filePath, cwd));
 }

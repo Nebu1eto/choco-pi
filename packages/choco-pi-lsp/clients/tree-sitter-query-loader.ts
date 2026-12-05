@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { resolvePackagePath } from "./package-root.ts";
+import { pathExists } from "./path-exists.ts";
 
 const InlineTierSchema = oneOf(["blocking", "warning", "review"]);
 const ConfidenceSchema = oneOf(["low", "medium", "high"]);
@@ -59,15 +60,36 @@ function ymlFilesIn(dir: string): string[] {
     .map((file) => path.join(dir, file));
 }
 
-export function ruleFilesForLanguage(languageId: string, rootDir = process.cwd()): string[] {
+async function ymlFilesInAsync(dir: string): Promise<string[]> {
+  if (!(await pathExists(dir))) return [];
+  return (await readdir(dir))
+    .filter((file) => file.endsWith(".yml"))
+    .map((file) => path.join(dir, file));
+}
+
+function ruleDirsForLanguage(languageId: string, rootDir: string): string[] {
   const resolvedRoot = path.resolve(rootDir);
+  return ruleSourceLanguages(languageId).flatMap((lang) => [
+    path.join(resolvedRoot, "rules", "tree-sitter-queries", lang),
+    resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries", lang),
+  ]);
+}
+
+export function ruleFilesForLanguage(languageId: string, rootDir = process.cwd()): string[] {
   const files = new Set<string>();
-  for (const lang of ruleSourceLanguages(languageId)) {
-    const ruleDirs = [
-      path.join(resolvedRoot, "rules", "tree-sitter-queries", lang),
-      resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries", lang),
-    ];
-    for (const ruleFile of ruleDirs.flatMap(ymlFilesIn)) files.add(ruleFile);
+  for (const ruleFile of ruleDirsForLanguage(languageId, rootDir).flatMap(ymlFilesIn)) {
+    files.add(ruleFile);
+  }
+  return [...files];
+}
+
+export async function ruleFilesForLanguageAsync(
+  languageId: string,
+  rootDir = process.cwd(),
+): Promise<string[]> {
+  const files = new Set<string>();
+  for (const dir of ruleDirsForLanguage(languageId, rootDir)) {
+    for (const ruleFile of await ymlFilesInAsync(dir)) files.add(ruleFile);
   }
   return [...files];
 }

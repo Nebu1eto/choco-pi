@@ -4,9 +4,10 @@ import * as path from "node:path";
 import { isFileKind } from "./file-kinds.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
 import { findGlobalBinary } from "./package-manager.ts";
+import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import { createSingleFlight } from "./single-flight.ts";
-import { biomeConfigArgs } from "./tool-policy.ts";
+import { biomeConfigArgsAsync } from "./tool-policy.ts";
 import {
   type ClientAvailabilityResult,
   resolveManagedToolClient,
@@ -65,7 +66,7 @@ export class BiomeClient {
         ]
       : [path.join(resolveCwd, "node_modules", ".bin", "biome")];
     for (const p of candidates) {
-      if (fs.existsSync(p)) {
+      if (await pathExists(p)) {
         this.localBinaryByCwd.set(resolveCwd, p);
         return { cmd: p, args: [] };
       }
@@ -77,7 +78,7 @@ export class BiomeClient {
       ? [path.join(piLensBin, "biome.cmd"), path.join(piLensBin, "biome")]
       : [path.join(piLensBin, "biome")];
     for (const p of managedCandidates) {
-      if (fs.existsSync(p)) {
+      if (await pathExists(p)) {
         this.localBinaryByCwd.set(resolveCwd, p);
         return { cmd: p, args: [] };
       }
@@ -218,7 +219,7 @@ export class BiomeClient {
     }
 
     const absolutePath = path.resolve(filePath);
-    if (!fs.existsSync(absolutePath)) {
+    if (!(await pathExists(absolutePath))) {
       return {
         success: false,
         changed: false,
@@ -230,8 +231,9 @@ export class BiomeClient {
     try {
       const before = await fs.promises.readFile(absolutePath, "utf-8");
       const configCwd = cwd ?? path.dirname(absolutePath);
+      const configArgs = await biomeConfigArgsAsync(configCwd);
       const result = await this.spawnBiomeAsync(
-        ["lint", "--write", ...biomeConfigArgs(configCwd), absolutePath],
+        ["lint", "--write", ...configArgs, absolutePath],
         15000,
         configCwd,
       );

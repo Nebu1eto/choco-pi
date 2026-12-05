@@ -8,8 +8,9 @@ import {
   resolveAvailableOrInstall,
 } from "./dispatch/runners/utils/runner-helpers.ts";
 import { isFileKind } from "./file-kinds.ts";
+import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
-import { ruffConfigArgs } from "./tool-policy.ts";
+import { ruffConfigArgsAsync } from "./tool-policy.ts";
 
 export interface RuffDiagnostic {
   line: number;
@@ -79,7 +80,7 @@ export class RuffClient {
     }
 
     const absolutePath = path.resolve(filePath);
-    if (!fs.existsSync(absolutePath)) {
+    if (!(await pathExists(absolutePath))) {
       return {
         success: false,
         changed: false,
@@ -91,7 +92,7 @@ export class RuffClient {
     try {
       const before = await fs.promises.readFile(absolutePath, "utf-8");
 
-      const configArgs = ruffConfigArgs(cwd ?? path.dirname(absolutePath));
+      const configArgs = await ruffConfigArgsAsync(cwd ?? path.dirname(absolutePath));
       const spawnOpts = { timeout: 10000, cwd: cwd ?? path.dirname(absolutePath) };
 
       const pre = await safeSpawnAsync(
