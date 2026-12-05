@@ -165,6 +165,40 @@ type ToolResultReturn = {
   isError?: boolean;
 } | void;
 
+interface PreparedMutation {
+  outcome: Promise<ToolResultReturn> | ToolResultReturn;
+}
+
+const NO_MUTATION_OUTCOME: PreparedMutation = { outcome: undefined };
+
+interface PreAnalysisTurn {
+  ready: Promise<void>;
+  release: () => void;
+}
+
+const preAnalysisTails = new PathKeyedMap<Promise<void>>(normalizeEphemeralMapKey);
+
+function claimPreAnalysisTurn(filePath: string): PreAnalysisTurn {
+  const ready = preAnalysisTails.get(filePath) ?? Promise.resolve();
+  let markDone: () => void = () => undefined;
+  const done = new Promise<void>((resolve) => {
+    markDone = resolve;
+  });
+  const tail = ready.then(() => done);
+  preAnalysisTails.set(filePath, tail);
+  return {
+    ready,
+    release: () => {
+      markDone();
+      if (preAnalysisTails.get(filePath) === tail) preAnalysisTails.delete(filePath);
+    },
+  };
+}
+
+async function settlePreAnalysisTurns(filePath: string): Promise<void> {
+  await preAnalysisTails.get(filePath);
+}
+
 interface DebouncedEntry {
   timer: NodeJS.Timeout;
   promise: Promise<ToolResultReturn>;
@@ -1102,6 +1136,7 @@ async function runAnalysisPipeline(
   } catch (pipelineErr) {
     return reportPipelineCrash(run, analysis, telemetry, pipelineErr);
   } finally {
+    await settlePreAnalysisTurns(filePath);
     filePipelines.delete(initialStateHash);
     if (filePipelines.size === 0) inFlightPipelines.delete(filePath);
   }
@@ -1479,32 +1514,44 @@ async function analyzeMutation(
   behaviorWarnings: BehaviorWarning[],
 ): Promise<ToolResultReturn> {
   if (isHostToolResultFailure(run.event)) return reportHostFailure(run);
+  const turn = claimPreAnalysisTurn(run.filePath);
+  let prepared: PreparedMutation;
+  try {
+    await turn.ready;
+    prepared = await prepareMutationAnalysis(run, behaviorWarnings);
+  } finally {
+    turn.release();
+  }
+  return prepared.outcome;
+}
+
+async function prepareMutationAnalysis(
+  run: MutationRun,
+  behaviorWarnings: BehaviorWarning[],
+): Promise<PreparedMutation> {
   const generation = run.deps.runtime.sessionGeneration;
   const placement = await resolveMutationPlacement(run);
-  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
   const autofixMode = resolveAutofixMode(run);
   const debounced = debounceMutation(run, autofixMode);
-  if (debounced) return debounced;
+  if (debounced) return { outcome: debounced };
 
   await run.deps.readGuard?.recordWrittenAsync(run.filePath);
-  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
   await refreshCachedExports(run);
-  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
   const [initialStateHash, writtenContent] = await Promise.all([
     getFileStateHash(run.filePath),
     readWrittenContent(run),
   ]);
-  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
   const inFlight = inFlightPipelines.get(run.filePath)?.get(initialStateHash);
-  if (inFlight) {
-    await joinInFlightPipeline(run, inFlight);
-    return;
-  }
-  if (wasAnalyzedThisTurn(run, initialStateHash)) return;
+  if (inFlight) return { outcome: joinInFlightPipeline(run, inFlight) };
+  if (wasAnalyzedThisTurn(run, initialStateHash)) return NO_MUTATION_OUTCOME;
 
   const analysis = beginAnalysis(run, autofixMode, initialStateHash, placement);
-  if (!analysis) return;
-  return runAnalysisPipeline(run, analysis, writtenContent, behaviorWarnings);
+  if (!analysis) return NO_MUTATION_OUTCOME;
+  return { outcome: runAnalysisPipeline(run, analysis, writtenContent, behaviorWarnings) };
 }
 
 export async function handleToolResult(deps: ToolResultDeps): Promise<{
