@@ -2,9 +2,9 @@ import type { LSPDiagnostic } from "../lsp/client.ts";
 import { shouldDegradeAuxiliaryLsp } from "../lsp-budget.ts";
 import { isSubagentSession } from "../subagent-mode.ts";
 import type { FileRole } from "../file-role.ts";
-import { findLocalOpengrepConfig, findLocalOpengrepConfigAsync } from "../opengrep-config.ts";
-import { findLocalTyposConfig, findLocalTyposConfigAsync } from "../typos-config.ts";
-import { findLocalZizmorConfig, findLocalZizmorConfigAsync } from "../zizmor-config.ts";
+import { findLocalOpengrepConfigAsync } from "../opengrep-config.ts";
+import { findLocalTyposConfigAsync } from "../typos-config.ts";
+import { findLocalZizmorConfigAsync } from "../zizmor-config.ts";
 import { classifyDefect } from "./diagnostic-taxonomy.ts";
 import type { DefectClass, Diagnostic, OutputSemantic } from "./types.ts";
 
@@ -14,7 +14,6 @@ export interface AuxiliaryLspProfile {
   sourceMatch: RegExp;
   killSwitchFlag?: string;
   enabledByDefault: boolean;
-  allowBlocking?: (cwd: string) => boolean;
   allowBlockingAsync?: (cwd: string) => Promise<boolean>;
   semantic: (d: LSPDiagnostic, ctx: { blockingAllowed: boolean }) => OutputSemantic;
   defectClass?: (d: LSPDiagnostic) => DefectClass | undefined;
@@ -70,7 +69,6 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     sourceMatch: /opengrep|semgrep/i,
     killSwitchFlag: "no-opengrep",
     enabledByDefault: true,
-    allowBlocking: (cwd) => Boolean(findLocalOpengrepConfig(cwd)),
     allowBlockingAsync: async (cwd) => Boolean(await findLocalOpengrepConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "opengrep", d.message ?? ""),
@@ -83,7 +81,6 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     killSwitchFlag: "no-ast-grep",
     enabledByDefault: true,
     skipTestFiles: true,
-    allowBlocking: () => true,
     allowBlockingAsync: () => Promise.resolve(true),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "ast-grep", d.message ?? ""),
@@ -94,7 +91,6 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     sourceMatch: /zizmor/i,
     killSwitchFlag: "no-zizmor",
     enabledByDefault: true,
-    allowBlocking: (cwd) => Boolean(findLocalZizmorConfig(cwd)),
     allowBlockingAsync: async (cwd) => Boolean(await findLocalZizmorConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "zizmor", d.message ?? ""),
@@ -106,7 +102,6 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     sourceMatch: /typos/i,
     killSwitchFlag: "no-typos",
     enabledByDefault: true,
-    allowBlocking: (cwd) => Boolean(findLocalTyposConfig(cwd)),
     allowBlockingAsync: async (cwd) => Boolean(await findLocalTyposConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: () => "style",
@@ -195,22 +190,6 @@ function retagWithBlockingPolicy(
   return suppressedIndices.size
     ? diagnostics.filter((_, i) => !suppressedIndices.has(i))
     : diagnostics;
-}
-
-export function retagAuxiliaryDiagnostics(
-  diagnostics: Diagnostic[],
-  rawLspDiags: readonly LSPDiagnostic[],
-  content: string,
-  ctx: RetagContext,
-): Diagnostic[] {
-  const blockingAllowedByProfile = new Map<AuxiliaryLspProfile, boolean>();
-  return retagWithBlockingPolicy(diagnostics, rawLspDiags, content, ctx, (profile) => {
-    const cached = blockingAllowedByProfile.get(profile);
-    if (cached !== undefined) return cached;
-    const allowed = profile.allowBlocking?.(ctx.cwd) ?? false;
-    blockingAllowedByProfile.set(profile, allowed);
-    return allowed;
-  });
 }
 
 function retaggedProfiles(

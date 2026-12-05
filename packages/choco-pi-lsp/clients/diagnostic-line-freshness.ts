@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import type * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import { logLatency } from "./latency-logger.ts";
 import { toProjectRelativePath } from "./path-utils.ts";
@@ -63,24 +63,6 @@ function countNewlineBytes(buffer: Buffer, bytesRead: number): number {
   return newlineCount;
 }
 
-function countNewlinesChunked(filePath: string, sizeBytes: number): number {
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(Math.min(NEWLINE_SCAN_CHUNK_BYTES, sizeBytes) || 1);
-    let newlineCount = 0;
-    let position = 0;
-    while (position < sizeBytes) {
-      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, position);
-      if (bytesRead <= 0) break;
-      newlineCount += countNewlineBytes(buffer, bytesRead);
-      position += bytesRead;
-    }
-    return newlineCount;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 async function countNewlinesChunkedAsync(filePath: string, sizeBytes: number): Promise<number> {
   const handle = await fsp.open(filePath, "r");
   try {
@@ -119,28 +101,6 @@ function rememberLineCount(
   const lineCount = newlineCount + 1;
   rememberInSharedCache(cache, filePath, { mtimeMs: stat.mtimeMs, size: stat.size, lineCount });
   return lineCount;
-}
-
-export function getCachedLineCount(
-  filePath: string,
-  cache: LineCountCache = sharedLineCountCache,
-): number | undefined {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    return undefined;
-  }
-  const cached = cachedLineCountFor(cache, filePath, stat);
-  if (cached !== undefined) return cached;
-  if (stat.size > MAX_GATE_BYTES) return undefined;
-  let newlineCount: number;
-  try {
-    newlineCount = countNewlinesChunked(filePath, stat.size);
-  } catch {
-    return undefined;
-  }
-  return rememberLineCount(cache, filePath, stat, newlineCount);
 }
 
 export async function getCachedLineCountAsync(
@@ -183,17 +143,6 @@ interface DemotePastEofArgs<T> {
   diagnostics: readonly T[];
   lineCountCache?: LineCountCache;
   resync?: (filePath: string) => void;
-}
-
-export function demotePastEofDiagnostics<T extends PastEofDiagnosticLike>(
-  args: DemotePastEofArgs<T>,
-): PastEofGateResult<T> {
-  const { diagnostics } = args;
-  if (diagnostics.length === 0) {
-    return { diagnostics: [], demotedCount: 0 };
-  }
-  const lineCount = getCachedLineCount(args.filePath, args.lineCountCache ?? sharedLineCountCache);
-  return applyPastEofGate(args, lineCount);
 }
 
 export async function demotePastEofDiagnosticsAsync<T extends PastEofDiagnosticLike>(
@@ -254,7 +203,7 @@ export function resyncDocumentOnPastEof(filePath: string): void {
     try {
       const [{ getLSPService }, content] = await Promise.all([
         import("./lsp/index.ts"),
-        fs.promises.readFile(filePath, "utf-8"),
+        fsp.readFile(filePath, "utf-8"),
       ]);
       await getLSPService().openFile(filePath, content, {
         preserveDiagnostics: false,

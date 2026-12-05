@@ -1,6 +1,6 @@
 import { arr, bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import type * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
@@ -89,14 +89,6 @@ export function advisoryPathKey(filePath: string, cwd: string): string {
   return normalizeMapKey(path.resolve(cwd, filePath));
 }
 
-function advisoryFileHash(filePath: string): string {
-  try {
-    return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-  } catch (error) {
-    return unhashableMarker(error);
-  }
-}
-
 export async function advisoryFileHashAsync(filePath: string): Promise<string> {
   try {
     return createHash("sha256")
@@ -114,26 +106,6 @@ function errorCodeOf(error: LspBoundaryValue): string {
 function unhashableMarker(error: LspBoundaryValue): string {
   const code = errorCodeOf(error);
   return code === "ENOENT" ? "missing" : `unreadable:${code}`;
-}
-
-function snapshotOne(
-  filePath: string,
-  cwd: string,
-  role: AdvisoryFileRole,
-): AdvisoryFileProvenance {
-  const resolved = path.resolve(cwd, filePath);
-  try {
-    const stat = fs.statSync(resolved);
-    return {
-      path: resolved,
-      role,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      sha256: advisoryFileHash(resolved),
-    };
-  } catch (error) {
-    return unstattableProvenance(resolved, role, error);
-  }
 }
 
 async function snapshotOneAsync(
@@ -203,15 +175,6 @@ function provenanceFrom(
   return provenance;
 }
 
-export function snapshotAdvisoryProvenance(
-  args: SnapshotAdvisoryProvenanceArgs,
-): AdvisoryProvenance {
-  const files = uniqueProvenanceFiles(args).map((file) =>
-    snapshotOne(file.path, args.cwd, file.role),
-  );
-  return provenanceFrom(args, files);
-}
-
 export async function snapshotAdvisoryProvenanceAsync(
   args: SnapshotAdvisoryProvenanceArgs,
 ): Promise<AdvisoryProvenance> {
@@ -273,21 +236,6 @@ function capturedMarkerCheck(
   return undefined;
 }
 
-function checkCapturedFile(captured: AdvisoryFileProvenance, cwd: string): CapturedFileCheck {
-  const resolved = path.resolve(cwd, captured.path);
-  const key = advisoryPathKey(resolved, cwd);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(resolved);
-  } catch (error) {
-    return unstattableFileCheck(captured, key, errorCodeOf(error));
-  }
-  return (
-    capturedMarkerCheck(captured, key) ??
-    capturedContentCheck(captured, key, stat, advisoryFileHash(resolved))
-  );
-}
-
 async function checkCapturedFileAsync(
   captured: AdvisoryFileProvenance,
   cwd: string,
@@ -303,20 +251,6 @@ async function checkCapturedFileAsync(
   return (
     capturedMarkerCheck(captured, key) ??
     capturedContentCheck(captured, key, stat, await advisoryFileHashAsync(resolved))
-  );
-}
-
-export function validateAdvisoryProvenance(
-  record: { provenance?: unknown },
-  cwd: string,
-  runtime?: Pick<RuntimeCoordinator, "telemetrySessionId" | "projectSeq" | "turnIndex">,
-): AdvisoryValidation {
-  const provenance = parseAdvisoryProvenance(record.provenance);
-  if (!provenance) return malformedProvenanceValidation();
-  return summarizeProvenanceChecks(
-    provenance,
-    provenance.files.map((captured) => checkCapturedFile(captured, cwd)),
-    runtime,
   );
 }
 

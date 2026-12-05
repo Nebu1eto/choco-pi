@@ -13,8 +13,8 @@ import { resolveAstGrepNativeExe } from "../clients/lsp/wait-policy/index.ts";
 import { resolvePackagePath } from "../clients/package-root.ts";
 import {
   _resetBaselineSgconfigForTests,
-  getAstGrepRuleSources,
-  resolveBaselineSgconfig,
+  getAstGrepRuleSourcesAsync,
+  resolveBaselineSgconfigAsync,
 } from "../clients/sgconfig.ts";
 
 const packageRoot = resolvePackagePath(import.meta.url);
@@ -134,7 +134,7 @@ async function bundledRuleIds(dir: string): Promise<string[]> {
 }
 
 test("the runner rule loader keeps every bundled rule document", async () => {
-  const sources = getAstGrepRuleSources(packageRoot);
+  const sources = await getAstGrepRuleSourcesAsync(packageRoot);
   assert.ok(sources.length > 0);
   for (const source of sources) {
     assert.equal(source.origin, "bundled");
@@ -186,7 +186,7 @@ test("the ast-grep CLI scans the materialized bundled baseline", async (t) => {
     return;
   }
   _resetBaselineSgconfigForTests();
-  const config = resolveBaselineSgconfig(packageRoot);
+  const config = await resolveBaselineSgconfigAsync(packageRoot);
   assert.ok(config, "no baseline sgconfig was materialized");
   const mergedDir = config.replace(/\.sgconfig\.yml$/, ".rules");
   const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-ast-grep-cli-"));

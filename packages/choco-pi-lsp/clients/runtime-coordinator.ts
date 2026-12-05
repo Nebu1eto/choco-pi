@@ -1,6 +1,5 @@
 import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import { randomBytes } from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ActionableWarningRecord } from "./actionable-warnings.ts";
 import type { FunctionCallGraph } from "./call-graph.ts";
@@ -207,11 +206,6 @@ export class RuntimeCoordinator {
     this._cascadeSessionStats.runs += 1;
     this._cascadeSessionStats.diagnosticsSurfaced += diagnosticsSurfaced;
     this._cascadeSessionStats.coldSnapshotTouches += coldSnapshotTouches;
-  }
-
-  updateGitGuardStatus(hasBlockers: boolean, output: string): void {
-    this._gitGuardHasBlockers = hasBlockers || this.getInlineBlockersSnapshot().length > 0;
-    this.applyGitGuardSummary(output, () => this.getInlineBlockersSnapshot());
   }
 
   async updateGitGuardStatusAsync(hasBlockers: boolean, output: string): Promise<void> {
@@ -640,24 +634,6 @@ export class RuntimeCoordinator {
     if (!existing.sources.every((source) => covered.has(source))) return false;
     this._pendingInlineBlockers.delete(key);
     return true;
-  }
-
-  reconcileInlineBlockers(): void {
-    const survivors: Array<[string, InlineBlockerRecord]> = [];
-    for (const [displayPath, value] of this._pendingInlineBlockers.entries()) {
-      if (fs.existsSync(displayPath)) survivors.push([displayPath, value]);
-    }
-    if (survivors.length !== this._pendingInlineBlockers.size) {
-      this._pendingInlineBlockers.clear();
-      for (const [displayPath, value] of survivors) {
-        this._pendingInlineBlockers.set(displayPath, value);
-      }
-    }
-  }
-
-  getInlineBlockersSnapshot(): InlineBlockerRecord[] {
-    this.reconcileInlineBlockers();
-    return [...this._pendingInlineBlockers.values()];
   }
 
   async reconcileInlineBlockersAsync(): Promise<void> {

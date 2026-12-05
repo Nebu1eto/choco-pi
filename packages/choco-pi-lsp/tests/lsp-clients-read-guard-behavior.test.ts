@@ -39,8 +39,8 @@ function readRange(
   offset: number,
   limit: number,
   extra: Partial<ReadRecord> = {},
-): void {
-  guard.recordRead({
+): Promise<void> {
+  return guard.recordReadAsync({
     filePath,
     requestedOffset: offset,
     requestedLimit: limit,
@@ -60,12 +60,12 @@ async function guardWithStaleRead(
   timestamp = READ_AT,
 ): Promise<ReadGuard> {
   const reader = createReadGuard(`reader-${path.basename(filePath)}`);
-  readRange(reader, filePath, 1, 20);
+  await readRange(reader, filePath, 1, 20);
   const record = reader.exportState().reads[0]?.[1][0];
   assert.ok(record);
   await writeFile(filePath, text(newLines));
   const guard = createReadGuard(`stale-${path.basename(filePath)}`);
-  guard.recordRead({ ...record, timestamp });
+  await guard.recordReadAsync({ ...record, timestamp });
   return guard;
 }
 
@@ -94,7 +94,7 @@ test("edits to unread files are blocked unless exempted or authored this session
     guard.addExemption(source);
     assert.deepEqual(await guard.checkEdit(source, [1, 2]), { action: "allow" });
     assert.equal((await guard.checkEdit(source, [1, 2])).action, "block");
-    guard.recordWritten(authored);
+    await guard.recordWrittenAsync(authored);
     assert.deepEqual(await guard.checkEdit(authored, [1, 1]), { action: "allow" });
     const lenient = createReadGuard("lenient", {
       mode: "warn",
@@ -108,7 +108,7 @@ test("edits must stay inside a read range, its context lines, or a read symbol",
   await withFiles(async (write) => {
     const source = await write("a.ts", LINES);
     const guard = createReadGuard("coverage");
-    readRange(guard, source, 1, 10);
+    await readRange(guard, source, 1, 10);
     assert.deepEqual(await guard.checkEdit(source), { action: "allow" });
     assert.deepEqual(await guard.checkEdit(source, [11, 13]), { action: "allow" });
     const outside = await guard.checkEdit(source, [20, 22]);
@@ -134,7 +134,7 @@ test("edits must stay inside a read range, its context lines, or a read symbol",
       ).action,
       "block",
     );
-    guard.recordSymbolRead(
+    await guard.recordSymbolReadAsync(
       source,
       { name: "fn", kind: "function", startLine: 25, endLine: 35 },
       1,
@@ -200,7 +200,7 @@ test("modified files block until re-read unless the edited lines are unchanged",
   await withFiles(async (write) => {
     const bound = await write("d.ts", LINES);
     const guard = createReadGuard("modified");
-    readRange(guard, bound, 1, 20, {
+    await readRange(guard, bound, 1, 20, {
       contentBinding: { hash: "deadbeef", fullFile: true, offset: 1, limit: 40 },
     });
     const mismatch = await guard.checkEdit(bound, [2, 3]);
@@ -210,7 +210,7 @@ test("modified files block until re-read unless the edited lines are unchanged",
     );
 
     const tail = await write("c.ts", LINES);
-    readRange(guard, tail, 1, 20);
+    await readRange(guard, tail, 1, 20);
     await writeFile(tail, text([...LINES.slice(0, 30), "changed tail", ...LINES.slice(31)]));
     const future = new Date(Date.now() + 5000);
     await utimes(tail, future, future);
@@ -218,7 +218,7 @@ test("modified files block until re-read unless the edited lines are unchanged",
     assert.deepEqual(await guard.checkEdit(tail), { action: "allow" });
 
     const shifted = await write("h.ts", LINES);
-    readRange(guard, shifted, 1, 20);
+    await readRange(guard, shifted, 1, 20);
     await writeFile(shifted, text(["shifted", ...LINES]));
     await utimes(shifted, future, future);
     const modified = await guard.checkEdit(shifted, [5, 6]);
@@ -231,7 +231,7 @@ test("a recent own edit downgrades a stale range block to a warning", async () =
   await withFiles(async (write) => {
     const source = await write("f.ts", LINES);
     const guard = createReadGuard("own-edit");
-    readRange(guard, source, 1, 20, { timestamp: Date.now() - 1000 });
+    await readRange(guard, source, 1, 20, { timestamp: Date.now() - 1000 });
     assert.deepEqual(await guard.checkEdit(source, [2, 3]), { action: "allow" });
     await writeFile(source, text(["zz", ...LINES.slice(1)]));
     const future = new Date(Date.now() + 5000);

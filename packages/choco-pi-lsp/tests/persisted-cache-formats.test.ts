@@ -3,12 +3,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { validateAdvisoryProvenance } from "../clients/advisory-provenance.ts";
+import { validateAdvisoryProvenanceAsync } from "../clients/advisory-provenance.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
 import { loadCodebaseModel } from "../clients/codebase-model.ts";
 import { renderDegradationLines } from "../clients/degradation-ledger.ts";
 import { readExtensionMode } from "../clients/extension-mode.ts";
-import { getProjectDataDir } from "../clients/file-utils.ts";
+import { getProjectDataDirAsync } from "../clients/file-utils.ts";
 import { getWorklogPath, readWorklog } from "../clients/fix-worklog.ts";
 
 async function withProject(run: (cwd: string, dataDir: string) => Promise<void>): Promise<void> {
@@ -18,7 +18,7 @@ async function withProject(run: (cwd: string, dataDir: string) => Promise<void>)
   try {
     const cwd = path.join(root, "project");
     await mkdir(cwd, { recursive: true });
-    await run(cwd, getProjectDataDir(cwd));
+    await run(cwd, await getProjectDataDirAsync(cwd));
   } finally {
     if (previous === undefined) delete process.env.PILENS_DATA_DIR;
     else process.env.PILENS_DATA_DIR = previous;
@@ -121,19 +121,22 @@ test("cache meta: HEAD-format meta is fresh; wrong types are malformed", async (
       await writeFile(path.join(cacheDir, "probe.meta.json"), JSON.stringify(meta));
     };
     await write({ timestamp: new Date().toISOString(), scanDurationMs: 5, fileCount: 2, extra: 1 });
-    assert.equal(manager.inspectCache("probe", cwd), "fresh");
+    assert.equal(await manager.inspectCacheAsync("probe", cwd), "fresh");
     await write({ timestamp: new Date().toISOString() });
-    assert.equal(manager.inspectCache("probe", cwd), "fresh");
+    assert.equal(await manager.inspectCacheAsync("probe", cwd), "fresh");
     await write({ timestamp: Date.now() });
-    assert.equal(manager.inspectCache("probe", cwd), "malformed");
+    assert.equal(await manager.inspectCacheAsync("probe", cwd), "malformed");
     await write({ timestamp: new Date().toISOString(), fileCount: "2" });
-    assert.equal(manager.inspectCache("probe", cwd), "malformed");
+    assert.equal(await manager.inspectCacheAsync("probe", cwd), "malformed");
   });
 });
 
 test("advisory provenance: legacy or malformed records stay unknown, well-formed ones validate", async () => {
-  await withProject((cwd) => {
-    const unknownResult = validateAdvisoryProvenance({ provenance: { revision: {} } }, cwd);
+  await withProject(async (cwd) => {
+    const unknownResult = await validateAdvisoryProvenanceAsync(
+      { provenance: { revision: {} } },
+      cwd,
+    );
     assert.equal(unknownResult.status, "unknown");
     assert.deepEqual(unknownResult.reasons, ["malformed-or-legacy-provenance"]);
 
@@ -148,24 +151,26 @@ test("advisory provenance: legacy or malformed records stay unknown, well-formed
       },
       files: [{ path: "gone.ts", role: "source", mtimeMs: 1, size: 1, sha256: "missing" }],
     };
-    const ok = validateAdvisoryProvenance({ provenance: wellFormed }, cwd);
+    const ok = await validateAdvisoryProvenanceAsync({ provenance: wellFormed }, cwd);
     assert.notEqual(ok.reasons[0], "malformed-or-legacy-provenance");
 
     const badRole = structuredClone(wellFormed);
     badRole.files[0].role = "other";
-    assert.deepEqual(validateAdvisoryProvenance({ provenance: badRole }, cwd).reasons, [
-      "malformed-or-legacy-provenance",
-    ]);
+    assert.deepEqual(
+      (await validateAdvisoryProvenanceAsync({ provenance: badRole }, cwd)).reasons,
+      ["malformed-or-legacy-provenance"],
+    );
     const badHash = structuredClone(wellFormed);
     badHash.files[0].sha256 = "XYZ";
-    assert.deepEqual(validateAdvisoryProvenance({ provenance: badHash }, cwd).reasons, [
-      "malformed-or-legacy-provenance",
-    ]);
+    assert.deepEqual(
+      (await validateAdvisoryProvenanceAsync({ provenance: badHash }, cwd)).reasons,
+      ["malformed-or-legacy-provenance"],
+    );
     const noFiles = { ...wellFormed, files: [] };
-    assert.deepEqual(validateAdvisoryProvenance({ provenance: noFiles }, cwd).reasons, [
-      "malformed-or-legacy-provenance",
-    ]);
-    return Promise.resolve();
+    assert.deepEqual(
+      (await validateAdvisoryProvenanceAsync({ provenance: noFiles }, cwd)).reasons,
+      ["malformed-or-legacy-provenance"],
+    );
   });
 });
 

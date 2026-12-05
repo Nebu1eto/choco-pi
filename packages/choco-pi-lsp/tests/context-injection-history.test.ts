@@ -259,7 +259,11 @@ test("the actual context handler retains delivered guidance when a findings coll
   try {
     const cacheManager = new ThrowingCacheManager();
     const harness = createContextHarness({ cwd, cacheManager });
-    cacheManager.writeCache("session-start-guidance", { content: "startup guidance" }, cwd);
+    await cacheManager.writeCacheAsync(
+      "session-start-guidance",
+      { content: "startup guidance" },
+      cwd,
+    );
     const initial: AgentMessage[] = [
       user("task"),
       { role: "custom", customType: "persona", content: "persona", display: false, timestamp: 2 },
@@ -323,11 +327,15 @@ test("agent_end on completion and retry preserves append-only prefix without wak
   const cwd = await mkdtemp(join(tmpdir(), "choco-pi-lsp-ctx-"));
   try {
     const harness = createContextHarness({ cwd });
-    harness.cacheManager.writeCache("session-start-guidance", { content: "startup guidance" }, cwd);
+    await harness.cacheManager.writeCacheAsync(
+      "session-start-guidance",
+      { content: "startup guidance" },
+      cwd,
+    );
     const guidanceMsg = await deliverStartupGuidance(harness);
 
     const turn1Base: AgentMessage[] = [user("turn 1", 1), guidanceMsg];
-    harness.cacheManager.writeCache(
+    await harness.cacheManager.writeCacheAsync(
       "turn-end-findings",
       { content: "mid-turn finding", hasBlockers: false },
       cwd,
@@ -380,7 +388,7 @@ test("session reload does not duplicate guidance and compaction resets cleanly",
         display: false,
       },
     ]);
-    harness.cacheManager.writeCache(
+    await harness.cacheManager.writeCacheAsync(
       "session-start-guidance",
       { content: "reloaded guidance" },
       cwd,
@@ -389,7 +397,7 @@ test("session reload does not duplicate guidance and compaction resets cleanly",
     assert.equal(await harness.runBeforeAgentStart(), undefined);
     assert.equal(await harness.runContext([user("after reload")]), undefined);
 
-    harness.cacheManager.writeCache(
+    await harness.cacheManager.writeCacheAsync(
       "turn-end-findings",
       { content: "ephemeral finding", hasBlockers: false },
       cwd,

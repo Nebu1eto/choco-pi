@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import * as path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
 import type { Worker } from "node:worker_threads";
 import { writeFileAtomicAsync } from "../../atomic-write.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
@@ -14,6 +13,7 @@ import type { ReviewGraphPersistWorkerRequest } from "../persist-worker.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { removeFileOwnedGraphData } from "./file-update.ts";
 import { contentHashEntry } from "./graph-state.ts";
+import { gunzipAsync, gzipAsync } from "./gzip-async.ts";
 import {
   GRAPH_CHECKPOINT_FILENAME,
   gitStampMismatch,
@@ -170,7 +170,7 @@ export async function writeReviewGraphCheckpointOnMainThread(
   generation: number | undefined,
 ): Promise<void> {
   try {
-    const gzip = gzipSync(JSON.stringify(data));
+    const gzip = await gzipAsync(JSON.stringify(data));
     const checkpointPath = await reviewGraphCheckpointPath(cwd);
     await mkdir(path.dirname(checkpointPath), {
       recursive: true,
@@ -228,7 +228,7 @@ async function readCheckpointFile(checkpointPath: string): Promise<CheckpointRea
   try {
     if (!(await pathExists(checkpointPath))) return { kind: "missing" };
     const value: LspBoundaryValue = JSON.parse(
-      gunzipSync(await readFile(checkpointPath)).toString("utf-8"),
+      (await gunzipAsync(await readFile(checkpointPath))).toString("utf-8"),
     );
     return { kind: "parsed", value };
   } catch {

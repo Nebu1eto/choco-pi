@@ -11,14 +11,14 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import type * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { commitBoundedDurableStoreAsync } from "./durable-store.ts";
 import { logDispositionEvent } from "./disposition-logger.ts";
 import { publishDisposition } from "./disposition-publish.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { lineContentHash } from "./read-guard.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
@@ -156,10 +156,6 @@ function statePathIn(dataDir: string): string {
   return path.join(dataDir, "cache", "diagnostic-dispositions.json");
 }
 
-function statePath(cwd: string): string {
-  return statePathIn(getProjectDataDir(cwd));
-}
-
 async function statePathAsync(cwd: string): Promise<string> {
   return statePathIn(await getProjectDataDirAsync(cwd));
 }
@@ -178,7 +174,6 @@ const DISPOSITION_LOCK_RETRY_MS = 10;
 
 let beforeDispositionCommitForTests: (() => void) | null = null;
 let beforeDispositionCacheRefreshForTests: (() => void) | null = null;
-let dispositionStatSync: typeof fs.statSync = fs.statSync;
 
 export function _setBeforeDispositionCommitForTests(hook: (() => void) | null): void {
   beforeDispositionCommitForTests = hook;
@@ -186,52 +181,6 @@ export function _setBeforeDispositionCommitForTests(hook: (() => void) | null): 
 
 export function _setBeforeDispositionCacheRefreshForTests(hook: (() => void) | null): void {
   beforeDispositionCacheRefreshForTests = hook;
-}
-
-export function _setDispositionStatForTests(statSync: typeof fs.statSync | null): void {
-  dispositionStatSync = statSync ?? fs.statSync;
-}
-
-let multiFileReadFileSync: typeof fs.readFileSync = fs.readFileSync;
-
-export function _setMultiFileReadForTests(readFileSync: typeof fs.readFileSync | null): void {
-  multiFileReadFileSync = readFileSync ?? fs.readFileSync;
-}
-function readState(cwd: string): DispositionStateFile {
-  const p = statePath(cwd);
-  let stat: fs.Stats;
-  try {
-    stat = dispositionStatSync(p);
-  } catch {
-    if (stateCache?.path === p && stateCache.missing) {
-      return stateCache.state;
-    }
-    const empty: DispositionStateFile = {};
-    stateCache = { path: p, missing: true, mtimeMs: -1, size: -1, state: empty };
-    return empty;
-  }
-  if (
-    stateCache?.path === p &&
-    !stateCache.missing &&
-    stateCache.mtimeMs === stat.mtimeMs &&
-    stateCache.size === stat.size
-  ) {
-    return stateCache.state;
-  }
-  let state: DispositionStateFile;
-  try {
-    state = parseDispositionState(JSON.parse(fs.readFileSync(p, "utf-8")));
-  } catch {
-    state = {};
-  }
-  stateCache = {
-    path: p,
-    missing: false,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
-    state,
-  };
-  return state;
 }
 
 const stateLoadsInFlight = new Map<string, Promise<DispositionStateFile>>();
@@ -437,16 +386,6 @@ export function _resetDeferredForTests(): void {
   deferredThisSession.clear();
 }
 
-export function applyDispositions<T extends DispositionCandidate>(
-  diagnostics: T[],
-  cwd: string,
-  filePath: string,
-  content: string,
-): T[] {
-  if (!diagnostics.length) return diagnostics;
-  return filterByDispositions(diagnostics, cwd, filePath, content, readState(cwd).dispositions);
-}
-
 export async function applyDispositionsAsync<T extends DispositionCandidate>(
   diagnostics: T[],
   cwd: string,
@@ -511,28 +450,6 @@ function filterByWeakDispositions<T extends DispositionCandidate>(
     if (dispositions?.[weak]?.disposition === "suppress") return false;
     return true;
   });
-}
-
-export function applyDispositionsMultiFile<T extends DispositionCandidate>(
-  diagnostics: T[],
-  cwd: string,
-  filePathOf: (diagnostic: T) => string,
-): T[] {
-  if (!diagnostics.length) return diagnostics;
-  const dispositions = readState(cwd).dispositions;
-  if (!dispositions && deferredThisSession.size === 0) return diagnostics;
-  const groups = groupByFile(diagnostics, filePathOf);
-  const kept = new Set<T>();
-  for (const [filePath, group] of groups) {
-    let content = "";
-    try {
-      content = multiFileReadFileSync(filePath, "utf-8");
-    } catch {}
-    for (const d of filterByDispositions(group, cwd, filePath, content, dispositions)) {
-      kept.add(d);
-    }
-  }
-  return diagnostics.filter((d) => kept.has(d));
 }
 
 export async function applyDispositionsMultiFileAsync<T extends DispositionCandidate>(

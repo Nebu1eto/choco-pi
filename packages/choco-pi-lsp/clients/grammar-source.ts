@@ -1,6 +1,5 @@
 import { compile, map, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
 import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
@@ -213,24 +212,6 @@ export const WASM_MAGIC: readonly number[] = [0x00, 0x61, 0x73, 0x6d];
 export function hasWasmMagic(bytes: Uint8Array): boolean {
   if (bytes.length < WASM_MAGIC.length) return false;
   return WASM_MAGIC.every((byte, i) => bytes[i] === byte);
-}
-
-export function fileHasWasmMagic(filePath: string): boolean {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const head = Buffer.alloc(WASM_MAGIC.length);
-    const read = fs.readSync(fd, head, 0, head.length, 0);
-    return read === head.length && hasWasmMagic(head);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-  }
 }
 
 export async function fileHasWasmMagicAsync(filePath: string): Promise<boolean> {

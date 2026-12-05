@@ -1,6 +1,6 @@
 import { isObjectRecord, isString } from "./runtime-guards.ts";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -17,7 +17,7 @@ import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { load as loadYaml } from "./deps/js-yaml.ts";
 import { resolvePackagePath } from "./package-root.ts";
 import { pathExists } from "./path-exists.ts";
-import { findLocalToolConfig, findLocalToolConfigAsync } from "./path-utils.ts";
+import { findLocalToolConfigAsync } from "./path-utils.ts";
 
 export const SGCONFIG_NAMES = ["sgconfig.yml", "sgconfig.yaml"] as const;
 
@@ -65,20 +65,8 @@ interface BaselineArtifacts {
   mergedDir: string;
 }
 
-export function findLocalSgconfig(startDir: string): string | undefined {
-  return findLocalToolConfig(startDir, SGCONFIG_NAMES);
-}
-
 export function findLocalSgconfigAsync(startDir: string): Promise<string | undefined> {
   return findLocalToolConfigAsync(startDir, SGCONFIG_NAMES);
-}
-
-function canonicalDir(dir: string): string {
-  try {
-    return fs.realpathSync.native(dir);
-  } catch {
-    return path.resolve(dir);
-  }
 }
 
 async function canonicalDirAsync(dir: string): Promise<string> {
@@ -124,20 +112,6 @@ function ruleSourceCandidates(
   return candidates;
 }
 
-export function getAstGrepRuleSources(projectRoot = process.cwd()): AstGrepRuleSource[] {
-  const root = path.resolve(projectRoot || process.cwd());
-  const packageRoot = resolvePackagePath(import.meta.url);
-  const includeProject = canonicalDir(root) !== canonicalDir(packageRoot);
-  const seen = new Set<string>();
-  return ruleSourceCandidates(root, packageRoot, includeProject).filter((source) => {
-    if (!fs.existsSync(source.dir)) return false;
-    const key = canonicalDir(source.dir);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
 export async function getAstGrepRuleSourcesAsync(
   projectRoot = process.cwd(),
 ): Promise<AstGrepRuleSource[]> {
@@ -162,30 +136,16 @@ export async function shippedRuleDirsInPrecedenceOrder(
   return (await getAstGrepRuleSourcesAsync(projectRoot)).map((source) => source.dir);
 }
 
-function isYamlFileEntry(entry: fs.Dirent): boolean {
+function isYamlFileEntry(entry: Dirent): boolean {
   return entry.isFile() && /\.ya?ml$/i.test(entry.name);
 }
 
-function sortedEntries(entries: fs.Dirent[]): fs.Dirent[] {
+function sortedEntries(entries: Dirent[]): Dirent[] {
   return entries.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function collectYamlFiles(dir: string, files: string[]): void {
-  let entries: fs.Dirent[];
-  try {
-    entries = sortedEntries(fs.readdirSync(dir, { withFileTypes: true }));
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) collectYamlFiles(full, files);
-    else if (isYamlFileEntry(entry)) files.push(full);
-  }
-}
-
 async function collectYamlFilesAsync(dir: string, files: string[]): Promise<void> {
-  let entries: fs.Dirent[];
+  let entries: Dirent[];
   try {
     entries = sortedEntries(await readdir(dir, { withFileTypes: true }));
   } catch {
@@ -267,30 +227,12 @@ function cachedBundledSnapshot(
   return source.origin === "bundled" ? bundledSnapshots.get(sourceCanonicalDir) : undefined;
 }
 
-function readRuleFile(file: string): string | undefined {
-  try {
-    return fs.readFileSync(file, "utf8");
-  } catch {
-    return undefined;
-  }
-}
-
 async function readRuleFileAsync(file: string): Promise<string | undefined> {
   try {
     return await readFile(file, "utf8");
   } catch {
     return undefined;
   }
-}
-
-function snapshotRuleSource(source: AstGrepRuleSource): RuleSourceSnapshot {
-  const sourceCanonicalDir = canonicalDir(source.dir);
-  const cached = cachedBundledSnapshot(source, sourceCanonicalDir);
-  if (cached) return cached;
-  const files: string[] = [];
-  collectYamlFiles(source.dir, files);
-  const contents = files.map((file) => ({ file, content: readRuleFile(file) }));
-  return buildRuleSourceSnapshot(source, sourceCanonicalDir, contents);
 }
 
 async function snapshotRuleSourceAsync(source: AstGrepRuleSource): Promise<RuleSourceSnapshot> {
@@ -361,15 +303,6 @@ function mergedRuleWrites(sources: RuleSourceSnapshot[], mergedDir: string): Mer
   return writes;
 }
 
-function materializeMergedRuleDir(sources: RuleSourceSnapshot[], mergedDir: string): void {
-  fs.rmSync(mergedDir, { recursive: true, force: true });
-  fs.mkdirSync(mergedDir, { recursive: true });
-  for (const write of mergedRuleWrites(sources, mergedDir)) {
-    if (write.kind === "copy") fs.copyFileSync(write.source, write.destination);
-    else fs.writeFileSync(write.destination, write.content);
-  }
-}
-
 async function applyMergedRuleWrite(write: MergedRuleWrite): Promise<void> {
   if (write.kind === "copy") await copyFile(write.source, write.destination);
   else await writeFile(write.destination, write.content);
@@ -413,29 +346,6 @@ function protectedBaselineArtifacts(artifacts: BaselineArtifacts): Set<string> {
 function baselineConfigContent(mergedDir: string): string {
   const ruleDirForYaml = mergedDir.split(path.sep).join("/");
   return `ruleDirs:\n  - ${JSON.stringify(ruleDirForYaml)}\n`;
-}
-
-export function resolveBaselineSgconfig(projectRoot = process.cwd()): string | undefined {
-  const root = canonicalDir(path.resolve(projectRoot || process.cwd()));
-  const sources = getAstGrepRuleSources(root).map(snapshotRuleSource);
-  if (sources.length === 0) return undefined;
-  const fingerprint = sourceFingerprint(sources);
-  const cached = cachedBaselines.get(root);
-  if (
-    cached?.fingerprint === fingerprint &&
-    fs.existsSync(cached.path) &&
-    fs.existsSync(cached.mergedDir)
-  ) {
-    return cached.path;
-  }
-
-  const artifacts = baselineArtifacts(root);
-  fs.mkdirSync(artifacts.dir, { recursive: true });
-  cleanupStaleBaselines(artifacts.dir, protectedBaselineArtifacts(artifacts));
-  materializeMergedRuleDir(sources, artifacts.mergedDir);
-  fs.writeFileSync(artifacts.file, baselineConfigContent(artifacts.mergedDir));
-  cachedBaselines.set(root, { fingerprint, path: artifacts.file, mergedDir: artifacts.mergedDir });
-  return artifacts.file;
 }
 
 async function isCachedBaselineCurrent(
@@ -499,12 +409,6 @@ function staleBaselineCandidate(
   return keep.has(full) ? undefined : { full, recursive: isMergedDir };
 }
 
-function removeIfOlderThan(full: string, cutoff: number, recursive: boolean): void {
-  try {
-    if (fs.statSync(full).mtimeMs < cutoff) fs.rmSync(full, { recursive, force: true });
-  } catch {}
-}
-
 async function removeIfOlderThanAsync(
   candidate: StaleBaselineCandidate,
   cutoff: number,
@@ -512,16 +416,6 @@ async function removeIfOlderThanAsync(
   try {
     if ((await stat(candidate.full)).mtimeMs < cutoff) {
       await rm(candidate.full, { recursive: candidate.recursive, force: true });
-    }
-  } catch {}
-}
-
-function cleanupStaleBaselines(dir: string, keep: Set<string>): void {
-  try {
-    const cutoff = Date.now() - STALE_BASELINE_AGE_MS;
-    for (const name of fs.readdirSync(dir)) {
-      const candidate = staleBaselineCandidate(dir, name, keep);
-      if (candidate) removeIfOlderThan(candidate.full, cutoff, candidate.recursive);
     }
   } catch {}
 }

@@ -4,7 +4,6 @@ import {
   readObjectProperty,
   type LspDictionaryValue,
 } from "./runtime-guards.ts";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { getGlobalPiLensDir } from "./file-utils.ts";
@@ -33,30 +32,6 @@ const SMELL_LABELS: SMELLLABELSValues = {
 const SMELL_KEYS: SmellKey[] = ["staleCtxEmitFailed", "opengrepRespawn"];
 
 export type SmellsRollupCounts = Record<SmellKey, number>;
-
-export function tailReadText(filePath: string, maxBytes: number): string {
-  let fd: number;
-  try {
-    fd = fs.openSync(filePath, "r");
-  } catch {
-    return "";
-  }
-  try {
-    const size = fs.fstatSync(fd).size;
-    const readBytes = Math.min(size, maxBytes);
-    if (readBytes <= 0) return "";
-    const start = size - readBytes;
-    const buf = Buffer.alloc(readBytes);
-    fs.readSync(fd, buf, 0, readBytes, start);
-    return completeLinesFrom(buf, start);
-  } catch {
-    return "";
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {}
-  }
-}
 
 export async function tailReadTextAsync(filePath: string, maxBytes: number): Promise<string> {
   let handle: fsp.FileHandle;
@@ -133,16 +108,6 @@ function isStaleCtxEmitFailed(entry: Record<string, LspDictionaryValue>): boolea
 function isOpengrepRespawn(entry: Record<string, LspDictionaryValue>): boolean {
   if (entry.phase !== "lsp_server_respawn") return false;
   return readObjectProperty(entry.metadata, "serverId") === "opengrep";
-}
-
-export function countRecentSmells(
-  root: string = getGlobalPiLensDir(),
-  sessionStartMs?: number,
-): CountRecentSmellsResultContract {
-  const sinceMs = sessionStartMs ?? Date.now() - SMELLS_ROLLING_WINDOW_MS;
-  const busTail = tailReadText(path.join(root, "bus-events.log"), SMELLS_TAIL_BYTES_PER_FILE);
-  const latencyTail = tailReadText(path.join(root, "latency.log"), SMELLS_TAIL_BYTES_PER_FILE);
-  return countSmellTails(busTail, latencyTail, sinceMs);
 }
 
 export async function countRecentSmellsAsync(

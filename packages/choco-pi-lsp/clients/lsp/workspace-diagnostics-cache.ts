@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -15,15 +14,14 @@ import {
 import { finiteNum } from "./schema-guards.ts";
 import { LspDiagnosticSchema } from "./client/schemas.ts";
 import type { RuntimeGuard } from "../../tools/runtime-values.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "../file-utils.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "../atomic-write.ts";
+import { getProjectDataDirAsync } from "../file-utils.ts";
+import { writeFileAtomicAsync } from "../atomic-write.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
-import { readJsonCache, readJsonCacheAsync } from "../json-cache-read.ts";
+import { readJsonCacheAsync } from "../json-cache-read.ts";
 import { createGenerationMap } from "../generation-guard.ts";
 import { normalizeMapKey } from "../path-utils.ts";
 import type { LspBoundaryValue } from "../runtime-guards.ts";
 import {
-  loadReverseDependencyIndexFromSnapshot,
   loadReverseDependencyIndexFromSnapshotAsync,
   type ReverseDependencyIndex,
 } from "../reverse-deps.ts";
@@ -79,22 +77,12 @@ function validCacheEntries(entries: Static<typeof WorkspaceDiagnosticsCacheSchem
   return valid;
 }
 
-function cachePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", CACHE_FILE);
-}
-
 async function cachePathAsync(cwd: string): Promise<string> {
   return path.join(await getProjectDataDirAsync(cwd), "cache", CACHE_FILE);
 }
 
 const MAX_REGISTERED_CWDS = 64;
 const _registeredCwds = new Set<string>();
-
-export function clearAllWorkspaceDiagnosticsCaches(): void {
-  for (const cwd of _registeredCwds) {
-    clearWorkspaceDiagnosticsCache(cwd);
-  }
-}
 
 export async function clearAllWorkspaceDiagnosticsCachesAsync(): Promise<void> {
   await Promise.all([..._registeredCwds].map((cwd) => clearWorkspaceDiagnosticsCacheAsync(cwd)));
@@ -103,10 +91,6 @@ export async function clearAllWorkspaceDiagnosticsCachesAsync(): Promise<void> {
 const _cacheEpochs = createGenerationMap("workspace-diagnostics-cache", {
   normalizeKey: normalizeMapKey,
 });
-
-export function loadWorkspaceDiagnosticsCache(cwd: string): WorkspaceDiagnosticsCache | undefined {
-  return readJsonCache<WorkspaceDiagnosticsCache>(cachePath(cwd), parseWorkspaceDiagnosticsCache);
-}
 
 export async function loadWorkspaceDiagnosticsCacheAsync(
   cwd: string,
@@ -122,14 +106,6 @@ function parseWorkspaceDiagnosticsCache(
 ): WorkspaceDiagnosticsCache | undefined {
   if (!isWorkspaceDiagnosticsCache(parsed)) return undefined;
   return { ...parsed, entries: validCacheEntries(parsed.entries) };
-}
-
-export function saveWorkspaceDiagnosticsCache(cwd: string, cache: WorkspaceDiagnosticsCache): void {
-  const filePath = cachePath(cwd);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileAtomic(filePath, JSON.stringify(cache, null, 2), {
-    bestEffort: false,
-  });
 }
 
 const _cacheWriteChains = new Map<string, Promise<void>>();
@@ -164,17 +140,6 @@ export function saveWorkspaceDiagnosticsCacheAsync(
   );
 }
 
-export function clearWorkspaceDiagnosticsCache(cwd: string): void {
-  const root = path.resolve(cwd);
-  _cacheEpochs.bump(root);
-  try {
-    saveWorkspaceDiagnosticsCache(root, {
-      version: WORKSPACE_DIAGNOSTICS_CACHE_VERSION,
-      entries: {},
-    });
-  } catch {}
-}
-
 export async function clearWorkspaceDiagnosticsCacheAsync(cwd: string): Promise<void> {
   const root = path.resolve(cwd);
   _cacheEpochs.bump(root);
@@ -184,33 +149,6 @@ export async function clearWorkspaceDiagnosticsCacheAsync(cwd: string): Promise<
       entries: {},
     });
   } catch {}
-}
-
-export function isEntryFresh(
-  filePath: string,
-  entry: WorkspaceDiagnosticsCacheEntry,
-  getImports: (filePath: string) => string[] | undefined,
-): boolean {
-  let ownMtime: number;
-  try {
-    ownMtime = fs.statSync(filePath).mtimeMs;
-  } catch {
-    return false;
-  }
-  if (ownMtime !== entry.mtimeMs) return false;
-
-  const imports = getImports(filePath);
-  if (imports === undefined) return true;
-  for (const dep of imports) {
-    try {
-      if (fs.statSync(dep).mtimeMs > entry.scannedAt + MTIME_DRIFT_TOLERANCE_MS) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-  return true;
 }
 
 export function cacheKeyFor(filePath: string): string {
@@ -252,82 +190,6 @@ export interface WorkspaceDiagnosticsCacheLookup {
   count: number;
   binding: DiagnosticBinding;
   scannedAt: number;
-}
-
-export interface WorkspaceDiagnosticsCacheContext {
-  lookup(filePath: string, scopeKey: string): WorkspaceDiagnosticsCacheLookup | undefined;
-  record(
-    filePath: string,
-    scopeKey: string,
-    diagnostics: LSPDiagnostic[],
-    mtimeMs: number,
-    contentHash?: string,
-  ): void;
-  persist(): void;
-}
-
-export function createWorkspaceDiagnosticsCacheContext(
-  cwd: string,
-): WorkspaceDiagnosticsCacheContext {
-  const root = path.resolve(cwd);
-  if (_registeredCwds.size < MAX_REGISTERED_CWDS || _registeredCwds.has(root)) {
-    _registeredCwds.add(root);
-  }
-  const epoch = _cacheEpochs.capture(root);
-  const existing = loadWorkspaceDiagnosticsCache(root);
-  const entries = { ...existing?.entries };
-  const reverseDepsIndex = loadReverseDependencyIndexFromSnapshot({
-    cwd: root,
-  });
-  const getImports = importsResolver(reverseDepsIndex);
-  const diskBindingCache = createDiskBindingCache();
-  let dirty = false;
-
-  return {
-    lookup(filePath, scopeKey) {
-      if (!epoch.isCurrent()) return undefined;
-      const entry = entries[cacheKeyFor(filePath)];
-      if (!entry || entry.scopeKey !== scopeKey) return undefined;
-      if (!isEntryFresh(filePath, entry, getImports)) return undefined;
-      return {
-        diagnostics: entry.diagnostics,
-        count: entry.count,
-        binding: {
-          contentHash: entry.contentHash,
-          boundToCurrentDisk: diskBindingCache.boundToCurrentDisk(filePath, {
-            contentHash: entry.contentHash,
-          }),
-        },
-        scannedAt: entry.scannedAt,
-      };
-    },
-    record(filePath, scopeKey, diagnostics, mtimeMs, contentHash) {
-      entries[cacheKeyFor(filePath)] = {
-        diagnostics,
-        count: diagnostics.length,
-        mtimeMs,
-        scannedAt: Date.now(),
-        scopeKey,
-        ...(contentHash !== undefined && { contentHash }),
-      };
-      dirty = true;
-    },
-    persist() {
-      if (!dirty) return;
-      const published = epoch.guardedWrite(root, () => {
-        try {
-          saveWorkspaceDiagnosticsCache(root, {
-            version: WORKSPACE_DIAGNOSTICS_CACHE_VERSION,
-            entries,
-          });
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      if (published !== false) dirty = false;
-    },
-  };
 }
 
 export interface WorkspaceDiagnosticsCacheContextAsync {

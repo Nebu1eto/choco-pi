@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import type { CacheManager, ModifiedRange } from "./cache-manager.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
-import { toRunnerDisplayPath, toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
+import { toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
 import { getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
@@ -153,15 +153,6 @@ function codeQualityRecordFor(
   };
 }
 
-export function recordFromCodeQualityDiagnostic(
-  diagnostic: Diagnostic,
-  cwd: string,
-): CodeQualityWarningRecord | undefined {
-  if (!isCodeQualityCandidate(diagnostic)) return undefined;
-  const filePath = path.resolve(cwd, diagnostic.filePath);
-  return codeQualityRecordFor(diagnostic, cwd, filePath, toRunnerDisplayPath(cwd, filePath));
-}
-
 export async function recordFromCodeQualityDiagnosticAsync(
   diagnostic: Diagnostic,
   cwd: string,
@@ -278,17 +269,6 @@ function assembleCodeQualityWarningsReport(
       topRules,
     },
   };
-}
-
-export function buildCodeQualityWarningsReport(
-  args: CodeQualityWarningsReportArgs,
-): CodeQualityWarningsReport {
-  const cwd = path.resolve(args.cwd);
-  const merged = selectCodeQualityWarnings(args);
-  const files = groupWarningsByFile(merged).map((entry) =>
-    reportFileFor(args, entry, toRunnerDisplayPath(cwd, entry[0])),
-  );
-  return assembleCodeQualityWarningsReport(args, merged, files);
 }
 
 export async function buildCodeQualityWarningsReportAsync(

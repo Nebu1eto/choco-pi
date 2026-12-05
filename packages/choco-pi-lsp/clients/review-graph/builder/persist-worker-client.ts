@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
-import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomicAsync } from "../../atomic-write.ts";
 import { pathExists } from "../../path-exists.ts";
@@ -26,6 +25,7 @@ import type {
 } from "../persist-worker.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { rebuildIndexes } from "./graph-state.ts";
+import { gzipAsync } from "./gzip-async.ts";
 import { flushReviewGraphPersist } from "./persist-flush.ts";
 import { LEGACY_GRAPH_CACHE_FILENAME, type PersistedGraphData } from "./persist-load.ts";
 import { recordPersistFailure } from "./source-files.ts";
@@ -348,7 +348,7 @@ async function writePendingNow(
     const serializeMs = performance.now() - serializeStarted;
     const rawBytes = Buffer.byteLength(json);
     const writeStarted = performance.now();
-    const gzip = gzipSync(json);
+    const gzip = await gzipAsync(json);
     await mkdir(pending.cacheDir, { recursive: true });
     if (isSupersededPersist(key, pending)) {
       logSupersededPersist(key, pending, workerState);

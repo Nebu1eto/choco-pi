@@ -106,7 +106,6 @@ export function bindingStateLabel(value: BoundToCurrentDisk): "bound" | "mismatc
 }
 
 export interface DiskBindingCache {
-  boundToCurrentDisk(filePath: string, stored: StoredDiagnosticBinding): BoundToCurrentDisk;
   boundToCurrentDiskAsync(
     filePath: string,
     stored: StoredDiagnosticBinding,
@@ -126,27 +125,6 @@ export function createDiskBindingCache(): DiskBindingCache {
     diskHashByPath.set(filePath, entry);
   };
   return {
-    boundToCurrentDisk(filePath, stored) {
-      if (stored.contentHash === undefined) return "unknown";
-      let mtimeMs: number;
-      try {
-        mtimeMs = fs.statSync(filePath).mtimeMs;
-      } catch {
-        return "unknown";
-      }
-      let cached = diskHashByPath.get(filePath);
-      if (!cached || cached.mtimeMs !== mtimeMs) {
-        let diskHash: string;
-        try {
-          diskHash = hashDiagnosticContent(fs.readFileSync(filePath, "utf-8"));
-        } catch {
-          return "unknown";
-        }
-        cached = { mtimeMs, hash: diskHash };
-        remember(filePath, cached);
-      }
-      return cached.hash === stored.contentHash;
-    },
     async boundToCurrentDiskAsync(filePath, stored) {
       if (stored.contentHash === undefined) return "unknown";
       let mtimeMs: number;

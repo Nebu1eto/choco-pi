@@ -11,7 +11,6 @@ import { detectProjectConventionsAsync } from "../clients/project-conventions.ts
 import { scanProjectRulesAsync } from "../clients/rules-scanner.ts";
 import {
   _resetBaselineSgconfigForTests,
-  resolveBaselineSgconfig,
   resolveBaselineSgconfigAsync,
 } from "../clients/sgconfig.ts";
 import { regexStructuralSearch } from "../clients/tree-sitter/query-search.ts";
@@ -33,7 +32,7 @@ async function withTree(
   }
 }
 
-test("concurrent async baseline loads resolve to the config the sync cache reuses", async () => {
+test("concurrent async baseline loads resolve to the config a later load reuses", async () => {
   _resetBaselineSgconfigForTests();
   const packageRoot = resolvePackagePath(import.meta.url);
   const [first, second] = await Promise.all([
@@ -45,7 +44,7 @@ test("concurrent async baseline loads resolve to the config the sync cache reuse
   const mergedDir = first.replace(/\.sgconfig\.yml$/, ".rules");
   assert.match(await readFile(first, "utf8"), /^ruleDirs:\n {2}- ".+\.rules"\n$/);
   assert.ok((await readdir(mergedDir)).some((name) => name.endsWith(".yml")));
-  assert.equal(resolveBaselineSgconfig(packageRoot), first);
+  assert.equal(await resolveBaselineSgconfigAsync(packageRoot), first);
   _resetBaselineSgconfigForTests();
 });
 

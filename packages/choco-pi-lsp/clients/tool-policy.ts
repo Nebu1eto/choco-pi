@@ -1,5 +1,4 @@
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
-import * as fs from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
@@ -7,17 +6,14 @@ import { TERRAGRUNT_FILENAMES } from "./file-kinds.ts";
 import { logLatency } from "./latency-logger.ts";
 import { resolvePackagePath } from "./package-root.ts";
 import { pathExists } from "./path-exists.ts";
-import { findNearestContaining, findNearestContainingAsync, walkUpDirs } from "./path-utils.ts";
+import { findNearestContainingAsync, walkUpDirs } from "./path-utils.ts";
 import {
   manifestDependencyValue,
   parsePackageManifest,
   type PackageManifest,
 } from "./package-manifest.ts";
 import type { ProjectConventions } from "./project-conventions.ts";
-import {
-  loadProjectSnapshotWithoutWordIndex,
-  loadProjectSnapshotWithoutWordIndexAsync,
-} from "./project-snapshot.ts";
+import { loadProjectSnapshotWithoutWordIndexAsync } from "./project-snapshot.ts";
 
 type GetRubocopCommandResultContract = {
   cmd: string;
@@ -1357,47 +1353,11 @@ export function getLinterPolicyForFile(
   return linterPolicyForFileName(path.basename(filePath).toLowerCase());
 }
 
-export function getCachedProjectConventions(cwd: string): ProjectConventions | undefined {
-  const snapshot = loadProjectSnapshotWithoutWordIndex(cwd);
-  return snapshot?.conventions;
-}
-
 export async function getCachedProjectConventionsAsync(
   cwd: string,
 ): Promise<ProjectConventions | undefined> {
   const snapshot = await loadProjectSnapshotWithoutWordIndexAsync(cwd);
   return snapshot?.conventions;
-}
-
-export function getLinterPolicyForCwd(filePath: string, cwd: string): LinterPolicy | undefined {
-  const context: LinterPolicyContext = {
-    hasEslintConfig: hasEslintConfig(cwd),
-    hasOxlintConfig: hasOxlintConfig(cwd),
-    hasBiomeConfig: hasBiomeConfig(cwd),
-    hasStylelintConfig: hasStylelintConfig(cwd),
-    hasSqlfluffConfig: hasSqlfluffConfig(cwd),
-    hasRubocopConfig: hasRubocopConfig(cwd),
-    hasYamllintConfig: hasYamllintConfig(cwd),
-    hasMarkdownlintConfig: hasMarkdownlintConfig(cwd),
-    hasGolangciConfig: hasGolangciConfig(cwd),
-    hasPhpstanConfig: hasPhpstanConfig(cwd),
-    hasMypyConfig: hasMypyConfig(cwd),
-    hasDetektConfig: hasDetektConfig(cwd),
-    hasKtfmtConfig: hasKtfmtConfig(cwd),
-    hasTflintConfig: hasTflintConfig(path.dirname(path.resolve(cwd, filePath))),
-  };
-  return selectLinterPolicy(filePath, cwd, context);
-}
-
-function selectLinterPolicy(
-  filePath: string,
-  cwd: string,
-  context: LinterPolicyContext,
-): LinterPolicy | undefined {
-  const policy = getLinterPolicyForFile(filePath, context);
-  if (policy) applyFrameworkHints(policy, getCachedProjectConventions(cwd));
-  logLinterSelection(filePath, cwd, context, policy);
-  return policy;
 }
 
 async function selectLinterPolicyAsync(
@@ -1565,13 +1525,6 @@ const ESLINT_CONFIGS = [
   "eslint.config.ts",
 ];
 
-function* walkUpDirsUntilPackageJson(cwd: string): Generator<string> {
-  for (const dir of walkUpDirs(cwd)) {
-    yield dir;
-    if (fs.existsSync(path.join(dir, "package.json"))) return;
-  }
-}
-
 function* packageJsonCandidates(cwd: string): Generator<string> {
   let dir = cwd;
   const root = path.parse(dir).root;
@@ -1584,18 +1537,6 @@ function* packageJsonCandidates(cwd: string): Generator<string> {
   }
 }
 
-function readJsonObjectAt(filePath: string): PackageManifest | undefined {
-  try {
-    return parsePackageManifest(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return undefined;
-  }
-}
-
-function readExistingJsonObject(filePath: string): PackageManifest | undefined {
-  return fs.existsSync(filePath) ? readJsonObjectAt(filePath) : undefined;
-}
-
 function declaresAnyDependency(
   manifest: PackageManifest | undefined,
   dependencyNames: readonly string[],
@@ -1605,112 +1546,9 @@ function declaresAnyDependency(
   );
 }
 
-function readTextFile(filePath: string): string | undefined {
-  try {
-    return fs.readFileSync(filePath, "utf-8");
-  } catch {
-    return undefined;
-  }
-}
-
-function fileIncludes(filePath: string, needle: string): boolean {
-  return readTextFile(filePath)?.includes(needle) === true;
-}
-
-function fileMentionsCaseInsensitive(filePath: string, lowercaseNeedle: string): boolean {
-  return readTextFile(filePath)?.toLowerCase().includes(lowercaseNeedle) === true;
-}
-
-function anyFileExistsIn(dir: string, fileNames: readonly string[]): boolean {
-  return fileNames.some((fileName) => fs.existsSync(path.join(dir, fileName)));
-}
-
-function readPackageJsonRecord(dir: string): Record<string, LspBoundaryValue> | undefined {
-  const text = readTextFile(path.join(dir, "package.json"));
-  if (text === undefined) return undefined;
-  try {
-    const pkg: LspBoundaryValue = JSON.parse(text);
-    return isObjectRecord(pkg) ? pkg : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function configFileDeclaresTool(configPath: string, requiredSection: string | undefined): boolean {
-  if (!fs.existsSync(configPath)) return false;
-  return requiredSection === undefined || fileIncludes(configPath, requiredSection);
-}
-
-function hasSectionedConfig(
-  cwd: string,
-  configFiles: readonly string[],
-  requiredSections: ReadonlyMap<string, string>,
-): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    const declared = configFiles.some((configFile) =>
-      configFileDeclaresTool(path.join(dir, configFile), requiredSections.get(configFile)),
-    );
-    if (declared) return true;
-  }
-  return false;
-}
-
 const PYTHON_DEPENDENCY_FILES = ["requirements.txt", "Pipfile", "pyproject.toml"];
 
-function hasDependencyMention(
-  cwd: string,
-  dependencyFiles: readonly string[],
-  dependencyName: string,
-): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    const mentioned = dependencyFiles.some((dependencyFile) =>
-      fileMentionsCaseInsensitive(path.join(dir, dependencyFile), dependencyName),
-    );
-    if (mentioned) return true;
-  }
-  return false;
-}
-
-export function hasEslintConfig(cwd: string): boolean {
-  for (const dir of walkUpDirsUntilPackageJson(cwd)) {
-    if (anyFileExistsIn(dir, ESLINT_CONFIGS)) return true;
-    if (readPackageJsonRecord(dir)?.eslintConfig) return true;
-  }
-  return false;
-}
-
-export function hasBiomeConfig(cwd: string): boolean {
-  return getBiomeConfigPath(cwd) !== undefined;
-}
-
-export function getBiomeConfigPath(cwd: string): string | undefined {
-  for (const dir of walkUpDirs(cwd)) {
-    const jsoncPath = path.join(dir, "biome.jsonc");
-    if (fs.existsSync(jsoncPath)) return jsoncPath;
-    const jsonPath = path.join(dir, "biome.json");
-    if (fs.existsSync(jsonPath)) return jsonPath;
-  }
-  return undefined;
-}
-
 const OXFMT_SVELTE_TOML_TRUE = /(^|\n)\s*svelte\s*=\s*true\s*(\s*#.*)?(\r?\n|$)/;
-
-function fileContentMatches(filePath: string, pattern: RegExp): boolean {
-  if (!fs.existsSync(filePath)) return false;
-  try {
-    return pattern.test(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return false;
-  }
-}
-
-export function hasStylelintConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (anyFileExistsIn(dir, STYLELINT_CONFIGS)) return true;
-    if (readPackageJsonRecord(dir)?.stylelint) return true;
-  }
-  return false;
-}
 
 const SQLFLUFF_CONFIG_SECTIONS = new Map([
   ["pyproject.toml", "[tool.sqlfluff]"],
@@ -1718,54 +1556,16 @@ const SQLFLUFF_CONFIG_SECTIONS = new Map([
   ["tox.ini", "[sqlfluff]"],
 ]);
 
-export function hasSqlfluffConfig(cwd: string): boolean {
-  return (
-    hasSectionedConfig(cwd, SQLFLUFF_CONFIGS, SQLFLUFF_CONFIG_SECTIONS) ||
-    hasDependencyMention(cwd, PYTHON_DEPENDENCY_FILES, "sqlfluff")
-  );
-}
-
-export function hasRubocopConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (anyFileExistsIn(dir, RUBOCOP_CONFIGS)) return true;
-    if (fileIncludes(path.join(dir, "Gemfile"), "rubocop")) return true;
-  }
-  return false;
-}
-
 const MYPY_CONFIG_SECTIONS = new Map([
   ["setup.cfg", "[mypy]"],
   ["pyproject.toml", "[tool.mypy]"],
 ]);
-
-export function hasMypyConfig(cwd: string): boolean {
-  return hasSectionedConfig(cwd, MYPY_CONFIGS, MYPY_CONFIG_SECTIONS);
-}
 
 const YAMLLINT_CONFIG_SECTIONS = new Map([
   ["pyproject.toml", "[tool.yamllint]"],
   ["setup.cfg", "[yamllint]"],
   ["tox.ini", "[yamllint]"],
 ]);
-
-export function hasYamllintConfig(cwd: string): boolean {
-  return (
-    hasSectionedConfig(cwd, YAMLLINT_CONFIGS, YAMLLINT_CONFIG_SECTIONS) ||
-    hasDependencyMention(cwd, PYTHON_DEPENDENCY_FILES, "yamllint")
-  );
-}
-
-export function hasMarkdownlintConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, MARKDOWNLINT_CONFIGS) !== undefined;
-}
-
-export function hasRuffConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (anyFileExistsIn(dir, RUFF_PROJECT_CONFIGS)) return true;
-    if (fileIncludes(path.join(dir, "pyproject.toml"), "[tool.ruff]")) return true;
-  }
-  return false;
-}
 
 function configArgsWithFallback(
   hasConfig: boolean,
@@ -1775,39 +1575,10 @@ function configArgsWithFallback(
   return hasConfig ? [] : [...toolArgs, resolvePackagePath(import.meta.url, packageConfigPath)];
 }
 
-export function markdownlintConfigArgs(cwd: string): string[] {
-  return configArgsWithFallback(
-    hasMarkdownlintConfig(cwd),
-    ["--config"],
-    "config/markdownlint/core.json",
-  );
-}
-
-export function ruffConfigArgs(cwd: string): string[] {
-  return configArgsWithFallback(hasRuffConfig(cwd), ["--config"], "config/ruff/core.toml");
-}
-
-export function biomeConfigArgs(cwd: string): string[] {
-  if (getBiomeConfigPath(cwd)) return [];
-  return ["--config-path=" + resolvePackagePath(import.meta.url, "config/biome/core.jsonc")];
-}
-
-export function hasGolangciConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, GOLANGCI_CONFIGS) !== undefined;
-}
-
-export function hasTflintConfig(startDir: string): boolean {
-  return findNearestContaining(startDir, [".tflint.hcl"]) !== undefined;
-}
-
 const PSSCRIPTANALYZER_SETTINGS_FILES = [
   "PSScriptAnalyzerSettings.psd1",
   "ScriptAnalyzerSettings.psd1",
 ];
-
-export function hasPhpstanConfig(cwd: string): boolean {
-  return findNearestContaining(cwd, PHPSTAN_CONFIGS) !== undefined;
-}
 
 const DETEKT_CONFIGS = [
   "detekt.yml",
@@ -1815,13 +1586,6 @@ const DETEKT_CONFIGS = [
   path.join("config", "detekt", "detekt.yml"),
   path.join("detekt", "detekt.yml"),
 ];
-
-export function hasDetektConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (DETEKT_CONFIGS.some((cfg) => fs.existsSync(path.join(dir, cfg)))) return true;
-  }
-  return false;
-}
 
 const KTFMT_CONFIG_FILES = [".ktfmt", ".ktfmt.kts"];
 const KTFMT_GRADLE_FILES = [
@@ -1963,13 +1727,6 @@ function namedGradleBlockBodies(source: string, name: string): string[] {
 
 export type SpotlessKotlinFormatter = "ktlint" | "ktfmt";
 
-function readSpotlessKotlinConfig(gradlePath: string): SpotlessKotlinConfigCacheEntry {
-  const mtime = fs.statSync(gradlePath).mtimeMs;
-  const cached = spotlessKotlinConfigCache.get(gradlePath);
-  if (cached?.mtime === mtime) return cached;
-  return cacheSpotlessKotlinConfig(gradlePath, mtime, fs.readFileSync(gradlePath, "utf-8"));
-}
-
 function cacheSpotlessKotlinConfig(
   gradlePath: string,
   mtime: number,
@@ -1989,48 +1746,7 @@ function cacheSpotlessKotlinConfig(
   return config;
 }
 
-function tryReadSpotlessKotlinConfig(
-  gradlePath: string,
-): SpotlessKotlinConfigCacheEntry | undefined {
-  try {
-    return readSpotlessKotlinConfig(gradlePath);
-  } catch {
-    return undefined;
-  }
-}
-
-function spotlessKotlinFormatterIn(gradlePath: string): SpotlessKotlinFormatter | undefined {
-  if (!fs.existsSync(gradlePath)) return undefined;
-  const config = tryReadSpotlessKotlinConfig(gradlePath);
-  if (config?.ktlintConfig) return "ktlint";
-  if (config?.ktfmtConfig) return "ktfmt";
-  return undefined;
-}
-
-export function getSpotlessKotlinFormatter(cwd: string): SpotlessKotlinFormatter | undefined {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const gradle of KOTLIN_GRADLE_FILES) {
-      const formatter = spotlessKotlinFormatterIn(path.join(dir, gradle));
-      if (formatter) return formatter;
-    }
-  }
-  return undefined;
-}
-
 const KTFMT_GRADLE_REFERENCE = /ktfmt|com\.facebook\.ktfmt/i;
-
-export function hasKtfmtConfig(cwd: string): boolean {
-  const spotlessFormatter = getSpotlessKotlinFormatter(cwd);
-  if (spotlessFormatter) return spotlessFormatter === "ktfmt";
-  for (const dir of walkUpDirs(cwd)) {
-    if (anyFileExistsIn(dir, KTFMT_CONFIG_FILES)) return true;
-    const gradleMentionsKtfmt = KTFMT_GRADLE_FILES.some((gradle) =>
-      fileContentMatches(path.join(dir, gradle), KTFMT_GRADLE_REFERENCE),
-    );
-    if (gradleMentionsKtfmt) return true;
-  }
-  return false;
-}
 
 const JAVA_BUILD_DESCRIPTORS = [
   "pom.xml",
@@ -2047,42 +1763,6 @@ const COMPILED_CLASSES_DIRS = [
   path.join("bin", "main"),
 ];
 
-export function hasJavaBuildDescriptor(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (JAVA_BUILD_DESCRIPTORS.some((d) => fs.existsSync(path.join(dir, d)))) return true;
-  }
-  return false;
-}
-
-export function findCompiledClassesDir(cwd: string): string | undefined {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const rel of COMPILED_CLASSES_DIRS) {
-      const candidate = path.join(dir, rel);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return undefined;
-}
-
-export function getRubocopCommand(cwd: string): GetRubocopCommandResultContract {
-  if (fileIncludes(path.join(cwd, "Gemfile"), "rubocop")) {
-    return { cmd: "bundle", args: ["exec", "rubocop"] };
-  }
-  return { cmd: "rubocop", args: [] };
-}
-
-export function hasVitePlusConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    if (fs.existsSync(path.join(dir, "vite-plus.json"))) return true;
-    const pkg = readExistingJsonObject(path.join(dir, "package.json"));
-    if (declaresAnyDependency(pkg, ["vite-plus", "@voidzero-dev/vite-plus-core"])) return true;
-    if (VITE_CONFIGS.some((cfg) => fileContentMatches(path.join(dir, cfg), /vite-plus/))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 const OXLINT_CONFIGS = [
   ".oxlintrc.json",
   ".oxlintrc.jsonc",
@@ -2090,15 +1770,6 @@ const OXLINT_CONFIGS = [
   "oxlint.config.ts",
   "oxlint.config.mts",
 ];
-
-export function hasOxlintConfig(cwd: string): boolean {
-  for (const dir of walkUpDirsUntilPackageJson(cwd)) {
-    for (const cfg of OXLINT_CONFIGS) {
-      if (fs.existsSync(path.join(dir, cfg))) return true;
-    }
-  }
-  return hasVitePlusConfig(cwd);
-}
 
 export function getPreferredJstsLintRunners(context: JstsLintPolicyContext): JstsLintRunnerName[] {
   if (context.hasEslintConfig) return ["eslint"];
@@ -2122,14 +1793,6 @@ export function getJstsLintPolicy(context: JstsLintPolicyContext): JstsLintPolic
     }),
     hasExplicitNonBiomeLinter: hasEslint || hasOxlint,
   };
-}
-
-export function getJstsLintPolicyForCwd(cwd: string): JstsLintPolicy {
-  return getJstsLintPolicy({
-    hasEslintConfig: hasEslintConfig(cwd),
-    hasOxlintConfig: hasOxlintConfig(cwd),
-    hasBiomeConfig: hasBiomeConfig(cwd),
-  });
 }
 
 async function readTextFileAsync(filePath: string): Promise<string | undefined> {

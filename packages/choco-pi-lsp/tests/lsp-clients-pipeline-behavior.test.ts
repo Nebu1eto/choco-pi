@@ -34,7 +34,7 @@ function fakeFixer<T extends BiomeClient | RuffClient>(
 
 function formatServiceReturning(summary: () => Promise<FormatSummary>): FormatService {
   const service = new FormatService("pipeline-test");
-  service.recordRead = () => {};
+  service.recordReadAsync = async () => {};
   service.formatFile = summary;
   return service;
 }

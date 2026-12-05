@@ -37,7 +37,7 @@ class ScriptedFormatService extends FormatService {
     this.outcomes = outcomes;
   }
 
-  override recordRead(): void {}
+  override async recordReadAsync(): Promise<void> {}
 
   override async formatFile(filePath: string): Promise<FormatSummary> {
     this.formatted.push(basename(filePath));
@@ -338,8 +338,11 @@ test("agent_end reports an absent actionable-warnings cache when the writer is e
   });
 });
 
-function writeActionableReport(harness: Harness, projectSeqEnd: number | undefined): void {
-  harness.cacheManager.writeCache(
+async function writeActionableReport(
+  harness: Harness,
+  projectSeqEnd: number | undefined,
+): Promise<void> {
+  await harness.cacheManager.writeCacheAsync(
     "actionable-warnings",
     {
       generatedAt: new Date().toISOString(),
@@ -370,7 +373,7 @@ const actionableFlags = {
 
 test("agent_end skips actionable fixes for a report without a project sequence", async () => {
   await withHarness(async (harness) => {
-    writeActionableReport(harness, undefined);
+    await writeActionableReport(harness, undefined);
     await harness.run({ flags: actionableFlags });
     assert.equal(
       harness.dbg[1],
@@ -381,7 +384,7 @@ test("agent_end skips actionable fixes for a report without a project sequence",
 
 test("agent_end skips actionable fixes for a fresh report without eligible warnings", async () => {
   await withHarness(async (harness) => {
-    writeActionableReport(harness, harness.runtime.projectSeq);
+    await writeActionableReport(harness, harness.runtime.projectSeq);
     await harness.run({ flags: actionableFlags });
     assert.equal(
       harness.dbg[1],

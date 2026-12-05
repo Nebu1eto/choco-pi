@@ -1,9 +1,8 @@
 import { isProjectDiagnosticsDeltaReport, isProjectDiagnosticsSnapshot } from "./schemas.ts";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir, getProjectDataDirAsync } from "../file-utils.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "../atomic-write.ts";
+import { getProjectDataDirAsync } from "../file-utils.ts";
+import { writeFileAtomicAsync } from "../atomic-write.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { readJsonCacheAsync } from "../json-cache-read.ts";
 import { MTIME_DRIFT_TOLERANCE_MS } from "../blocker-freshness.ts";
@@ -13,10 +12,6 @@ import type { ProjectDiagnosticsDeltaReport, ProjectDiagnosticsSnapshot } from "
 export const PROJECT_DIAGNOSTICS_CACHE_VERSION = 2;
 const SNAPSHOT_CACHE_FILE = "project-diagnostics.json";
 const DELTA_CACHE_FILE = "project-diagnostics-delta.json";
-
-function cachePath(cwd: string, fileName: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", fileName);
-}
 
 async function cachePathAsync(cwd: string, fileName: string): Promise<string> {
   return path.join(await getProjectDataDirAsync(cwd), "cache", fileName);
@@ -50,15 +45,6 @@ export async function loadProjectDiagnosticsSnapshotAsync(
   cwd: string,
 ): Promise<ProjectDiagnosticsSnapshot | undefined> {
   return readJsonCacheAsync(await cachePathAsync(cwd, SNAPSHOT_CACHE_FILE), parseSnapshot);
-}
-
-export function saveProjectDiagnosticsSnapshot(
-  cwd: string,
-  snapshot: ProjectDiagnosticsSnapshot,
-): void {
-  const filePath = cachePath(cwd, SNAPSHOT_CACHE_FILE);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileAtomic(filePath, JSON.stringify(snapshot, null, 2));
 }
 
 export function saveProjectDiagnosticsSnapshotAsync(

@@ -1,6 +1,5 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { normalizeFilePathAsync, normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathAsync } from "../path-utils.ts";
 import { findFirstExistingPath } from "./path-probes.ts";
 
 interface RunnerPathCandidates {
@@ -43,18 +42,9 @@ function runnerPathCandidates(cwd: string, filePath: string): RunnerPathCandidat
   return { probes, fallback: directCandidate };
 }
 
-function resolveAgainstAncestors(cwd: string, filePath: string): string {
-  const { probes, fallback } = runnerPathCandidates(cwd, filePath);
-  return probes.find((candidate) => fs.existsSync(candidate)) ?? fallback;
-}
-
 async function resolveAgainstAncestorsAsync(cwd: string, filePath: string): Promise<string> {
   const { probes, fallback } = runnerPathCandidates(cwd, filePath);
   return (await findFirstExistingPath(probes)) ?? fallback;
-}
-
-export function resolveRunnerPath(cwd: string, filePath: string): string {
-  return normalizeMapKey(resolveAgainstAncestors(cwd, filePath));
 }
 
 export async function resolveRunnerPathAsync(cwd: string, filePath: string): Promise<string> {
@@ -67,10 +57,6 @@ function runnerDisplayPath(cwdKey: string, fileKey: string): string {
     return relative;
   }
   return fileKey;
-}
-
-export function toRunnerDisplayPath(cwd: string, filePath: string): string {
-  return runnerDisplayPath(normalizeMapKey(path.resolve(cwd)), resolveRunnerPath(cwd, filePath));
 }
 
 export async function toRunnerDisplayPathAsync(cwd: string, filePath: string): Promise<string> {

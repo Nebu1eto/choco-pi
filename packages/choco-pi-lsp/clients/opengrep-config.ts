@@ -1,6 +1,6 @@
 import { isString } from "./runtime-guards.ts";
 import * as path from "node:path";
-import { findLocalToolConfig, findLocalToolConfigAsync } from "./path-utils.ts";
+import { findLocalToolConfigAsync } from "./path-utils.ts";
 
 export interface ResolvedOpengrepConfig {
   enabled: boolean;
@@ -19,10 +19,6 @@ export const LOCAL_OPENGREP_CONFIG_NAMES = [
   "semgrep.yml",
   "semgrep.yaml",
 ] as const;
-
-export function findLocalOpengrepConfig(startDir: string): string | undefined {
-  return findLocalToolConfig(startDir, LOCAL_OPENGREP_CONFIG_NAMES);
-}
 
 export function findLocalOpengrepConfigAsync(startDir: string): Promise<string | undefined> {
   return findLocalToolConfigAsync(startDir, LOCAL_OPENGREP_CONFIG_NAMES);
@@ -46,13 +42,6 @@ export function normalizeOpengrepConfigArg(
 interface OpengrepConfigFlags {
   enabled?: boolean;
   config?: string | boolean | undefined;
-}
-
-export function resolveOpengrepConfig(
-  cwd: string,
-  flags?: OpengrepConfigFlags,
-): ResolvedOpengrepConfig {
-  return resolveOpengrepConfigFrom(cwd, findLocalOpengrepConfig(cwd), flags);
 }
 
 export async function resolveOpengrepConfigAsync(

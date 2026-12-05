@@ -1,12 +1,11 @@
 import { finite, hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, bool, compile, map, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
-import { readJsonCache, readJsonCacheAsync } from "./json-cache-read.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
+import { readJsonCacheAsync } from "./json-cache-read.ts";
 import { pathExists } from "./path-exists.ts";
 import type { RuntimeGuard, RuntimeValue } from "../tools/runtime-values.ts";
 import { normalizeMapKey } from "./path-utils.ts";
@@ -102,18 +101,6 @@ const DEFAULT_TURN_STATE: TurnState = {
 export const MCP_TURN_STATE_OWNER_ID = `mcp-${process.pid}`;
 const TURN_OWNER_STALE_MS = 30 * 60 * 1000;
 
-function getLensDir(cwd: string): string {
-  return getProjectDataDir(cwd);
-}
-
-function getCacheDir(cwd: string): string {
-  return path.join(getLensDir(cwd), "cache");
-}
-
-function getTurnStatePath(cwd: string): string {
-  return path.join(getLensDir(cwd), "turn-state.json");
-}
-
 interface ScannerCachePaths {
   cacheDir: string;
   cachePath: string;
@@ -202,58 +189,6 @@ export class CacheManager {
     return state.files[this.toTurnStateKey(filePath, cwd)];
   }
 
-  readCache<T extends RuntimeValue>(
-    scanner: string,
-    cwd: string,
-    isRecord: RuntimeGuard<T>,
-    maxAgeMs = DEFAULT_MAX_AGE_MS,
-  ): CacheEntry<T> | null {
-    const cachePath = path.join(getCacheDir(cwd), `${scanner}.json`);
-    const metaPath = path.join(getCacheDir(cwd), `${scanner}.meta.json`);
-
-    if (!fs.existsSync(cachePath) || !fs.existsSync(metaPath)) {
-      this.log(`Cache miss: ${scanner} (files don't exist)`);
-      return null;
-    }
-
-    try {
-      const onReadError = (err: LspBoundaryValue) => {
-        this.log(`Cache read error: ${scanner} — ${String(err)}`);
-      };
-
-      const meta = readJsonCache<CacheMeta>(
-        metaPath,
-        (parsed) => (isCacheMeta(parsed) ? parsed : undefined),
-        onReadError,
-      );
-      if (meta === undefined) return null;
-
-      const age = Date.now() - new Date(meta.timestamp).getTime();
-      if (age > maxAgeMs) {
-        this.log(
-          `Cache stale: ${scanner} (age: ${Math.round(age / 1000)}s, max: ${maxAgeMs / 1000}s)`,
-        );
-        return null;
-      }
-
-      const data = readJsonCache<T>(
-        cachePath,
-        (parsed) => (isRecord(parsed) ? parsed : undefined),
-        onReadError,
-      );
-      if (data === undefined) {
-        this.log(`Cache malformed: ${scanner}`);
-        return null;
-      }
-
-      this.log(`Cache hit: ${scanner} (age: ${Math.round(age / 1000)}s)`);
-      return { data, meta };
-    } catch (err) {
-      this.log(`Cache read error: ${scanner} — ${String(err)}`);
-      return null;
-    }
-  }
-
   async readCacheAsync<T extends RuntimeValue>(
     scanner: string,
     cwd: string,
@@ -294,32 +229,6 @@ export class CacheManager {
     return { data, meta };
   }
 
-  writeCache(
-    scanner: string,
-    data: LspBoundaryValue,
-    cwd: string,
-    extraMeta?: Partial<CacheMeta>,
-  ): void {
-    const cacheDir = getCacheDir(cwd);
-    fs.mkdirSync(cacheDir, { recursive: true });
-
-    const cachePath = path.join(cacheDir, `${scanner}.json`);
-    const metaPath = path.join(cacheDir, `${scanner}.meta.json`);
-
-    const meta: CacheMeta = {
-      timestamp: new Date().toISOString(),
-      ...extraMeta,
-    };
-
-    writeFileAtomic(cachePath, JSON.stringify(data, null, 2), {
-      bestEffort: false,
-    });
-    writeFileAtomic(metaPath, JSON.stringify(meta, null, 2), {
-      bestEffort: false,
-    });
-    this.log(`Cache written: ${scanner}`);
-  }
-
   async writeCacheAsync(
     scanner: string,
     data: LspBoundaryValue,
@@ -335,30 +244,6 @@ export class CacheManager {
     await writeFileAtomicAsync(cachePath, JSON.stringify(data, null, 2), { bestEffort: false });
     await writeFileAtomicAsync(metaPath, JSON.stringify(meta, null, 2), { bestEffort: false });
     this.log(`Cache written: ${scanner}`);
-  }
-
-  inspectCache(scanner: string, cwd: string, maxAgeMs = DEFAULT_MAX_AGE_MS): CacheInspection {
-    const cachePath = path.join(getCacheDir(cwd), `${scanner}.json`);
-    const metaPath = path.join(getCacheDir(cwd), `${scanner}.meta.json`);
-    for (const cachePathname of [cachePath, metaPath]) {
-      try {
-        fs.statSync(cachePathname);
-      } catch (err) {
-        if (hasErrorCode(err) && err.code === "ENOENT") return "missing";
-        return "unreadable";
-      }
-    }
-    try {
-      const meta = readJsonCache<CacheMeta>(metaPath, (parsed) =>
-        isCacheMeta(parsed) ? parsed : undefined,
-      );
-      const verdict = inspectMeta(meta, maxAgeMs);
-      if (verdict) return verdict;
-      const data = readJsonCache<unknown>(cachePath, (parsed) => parsed);
-      return data === undefined ? "malformed" : "fresh";
-    } catch {
-      return "unreadable";
-    }
   }
 
   async inspectCacheAsync(
@@ -393,20 +278,6 @@ export class CacheManager {
     return Date.now() - new Date(meta.timestamp).getTime() <= maxAgeMs;
   }
 
-  clearCache(scanner: string, cwd: string): void {
-    const cachePath = path.join(getCacheDir(cwd), `${scanner}.json`);
-    const metaPath = path.join(getCacheDir(cwd), `${scanner}.meta.json`);
-    for (const p of [cachePath, metaPath]) {
-      try {
-        fs.unlinkSync(p);
-      } catch (err) {
-        if (!hasErrorCode(err) || err.code !== "ENOENT") {
-          this.log(`Failed to delete ${p}: ${String(err)}`);
-        }
-      }
-    }
-  }
-
   async clearCacheAsync(scanner: string, cwd: string): Promise<void> {
     const { cachePath, metaPath } = await scannerCachePathsAsync(cwd, scanner);
     for (const p of [cachePath, metaPath]) {
@@ -420,25 +291,10 @@ export class CacheManager {
     }
   }
 
-  readTurnState(cwd: string): TurnState {
-    const statePath = getTurnStatePath(cwd);
-    if (!fs.existsSync(statePath)) return freshTurnState();
-    return readJsonCache<TurnState>(statePath, parseTurnState) ?? freshTurnState();
-  }
-
   async readTurnStateAsync(cwd: string): Promise<TurnState> {
     const statePath = path.join(await getProjectDataDirAsync(cwd), "turn-state.json");
     if (!(await pathExists(statePath))) return freshTurnState();
     return (await readJsonCacheAsync<TurnState>(statePath, parseTurnState)) ?? freshTurnState();
-  }
-
-  writeTurnState(state: TurnState, cwd: string): void {
-    const lensDir = getLensDir(cwd);
-    fs.mkdirSync(lensDir, { recursive: true });
-
-    const statePath = getTurnStatePath(cwd);
-    state.lastUpdated = new Date().toISOString();
-    writeFileAtomic(statePath, JSON.stringify(state, null, 2));
   }
 
   async writeTurnStateAsync(state: TurnState, cwd: string): Promise<void> {
@@ -449,10 +305,6 @@ export class CacheManager {
       path.join(lensDir, "turn-state.json"),
       JSON.stringify(state, null, 2),
     );
-  }
-
-  getTurnStateAccess(cwd: string, owner: Pick<TurnStateOwner, "kind" | "id">): TurnStateAccess {
-    return this.turnStateAccessOf(this.readTurnState(cwd), owner);
   }
 
   async getTurnStateAccessAsync(
@@ -487,26 +339,6 @@ export class CacheManager {
     }
     const lastSeen = Date.parse(owner.lastSeen);
     return !Number.isFinite(lastSeen) || Date.now() - lastSeen > TURN_OWNER_STALE_MS;
-  }
-
-  addModifiedRange(
-    filePath: string,
-    range: ModifiedRange,
-    importsChanged: boolean,
-    cwd: string,
-    sessionId?: string | null,
-    ownerKind: TurnStateOwnerKind = "pi",
-  ): TurnState {
-    const state = this.readTurnState(cwd);
-    if (sessionId) {
-      const owner = this.currentOwner(sessionId, ownerKind);
-      if (this.getTurnStateAccess(cwd, owner) === "foreign-live") return state;
-      state.sessionId = sessionId;
-      state.owner = owner;
-    }
-    this.recordModifiedRange(state, this.toTurnStateKey(filePath, cwd), range, importsChanged);
-    this.writeTurnState(state, cwd);
-    return state;
   }
 
   addModifiedRangeAsync(
@@ -563,15 +395,6 @@ export class CacheManager {
       await this.writeTurnStateAsync(freshTurnState(), cwd);
       return true;
     });
-  }
-
-  incrementTurnCycle(cwd: string, owner: Pick<TurnStateOwner, "kind" | "id">): TurnState {
-    const state = this.readTurnState(cwd);
-    const isCurrentOwner = this.getTurnStateAccess(cwd, owner) !== "foreign-live";
-    if (!isCurrentOwner && process.pid !== state.owner?.pid) return state;
-    state.turnCycles++;
-    this.writeTurnState(state, cwd);
-    return state;
   }
 
   incrementTurnCycleAsync(

@@ -1,9 +1,5 @@
 import { toPositiveFinite } from "./env-utils.ts";
-import {
-  loadPiLensGlobalConfig,
-  type PiLensGlobalConfig,
-  readPiLensGlobalConfigAsync,
-} from "./lsp-config.ts";
+import { type PiLensGlobalConfig, readPiLensGlobalConfigAsync } from "./lsp-config.ts";
 
 let _runnerTimeoutFloorCache: number | undefined;
 let runnerTimeoutFloorGeneration = 0;
@@ -12,12 +8,6 @@ function runnerTimeoutFloorFrom(config: PiLensGlobalConfig | undefined): number 
   const configFloor = toPositiveFinite(config?.dispatch?.runnerTimeoutFloorMs);
   const envFloor = toPositiveFinite(process.env.CHOCO_PI_LSP_RUNNER_TIMEOUT_FLOOR_MS);
   return Math.max(configFloor, envFloor, 0);
-}
-
-export function getRunnerTimeoutFloorMs(): number {
-  if (_runnerTimeoutFloorCache !== undefined) return _runnerTimeoutFloorCache;
-  _runnerTimeoutFloorCache = runnerTimeoutFloorFrom(loadPiLensGlobalConfig());
-  return _runnerTimeoutFloorCache;
 }
 
 export async function getRunnerTimeoutFloorMsAsync(): Promise<number> {

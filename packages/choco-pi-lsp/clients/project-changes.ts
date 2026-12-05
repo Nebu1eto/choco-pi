@@ -8,7 +8,7 @@ import {
 } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
 export type ProjectChangeSource =
@@ -37,10 +37,6 @@ export interface ProjectChangeEntry {
 }
 
 const CHANGE_LOG_FILE = "change-log.jsonl";
-
-export function getProjectChangeLogPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), CHANGE_LOG_FILE);
-}
 
 export async function getProjectChangeLogPathAsync(cwd: string): Promise<string> {
   return path.join(await getProjectDataDirAsync(cwd), CHANGE_LOG_FILE);
@@ -190,12 +186,6 @@ export async function readLatestProjectSequenceAsync(
     if (partial) return partial;
   }
   return fullReplay(entries);
-}
-
-export function appendProjectChange(cwd: string, entry: ProjectChangeEntry): void {
-  const logPath = getProjectChangeLogPath(cwd);
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf-8");
 }
 
 export async function appendProjectChangeAsync(

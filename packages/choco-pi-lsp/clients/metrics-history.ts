@@ -1,7 +1,6 @@
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
@@ -100,18 +99,6 @@ function emptyHistory(): MetricsHistory {
     files: {},
     capturedAt: new Date().toISOString(),
   };
-}
-
-export function loadHistory(): MetricsHistory {
-  const historyPath = path.join(getProjectDataDir(process.cwd()), HISTORY_FILE);
-
-  if (!fs.existsSync(historyPath)) return emptyHistory();
-
-  try {
-    return parseHistory(fs.readFileSync(historyPath, "utf-8"));
-  } catch {
-    return emptyHistory();
-  }
 }
 
 export async function loadHistoryAsync(): Promise<MetricsHistory> {

@@ -165,7 +165,7 @@ async function runTurnWithDegradedTestRunner(root: string) {
   runtime.projectRoot = root;
   const cacheManager = new CacheManager();
   const filePath = join(root, "a.ts");
-  cacheManager.addModifiedRange(
+  await cacheManager.addModifiedRangeAsync(
     filePath,
     { start: 1, end: 2 },
     false,
@@ -186,7 +186,11 @@ async function runTurnWithDegradedTestRunner(root: string) {
     resetLSPService: () => {},
     resetFormatService: () => {},
   });
-  const findings = cacheManager.readCache("turn-end-findings", root, isPartialTurnEndFindingsCache);
+  const findings = await cacheManager.readCacheAsync(
+    "turn-end-findings",
+    root,
+    isPartialTurnEndFindingsCache,
+  );
   return { dbg: lines, content: findings?.data?.content };
 }
 

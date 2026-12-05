@@ -13,7 +13,7 @@ import { getDiagnosticTracker } from "../diagnostic-tracker.ts";
 import { getLSPService } from "../lsp/index.ts";
 import { PathKeyedMap } from "../path-keyed-map.ts";
 import { normalizeFilePathLexical } from "../path-utils.ts";
-import { loadProjectSnapshot, loadProjectSnapshotAsync } from "../project-snapshot.ts";
+import { loadProjectSnapshotAsync } from "../project-snapshot.ts";
 import { buildOrUpdateGraph } from "../review-graph/service.ts";
 import { recordDiagnostics } from "../widget-state.ts";
 import {
@@ -152,14 +152,6 @@ function leaseWarmWordIndex(key: string, entry: WarmWordIndexEntry): WarmWordInd
       }
     },
   };
-}
-
-export function acquireWarmWordIndex(cwd: string): WarmWordIndexLease {
-  const key = path.resolve(cwd);
-  const entry =
-    warmWordIndexes.get(key) ??
-    installWarmWordIndex(key, warmIndexFromSnapshot(loadProjectSnapshot(key)?.wordIndex));
-  return leaseWarmWordIndex(key, entry);
 }
 
 function loadWarmWordIndex(key: string): Promise<WordIndex | undefined> {

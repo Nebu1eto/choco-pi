@@ -1,5 +1,4 @@
 import type { LspBoundaryValue } from "../runtime-guards.ts";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   getDegradationLedgerGeneration,
@@ -11,7 +10,6 @@ import { loadWebTreeSitter, type WebTreeSitter } from "../deps/web-tree-sitter.t
 import { transientRetryDelayMs } from "../dispatch/runners/utils/availability-policy.ts";
 import {
   downloadGrammarDetailed,
-  fileHasWasmMagic,
   fileHasWasmMagicAsync,
   grammarBlockReason,
   isVendoredGrammar,
@@ -29,28 +27,10 @@ import {
   GRAMMAR_BY_LANGUAGE,
   _require,
   classifyWebTreeSitterLoadFailure,
-  grammarFileStamp,
   grammarFileStampAsync,
   type TreeSitterLanguage,
   type TreeSitterParserInstance,
 } from "./shared.ts";
-
-function resolveWebTreeSitterAsset(asset: string): string | undefined {
-  try {
-    const resolved = _require.resolve(`web-tree-sitter/${asset}`);
-    if (fs.existsSync(resolved)) return resolved;
-  } catch {}
-
-  try {
-    const candidate = resolvePackagePath(import.meta.url, "node_modules", "web-tree-sitter", asset);
-    if (fs.existsSync(candidate)) return candidate;
-  } catch {}
-
-  const cwdCandidate = path.join(process.cwd(), "node_modules", "web-tree-sitter", asset);
-  if (fs.existsSync(cwdCandidate)) return cwdCandidate;
-
-  return undefined;
-}
 
 async function resolveWebTreeSitterAssetAsync(asset: string): Promise<string | undefined> {
   const cwdCandidate = path.join(process.cwd(), "node_modules", "web-tree-sitter", asset);
@@ -69,17 +49,6 @@ async function resolveWebTreeSitterAssetAsync(asset: string): Promise<string | u
   return undefined;
 }
 
-function bundledGrammarsDir(core: TreeSitterClientInternals): string | undefined {
-  if (core._bundledGrammarsDir) return core._bundledGrammarsDir;
-  try {
-    const dir = resolvePackagePath(import.meta.url, "grammars");
-    if (fs.existsSync(dir)) core._bundledGrammarsDir = dir;
-    return core._bundledGrammarsDir;
-  } catch {
-    return undefined;
-  }
-}
-
 async function bundledGrammarsDirAsync(
   core: TreeSitterClientInternals,
 ): Promise<string | undefined> {
@@ -88,17 +57,6 @@ async function bundledGrammarsDirAsync(
     const dir = resolvePackagePath(import.meta.url, "grammars");
     if (await pathExists(dir)) core._bundledGrammarsDir = dir;
     return core._bundledGrammarsDir;
-  } catch {
-    return undefined;
-  }
-}
-
-function cachedVendoredGrammarsDir(core: TreeSitterClientInternals): string | undefined {
-  if (core._vendoredGrammarsDir) return core._vendoredGrammarsDir;
-  try {
-    const dir = vendoredGrammarsDir();
-    if (fs.existsSync(dir)) core._vendoredGrammarsDir = dir;
-    return core._vendoredGrammarsDir;
   } catch {
     return undefined;
   }
@@ -119,15 +77,6 @@ async function cachedVendoredGrammarsDirAsync(
 
 function addUniqueDir(dirs: string[], dir: string | undefined): void {
   if (dir && !dirs.includes(dir)) dirs.push(dir);
-}
-
-function grammarSourceDirs(core: TreeSitterClientInternals): string[] {
-  const dirs: string[] = [];
-  addUniqueDir(dirs, cachedVendoredGrammarsDir(core));
-  addUniqueDir(dirs, bundledGrammarsDir(core));
-  addUniqueDir(dirs, core.grammarsDir || undefined);
-  addUniqueDir(dirs, resolveWebTreeSitterAsset("grammars"));
-  return dirs;
 }
 
 async function grammarSourceDirsAsync(core: TreeSitterClientInternals): Promise<string[]> {
@@ -166,24 +115,6 @@ function recordWasmProbe(
   core.verifiedGrammarPaths.delete(candidate);
   reportPoisonedGrammarFile(core, candidate, grammarFile);
   return false;
-}
-
-export function resolveGrammarFile(
-  core: TreeSitterClientInternals,
-  grammarFile: string,
-): string | undefined {
-  for (const dir of grammarSourceDirs(core)) {
-    const candidate = path.join(dir, grammarFile);
-    const stamp = grammarFileStamp(candidate);
-    if (!stamp) continue;
-    const verdict = cachedGrammarVerdict(core, candidate, stamp);
-    if (verdict === "verified") return candidate;
-    if (verdict === "skip") continue;
-    if (recordWasmProbe(core, candidate, grammarFile, stamp, fileHasWasmMagic(candidate))) {
-      return candidate;
-    }
-  }
-  return undefined;
 }
 
 export async function resolveGrammarFileAsync(
@@ -233,14 +164,6 @@ function reportPoisonedGrammarFile(
     subject: grammarFile,
     reason: "on-disk grammar file is not a wasm module — ignored, re-fetching",
   });
-}
-
-export function findGrammarsDir(): string {
-  const grammarsDir = resolveWebTreeSitterAsset("grammars");
-  if (grammarsDir && fs.existsSync(path.join(grammarsDir, "tree-sitter-typescript.wasm"))) {
-    return grammarsDir;
-  }
-  return "";
 }
 
 export async function findGrammarsDirAsync(): Promise<string> {

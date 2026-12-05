@@ -1,5 +1,4 @@
 import { manifestStringField, parsePackageManifest } from "./package-manifest.ts";
-import * as fs from "node:fs";
 import { readFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -304,27 +303,6 @@ export async function findGlobalBinary(
       if (found) return found;
     }
   } catch {}
-  return undefined;
-}
-
-export function findLocalBinUpwards(
-  tool: string,
-  startDir: string,
-  windowsExt = ".cmd",
-): string | undefined {
-  const names = onWindows() ? [`${tool}${windowsExt}`, tool] : [tool];
-  let dir = path.resolve(startDir);
-  const root = path.parse(dir).root;
-  while (true) {
-    for (const name of names) {
-      const full = path.join(dir, "node_modules", ".bin", name);
-      if (fs.existsSync(full)) return full;
-    }
-    if (dir === root) break;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
   return undefined;
 }
 

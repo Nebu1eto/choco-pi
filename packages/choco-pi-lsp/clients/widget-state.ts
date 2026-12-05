@@ -2,11 +2,7 @@ import { isFiniteNumber } from "./runtime-guards.ts";
 import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  demotePastEofDiagnostics,
-  demotePastEofDiagnosticsAsync,
-  type LineCountCache,
-} from "./diagnostic-line-freshness.ts";
+import { demotePastEofDiagnosticsAsync } from "./diagnostic-line-freshness.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { visibleWidth } from "./deps/pi-tui.ts";
 import { normalizeEphemeralMapKey, normalizeMapKey } from "./path-utils.ts";
@@ -351,18 +347,6 @@ function adoptGatedDiagnostics(rec: FileRecord, diagnostics: WidgetDiagnostic[])
   rec.diagnosticCounts = countDiagnostics(diagnostics);
 }
 
-function applyPastEofGate(rec: FileRecord, lineCountCache?: LineCountCache): void {
-  if (rec.allDiagnostics.length === 0) return;
-  const { diagnostics } = demotePastEofDiagnostics({
-    store: "widget-state",
-    cwd: process.cwd(),
-    filePath: rec.filePath,
-    diagnostics: rec.allDiagnostics,
-    lineCountCache,
-  });
-  adoptGatedDiagnostics(rec, diagnostics);
-}
-
 async function applyPastEofGateAsync(rec: FileRecord): Promise<boolean> {
   const before = rec.allDiagnostics;
   if (before.length === 0) return false;
@@ -570,24 +554,10 @@ function diagnosticSummaryOf(rec: FileRecord): FileDiagnosticSummary {
   };
 }
 
-export function getFileDiagnosticSummaries(): FileDiagnosticSummary[] {
-  return [...files.values()].map((rec) => {
-    applyPastEofGate(rec);
-    return diagnosticSummaryOf(rec);
-  });
-}
-
 export async function getFileDiagnosticSummariesAsync(): Promise<FileDiagnosticSummary[]> {
   const recs = [...files.values()];
   await mapBounded(recs, FS_FAN_OUT_LIMIT, applyPastEofGateAsync);
   return recs.map(diagnosticSummaryOf);
-}
-
-export function getFileDiagnostics(filePath: string): WidgetDiagnostic[] | undefined {
-  const rec = files.get(fileMapKey(filePath));
-  if (!rec) return undefined;
-  applyPastEofGate(rec);
-  return rec.allDiagnostics.map((d) => ({ ...d }));
 }
 
 export async function getFileDiagnosticsAsync(

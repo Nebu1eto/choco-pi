@@ -1,6 +1,5 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isString, type LspDictionaryValue } from "./runtime-guards.ts";
-import * as fs from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { createFileTime, type FileTime } from "./file-time.ts";
@@ -194,14 +193,6 @@ function contentMatchesBinding(content: string | undefined, binding: ReadContent
   return hashDiagnosticContent(boundContent) === binding.hash;
 }
 
-function readLinesSync(filePath: string): string[] | undefined {
-  try {
-    return splitLines(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return undefined;
-  }
-}
-
 async function readText(filePath: string): Promise<string | undefined> {
   try {
     return await readFile(filePath, "utf-8");
@@ -297,15 +288,6 @@ function lineHashesFromLines(
     hashes[lineNo] = lineContentHash(lines[lineNo - 1] ?? "");
   }
   return Object.keys(hashes).length > 0 ? hashes : undefined;
-}
-
-function captureLineHashes(
-  filePath: string,
-  offset: number,
-  limit: number,
-): Record<number, string> | undefined {
-  if (!isHashableLimit(limit)) return undefined;
-  return lineHashesFromLines(readLinesSync(filePath), offset, limit);
 }
 
 async function captureLineHashesAsync(
@@ -621,16 +603,6 @@ export class ReadGuard {
     }
   }
 
-  recordRead(record: ReadRecord): void {
-    const filePath = this.key(record.filePath);
-    this.storeRead(
-      record,
-      record.lineHashes ??
-        captureLineHashes(filePath, record.effectiveOffset, record.effectiveLimit),
-    );
-    this.fileTime.read(filePath);
-  }
-
   async recordReadAsync(record: ReadRecord): Promise<void> {
     const filePath = this.key(record.filePath);
     const [lineHashes] = await Promise.all([
@@ -705,15 +677,6 @@ export class ReadGuard {
         }),
       },
     });
-  }
-
-  recordSymbolRead(
-    filePath: string,
-    symbol: { name: string; kind: string; startLine: number; endLine: number },
-    turnIndex: number,
-    writeIndex: number,
-  ): void {
-    this.recordRead(symbolReadRecord(filePath, symbol, turnIndex, writeIndex));
   }
 
   async recordSymbolReadAsync(
@@ -1017,23 +980,6 @@ export class ReadGuard {
     this.pendingCreations.set(this.key(filePath), { turnIndex, writeIndex });
   }
 
-  recordWritten(rawFilePath: string): void {
-    const filePath = this.key(rawFilePath);
-    this.fileTime.read(filePath);
-    const creation = this.notePathWritten(rawFilePath);
-    if (
-      creation &&
-      this.storeCreationRead(
-        filePath,
-        readLinesSync(filePath),
-        creation.turnIndex,
-        creation.writeIndex,
-      )
-    ) {
-      this.fileTime.read(filePath);
-    }
-  }
-
   async recordWrittenAsync(rawFilePath: string): Promise<void> {
     const filePath = this.key(rawFilePath);
     const creation = this.pendingCreations.get(filePath);
@@ -1124,17 +1070,6 @@ export class ReadGuard {
         records.map((record) => ({ ...record })),
       ]),
     };
-  }
-
-  importState(state: PersistedReadGuardState | undefined): ImportStateResultContract {
-    const result = { imported: 0, dropped: 0 };
-    for (const candidate of this.importCandidates(state)) {
-      const decision = this.decideImport(candidate, readLinesSync(candidate.filePath));
-      for (const record of decision.imported) this.recordRead(record);
-      result.imported += decision.imported.length;
-      result.dropped += decision.dropped;
-    }
-    return result;
   }
 
   async importStateAsync(

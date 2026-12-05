@@ -93,10 +93,6 @@ export function flushExtensionLog(): Promise<void> {
   return writer.flush();
 }
 
-export function flushExtensionLogSync(): void {
-  writer.flushSync();
-}
-
 const CONSOLE_METHODS = ["log", "info", "warn", "error", "debug", "trace", "dir"] as const;
 
 type ConsoleMethod = (typeof CONSOLE_METHODS)[number];

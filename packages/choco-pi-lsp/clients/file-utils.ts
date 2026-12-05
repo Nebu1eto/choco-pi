@@ -1,15 +1,10 @@
-import * as fs from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
 import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-ignore.ts";
 import { getPiLensGlobalConfigPath, loadGlobalIgnorePatterns } from "./lsp-config.ts";
-import {
-  normalizeEphemeralMapKey,
-  normalizeFilePath,
-  normalizeFilePathAsync,
-} from "./path-utils.ts";
+import { normalizeEphemeralMapKey, normalizeFilePathAsync } from "./path-utils.ts";
 import { pathExists } from "./path-exists.ts";
 import {
   findPiLensProjectConfig,
@@ -19,15 +14,6 @@ import {
   type PiLensProjectConfigFileInfo,
 } from "./project-lsp-config.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
-
-export function getProjectDataDir(cwd: string): string {
-  const localProjectDir = path.join(cwd, ".choco-pi-lsp");
-  const configuredBase = process.env.PILENS_DATA_DIR?.trim();
-  if (!configuredBase && fs.existsSync(localProjectDir)) {
-    return localProjectDir;
-  }
-  return sharedProjectDataDir(configuredBase, normalizeFilePath(path.resolve(cwd)));
-}
 
 export async function getProjectDataDirAsync(cwd: string): Promise<string> {
   const localProjectDir = path.join(cwd, ".choco-pi-lsp");

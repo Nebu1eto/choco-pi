@@ -1,10 +1,9 @@
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { bool, compile, obj, opt, str } from "@earendil-works/pi-schema";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { Diagnostic } from "./dispatch/types.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { redactSecrets } from "./redact/secrets.ts";
 
 export interface WorklogEntry {
@@ -50,21 +49,6 @@ const WORKLOG_FILE = "worklog.jsonl";
 
 export async function getWorklogPath(cwd: string): Promise<string> {
   return path.join(await getProjectDataDirAsync(cwd), WORKLOG_FILE);
-}
-
-export function appendToWorklog(
-  cwd: string,
-  diagnostics: Diagnostic[],
-  autoFixed: boolean,
-  identity?: WorklogIdentity,
-): void {
-  if (diagnostics.length === 0) return;
-
-  const worklogPath = path.join(getProjectDataDir(cwd), WORKLOG_FILE);
-  try {
-    fs.mkdirSync(path.dirname(worklogPath), { recursive: true });
-    fs.appendFileSync(worklogPath, worklogLines(diagnostics, autoFixed, identity), "utf8");
-  } catch {}
 }
 
 export async function appendToWorklogAsync(

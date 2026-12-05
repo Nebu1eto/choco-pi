@@ -1,5 +1,4 @@
 import {
-  demotePastEofDiagnostics,
   demotePastEofDiagnosticsAsync,
   resyncDocumentOnPastEof,
   type LineCountCache,
@@ -73,46 +72,6 @@ export async function sweepInlineBlockerPastEofAsync(
         resync,
       });
       if (!isCurrent()) return counts;
-      recordTransition(
-        runtime,
-        counts,
-        entry.filePath,
-        diagnostics.some((d) => d.stale),
-      );
-    } catch {}
-  }
-  return counts;
-}
-
-export function sweepInlineBlockerPastEof(
-  runtime: RuntimeCoordinator,
-  cwd: string,
-  options?: BlockerPastEofOptions,
-): BlockerPastEofCounts {
-  const counts = emptyCounts();
-  const resync = options?.resync ?? resyncDocumentOnPastEof;
-
-  let entries: InlineBlockerRecord[];
-  try {
-    entries = runtime.getInlineBlockersSnapshot();
-  } catch {
-    return counts;
-  }
-  counts.total = entries.length;
-
-  for (const entry of entries) {
-    try {
-      const probes = pastEofProbes(entry);
-      if (!probes) continue;
-      counts.checked += 1;
-      const { diagnostics } = demotePastEofDiagnostics({
-        store: "inline-blocker",
-        cwd,
-        filePath: entry.filePath,
-        diagnostics: probes,
-        lineCountCache: options?.lineCountCache,
-        resync,
-      });
       recordTransition(
         runtime,
         counts,

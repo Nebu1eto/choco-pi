@@ -8,7 +8,6 @@ import {
 } from "./runtime-guards.ts";
 import { logExtension } from "./extension-log.ts";
 import { notifyUserDegradation } from "./user-notify.ts";
-import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -119,14 +118,6 @@ function configDocumentFromText(text: string): Record<string, LspDictionaryValue
   return asConfigObject(parsed) ?? {};
 }
 
-function readConfigDocument(configPath: string): Record<string, LspDictionaryValue> {
-  try {
-    return configDocumentFromText(fs.readFileSync(configPath, "utf-8"));
-  } catch {
-    return {};
-  }
-}
-
 async function readConfigDocumentAsync(
   configPath: string,
 ): Promise<Record<string, LspDictionaryValue>> {
@@ -159,22 +150,6 @@ function assignConfigKey(
 
 function serializeConfigDocument(raw: Record<string, LspDictionaryValue>): string {
   return `${JSON.stringify(raw, null, 2)}\n`;
-}
-
-export function persistPiLensGlobalConfigKey(
-  configKey: string,
-  value: boolean,
-  configPath = getPiLensGlobalConfigPath(),
-): boolean {
-  try {
-    const raw = readConfigDocument(configPath);
-    assignConfigKey(raw, configKey, value);
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, serializeConfigDocument(raw), "utf-8");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export async function persistPiLensGlobalConfigKeyAsync(
@@ -320,17 +295,6 @@ function parsePiLensGlobalConfig(
   warnUnknownGlobalConfigKeys(raw, warnInvalid);
 
   return config;
-}
-
-export function loadPiLensGlobalConfig(
-  configPath = getPiLensGlobalConfigPath(),
-): PiLensGlobalConfig | undefined {
-  try {
-    const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    return parsePiLensGlobalConfig(parsed, configPath);
-  } catch {
-    return undefined;
-  }
 }
 
 export async function readPiLensGlobalConfigAsync(

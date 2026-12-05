@@ -2,7 +2,7 @@ import type { LspBoundaryValue } from "./runtime-guards.ts";
 import type { Tree } from "./deps/web-tree-sitter.ts";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
+import type * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import { normalizeFilePathLexical } from "./path-utils.ts";
 
@@ -189,20 +189,6 @@ export class TreeCache {
     return `${languageId}:${normalizeFilePathLexical(filePath)}`;
   }
 
-  get(filePath: string, content: string | undefined, languageId: string): Tree | null {
-    this.recordCounter("lookups");
-    const key = this.getCacheKey(filePath, languageId);
-    const cached = this.lookupEntry(key, filePath, content);
-    if (!cached) return null;
-    let stats: fs.Stats | undefined;
-    try {
-      stats = fs.statSync(filePath);
-    } catch {
-      stats = undefined;
-    }
-    return this.resolveAfterStat(key, filePath, content, cached, stats);
-  }
-
   async getAsync(
     filePath: string,
     content: string | undefined,
@@ -291,14 +277,6 @@ export class TreeCache {
     this.recordCounter("hits");
     this.debug(`Cache hit: ${filePath} (${cached.lineCount} lines)`);
     return cached.tree;
-  }
-
-  set(filePath: string, content: string, languageId: string, tree: Tree): void {
-    let mtime = 0;
-    try {
-      mtime = fs.statSync(filePath).mtimeMs;
-    } catch {}
-    this.store(filePath, content, languageId, tree, mtime);
   }
 
   async setAsync(filePath: string, content: string, languageId: string, tree: Tree): Promise<void> {

@@ -25,13 +25,6 @@ export class FileTime {
     this.sessionID = sessionID;
   }
 
-  read(filePath: string): FileStamp {
-    const absolutePath = path.resolve(filePath);
-    const stamp = createStamp(absolutePath);
-    this.recordStamp(absolutePath, stamp);
-    return stamp;
-  }
-
   async readAsync(filePath: string): Promise<FileStamp> {
     const absolutePath = path.resolve(filePath);
     const stamp = await createStampAsync(absolutePath);
@@ -118,14 +111,6 @@ export class FileTimeError extends Error {
     this.name = "FileTimeError";
     this.filePath = filePath;
     this.reason = reason;
-  }
-}
-
-function createStamp(filePath: string): FileStamp {
-  try {
-    return stampFromStats(fs.statSync(filePath));
-  } catch {
-    return missingStamp();
   }
 }
 

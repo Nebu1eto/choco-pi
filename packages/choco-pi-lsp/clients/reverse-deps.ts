@@ -4,9 +4,7 @@ import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import {
-  loadProjectSnapshot,
   loadProjectSnapshotAsync,
-  saveProjectSnapshot,
   updateProjectSnapshotAsync,
   type ProjectSnapshot,
   type ProjectSnapshotFile,
@@ -187,13 +185,6 @@ export function buildReverseDependencyIndexFromSnapshot(
   return normalizeIndex(index);
 }
 
-export function loadReverseDependencyIndexFromSnapshot(args: {
-  cwd: string;
-  currentProjectSeq?: number;
-}): ReverseDependencyIndex | null {
-  return reverseDependencyIndexAtSeq(loadProjectSnapshot(args.cwd), args.currentProjectSeq);
-}
-
 export async function loadReverseDependencyIndexFromSnapshotAsync(args: {
   cwd: string;
   currentProjectSeq?: number;
@@ -244,14 +235,6 @@ export function getAffectedFilesFromIndex(
   return affected;
 }
 
-function snapshotFileFor(filePath: string, imports: string[]): ProjectSnapshotFile {
-  try {
-    return statSnapshotFile(filePath, imports, fs.statSync(filePath));
-  } catch {
-    return missingSnapshotFile(filePath, imports);
-  }
-}
-
 async function snapshotFileForAsync(
   filePath: string,
   imports: string[],
@@ -289,37 +272,6 @@ function snapshotWithIndex(
   reverseDeps: ProjectSnapshot["reverseDeps"],
 ): ProjectSnapshot {
   return { ...snapshot, generatedAt: new Date().toISOString(), files, reverseDeps };
-}
-
-export function writeReverseDependencyIndexToSnapshot(args: {
-  cwd: string;
-  index: ReverseDependencyIndex;
-  dbg?: (msg: string) => void;
-}): boolean {
-  try {
-    const snapshot = loadProjectSnapshot(args.cwd);
-    if (!snapshot) return false;
-    const reverseDeps = reverseDepsOf(args.index);
-
-    interface FilesValues extends Record<string, ProjectSnapshotFile> {}
-    const files: FilesValues = { ...snapshot.files };
-    for (const [filePath, imports] of Object.entries(args.index.imports)) {
-      const normalized = normalizeMapKey(filePath);
-      files[normalized] = {
-        ...(files[normalized] ?? snapshotFileFor(normalized, sortedUnique(imports))),
-        path: normalized,
-        imports: sortedUnique(imports),
-      };
-    }
-    saveProjectSnapshot(args.cwd, snapshotWithIndex(snapshot, files, reverseDeps));
-    args.dbg?.(
-      `reverse_deps: saved ${Object.keys(reverseDeps).length} entries to project snapshot`,
-    );
-    return true;
-  } catch (err) {
-    args.dbg?.(`reverse_deps: snapshot save failed: ${String(err)}`);
-    return false;
-  }
 }
 
 export async function writeReverseDependencyIndexToSnapshotAsync(args: {

@@ -54,7 +54,8 @@ test("a snapshot body still being written asynchronously is flushed when the pro
     const source = [
       `const snapshots = await import(${JSON.stringify(snapshotModuleUrl)});`,
       `const snapshot = ${snapshotLiteral(cwd)};`,
-      `snapshots.saveProjectSnapshot(${JSON.stringify(cwd)}, snapshot(7));`,
+      "snapshots.setProjectSnapshotPromotionSeamForTests(() => new Promise(() => {}));",
+      `await snapshots.saveProjectSnapshotAsync(${JSON.stringify(cwd)}, snapshot(7));`,
       "process.exit(0);",
     ].join("\n");
     await runChild(source, root);

@@ -19,7 +19,7 @@ export type {
   ReviewGraphWorkspaceCacheSnapshot,
   ReviewGraphCacheIdentity,
 } from "./builder/build-info.ts";
-export { getCachedReviewGraph, getCachedReviewGraphAsync } from "./builder/graph-state.ts";
+export { getCachedReviewGraphAsync } from "./builder/graph-state.ts";
 export {
   getReviewGraphMaxFiles,
   _resetReviewGraphSizeSkipTtlForTests,

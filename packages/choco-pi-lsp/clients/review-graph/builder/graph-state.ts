@@ -7,11 +7,7 @@ import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import type { ReviewGraph, ReviewGraphEdge, ReviewGraphNode } from "../types.ts";
-import {
-  loadPersistedGraph,
-  loadPersistedGraphSync,
-  type LoadedPersistedGraph,
-} from "./persist-load.ts";
+import { loadPersistedGraph, type LoadedPersistedGraph } from "./persist-load.ts";
 import { getReviewGraphSizeSkipVerdict } from "./source-files.ts";
 import {
   REVIEW_GRAPH_VERSION,
@@ -46,14 +42,6 @@ function adoptDiskGraph(key: string, disk: LoadedPersistedGraph | null): ReviewG
 }
 
 const CACHED_GRAPH_LOAD_OPTIONS = { verifyGitStamp: true, allowPartial: true };
-
-export function getCachedReviewGraph(cwd: string): ReviewGraph | undefined {
-  const key = normalizeMapKey(cwd);
-  if (getReviewGraphSizeSkipVerdict(cwd)) return undefined;
-  const cached = cachedWorkspaceGraph(key);
-  if (cached) return cached;
-  return adoptDiskGraph(key, loadPersistedGraphSync(cwd, CACHED_GRAPH_LOAD_OPTIONS));
-}
 
 export async function getCachedReviewGraphAsync(cwd: string): Promise<ReviewGraph | undefined> {
   const key = normalizeMapKey(cwd);

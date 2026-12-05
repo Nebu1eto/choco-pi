@@ -1,12 +1,9 @@
-import * as fs from "node:fs";
 import { readFile } from "node:fs/promises";
 import { pathExists } from "../path-exists.ts";
 import {
-  findGrammarsDir,
   findGrammarsDirAsync,
   getParser,
   loadLanguage,
-  resolveGrammarFile,
   resolveGrammarFileAsync,
 } from "./grammar-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";
@@ -153,14 +150,6 @@ export function extractInjections(
 
   dbg(core, `Found ${injections.length} injections in ${filePath}`);
   return injections;
-}
-
-export function isAvailable(core: TreeSitterClientInternals): boolean {
-  if (core.wasmAborted) return false;
-  if (resolveGrammarFile(core, "tree-sitter-typescript.wasm")) return true;
-  const dir = findGrammarsDir();
-  core.grammarsDir = dir;
-  return !!dir && fs.existsSync(dir);
 }
 
 export async function isAvailableAsync(core: TreeSitterClientInternals): Promise<boolean> {

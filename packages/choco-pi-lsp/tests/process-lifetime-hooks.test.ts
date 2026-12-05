@@ -48,13 +48,13 @@ const snapshot = (seq) => ({
 });
 // A warm-up evaluation lets shared process-wide hooks (loggers) install once.
 const warm = await import(url + "?instance=warm");
-warm.saveProjectSnapshot(${JSON.stringify(cwd)}, snapshot(1));
+await warm.saveProjectSnapshotAsync(${JSON.stringify(cwd)}, snapshot(1));
 await warm.waitForProjectSnapshotPersistsForTests();
 const before = process.listenerCount("exit");
 let seq = 2;
 for (const tag of ["a", "b", "c"]) {
   const instance = await import(url + "?instance=" + tag);
-  instance.saveProjectSnapshot(${JSON.stringify(cwd)}, snapshot(seq++));
+  await instance.saveProjectSnapshotAsync(${JSON.stringify(cwd)}, snapshot(seq++));
   await instance.waitForProjectSnapshotPersistsForTests();
 }
 console.log(JSON.stringify({ addedExitListeners: process.listenerCount("exit") - before }));

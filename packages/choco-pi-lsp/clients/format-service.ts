@@ -155,10 +155,6 @@ export class FormatService {
     return this.fileTime.hasChangedAsync(filePath);
   }
 
-  recordRead(filePath: string): void {
-    this.fileTime.read(filePath);
-  }
-
   async recordReadAsync(filePath: string): Promise<void> {
     await this.fileTime.readAsync(filePath);
   }

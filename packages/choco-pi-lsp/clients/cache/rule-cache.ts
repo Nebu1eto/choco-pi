@@ -7,15 +7,14 @@ import {
 } from "../../tools/runtime-values.ts";
 
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "../file-utils.ts";
-import { readJsonCache, readJsonCacheAsync } from "../json-cache-read.ts";
+import { getProjectDataDirAsync } from "../file-utils.ts";
+import { readJsonCacheAsync } from "../json-cache-read.ts";
 import { resolvePackagePath } from "../package-root.ts";
 import { pathExists } from "../path-exists.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "../atomic-write.ts";
+import { writeFileAtomicAsync } from "../atomic-write.ts";
 
 export const CACHE_VERSION = "v7";
 
@@ -108,35 +107,15 @@ export class RuleCache {
   private readonly cacheDir: string;
   private readonly language: string;
 
-  constructor(language: string, rootDir = process.cwd(), resolvedCacheDir?: string) {
+  private constructor(language: string, cacheDir: string) {
     this.language = language;
-    this.cacheDir = resolvedCacheDir ?? path.join(getProjectDataDir(rootDir), "cache");
+    this.cacheDir = cacheDir;
     this.cacheFile = cacheFileIn(this.cacheDir, language);
   }
 
   static async openAsync(language: string, rootDir = process.cwd()): Promise<RuleCache> {
     const cacheDir = path.join(await getProjectDataDirAsync(rootDir), "cache");
-    return new RuleCache(language, rootDir, cacheDir);
-  }
-
-  private ensureCacheDir(): void {
-    if (!fs.existsSync(this.cacheDir)) {
-      fs.mkdirSync(this.cacheDir, { recursive: true });
-    }
-  }
-
-  private computeRuleHash(ruleFiles: string[]): string {
-    const hash = crypto.createHash("sha256");
-    for (const file of ruleFiles.sort((a, b) => a.localeCompare(b))) {
-      const resolved = path.resolve(file);
-      if (!fs.existsSync(resolved)) continue;
-      const stat = fs.statSync(resolved);
-      hash.update(`${file}:${stat.mtimeMs}:${stat.size}`);
-      if (!isBundledRuleFile(resolved)) {
-        hash.update(fs.readFileSync(resolved));
-      }
-    }
-    return hash.digest("hex").slice(0, 16);
+    return new RuleCache(language, cacheDir);
   }
 
   private async computeRuleHashAsync(ruleFiles: string[]): Promise<string> {
@@ -149,23 +128,6 @@ export class RuleCache {
       if (fingerprint.content) hash.update(fingerprint.content);
     }
     return hash.digest("hex").slice(0, 16);
-  }
-
-  get(ruleFiles: string[]): QueryCacheEntry | null {
-    try {
-      this.ensureCacheDir();
-      if (!fs.existsSync(this.cacheFile)) return null;
-
-      const currentHash = this.computeRuleHash(ruleFiles);
-      const cached = readJsonCache<QueryCacheEntry>(this.cacheFile, (parsed) => {
-        if (!isQueryCacheEntry(parsed)) return undefined;
-        if (parsed.version !== CACHE_VERSION || parsed.ruleHash !== currentHash) return undefined;
-        return parsed;
-      });
-      return cached ?? null;
-    } catch {
-      return null;
-    }
   }
 
   async getAsync(ruleFiles: string[]): Promise<QueryCacheEntry | null> {
@@ -184,20 +146,6 @@ export class RuleCache {
     }
   }
 
-  set(ruleFiles: string[], queries: QueryCacheEntry["queries"]): void {
-    try {
-      this.ensureCacheDir();
-      const entry: QueryCacheEntry = {
-        version: CACHE_VERSION,
-        timestamp: Date.now(),
-        ruleHash: this.computeRuleHash(ruleFiles),
-        queries,
-      };
-      writeFileAtomic(this.cacheFile, JSON.stringify(entry, null, 2));
-      this.pruneStaleVersions();
-    } catch {}
-  }
-
   async setAsync(ruleFiles: string[], queries: QueryCacheEntry["queries"]): Promise<void> {
     try {
       await fsp.mkdir(this.cacheDir, { recursive: true });
@@ -211,23 +159,6 @@ export class RuleCache {
       await writeFileAtomicAsync(this.cacheFile, JSON.stringify(entry, null, 2));
       await this.pruneStaleVersionsAsync();
     } catch {}
-  }
-
-  private pruneStaleVersions(): void {
-    const currentName = path.basename(this.cacheFile);
-    const pattern = new RegExp(`^${this.language}-rules-v\\d+\\.json$`);
-    let dirents: string[];
-    try {
-      dirents = fs.readdirSync(this.cacheDir);
-    } catch {
-      return;
-    }
-    for (const name of dirents) {
-      if (name === currentName || !pattern.test(name)) continue;
-      try {
-        fs.unlinkSync(path.join(this.cacheDir, name));
-      } catch {}
-    }
   }
 
   private async pruneStaleVersionsAsync(): Promise<void> {
@@ -246,14 +177,6 @@ export class RuleCache {
   private isStaleVersionName(name: string): boolean {
     const pattern = new RegExp(`^${this.language}-rules-v\\d+\\.json$`);
     return name !== path.basename(this.cacheFile) && pattern.test(name);
-  }
-
-  clear(): void {
-    try {
-      if (fs.existsSync(this.cacheFile)) {
-        fs.unlinkSync(this.cacheFile);
-      }
-    } catch {}
   }
 
   async clearAsync(): Promise<void> {

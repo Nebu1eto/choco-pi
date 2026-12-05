@@ -5,7 +5,7 @@ import {
 } from "./runtime-guards.ts";
 import { compile, oneOf, type Static } from "@earendil-works/pi-schema";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
-import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { resolvePackagePath } from "./package-root.ts";
@@ -52,14 +52,6 @@ export function ruleSourceLanguages(languageId: string): string[] {
   return TYPESCRIPT_RULE_HEIRS.has(languageId) ? [languageId, "typescript"] : [languageId];
 }
 
-function ymlFilesIn(dir: string): string[] {
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((file) => file.endsWith(".yml"))
-    .map((file) => path.join(dir, file));
-}
-
 async function ymlFilesInAsync(dir: string): Promise<string[]> {
   if (!(await pathExists(dir))) return [];
   return (await readdir(dir))
@@ -73,14 +65,6 @@ function ruleDirsForLanguage(languageId: string, rootDir: string): string[] {
     path.join(resolvedRoot, "rules", "tree-sitter-queries", lang),
     resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries", lang),
   ]);
-}
-
-export function ruleFilesForLanguage(languageId: string, rootDir = process.cwd()): string[] {
-  const files = new Set<string>();
-  for (const ruleFile of ruleDirsForLanguage(languageId, rootDir).flatMap(ymlFilesIn)) {
-    files.add(ruleFile);
-  }
-  return [...files];
 }
 
 export async function ruleFilesForLanguageAsync(
@@ -361,7 +345,7 @@ function queryMatchesPattern(query: TreeSitterQuery, pattern: string): boolean {
 
 type QueriesByLanguage = Map<string, TreeSitterQuery[]>;
 
-async function readQueryDirectoryEntries(queriesDir: string): Promise<fs.Dirent[] | undefined> {
+async function readQueryDirectoryEntries(queriesDir: string): Promise<Dirent[] | undefined> {
   try {
     return await readdir(queriesDir, { withFileTypes: true });
   } catch (err) {

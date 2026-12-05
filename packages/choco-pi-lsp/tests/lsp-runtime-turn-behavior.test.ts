@@ -60,14 +60,16 @@ interface TurnHarness {
   modify(name?: string): Promise<string>;
   run(flags?: Record<string, boolean>): Promise<void>;
   findings(): ReturnType<typeof readFindings>;
-  testFindings(): string | undefined;
-  turnFiles(): string[];
+  testFindings(): Promise<string | undefined>;
+  turnFiles(): Promise<string[]>;
   takeDbg(): string[];
   waitForDbg(line: string): Promise<void>;
 }
 
-function readFindings(cacheManager: CacheManager, cwd: string) {
-  return cacheManager.readCache("turn-end-findings", cwd, isPartialTurnEndFindingsCache)?.data;
+async function readFindings(cacheManager: CacheManager, cwd: string) {
+  return (
+    await cacheManager.readCacheAsync("turn-end-findings", cwd, isPartialTurnEndFindingsCache)
+  )?.data;
 }
 
 async function waitForLine(lines: string[], line: string, deadline: number): Promise<void> {
@@ -92,7 +94,7 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
     async modify(name = "a.ts") {
       const filePath = join(cwd, name);
       await writeFile(filePath, "export const a = 1;\nexport const b = 2;\n");
-      cacheManager.addModifiedRange(
+      await cacheManager.addModifiedRangeAsync(
         filePath,
         { start: 1, end: 2 },
         false,
@@ -118,9 +120,10 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
       await new Promise((resolve) => setTimeout(resolve, 30));
     },
     findings: () => readFindings(cacheManager, cwd),
-    testFindings: () =>
-      cacheManager.readCache("test-runner-findings", cwd, isTestRunnerFindingsCache)?.data?.content,
-    turnFiles: () => Object.keys(cacheManager.readTurnState(cwd).files),
+    testFindings: async () =>
+      (await cacheManager.readCacheAsync("test-runner-findings", cwd, isTestRunnerFindingsCache))
+        ?.data?.content,
+    turnFiles: async () => Object.keys((await cacheManager.readTurnStateAsync(cwd)).files),
     takeDbg: () => dbg.splice(0),
     waitForDbg: (line) => waitForLine(dbg, line, Date.now() + 5000),
   };
@@ -157,7 +160,7 @@ test("turn_end without modified files schedules the idle reset and resets format
       `turn_end: no modified files, scheduling LSP idle reset (${getEffectiveLspIdleResetMs() / 1000}s)`,
     ]);
     assert.equal(harness.formatResets(), 1);
-    assert.equal(harness.findings(), undefined);
+    assert.equal(await harness.findings(), undefined);
   });
 });
 
@@ -171,7 +174,7 @@ test("turn_end clears state and forces through when the cycle limit is exceeded"
       lastSeen: new Date().toISOString(),
     };
     for (let cycle = 0; cycle < 5; cycle++)
-      harness.cacheManager.incrementTurnCycle(harness.cwd, owner);
+      await harness.cacheManager.incrementTurnCycleAsync(harness.cwd, owner);
     const fixedPath = join(harness.cwd, "a.ts");
     harness.runtime.fixedThisTurn.add(fixedPath);
     await harness.run();
@@ -179,7 +182,7 @@ test("turn_end clears state and forces through when the cycle limit is exceeded"
       "turn_end: 1 file(s) modified, cycles: 5/3",
       "turn_end: max cycles exceeded, clearing state and forcing through",
     ]);
-    assert.deepEqual(harness.turnFiles(), []);
+    assert.deepEqual(await harness.turnFiles(), []);
     assert.equal(harness.runtime.fixedThisTurn.has(fixedPath), false);
     assert.equal(harness.formatResets(), 1);
   });
@@ -204,14 +207,14 @@ test("turn_end persists unresolved blockers, runs tests and suppresses a duplica
       "turn_end: 1 blocker section(s), 0 advisory section(s) found, persisting for next context",
       ...TEST_RESULT_DBG,
     ]);
-    const findings = harness.findings();
+    const findings = await harness.findings();
     assert.equal(findings?.content, "Unresolved from this turn — a.ts:\n🔴 type error at line 1");
     assert.deepEqual(findings?.affectedFiles, [filePath]);
-    assert.equal(harness.testFindings(), FAILED_TESTS);
-    assert.deepEqual(harness.turnFiles(), ["a.ts"]);
+    assert.equal(await harness.testFindings(), FAILED_TESTS);
+    assert.deepEqual(await harness.turnFiles(), ["a.ts"]);
     await harness.run();
     assert.ok(harness.takeDbg().includes(DUPLICATE_DBG));
-    assert.deepEqual(harness.turnFiles(), []);
+    assert.deepEqual(await harness.turnFiles(), []);
     assert.equal(harness.formatResets(), 2);
   });
 });
@@ -222,10 +225,10 @@ test("turn_end demotes a blocker past the end of file to an advisory", async () 
     const { runtime } = harness;
     runtime.recordInlineBlockers(filePath, "🔴 gone", runtime.nextWriteIndex(), ["tsc"], [99]);
     await harness.run();
-    const content = harness.findings()?.content ?? "";
+    const content = (await harness.findings())?.content ?? "";
     assert.ok(content.startsWith("ℹ️ Advisory — no action required this turn:\n"), content);
     assert.ok(content.includes("a.ts:\n🔴 gone"), content);
-    assert.deepEqual(harness.turnFiles(), []);
+    assert.deepEqual(await harness.turnFiles(), []);
   });
 });
 
@@ -241,8 +244,8 @@ test("turn_end marks error debt and runs tests without findings", async () => {
       "turn_end: marking error debt check for next session",
       ...TEST_RESULT_DBG,
     ]);
-    assert.equal(harness.findings(), undefined);
-    assert.deepEqual(harness.turnFiles(), []);
+    assert.equal(await harness.findings(), undefined);
+    assert.deepEqual(await harness.turnFiles(), []);
   });
 });
 
@@ -307,7 +310,7 @@ test("turn_end merges cascade results and reports indeterminate cascade advisori
       harness.takeDbg()[4],
       "turn_end: 1 blocker section(s), 3 advisory section(s) found, persisting for next context",
     );
-    const findings = harness.findings();
+    const findings = await harness.findings();
     assert.deepEqual(findings?.affectedFiles, [filePath, neighbor]);
     const sections = (findings?.content ?? "").split(
       "\n\nℹ️ Advisory — no action required this turn:\n",
@@ -333,7 +336,7 @@ test("turn_end records the git guard with blocker and test failure content", asy
     runtime.recordInlineBlockers(filePath, "🔴 type error", runtime.nextWriteIndex(), ["tsc"], [1]);
     await harness.run({ "lens-guard": true });
     await harness.waitForDbg(TEST_RESULT_DBG[1]);
-    const findings = harness.findings();
+    const findings = await harness.findings();
     assert.equal(findings?.blockerContent, "Unresolved from this turn — a.ts:\n🔴 type error");
     assert.equal(
       findings?.content,
@@ -361,7 +364,7 @@ test("turn_end reports incomplete call-graph coverage as an advisory", async () 
     };
     await harness.run();
     assert.equal(
-      harness.findings()?.content,
+      (await harness.findings())?.content,
       "ℹ️ Advisory — no action required this turn:\nCall-graph impact was not emitted because call-graph extraction coverage is incomplete; the affected files may have unreported callers.",
     );
   });

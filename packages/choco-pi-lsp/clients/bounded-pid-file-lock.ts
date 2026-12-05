@@ -1,7 +1,6 @@
 import { finite, hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
 import { compile, obj, str } from "@earendil-works/pi-schema";
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -11,8 +10,6 @@ const QuarantineLockOwnerSchema = obj(
   { open: true },
 );
 const isQuarantineLockOwner = compile(QuarantineLockOwnerSchema).check;
-
-const waitArray = new Int32Array(new SharedArrayBuffer(4));
 
 function ownerPidIsLive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -187,17 +184,6 @@ interface BoundedPidFileLockOptions {
   timeoutMessage: string;
 }
 
-function clearedDeadOwnerLock(lockPath: string): boolean {
-  try {
-    const [pidText] = fs.readFileSync(lockPath, "utf8").split(":", 1);
-    if (ownerPidIsLive(Number.parseInt(pidText ?? "", 10))) return false;
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch (lockError) {
-    return hasErrorCode(lockError) && lockError.code === "ENOENT";
-  }
-}
-
 function giveUpOnContention(
   options: BoundedPidFileLockOptions &
     ({ onContention?: "throw" } | { onContention: "skip-log"; logContention: () => void }),
@@ -207,45 +193,6 @@ function giveUpOnContention(
     return null;
   }
   throw new Error(options.timeoutMessage);
-}
-
-export function acquireBoundedPidFileLock(
-  lockPath: string,
-  options: BoundedPidFileLockOptions & { onContention?: "throw" },
-): () => void;
-export function acquireBoundedPidFileLock(
-  lockPath: string,
-  options: BoundedPidFileLockOptions & {
-    onContention: "skip-log";
-    logContention: () => void;
-  },
-): (() => void) | null;
-export function acquireBoundedPidFileLock(
-  lockPath: string,
-  options: BoundedPidFileLockOptions &
-    ({ onContention?: "throw" } | { onContention: "skip-log"; logContention: () => void }),
-): (() => void) | null {
-  const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
-  const deadline = Date.now() + options.waitMs;
-  for (;;) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(fd, token, "utf8");
-      fs.closeSync(fd);
-      return () => {
-        try {
-          if (fs.readFileSync(lockPath, "utf8") === token) {
-            fs.unlinkSync(lockPath);
-          }
-        } catch {}
-      };
-    } catch (error) {
-      if (!hasErrorCode(error) || error.code !== "EEXIST") throw error;
-      if (clearedDeadOwnerLock(lockPath)) continue;
-      if (Date.now() >= deadline) return giveUpOnContention(options);
-      Atomics.wait(waitArray, 0, 0, options.retryMs);
-    }
-  }
 }
 
 async function clearedDeadOwnerLockAsync(lockPath: string): Promise<boolean> {

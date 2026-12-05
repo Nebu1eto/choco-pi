@@ -8,7 +8,7 @@ import {
   hashDiagnosticContent,
 } from "../clients/lsp/diagnostic-binding.ts";
 
-test("async disk binding agrees with the sync check and refreshes on mtime change", async (t) => {
+test("async disk binding checks the stored hash and refreshes on mtime change", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "disk-binding-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, "a.ts");
@@ -22,11 +22,9 @@ test("async disk binding agrees with the sync check and refreshes on mtime chang
     "unknown",
   );
   assert.equal(await cache.boundToCurrentDiskAsync(filePath, stored), true);
-  assert.equal(cache.boundToCurrentDisk(filePath, stored), true);
 
   await writeFile(filePath, "const a = 2;\n");
   const later = new Date(Date.now() + 60_000);
   await utimes(filePath, later, later);
   assert.equal(await cache.boundToCurrentDiskAsync(filePath, stored), false);
-  assert.equal(cache.boundToCurrentDisk(filePath, stored), false);
 });

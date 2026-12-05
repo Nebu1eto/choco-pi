@@ -185,7 +185,7 @@ function shouldInspectActionableReport(deps: AgentEndDeps): boolean {
   const actionableWarningsWriterEnabled = !!deps.getFlag("lens-actionable-warnings");
   return (
     actionableWarningsWriterEnabled &&
-    deps.cacheManager.readCache instanceof Function &&
+    deps.cacheManager.readCacheAsync instanceof Function &&
     (rootActionableAutofixEnabled || deps.getFlagSource !== undefined)
   );
 }

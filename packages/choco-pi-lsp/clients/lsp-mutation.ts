@@ -6,11 +6,7 @@ import {
   logReadGuardEvent,
   type ReadGuardEditBatchSummary,
 } from "./read-guard-logger.ts";
-import {
-  appendProjectChange,
-  appendProjectChangeAsync,
-  type ProjectChangeEntry,
-} from "./project-changes.ts";
+import { appendProjectChangeAsync, type ProjectChangeEntry } from "./project-changes.ts";
 import type { AppliedWorkspaceEdit } from "./lsp/edits.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
@@ -34,13 +30,6 @@ export interface LspMutationRuntime {
 }
 
 export interface LspMutationCacheManager {
-  addModifiedRange: (
-    filePath: string,
-    range: { start: number; end: number },
-    importsChanged: boolean,
-    cwd: string,
-    sessionId?: string,
-  ) => LspBoundaryValue;
   addModifiedRangeAsync: (
     filePath: string,
     range: { start: number; end: number },
@@ -51,7 +40,6 @@ export interface LspMutationCacheManager {
 }
 
 export interface LspMutationReadGuard {
-  recordWritten: (filePath: string) => void;
   recordWrittenAsync: (filePath: string) => Promise<void>;
 }
 
@@ -190,15 +178,6 @@ function uniqueDetails(
 
 type MutationFileDetail = ReturnType<typeof uniqueDetails>[number];
 
-function stampReadGuard(context: LspMutationContext, filePath: string): void {
-  if (!context.readGuard) return;
-  try {
-    context.readGuard.recordWritten(filePath);
-  } catch (err) {
-    reportStampFailure(context, filePath, String(err));
-  }
-}
-
 async function stampReadGuardAsync(context: LspMutationContext, filePath: string): Promise<void> {
   if (!context.readGuard) return;
   try {
@@ -233,20 +212,6 @@ function mutationProjectChangeEntry(
   };
 }
 
-function appendMutationProjectChange(
-  context: LspMutationContext,
-  filePath: string,
-  detail: MutationFileDetail,
-): void {
-  const entry = mutationProjectChangeEntry(context, filePath, detail);
-  if (!entry) return;
-  try {
-    appendProjectChange(context.cwd, entry);
-  } catch (err) {
-    reportAppendFailure(context, filePath, String(err));
-  }
-}
-
 async function appendMutationProjectChangeAsync(
   context: LspMutationContext,
   filePath: string,
@@ -263,25 +228,6 @@ async function appendMutationProjectChangeAsync(
 
 function reportAppendFailure(context: LspMutationContext, filePath: string, detail: string): void {
   context.dbg?.(`lsp mutation project change append failed for ${filePath}: ${detail}`);
-}
-
-function trackMutationRange(
-  context: LspMutationContext,
-  filePath: string,
-  detail: MutationFileDetail,
-): void {
-  if (!context.cacheManager) return;
-  try {
-    context.cacheManager.addModifiedRange(
-      filePath,
-      detail.range ?? { start: 1, end: 1 },
-      detail.importsChanged ?? true,
-      context.cwd,
-      context.runtime?.telemetrySessionId,
-    );
-  } catch (err) {
-    reportTrackFailure(context, filePath, String(err));
-  }
 }
 
 async function trackMutationRangeAsync(
@@ -319,23 +265,6 @@ function recordAutofixOnce(context: LspMutationContext, filePath: string): void 
   }
   seen.add(key);
   context.recordAutofix(filePath);
-}
-
-function bookkeepLspMutation(
-  context: LspMutationContext,
-  files: string[],
-  fileDetails: AppliedWorkspaceEdit["fileDetails"],
-): void {
-  for (const detail of uniqueDetails(files, fileDetails)) {
-    const filePath = path.resolve(detail.filePath);
-    stampReadGuard(context, filePath);
-    appendMutationProjectChange(context, filePath, detail);
-    trackMutationRange(context, filePath, detail);
-    recordAutofixOnce(context, filePath);
-  }
-  if (context.publishFilesTouched && files.length > 0) {
-    context.publishFilesTouched(files);
-  }
 }
 
 async function bookkeepLspMutationAsync(
@@ -411,17 +340,6 @@ function telemetryFor(
     completed: options.completed,
     failedCount: options.failedCount,
   };
-}
-
-export function recordLspMutation(
-  context: LspMutationContext,
-  options: LspMutationSummaryOptions = {},
-): LspMutationTelemetry {
-  const combined = combineResults(allResults(options));
-  if (options.bookkeep !== false && combined.files.length > 0) {
-    bookkeepLspMutation(context, combined.files, combined.fileDetails);
-  }
-  return emitLspMutationSummary(context, options, combined.files);
 }
 
 async function bookkeepRequestedMutationAsync(

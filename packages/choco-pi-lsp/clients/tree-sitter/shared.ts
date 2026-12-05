@@ -9,7 +9,6 @@ import {
   readObjectProperty,
   type LspBoundaryValue,
 } from "../runtime-guards.ts";
-import * as fs from "node:fs";
 import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query, Tree } from "../deps/web-tree-sitter.ts";
@@ -120,15 +119,6 @@ export function createParserCounters(): TreeSitterParserCounters {
     parserDurationMs: 0,
     parserFailures: 0,
   };
-}
-
-export function grammarFileStamp(filePath: string): string | undefined {
-  try {
-    const stat = fs.statSync(filePath);
-    return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export async function grammarFileStampAsync(filePath: string): Promise<string | undefined> {

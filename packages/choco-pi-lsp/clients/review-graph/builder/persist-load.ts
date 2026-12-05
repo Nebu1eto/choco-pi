@@ -4,15 +4,15 @@ import {
   type PersistedGraphBody,
   type PersistedGraphData,
 } from "../graph-schemas.ts";
-import * as fs from "node:fs";
 import { open, readFile, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
-import { constants as zlibConstants, gunzipSync } from "node:zlib";
-import { getProjectDataDir, getProjectDataDirAsync } from "../../file-utils.ts";
+import { constants as zlibConstants } from "node:zlib";
+import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { pathExists } from "../../path-exists.ts";
-import { resolveGitIdentity, resolveGitIdentityAsync, type GitIdentity } from "../git-identity.ts";
+import { resolveGitIdentityAsync, type GitIdentity } from "../git-identity.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import { rebuildIndexes } from "./graph-state.ts";
+import { gunzipAsync } from "./gzip-async.ts";
 import { REVIEW_GRAPH_VERSION } from "./workspace-cache.ts";
 
 export const GRAPH_CACHE_FILENAME = "review-graph.json.gz";
@@ -21,14 +21,10 @@ export const GRAPH_CHECKPOINT_FILENAME = "review-graph.checkpoint.json.gz";
 
 export type { PersistedGraphData } from "../graph-schemas.ts";
 
-function readPersistedGraphTextSync(cachePath: string, legacyPath: string): string {
-  return fs.existsSync(cachePath)
-    ? gunzipSync(fs.readFileSync(cachePath)).toString("utf-8")
-    : fs.readFileSync(legacyPath, "utf-8");
-}
-
 async function readPersistedGraphText(cachePath: string, legacyPath: string): Promise<string> {
-  if (await pathExists(cachePath)) return gunzipSync(await readFile(cachePath)).toString("utf-8");
+  if (await pathExists(cachePath)) {
+    return (await gunzipAsync(await readFile(cachePath))).toString("utf-8");
+  }
   return readFile(legacyPath, "utf-8");
 }
 
@@ -39,11 +35,6 @@ function identityMismatches(current: GitIdentity | undefined, gitStamp: GitStamp
   return (
     current.headCommit !== gitStamp.headCommit || current.worktreeRoot !== gitStamp.worktreeRoot
   );
-}
-
-function gitStampMismatchSync(cwd: string, gitStamp: GitStamp | undefined): boolean {
-  if (!gitStamp) return false;
-  return identityMismatches(resolveGitIdentity(cwd), gitStamp);
 }
 
 export async function gitStampMismatch(
@@ -98,10 +89,6 @@ function persistedGraphPathsIn(cacheDir: string): PersistedGraphPaths {
   };
 }
 
-function persistedGraphPaths(cwd: string): PersistedGraphPaths {
-  return persistedGraphPathsIn(path.join(getProjectDataDir(cwd), "cache"));
-}
-
 async function persistedGraphPathsAsync(cwd: string): Promise<PersistedGraphPaths> {
   return persistedGraphPathsIn(path.join(await getProjectDataDirAsync(cwd), "cache"));
 }
@@ -123,21 +110,6 @@ function loadedGraphFrom(data: PersistedGraphData): LoadedPersistedGraph {
     fileHashes: new Map(data.fileHashes ?? []),
     graph: graphFromPersistedBody(data, data.coverage),
   };
-}
-
-export function loadPersistedGraphSync(
-  cwd: string,
-  opts?: PersistedGraphLoadOptions,
-): LoadedPersistedGraph | null {
-  const { cachePath, legacyPath } = persistedGraphPaths(cwd);
-  try {
-    const data = acceptedPersistedData(readPersistedGraphTextSync(cachePath, legacyPath), opts);
-    if (!data) return null;
-    if (opts?.verifyGitStamp && gitStampMismatchSync(cwd, data.gitStamp)) return null;
-    return loadedGraphFrom(data);
-  } catch {
-    return null;
-  }
 }
 
 export async function loadPersistedGraph(
@@ -167,9 +139,10 @@ async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
 async function gzipHeadText(handle: FileHandle): Promise<string> {
   const compressed = Buffer.alloc(4096);
   const { bytesRead } = await handle.read(compressed, 0, compressed.length, 0);
-  return gunzipSync(compressed.subarray(0, bytesRead), {
+  const head = await gunzipAsync(compressed.subarray(0, bytesRead), {
     finishFlush: zlibConstants.Z_SYNC_FLUSH,
-  }).toString("utf-8");
+  });
+  return head.toString("utf-8");
 }
 
 async function plainHeadText(handle: FileHandle): Promise<string> {

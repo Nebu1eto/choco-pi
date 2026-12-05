@@ -1,7 +1,7 @@
 import { errorCode } from "@choco-pi/shared/value-guards";
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isBoolean, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
-import { type ChildProcess, type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logLatency } from "./latency-logger.ts";
@@ -74,37 +74,10 @@ async function cwdIsUnresolvable(cwd: string | undefined): Promise<boolean> {
   }
 }
 
-function cwdIsUnresolvableSync(cwd: string | undefined): boolean {
-  if (cwd === undefined) return false;
-  try {
-    return !fs.statSync(cwd).isDirectory();
-  } catch {
-    return true;
-  }
-}
-
 function commandProbeExtensions(): string[] {
   return process.platform === "win32"
     ? ["", ...(process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)]
     : [""];
-}
-
-function commandProbablyPresentSync(command: string): boolean | "ambiguous" {
-  const exts = commandProbeExtensions();
-  const existsWithExt = (base: string): boolean => {
-    for (const ext of exts) {
-      try {
-        if (fs.existsSync(base + ext)) return true;
-      } catch {}
-    }
-    return false;
-  };
-  if (path.isAbsolute(command)) return existsWithExt(command);
-  if (command.includes("/") || command.includes("\\")) return "ambiguous";
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (dir && existsWithExt(path.join(dir, command))) return true;
-  }
-  return false;
 }
 
 async function commandProbablyPresent(command: string): Promise<boolean | "ambiguous"> {
@@ -198,17 +171,6 @@ export async function classifySpawnFailure(
   const needsCwdProbe = errorCode(cause) === "ENOENT";
   const cwdUnresolvable = needsCwdProbe && (await cwdIsUnresolvable(options.cwd));
   const cwdBlamed = cwdUnresolvable && (await commandProbablyPresent(options.command)) !== false;
-  return classifyWithCwdFlag(cause, options, cwdBlamed);
-}
-
-function classifySpawnFailureSync(
-  error: LspBoundaryValue,
-  options: { command: string; cwd?: string },
-): SpawnFailureError {
-  const cause = toError(error);
-  const needsCwdProbe = errorCode(cause) === "ENOENT";
-  const cwdUnresolvable = needsCwdProbe && cwdIsUnresolvableSync(options.cwd);
-  const cwdBlamed = cwdUnresolvable && commandProbablyPresentSync(options.command) !== false;
   return classifyWithCwdFlag(cause, options, cwdBlamed);
 }
 
@@ -504,14 +466,6 @@ function getPathExts(env: NodeJS.ProcessEnv): string[] {
     .filter(Boolean);
 }
 
-function statIsFileSync(candidate: string): boolean {
-  try {
-    return fs.statSync(candidate).isFile();
-  } catch {
-    return false;
-  }
-}
-
 async function statIsFile(candidate: string): Promise<boolean> {
   try {
     return (await fs.promises.stat(candidate)).isFile();
@@ -587,18 +541,6 @@ function windowsCommandCandidateGroups(
   );
 }
 
-function resolveWindowsCommandUncachedSync(
-  command: string,
-  effectiveCwd: string | undefined,
-  env: NodeJS.ProcessEnv,
-): ResolvedWindowsCommand | null {
-  for (const group of windowsCommandCandidateGroups(command, effectiveCwd, env)) {
-    const found = group.find((candidate) => statIsFileSync(candidate.resolvedPath));
-    if (found) return found;
-  }
-  return null;
-}
-
 async function resolveWindowsCommandUncached(
   command: string,
   effectiveCwd: string | undefined,
@@ -656,24 +598,6 @@ function dropStaleWindowsCommand(cacheKey: string, entry: WindowsCommandCacheEnt
   if (windowsCommandCache.get(cacheKey) === entry) windowsCommandCache.delete(cacheKey);
 }
 
-function resolveWindowsCommandForEnvironmentSync(
-  command: string,
-  cwd: string | undefined,
-  env: NodeJS.ProcessEnv,
-): ResolvedWindowsCommand | null {
-  const effectiveCwd = resolveEffectiveWindowsCwd(cwd, env);
-  const cacheKey = windowsCommandLookupKey(command, effectiveCwd, env);
-  const verdict = cachedWindowsCommand(cacheKey);
-  if (verdict.kind === "hit") return verdict.resolved;
-  if (verdict.kind === "revalidate") {
-    if (statIsFileSync(verdict.resolved.resolvedPath)) return verdict.resolved;
-    dropStaleWindowsCommand(cacheKey, verdict.entry);
-  }
-  const resolved = resolveWindowsCommandUncachedSync(command, effectiveCwd, env);
-  cacheWindowsCommandResult(cacheKey, resolved);
-  return resolved;
-}
-
 export async function resolveWindowsCommandForEnvironment(
   command: string,
   cwd: string | undefined,
@@ -719,17 +643,6 @@ const UTF8_CODE_PAGE_ARGS = ["/d", "/s", "/c", "chcp 65001 >nul 2>&1"];
 
 function windowsCmdExePath(): string {
   return `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\cmd.exe`;
-}
-
-function ensureUtf8ConsoleCodePageOnceSync(): void {
-  if (utf8ConsoleCodePageApplied) return;
-  utf8ConsoleCodePageApplied = true;
-  try {
-    spawnSync(windowsCmdExePath(), UTF8_CODE_PAGE_ARGS, {
-      shell: false,
-      windowsHide: true,
-    });
-  } catch {}
 }
 
 function ensureUtf8ConsoleCodePageOnce(): Promise<void> {
@@ -1257,37 +1170,6 @@ export async function findCommandAsync(command: string): Promise<string | null> 
   return result.stdout.trim().split("\n")[0] || null;
 }
 
-function spawnFailureResult(error: Error, command: string, cwd: string | undefined): SpawnResult {
-  return {
-    stdout: "",
-    stderr: "",
-    status: null,
-    error,
-    failure: "spawn",
-    spawnFailure: classifySpawnFailureSync(error, { command, cwd }),
-  };
-}
-
-function syncSpawnResult(
-  result: SpawnSyncReturns<string>,
-  command: string,
-  cwd: string | undefined,
-): SpawnResult {
-  const spawnFailure = result.error
-    ? classifySpawnFailureSync(result.error, { command, cwd })
-    : undefined;
-  return assignOptionalProperties(
-    {
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? "",
-      status: result.status,
-      error: result.error,
-    },
-    spawnFailure,
-    () => ({ failure: "spawn" as const, spawnFailure }),
-  );
-}
-
 interface WindowsSpawnPlan {
   command: string;
   args: string[];
@@ -1322,46 +1204,4 @@ function windowsSpawnPlan(
     args: ["/d", "/s", "/c", buildWindowsShellCommand(resolved.resolvedPath, args)],
     verbatimArguments: true,
   };
-}
-
-function safeSpawnWindows(
-  command: string,
-  args: string[],
-  options: SafeSpawnOptions | undefined,
-  spawnEnv: NodeJS.ProcessEnv,
-): SpawnResult {
-  const spawnCwd = resolveEffectiveWindowsCwd(options?.cwd, spawnEnv) ?? options?.cwd;
-  const resolved = resolveWindowsCommandForEnvironmentSync(command, options?.cwd, spawnEnv);
-  if (!resolved) return spawnFailureResult(synthesizeEnoentError(command), command, options?.cwd);
-  if (launchesDirectly(resolved)) ensureUtf8ConsoleCodePageOnceSync();
-  const plan = windowsSpawnPlan(resolved, args);
-  if (plan instanceof Error) return spawnFailureResult(plan, command, options?.cwd);
-  const result = spawnSync(plan.command, plan.args, {
-    timeout: options?.timeout,
-    cwd: spawnCwd,
-    env: spawnEnv,
-    encoding: "utf-8",
-    shell: false,
-    windowsHide: true,
-    windowsVerbatimArguments: plan.verbatimArguments,
-  });
-  return syncSpawnResult(result, command, options?.cwd);
-}
-
-export function safeSpawn(
-  command: string,
-  args: string[],
-  options?: SafeSpawnOptions,
-): SpawnResult {
-  const spawnEnv = getSpawnEnvironment(options?.env);
-  if (process.platform === "win32") return safeSpawnWindows(command, args, options, spawnEnv);
-  const result = spawnSync(command, args, {
-    timeout: options?.timeout,
-    cwd: options?.cwd,
-    env: spawnEnv,
-    encoding: "utf-8",
-    shell: false,
-    windowsHide: true,
-  });
-  return syncSpawnResult(result, command, options?.cwd);
 }

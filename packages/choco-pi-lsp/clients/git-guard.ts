@@ -20,7 +20,6 @@ import {
   advisoryFileHashAsync,
   advisoryPathKey,
   MAX_ADVISORY_AFFECTED_FILES,
-  snapshotAdvisoryProvenance,
   snapshotAdvisoryProvenanceAsync,
   type AdvisoryProvenance,
 } from "./advisory-provenance.ts";
@@ -468,10 +467,6 @@ export function withFindingsCacheLock<T>(
   return run;
 }
 
-function cacheRecord(cacheManager: CacheManager, cwd: string): TurnEndFindingsCache | undefined {
-  return cacheManager.readCache(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache)?.data;
-}
-
 async function cacheRecordAsync(
   cacheManager: CacheManager,
   cwd: string,
@@ -538,25 +533,6 @@ function guardRecordData(
     fileContentHashes,
     provenance: record.provenance ?? currentProvenance,
   };
-}
-
-function writeGitGuardRecord(
-  cacheManager: CacheManager,
-  runtime: RuntimeCoordinator,
-  cwd: string,
-  record: TurnEndFindingsCache,
-): boolean {
-  const prepared = prepareGuardRecord(runtime, cwd, record);
-  const provenance = snapshotAdvisoryProvenance(prepared.provenanceArgs);
-  const data = guardRecordData(record, cwd, prepared, provenance);
-  try {
-    cacheManager.writeCache(TURN_END_FINDINGS, data, cwd);
-    runtime.clearGitGuardCacheUnknown();
-    return true;
-  } catch {
-    markCacheUnknown(runtime, "cache_write_failed");
-    return false;
-  }
 }
 
 async function writeHeldGuardRecord(
@@ -643,20 +619,6 @@ interface RetireInlineBlockerArgs {
   writeIndex?: number;
   coveredSources: readonly string[];
   lensGuardEnabled: boolean;
-}
-
-export function retireInlineBlockerAndResyncGuard(args: RetireInlineBlockerArgs): boolean {
-  const retired = args.runtime.retireInlineBlockerOnConfirmedClean(
-    args.filePath,
-    args.writeIndex,
-    args.coveredSources,
-  );
-  if (!retired) return false;
-  args.runtime.updateGitGuardStatus(false, "");
-  if (args.lensGuardEnabled) {
-    syncGitGuardRecord(args.runtime, args.cacheManager, args.cwd, args.filePath);
-  }
-  return true;
 }
 
 export async function retireInlineBlockerAndResyncGuardAsync(
@@ -806,33 +768,6 @@ function planGuardRecordSync(
     return { unknownReason: "blocking_provenance_untrusted" };
   }
   return { record: syncedGuardRecord(runtime, sync, fileSeqByPath) };
-}
-
-export function syncGitGuardRecord(
-  runtime: RuntimeCoordinator,
-  cacheManager: CacheManager,
-  cwd: string,
-  editedFilePath?: string,
-): void {
-  const inlineBlockers = runtime.getInlineBlockersSnapshot?.() ?? [];
-  const inspection = cacheManager.inspectCache(TURN_END_FINDINGS, cwd);
-  const existing = cacheRecord(cacheManager, cwd);
-  const plan = planGuardRecordSync(runtime, {
-    cwd,
-    editedFilePath,
-    inlineBlockers,
-    inspection,
-    existing,
-  });
-  if ("unknownReason" in plan) {
-    markCacheUnknown(runtime, plan.unknownReason);
-    return;
-  }
-  if (!plan.record) {
-    cacheManager.clearCache(TURN_END_FINDINGS, cwd);
-    return;
-  }
-  writeGitGuardRecord(cacheManager, runtime, cwd, plan.record);
 }
 
 async function syncHeldGuardRecord(

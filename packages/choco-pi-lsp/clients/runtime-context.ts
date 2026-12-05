@@ -3,7 +3,6 @@ import type { CacheManager } from "./cache-manager.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import {
   provenanceStamp,
-  validateAdvisoryProvenance,
   validateAdvisoryProvenanceAsync,
   type AdvisoryProvenance,
   type AdvisoryValidation,
@@ -125,18 +124,6 @@ function keepsDeliveredTurnEndFindings(data: TurnEndFindingsData): boolean {
   return data.hasBlockers === true && isString(data.sessionId);
 }
 
-function markTurnEndFindingsDelivered(
-  cacheManager: CacheManager,
-  cwd: string,
-  data: TurnEndFindingsData,
-): void {
-  if (keepsDeliveredTurnEndFindings(data)) {
-    cacheManager.writeCache(TURN_END_FINDINGS, { ...data, consumed: true }, cwd);
-  } else {
-    cacheManager.clearCache(TURN_END_FINDINGS, cwd);
-  }
-}
-
 async function markTurnEndFindingsDeliveredAsync(
   cacheManager: CacheManager,
   cwd: string,
@@ -147,19 +134,6 @@ async function markTurnEndFindingsDeliveredAsync(
   } else {
     await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
   }
-}
-
-export function peekTurnEndFindings(
-  cacheManager: CacheManager,
-  cwd: string,
-  runtime?: RuntimeCoordinator,
-  logDelivery = false,
-): ContextResult | undefined {
-  const findings = cacheManager.readCache(TURN_END_FINDINGS, cwd, isPartialTurnEndFindingsCache);
-  if (!findings?.data?.content || findings.data.consumed === true) return undefined;
-  const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
-  if (logDelivery) logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
-  return turnEndResult(findings.data.content, findings.data, validation);
 }
 
 export async function peekTurnEndFindingsAsync(
@@ -176,19 +150,6 @@ export async function peekTurnEndFindingsAsync(
   if (!findings?.data?.content || findings.data.consumed === true) return undefined;
   const validation = await validateAdvisoryProvenanceAsync(findings.data, cwd, runtime);
   if (logDelivery) logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
-  return turnEndResult(findings.data.content, findings.data, validation);
-}
-
-export function consumeTurnEndFindings(
-  cacheManager: CacheManager,
-  cwd: string,
-  runtime?: RuntimeCoordinator,
-): ContextResult | undefined {
-  const findings = cacheManager.readCache(TURN_END_FINDINGS, cwd, isPartialTurnEndFindingsCache);
-  if (!findings?.data?.content || findings.data.consumed === true) return undefined;
-  const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
-  logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
-  markTurnEndFindingsDelivered(cacheManager, cwd, findings.data);
   return turnEndResult(findings.data.content, findings.data, validation);
 }
 
@@ -211,20 +172,6 @@ export function consumeTurnEndFindingsAsync(
   });
 }
 
-export function peekTestFindings(
-  cacheManager: CacheManager,
-  cwd: string,
-  runtime?: RuntimeCoordinator,
-  logDelivery = false,
-): ContextResult | undefined {
-  const findings = cacheManager.readCache(TEST_RUNNER_FINDINGS, cwd, isTestRunnerFindingsCache);
-  if (!findings?.data?.content) return undefined;
-  const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
-  if (logDelivery)
-    logProvenanceDecision(validation, findings.data.provenance, "test-findings", cwd);
-  return testFindingsResult(findings.data.content, findings.data, validation);
-}
-
 export async function peekTestFindingsAsync(
   cacheManager: CacheManager,
   cwd: string,
@@ -241,29 +188,6 @@ export async function peekTestFindingsAsync(
   if (logDelivery)
     logProvenanceDecision(validation, findings.data.provenance, "test-findings", cwd);
   return testFindingsResult(findings.data.content, findings.data, validation);
-}
-
-export function consumeTestFindings(
-  cacheManager: CacheManager,
-  cwd: string,
-  runtime?: RuntimeCoordinator,
-): ContextResult | undefined {
-  const record = cacheManager.readCache(TEST_RUNNER_FINDINGS, cwd, isTestRunnerFindingsCache);
-  if (!record?.data?.content) return undefined;
-  const findings = peekTestFindings(cacheManager, cwd, runtime, true);
-  if (!findings) return undefined;
-  const priorGeneration = cacheManager.readCache(
-    TEST_RUNNER_FINDINGS,
-    cwd,
-    isTestRunnerFindingsCache,
-  )?.data?.testRunGeneration;
-  cacheManager.writeCache(
-    TEST_RUNNER_FINDINGS,
-
-    { content: "", testRunGeneration: priorGeneration },
-    cwd,
-  );
-  return findings;
 }
 
 export function consumeTestFindingsAsync(
@@ -286,12 +210,6 @@ export function consumeTestFindingsAsync(
   });
 }
 
-export function acknowledgeTurnEndFindings(cacheManager: CacheManager, cwd: string): void {
-  const findings = cacheManager.readCache(TURN_END_FINDINGS, cwd, isPartialTurnEndFindingsCache);
-  if (!findings?.data?.content || findings.data.consumed === true) return;
-  markTurnEndFindingsDelivered(cacheManager, cwd, findings.data);
-}
-
 export function acknowledgeTurnEndFindingsAsync(
   cacheManager: CacheManager,
   cwd: string,
@@ -305,20 +223,6 @@ export function acknowledgeTurnEndFindingsAsync(
     if (!findings?.data?.content || findings.data.consumed === true) return;
     await markTurnEndFindingsDeliveredAsync(cacheManager, cwd, findings.data);
   });
-}
-
-export function acknowledgeTestFindings(cacheManager: CacheManager, cwd: string): void {
-  const findings = cacheManager.readCache(TEST_RUNNER_FINDINGS, cwd, isTestRunnerFindingsCache);
-  if (!findings?.data?.content) return;
-  cacheManager.writeCache(
-    TEST_RUNNER_FINDINGS,
-
-    {
-      content: "",
-      testRunGeneration: findings.data.testRunGeneration,
-    },
-    cwd,
-  );
 }
 
 export function acknowledgeTestFindingsAsync(
@@ -338,18 +242,6 @@ export function acknowledgeTestFindingsAsync(
       cwd,
     );
   });
-}
-
-export function consumeSessionStartGuidance(
-  cacheManager: CacheManager,
-  cwd: string,
-): ContextResult | undefined {
-  const guidance = cacheManager.readCache(SESSION_START_GUIDANCE, cwd, isSessionStartGuidance);
-  if (!guidance?.data?.content) return undefined;
-
-  cacheManager.writeCache(SESSION_START_GUIDANCE, null, cwd);
-
-  return sessionStartResult(guidance.data.content);
 }
 
 export function consumeSessionStartGuidanceAsync(

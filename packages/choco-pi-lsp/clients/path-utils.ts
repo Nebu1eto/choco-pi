@@ -188,18 +188,6 @@ export function* walkUpDirs(startDir: string): Generator<string> {
   }
 }
 
-export function findNearestContaining(
-  startDir: string,
-  candidates: readonly string[],
-): string | undefined {
-  for (const dir of walkUpDirs(startDir)) {
-    for (const name of candidates) {
-      if (existsSync(path.join(dir, name))) return dir;
-    }
-  }
-  return undefined;
-}
-
 async function firstPresentIndex(dir: string, names: readonly string[]): Promise<number> {
   const present = await mapBounded(names, FS_FAN_OUT_LIMIT, (name) =>
     pathExists(path.join(dir, name)),
@@ -213,19 +201,6 @@ export async function findNearestContainingAsync(
 ): Promise<string | undefined> {
   for (const dir of walkUpDirs(startDir)) {
     if ((await firstPresentIndex(dir, candidates)) >= 0) return dir;
-  }
-  return undefined;
-}
-
-export function findLocalToolConfig(
-  startDir: string,
-  names: readonly string[],
-): string | undefined {
-  for (const dir of walkUpDirs(startDir || process.cwd())) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (existsSync(candidate)) return candidate;
-    }
   }
   return undefined;
 }
@@ -410,25 +385,6 @@ function hostPathVariantCandidates(resolvedPath: string): HostPathVariantCandida
     },
   ];
   return candidates.filter(({ candidate }) => candidate !== resolvedPath);
-}
-
-export function resolveHostPathVariants(
-  resolvedPath: string,
-  fileExists: (candidate: string) => boolean = existsSync,
-): HostPathVariantResolution {
-  if (fileExists(resolvedPath)) {
-    return { path: resolvedPath, unresolved: false, triedVariants: [] };
-  }
-
-  const triedVariants: string[] = [];
-  for (const { variant, candidate } of hostPathVariantCandidates(resolvedPath)) {
-    triedVariants.push(variant);
-    if (fileExists(candidate)) {
-      return { path: candidate, variant, unresolved: false, triedVariants };
-    }
-  }
-
-  return { path: resolvedPath, unresolved: true, triedVariants };
 }
 
 export async function resolveHostPathVariantsAsync(

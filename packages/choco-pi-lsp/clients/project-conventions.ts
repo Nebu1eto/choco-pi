@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, filterBounded } from "./bounded-map.ts";
@@ -72,14 +71,6 @@ function parseManifestText(text: string): PackageManifest | undefined {
   }
 }
 
-function readPackageJson(cwd: string): PackageManifest | undefined {
-  try {
-    return parseManifestText(fs.readFileSync(path.join(cwd, "package.json"), "utf-8"));
-  } catch {
-    return undefined;
-  }
-}
-
 async function readPackageJsonAsync(cwd: string): Promise<PackageManifest | undefined> {
   try {
     return parseManifestText(await readFile(path.join(cwd, "package.json"), "utf-8"));
@@ -95,36 +86,12 @@ function hasDep(pkg: PackageManifest | undefined, name: string): boolean {
   );
 }
 
-function fileExists(target: string): boolean {
-  try {
-    return fs.existsSync(target);
-  } catch {
-    return false;
-  }
-}
-
-function dirExists(target: string): boolean {
-  try {
-    return fs.statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 async function dirExistsAsync(target: string): Promise<boolean> {
   try {
     return (await stat(target)).isDirectory();
   } catch {
     return false;
   }
-}
-
-function loadConventionFacts(cwd: string): ConventionFacts {
-  return {
-    pkg: readPackageJson(cwd),
-    files: new Set(PROBED_FILES.filter((file) => fileExists(probePath(cwd, file)))),
-    dirs: new Set(PROBED_DIRS.filter((dir) => dirExists(probePath(cwd, dir)))),
-  };
 }
 
 async function loadConventionFactsAsync(cwd: string): Promise<ConventionFacts> {
@@ -196,17 +163,6 @@ function lineCountOf(raw: string): number {
   return raw.split(/\r?\n/).length;
 }
 
-function summarizeAgentDocs(cwd: string): AgentDocSummary[] {
-  const docs: AgentDocSummary[] = [];
-  for (const candidate of AGENT_DOC_CANDIDATES) {
-    try {
-      const raw = fs.readFileSync(path.join(cwd, candidate), "utf-8");
-      docs.push({ filePath: candidate, lineCount: lineCountOf(raw) });
-    } catch {}
-  }
-  return docs;
-}
-
 async function summarizeAgentDocsAsync(cwd: string): Promise<AgentDocSummary[]> {
   const docs: AgentDocSummary[] = [];
   for (const candidate of AGENT_DOC_CANDIDATES) {
@@ -236,11 +192,6 @@ function composeConventions(
   if (frameworks.some((f) => f.id === "next")) buildTools.push("next");
 
   return { frameworks, testRunners, buildTools, agentDocs };
-}
-
-export function detectProjectConventions(cwd: string): ProjectConventions {
-  if (!dirExists(cwd)) return emptyConventions();
-  return composeConventions(loadConventionFacts(cwd), summarizeAgentDocs(cwd));
 }
 
 export async function detectProjectConventionsAsync(cwd: string): Promise<ProjectConventions> {

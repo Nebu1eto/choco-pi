@@ -10,7 +10,6 @@ import type { TreeSitterClientInternals } from "./internals.ts";
 import {
   extractInjections,
   getLanguage,
-  isAvailable,
   isAvailableAsync,
   isLanguageSupported,
   parseFile,
@@ -158,10 +157,6 @@ export class TreeSitterClient {
     column: number;
   }> {
     return extractInjections(this.core, filePath, content);
-  }
-
-  isAvailable(): boolean {
-    return isAvailable(this.core);
   }
 
   isAvailableAsync(): Promise<boolean> {
