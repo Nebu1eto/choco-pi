@@ -1,4 +1,4 @@
-import * as nodeFs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import {
   type ActionableWarningsFreshnessResult,
@@ -17,28 +17,17 @@ import { logLatency } from "./latency-logger.ts";
 import { findIgnoredProjectFiles } from "./file-utils.ts";
 import { admitBounded, emitBounded } from "./bounded-telemetry.ts";
 import { newLspMutationCorrelationId, type LspMutationContext } from "./lsp-mutation.ts";
-import { getGlobalActionableWarningMaxFixes, type PiLensFlagSource } from "./lsp-config.ts";
-import { resyncLspFile, runAutofix, runFormatPhase } from "./pipeline.ts";
+import { getGlobalActionableWarningMaxFixesAsync, type PiLensFlagSource } from "./lsp-config.ts";
+import { autofixContextForAsync, resyncLspFile, runAutofix, runFormatPhase } from "./pipeline.ts";
 import { getAmbientAbortSignal } from "./safe-spawn.ts";
-import { appendProjectChange, type ProjectChangeSource } from "./project-changes.ts";
+import { appendProjectChangeAsync, type ProjectChangeSource } from "./project-changes.ts";
+import { pathExists } from "./path-exists.ts";
 import type {
   DeferredMutationKind,
   DeferredMutationRecord,
   RuntimeCoordinator,
 } from "./runtime-coordinator.ts";
-import {
-  getAutofixPolicyForFile,
-  hasBiomeConfig,
-  hasDetektConfig,
-  hasEslintConfig,
-  hasGolangciConfig,
-  hasKtfmtConfig,
-  hasKtlintConfig,
-  hasOxlintConfig,
-  hasRubocopConfig,
-  hasSqlfluffConfig,
-  hasStylelintConfig,
-} from "./tool-policy.ts";
+import { getAutofixPolicyForFile } from "./tool-policy.ts";
 import { isActionableWarningsReport } from "./cache-record-schemas.ts";
 
 export const DEFERRED_FORMAT_STALE_AFTER_MS = 10 * 60_000;
@@ -86,6 +75,7 @@ interface AgentEndDrain {
   readonly summary: AgentEndFormatSummary;
   readonly requeuedKinds: Set<DeferredMutationKind>;
   readonly ambientSignal: AbortSignal | undefined;
+  readonly generation: number;
 }
 
 interface AutofixClients {
@@ -117,17 +107,17 @@ interface AutofixOutcome {
   fixes: DeferredFix<"autofix">[];
 }
 
-function recordProjectChange(args: {
+async function recordProjectChange(args: {
   runtime: RuntimeCoordinator;
   cwd: string;
   filePath: string;
   source: ProjectChangeSource;
   dbg: (msg: string) => void;
-}): void {
+}): Promise<void> {
   if (!args.runtime.bumpFileSeq) return;
   const { projectSeq, fileSeq } = args.runtime.bumpFileSeq(args.filePath);
   try {
-    appendProjectChange(args.cwd, {
+    await appendProjectChangeAsync(args.cwd, {
       seq: projectSeq,
       timestamp: new Date().toISOString(),
       sessionId: args.runtime.telemetrySessionId,
@@ -287,7 +277,12 @@ function startDrain(deps: AgentEndDeps, queued: number): AgentEndDrain {
     summary: { queued, formatted: 0, changed: [], failed: [], skipped: [] },
     requeuedKinds: new Set(),
     ambientSignal: getAmbientAbortSignal(),
+    generation: deps.runtime.sessionGeneration,
   };
+}
+
+function isCurrentDrain(drain: AgentEndDrain): boolean {
+  return drain.deps.runtime.isCurrentSession(drain.generation);
 }
 
 function autofixClientLoader(deps: AgentEndDeps): AgentEndDeps["getAutofixClients"] {
@@ -295,40 +290,34 @@ function autofixClientLoader(deps: AgentEndDeps): AgentEndDeps["getAutofixClient
   return needsClients ? deps.getAutofixClients : undefined;
 }
 
-function autofixScopeKey(filePath: string, cwd: string): string {
-  const policy = getAutofixPolicyForFile(filePath, {
-    hasEslintConfig: hasEslintConfig(cwd),
-    hasStylelintConfig: hasStylelintConfig(cwd),
-    hasSqlfluffConfig: hasSqlfluffConfig(cwd),
-    hasRubocopConfig: hasRubocopConfig(cwd),
-    hasBiomeConfig: hasBiomeConfig(cwd),
-    hasGolangciConfig: hasGolangciConfig(cwd),
-    hasDetektConfig: hasDetektConfig(cwd),
-    hasOxlintConfig: hasOxlintConfig(cwd),
-    hasKtfmtConfig: hasKtfmtConfig(cwd),
-    hasKtlintConfig: hasKtlintConfig(cwd),
-  });
+async function autofixScopeKey(filePath: string, cwd: string): Promise<string> {
+  const policy = getAutofixPolicyForFile(filePath, await autofixContextForAsync(cwd));
   const tool = policy?.defaultTool ?? "unknown";
   if (policy?.scope && policy.scope !== "file") return `${tool}:${path.resolve(cwd)}`;
   return `${tool}:${filePath}`;
 }
 
-function trackAutofixedFile(
+async function trackAutofixedFile(
   drain: AgentEndDrain,
   record: DeferredMutationRecord,
   changedPath: string,
-): void {
+): Promise<void> {
   const { deps } = drain;
-  recordProjectChange({
+  await recordProjectChange({
     runtime: deps.runtime,
     cwd: record.turnStateCwd,
     filePath: changedPath,
     source: "autofix",
     dbg: deps.dbg,
   });
-  if (!deps.getFlag("no-read-guard")) deps.runtime.readGuard.recordWritten(changedPath);
-  const content = nodeFs.readFileSync(changedPath, "utf-8");
-  deps.cacheManager.addModifiedRange(
+  if (!isCurrentDrain(drain)) return;
+  if (!deps.getFlag("no-read-guard")) {
+    await deps.runtime.readGuard.recordWrittenAsync(changedPath);
+    if (!isCurrentDrain(drain)) return;
+  }
+  const content = await readFile(changedPath, "utf-8");
+  if (!isCurrentDrain(drain)) return;
+  await deps.cacheManager.addModifiedRangeAsync(
     changedPath,
 
     { start: 1, end: content.split("\n").length },
@@ -339,30 +328,31 @@ function trackAutofixedFile(
   );
 }
 
-function recordAutofixResult(
+async function recordAutofixResult(
   drain: AgentEndDrain,
   record: DeferredMutationRecord,
   result: AutofixResult,
   outcome: AutofixOutcome,
-): void {
+): Promise<void> {
   const tools = result.autofixTools.map((label) => label.split(":")[0]);
   for (const changed of result.changedFiles) {
     const changedPath = path.resolve(changed);
     outcome.changed.add(changedPath);
     for (const tool of tools) outcome.fixes.push({ path: changedPath, tool, kind: "autofix" });
-    if (!nodeFs.existsSync(changedPath)) continue;
-    trackAutofixedFile(drain, record, changedPath);
+    if (!(await pathExists(changedPath))) continue;
+    if (!isCurrentDrain(drain)) return;
+    await trackAutofixedFile(drain, record, changedPath);
   }
 }
 
-function admitAutofix(
+async function admitAutofix(
   drain: AgentEndDrain,
   record: DeferredMutationRecord,
   clients: AutofixClients,
   executedScopes: Set<string>,
-): AdmittedAutofix | undefined {
+): Promise<AdmittedAutofix | undefined> {
   const filePath = path.resolve(record.filePath);
-  if (!nodeFs.existsSync(filePath)) {
+  if (!(await pathExists(filePath))) {
     drain.summary.skipped.push({ filePath, reason: "missing" });
     return undefined;
   }
@@ -372,7 +362,7 @@ function admitAutofix(
     requeue(drain, [withSingleKind(record, "autofix")], "clients-unavailable");
     return undefined;
   }
-  const scopeKey = autofixScopeKey(filePath, record.cwd);
+  const scopeKey = await autofixScopeKey(filePath, record.cwd);
   if (executedScopes.has(scopeKey)) return undefined;
   executedScopes.add(scopeKey);
   return { filePath, biomeClient, ruffClient };
@@ -395,7 +385,7 @@ async function executeAutofix(
       { biomeClient, ruffClient, fixedThisTurn: deps.runtime.fixedThisTurn },
       deps.getFlagSource,
     );
-    recordAutofixResult(drain, record, result, outcome);
+    await recordAutofixResult(drain, record, result, outcome);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     drain.summary.failed.push({ filePath, errors: [message] });
@@ -420,7 +410,7 @@ async function runDeferredAutofix(
       requeue(drain, pending, "abort");
       break;
     }
-    const admitted = admitAutofix(drain, record, clients, executedScopes);
+    const admitted = await admitAutofix(drain, record, clients, executedScopes);
     if (admitted) await executeAutofix(drain, record, admitted, outcome);
   }
   if (outcome.fixes.length > 0) {
@@ -526,7 +516,7 @@ async function formatConcurrently(
       const fileStart = Date.now();
       const filePath = path.resolve(record.filePath);
       started.add(index);
-      if (!nodeFs.existsSync(filePath)) {
+      if (!(await pathExists(filePath))) {
         work[index] = { record, filePath, fileStart, missing: true };
         continue;
       }
@@ -538,28 +528,33 @@ async function formatConcurrently(
   return { work, started };
 }
 
-function trackFormattedFile(
+async function trackFormattedFile(
   drain: AgentEndDrain,
   record: DeferredMutationRecord,
   filePath: string,
   result: FormatPhaseResult,
   fixes: DeferredFix<"format">[],
-): void {
+): Promise<void> {
   const { deps } = drain;
   drain.summary.changed.push(filePath);
   for (const tool of result.formattersUsed) fixes.push({ path: filePath, tool, kind: "format" });
   const bookkeepingCwd = record.turnStateCwd;
-  recordProjectChange({
+  await recordProjectChange({
     runtime: deps.runtime,
     cwd: bookkeepingCwd,
     filePath,
     source: "format",
     dbg: deps.dbg,
   });
-  if (!deps.getFlag("no-read-guard")) deps.runtime.readGuard.recordWritten(filePath);
+  if (!isCurrentDrain(drain)) return;
+  if (!deps.getFlag("no-read-guard")) {
+    await deps.runtime.readGuard.recordWrittenAsync(filePath);
+    if (!isCurrentDrain(drain)) return;
+  }
   try {
-    const content = nodeFs.readFileSync(filePath, "utf-8");
-    deps.cacheManager.addModifiedRange(
+    const content = await readFile(filePath, "utf-8");
+    if (!isCurrentDrain(drain)) return;
+    await deps.cacheManager.addModifiedRangeAsync(
       filePath,
       { start: 1, end: content.split("\n").length },
       /^import\s/m.test(content),
@@ -572,6 +567,7 @@ function trackFormattedFile(
       `agent_end deferred_format modified-range tracking failed for ${filePath}: ${String(err)}`,
     );
   }
+  if (!isCurrentDrain(drain)) return;
   if (!deps.getFlag("lens-turn-summary")) return;
   for (const tool of result.formattersUsed) {
     deps.runtime.turnSummary.recordFormat(filePath, { tool });
@@ -601,7 +597,7 @@ async function applyFormatResult(
   const { record, filePath, fileStart } = entry;
   drain.summary.formatted++;
   if (result.formatFailures.length > 0) failFormatWork(drain, entry, result.formatFailures);
-  if (result.formatChanged) trackFormattedFile(drain, record, filePath, result, fixes);
+  if (result.formatChanged) await trackFormattedFile(drain, record, filePath, result, fixes);
   if (result.fileContent) {
     await resyncLspFile(filePath, result.fileContent, true, false, deps.getFlag, deps.dbg);
   }
@@ -667,10 +663,15 @@ async function runDeferredFormat(
   });
 }
 
-async function resyncAutofixedFiles(deps: AgentEndDeps, changedPaths: Set<string>): Promise<void> {
+async function resyncAutofixedFiles(
+  drain: AgentEndDrain,
+  changedPaths: Set<string>,
+): Promise<void> {
+  const { deps } = drain;
   for (const changedPath of changedPaths) {
-    if (!nodeFs.existsSync(changedPath)) continue;
-    const content = nodeFs.readFileSync(changedPath, "utf-8");
+    if (!(await pathExists(changedPath))) continue;
+    const content = await readFile(changedPath, "utf-8");
+    if (!isCurrentDrain(drain)) return;
     await resyncLspFile(changedPath, content, true, false, deps.getFlag, deps.dbg);
   }
 }
@@ -686,15 +687,20 @@ function missingActionableReportMessage(inspection: string | undefined): string 
   return `agent_end actionable_warnings_autofix: cache missing or expired${detail}, skipping fixes`;
 }
 
-function explainMissingActionableReport(deps: AgentEndDeps, actionCwd: string): void {
+async function explainMissingActionableReport(
+  deps: AgentEndDeps,
+  actionCwd: string,
+  generation: number,
+): Promise<void> {
   const inspection =
-    deps.cacheManager.inspectCache instanceof Function
-      ? deps.cacheManager.inspectCache(
+    deps.cacheManager.inspectCacheAsync instanceof Function
+      ? await deps.cacheManager.inspectCacheAsync(
           "actionable-warnings",
           actionCwd,
           ACTIONABLE_WARNINGS_MAX_AGE_MS,
         )
       : undefined;
+  if (!deps.runtime.isCurrentSession(generation)) return;
   deps.dbg(missingActionableReportMessage(inspection));
 }
 
@@ -791,10 +797,13 @@ async function applyEligibleActionableFixes(
   const fixStart = Date.now();
   const fixCwd = agentEndCwd(deps);
   const mutationContext = actionableMutationContext(deps, fixCwd);
+  const generation = deps.runtime.sessionGeneration;
+  const maxFixes = await getGlobalActionableWarningMaxFixesAsync();
+  if (!deps.runtime.isCurrentSession(generation)) return;
   const fixSummary = await applyConservativeActionableWarningFixes({
     cwd: fixCwd,
     report: eligibleReport,
-    maxFixes: getGlobalActionableWarningMaxFixes(),
+    maxFixes,
     dbg: deps.dbg,
     mutationContext,
   });
@@ -833,14 +842,16 @@ async function applyEligibleActionableFixes(
 
 async function runActionableWarningFixes(deps: AgentEndDeps): Promise<void> {
   const actionCwd = agentEndCwd(deps);
-  const actionReport = deps.cacheManager.readCache(
+  const generation = deps.runtime.sessionGeneration;
+  const actionReport = await deps.cacheManager.readCacheAsync(
     "actionable-warnings",
     actionCwd,
     isActionableWarningsReport,
     ACTIONABLE_WARNINGS_MAX_AGE_MS,
   );
+  if (!deps.runtime.isCurrentSession(generation)) return;
   if (!actionReport?.data) {
-    explainMissingActionableReport(deps, actionCwd);
+    await explainMissingActionableReport(deps, actionCwd, generation);
     return;
   }
   const eligibleReport = await buildEligibleReport(deps, actionReport.data);
@@ -949,7 +960,7 @@ export async function handleAgentEnd(
   announceFormatDrain(drain, records, claim);
   const formatRecords = selectFormatRecords(drain, records);
   if (formatRecords.length > 0) await runDeferredFormat(drain, formatRecords);
-  if (autofixChanged.size > 0) await resyncAutofixedFiles(deps, autofixChanged);
+  if (autofixChanged.size > 0) await resyncAutofixedFiles(drain, autofixChanged);
   if (inspectActionableReport) await runActionableWarningFixes(deps);
 
   logDrainCompletion(drain, {

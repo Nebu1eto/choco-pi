@@ -54,13 +54,13 @@ function replacing(oldText: string): EditEntry {
 const RETRYABLE = "🔄 RETRYABLE — Edit target not found";
 
 test("unique oldText edits resolve to touched lines and ranges", async () => {
-  await withSample((filePath) => {
-    const single = guardEdits(filePath, [replacing("const label = 'hello';")]);
+  await withSample(async (filePath) => {
+    const single = await guardEdits(filePath, [replacing("const label = 'hello';")]);
     assert.deepEqual(single.touchedLines, [5, 5]);
     assert.equal(single.editRanges, undefined);
     assert.equal(single.contentMatchValidated, true);
     assert.equal(single.editBatchSummary?.terminalStatus, "success");
-    const pair = guardEdits(filePath, [
+    const pair = await guardEdits(filePath, [
       replacing("const label = 'hello';"),
       replacing("function beta() {"),
     ]);
@@ -69,14 +69,16 @@ test("unique oldText edits resolve to touched lines and ranges", async () => {
       [5, 5],
       [8, 8],
     ]);
-    const reindented = guardEdits(filePath, [replacing("function alpha() {\n    return 1;\n}")]);
+    const reindented = await guardEdits(filePath, [
+      replacing("function alpha() {\n    return 1;\n}"),
+    ]);
     assert.deepEqual(reindented.touchedLines, [2, 4]);
   });
 });
 
 test("missing oldText explains the likely cause and escalates on repeats", async () => {
-  await withSample((filePath) => {
-    const missing = guardEdits(filePath, [replacing("totally missing text here")]);
+  await withSample(async (filePath) => {
+    const missing = await guardEdits(filePath, [replacing("totally missing text here")]);
     assert.equal(
       missing.preflightError,
       `${RETRYABLE}\n\nedits[0].oldText ("totally missing text here") was not found in the current file content. This text does not appear anywhere in the file, even ignoring indentation differences — the file has likely changed significantly. Re-read the relevant section before retrying.`,
@@ -87,12 +89,12 @@ test("missing oldText explains the likely cause and escalates on repeats", async
     ]);
 
     const drifted = "function beta() {\n  return 99;\n}";
-    const firstDrift = guardEdits(filePath, [replacing(drifted)]);
+    const firstDrift = await guardEdits(filePath, [replacing(drifted)]);
     assert.equal(
       firstDrift.preflightError,
       `${RETRYABLE}\n\nedits[0].oldText ("function beta() {↵  return 99;↵}") was not found in the current file content. The first line of your oldText appears near line 8 but the rest doesn't match. The file has likely changed since your last read — this is a content-drift issue, not indentation. Re-read \`offset=6 limit=20\` and rebuild oldText from the verbatim file content.\n\nDid you mean one of these current lines?\n         8 │ function beta() {`,
     );
-    const secondDrift = guardEdits(filePath, [replacing(drifted)]);
+    const secondDrift = await guardEdits(filePath, [replacing(drifted)]);
     assert.ok(
       secondDrift.preflightError?.startsWith(
         "🛑 RE-READ REQUIRED — You have submitted this oldText before",
@@ -107,13 +109,13 @@ test("missing oldText explains the likely cause and escalates on repeats", async
 });
 
 test("quote-style and duplicate mismatches get targeted guidance", async () => {
-  await withSample((filePath) => {
-    const quoted = guardEdits(filePath, [replacing('const label = "hello";')]);
+  await withSample(async (filePath) => {
+    const quoted = await guardEdits(filePath, [replacing('const label = "hello";')]);
     assert.equal(
       quoted.preflightError,
       `${RETRYABLE}\n\nedits[0].oldText ("const label = "hello";") was not found in the current file content. The file uses a different quote style — your oldText has double quotes but the file has single quotes. Fix the quote style in both oldText and newText before retrying.`,
     );
-    const duplicate = guardEdits(filePath, [replacing("const repeated = 1;")]);
+    const duplicate = await guardEdits(filePath, [replacing("const repeated = 1;")]);
     assert.equal(
       duplicate.preflightError,
       [
@@ -138,8 +140,8 @@ test("quote-style and duplicate mismatches get targeted guidance", async () => {
 });
 
 test("a partly resolvable batch reports which edits can still apply", async () => {
-  await withSample((filePath) => {
-    const mixed = guardEdits(filePath, [
+  await withSample(async (filePath) => {
+    const mixed = await guardEdits(filePath, [
       replacing("const label = 'hello';"),
       replacing("nope nope nope"),
       { oldText: "function beta() {", newText: "y", originalIndex: 7 },
@@ -159,12 +161,12 @@ test("a partly resolvable batch reports which edits can still apply", async () =
 });
 
 test("batches without oldText or without a readable file are blocked without errors", async () => {
-  await withSample((filePath, root) => {
-    const empty = guardEdits(filePath, [{ oldText: "" }, { newText: "x" }]);
+  await withSample(async (filePath, root) => {
+    const empty = await guardEdits(filePath, [{ oldText: "" }, { newText: "x" }]);
     assert.equal(empty.touchedLines, undefined);
     assert.equal(empty.preflightError, undefined);
     assert.equal(empty.editBatchSummary?.terminalStatus, "blocked");
-    const absent = guardEdits(path.join(root, "absent.ts"), [
+    const absent = await guardEdits(path.join(root, "absent.ts"), [
       replacing("a"),
       { oldText: "b", originalIndex: 4 },
     ]);
@@ -184,7 +186,7 @@ test("large batches cap the recorded indexes at 100", async () => {
       Array.from({ length: 120 }, (_, i) => `const value${i} = ${i};`).join("\n"),
     );
     const edits = Array.from({ length: 105 }, (_, i) => replacing(`const value${i} = ${i};`));
-    const result = guardEdits(bigFile, edits);
+    const result = await guardEdits(bigFile, edits);
     assert.deepEqual(result.touchedLines, [1, 105]);
     assert.equal(result.editRanges?.length, 105);
     assert.equal(result.editBatchSummary?.requestedCount, 100);

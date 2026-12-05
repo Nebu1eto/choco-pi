@@ -5,7 +5,7 @@ import {
   readObjectProperty,
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
-import * as nodeFs from "node:fs";
+import { readFile } from "node:fs/promises";
 import {
   hostWouldApplyOldText,
   normalizeForGuardMatch,
@@ -102,14 +102,13 @@ function formatSimilarLines(suggestions: Array<{ line: number }>, rawLineAligned
   return `\n\nDid you mean one of these current lines?\n${rows.join("\n")}`;
 }
 
-export function countFileLines(filePath: string): number {
-  try {
-    const content = nodeFs.readFileSync(filePath, "utf-8");
-    if (content.length === 0) return 1;
-    return content.split(/\r?\n/).length;
-  } catch {
-    return 1;
-  }
+function countContentLines(content: string | undefined): number {
+  if (content === undefined || content.length === 0) return 1;
+  return content.split(/\r?\n/).length;
+}
+
+export async function countFileLines(filePath: string): Promise<number> {
+  return countContentLines(await readRawContent(filePath));
 }
 
 function normalizeContent(text: string): string {
@@ -738,9 +737,9 @@ function resolvedOldTextResult(state: OldTextResolution, batch: OldTextBatch): G
   return { touchedLines, editRanges, contentMatchValidated: true, editBatchSummary };
 }
 
-function readRawContent(filePath: string): string | undefined {
+async function readRawContent(filePath: string): Promise<string | undefined> {
   try {
-    return nodeFs.readFileSync(filePath, "utf-8");
+    return await readFile(filePath, "utf-8");
   } catch {
     return undefined;
   }
@@ -749,6 +748,7 @@ function readRawContent(filePath: string): string | undefined {
 function resolveOldTextEdits(
   edits: OldTextEdit[],
   filePath: string,
+  rawContent: string | undefined,
   sessionId: string | undefined,
   correlationId?: string,
 ): GuardLineResult {
@@ -756,7 +756,6 @@ function resolveOldTextEdits(
   const logBatchEvent = (entry: ReadGuardEventEntry): void => {
     logReadGuardEvent({ ...entry, correlationId });
   };
-  const rawContent = readRawContent(filePath);
   if (rawContent === undefined) {
     return unreadableFileResult(edits, filePath, sessionId, logBatchEvent);
   }
@@ -865,18 +864,13 @@ export function tryCorrectIndentationMismatchFromContent(
   return undefined;
 }
 
-export function tryCorrectIndentationMismatch(
+export async function tryCorrectIndentationMismatch(
   oldText: string,
   filePath: string,
-): string | undefined {
-  try {
-    return tryCorrectIndentationMismatchFromContent(
-      oldText,
-      nodeFs.readFileSync(filePath, "utf-8").replace(/\r\n/g, "\n"),
-    );
-  } catch {
-    return undefined;
-  }
+): Promise<string | undefined> {
+  const content = await readRawContent(filePath);
+  if (content === undefined) return undefined;
+  return tryCorrectIndentationMismatchFromContent(oldText, content.replace(/\r\n/g, "\n"));
 }
 
 function findIndentationInsensitiveCandidate(content: string, oldText: string): string | undefined {
@@ -1134,6 +1128,7 @@ function rangedEditLines(edit: GuardEditEntry): [number, number] | undefined {
 
 interface GuardLogContext {
   filePath: string | undefined;
+  rawContent: string | undefined;
   sessionId: string | undefined;
   correlationId: string | undefined;
 }
@@ -1149,6 +1144,7 @@ function oldTextTouchedRanges(
   return resolveOldTextEdits(
     unresolvedOldTextEdits,
     log.filePath,
+    log.rawContent,
     log.sessionId,
     log.correlationId,
   );
@@ -1184,7 +1180,13 @@ function nativeEditsTouchedLines(edits: GuardEditEntry[], log: GuardLogContext):
   });
   if (rangedEdits.length === 0) {
     if (log.filePath) {
-      return resolveOldTextEdits(edits, log.filePath, log.sessionId, log.correlationId);
+      return resolveOldTextEdits(
+        edits,
+        log.filePath,
+        log.rawContent,
+        log.sessionId,
+        log.correlationId,
+      );
     }
     return { touchedLines: undefined };
   }
@@ -1267,7 +1269,7 @@ function editTouchedLines(input: LspBoundaryValue, log: GuardLogContext): GuardL
 }
 
 function writeTouchedLines(log: GuardLogContext): GuardLineResult {
-  const lineCount = log.filePath ? countFileLines(log.filePath) : 1;
+  const lineCount = countContentLines(log.rawContent);
   const touchedLines: [number, number] = [1, lineCount];
   if (log.filePath) {
     logReadGuardEvent({
@@ -1281,16 +1283,16 @@ function writeTouchedLines(log: GuardLogContext): GuardLineResult {
   return { touchedLines };
 }
 
-export function getTouchedLinesForGuard(
+export async function getTouchedLinesForGuard(
   event: LspBoundaryValue,
   filePath?: string,
   sessionId?: string,
   correlationId?: string,
-): GuardLineResult {
-  const log: GuardLogContext = { filePath, sessionId, correlationId };
-  if (isToolCallEventType("edit", event)) {
-    return editTouchedLines(readObjectProperty(event, "input"), log);
-  }
-  if (isToolCallEventType("write", event)) return writeTouchedLines(log);
-  return { touchedLines: undefined };
+): Promise<GuardLineResult> {
+  const isEdit = isToolCallEventType("edit", event);
+  if (!isEdit && !isToolCallEventType("write", event)) return { touchedLines: undefined };
+  const rawContent = filePath ? await readRawContent(filePath) : undefined;
+  const log: GuardLogContext = { filePath, rawContent, sessionId, correlationId };
+  if (isEdit) return editTouchedLines(readObjectProperty(event, "input"), log);
+  return writeTouchedLines(log);
 }

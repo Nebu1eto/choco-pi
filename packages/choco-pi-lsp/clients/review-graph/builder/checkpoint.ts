@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { writeFileAtomic } from "../../atomic-write.ts";
-import { getProjectDataDir } from "../../file-utils.ts";
+import type { Worker } from "node:worker_threads";
+import { writeFileAtomicAsync } from "../../atomic-write.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
+import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
-import { resolveGitIdentity } from "../git-identity.ts";
+import { pathExists } from "../../path-exists.ts";
+import { resolveGitIdentityAsync } from "../git-identity.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import type { ReviewGraphPersistWorkerRequest } from "../persist-worker.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { removeFileOwnedGraphData } from "./file-update.ts";
-import { STAT_YIELD_EVERY, contentHashEntry, yieldToLoop } from "./graph-state.ts";
+import { contentHashEntry } from "./graph-state.ts";
 import {
   GRAPH_CHECKPOINT_FILENAME,
   gitStampMismatch,
@@ -23,7 +26,7 @@ import {
   _checkpointWorkerRequests,
   countRetainedSourceFiles,
   ensurePersistExitHook,
-  getPersistWorker,
+  getLivePersistWorker,
 } from "./persist-worker-client.ts";
 import { sweepStaleStageFiles } from "./persist.ts";
 import { REVIEW_GRAPH_VERSION } from "./workspace-cache.ts";
@@ -41,8 +44,8 @@ export function graphCheckpointMinIntervalMs(): number {
   return Number.isFinite(raw) && raw >= 0 ? raw : GRAPH_CHECKPOINT_MIN_INTERVAL_MS_DEFAULT;
 }
 
-function reviewGraphCheckpointPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", GRAPH_CHECKPOINT_FILENAME);
+async function reviewGraphCheckpointPath(cwd: string): Promise<string> {
+  return path.join(await getProjectDataDirAsync(cwd), "cache", GRAPH_CHECKPOINT_FILENAME);
 }
 
 function hashIgnoredIds(ignoredIds: ReadonlySet<string> | undefined): string {
@@ -51,14 +54,14 @@ function hashIgnoredIds(ignoredIds: ReadonlySet<string> | undefined): string {
   return createHash("sha256").update(joined).digest("hex");
 }
 
-export function buildReviewGraphCheckpointData(
+export async function buildReviewGraphCheckpointData(
   cwd: string,
   graph: ReviewGraph,
   processedHashes: Map<string, string>,
   targetFileCount: number,
   ignoredIds: ReadonlySet<string> | undefined,
-): ReviewGraphCheckpointData {
-  return {
+): Promise<ReviewGraphCheckpointData> {
+  const snapshot: Omit<ReviewGraphCheckpointData, "gitStamp"> = {
     version: REVIEW_GRAPH_VERSION,
     builtAt: new Date().toISOString(),
     inProgress: true,
@@ -66,40 +69,60 @@ export function buildReviewGraphCheckpointData(
     processedFiles: Array.from(processedHashes.entries()),
     ignoredIdsHash: hashIgnoredIds(ignoredIds),
     nodes: Array.from(graph.nodes.entries()),
-    edges: graph.edges,
-    gitStamp: resolveGitIdentity(cwd),
+    edges: [...graph.edges],
   };
+  return { ...snapshot, gitStamp: await resolveGitIdentityAsync(cwd) };
 }
 
-export function writeReviewGraphCheckpoint(
+export async function writeReviewGraphCheckpoint(
   cwd: string,
   graph: ReviewGraph,
   processedHashes: Map<string, string>,
   targetFileCount: number,
   ignoredIds: ReadonlySet<string> | undefined,
-): void {
+): Promise<void> {
   const generation = (_checkpointGenerations.get(cwd) ?? 0) + 1;
   _checkpointGenerations.set(cwd, generation);
+  const counts = {
+    nodes: graph.nodes.size,
+    edges: graph.edges.length,
+    processed: processedHashes.size,
+    target: targetFileCount,
+  };
   let data: ReviewGraphCheckpointData;
   try {
-    data = buildReviewGraphCheckpointData(cwd, graph, processedHashes, targetFileCount, ignoredIds);
+    data = await buildReviewGraphCheckpointData(
+      cwd,
+      graph,
+      processedHashes,
+      targetFileCount,
+      ignoredIds,
+    );
   } catch {
     return;
   }
-  const worker = reviewGraphBuilderState._workerDisabled ? undefined : getPersistWorker();
+  const worker = reviewGraphBuilderState._workerDisabled ? undefined : await getLivePersistWorker();
   if (!worker) {
-    writeReviewGraphCheckpointSync(cwd, data, {
-      nodes: graph.nodes.size,
-      edges: graph.edges.length,
-      processed: processedHashes.size,
-      target: targetFileCount,
-    });
+    await writeReviewGraphCheckpointOnMainThread(cwd, data, counts, generation);
     return;
   }
-  const checkpointPath = reviewGraphCheckpointPath(cwd);
+  await offloadCheckpoint({ cwd, data, counts, generation, worker });
+}
+
+interface CheckpointOffload {
+  cwd: string;
+  data: ReviewGraphCheckpointData;
+  counts: { nodes: number; edges: number; processed: number; target: number };
+  generation: number;
+  worker: Worker;
+}
+
+async function offloadCheckpoint(offload: CheckpointOffload): Promise<void> {
+  const { cwd, data, counts, generation, worker } = offload;
+  const checkpointPath = await reviewGraphCheckpointPath(cwd);
   const cacheDir = path.dirname(checkpointPath);
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
+    await mkdir(cacheDir, { recursive: true });
   } catch (err) {
     logReviewGraph({
       cwd,
@@ -107,6 +130,10 @@ export function writeReviewGraphCheckpoint(
       reason: "mkdir_failed",
       error: err instanceof Error ? err.message : String(err),
     });
+    return;
+  }
+  if (worker !== reviewGraphBuilderState._persistWorker) {
+    await writeReviewGraphCheckpointOnMainThread(cwd, data, counts, generation);
     return;
   }
   sweepStaleStageFiles(cacheDir);
@@ -118,10 +145,7 @@ export function writeReviewGraphCheckpoint(
     generation,
     checkpointPath,
     stagePath,
-    nodes: graph.nodes.size,
-    edges: graph.edges.length,
-    processed: processedHashes.size,
-    target: targetFileCount,
+    ...counts,
   });
   const request: ReviewGraphPersistWorkerRequest = {
     id,
@@ -129,7 +153,7 @@ export function writeReviewGraphCheckpoint(
     generation,
     stagePath,
     data,
-    elements: graph.nodes.size + graph.edges.length,
+    elements: counts.nodes + counts.edges,
     testDelayMs:
       process.env.NODE_ENV === "test"
         ? Number(process.env.CHOCO_PI_LSP_TEST_PERSIST_WORKER_DELAY_MS) || undefined
@@ -139,17 +163,20 @@ export function writeReviewGraphCheckpoint(
   reviewGraphBuilderState._checkpointOffloadCountForTests++;
 }
 
-export function writeReviewGraphCheckpointSync(
+export async function writeReviewGraphCheckpointOnMainThread(
   cwd: string,
   data: ReviewGraphCheckpointData,
   counts: { nodes: number; edges: number; processed: number; target: number },
-): void {
+  generation: number | undefined,
+): Promise<void> {
   try {
     const gzip = gzipSync(JSON.stringify(data));
-    fs.mkdirSync(path.dirname(reviewGraphCheckpointPath(cwd)), {
+    const checkpointPath = await reviewGraphCheckpointPath(cwd);
+    await mkdir(path.dirname(checkpointPath), {
       recursive: true,
     });
-    writeFileAtomic(reviewGraphCheckpointPath(cwd), gzip, { bestEffort: true });
+    if (generation !== undefined && _checkpointGenerations.get(cwd) !== generation) return;
+    await writeFileAtomicAsync(checkpointPath, gzip, { bestEffort: true });
     logReviewGraph({
       cwd,
       phase: "checkpoint_written",
@@ -168,9 +195,15 @@ export function writeReviewGraphCheckpointSync(
   }
 }
 
+async function removeReviewGraphCheckpointFile(cwd: string): Promise<void> {
+  try {
+    await rm(await reviewGraphCheckpointPath(cwd), { force: true });
+  } catch {}
+}
+
 export function deleteReviewGraphCheckpoint(cwd: string): void {
   _checkpointGenerations.set(cwd, (_checkpointGenerations.get(cwd) ?? 0) + 1);
-  fs.rm(reviewGraphCheckpointPath(cwd), { force: true }, () => {});
+  void removeReviewGraphCheckpointFile(cwd);
 }
 
 interface LoadedReviewGraphCheckpoint {
@@ -191,11 +224,11 @@ type CheckpointDiscardReason =
   | "not_in_progress"
   | "git_stamp_mismatch";
 
-function readCheckpointFile(checkpointPath: string): CheckpointRead {
+async function readCheckpointFile(checkpointPath: string): Promise<CheckpointRead> {
   try {
-    if (!fs.existsSync(checkpointPath)) return { kind: "missing" };
+    if (!(await pathExists(checkpointPath))) return { kind: "missing" };
     const value: LspBoundaryValue = JSON.parse(
-      gunzipSync(fs.readFileSync(checkpointPath)).toString("utf-8"),
+      gunzipSync(await readFile(checkpointPath)).toString("utf-8"),
     );
     return { kind: "parsed", value };
   } catch {
@@ -244,15 +277,17 @@ function loadedCheckpoint(data: ReviewGraphCheckpointData): LoadedReviewGraphChe
   };
 }
 
-function loadReviewGraphCheckpoint(cwd: string): LoadedReviewGraphCheckpoint | null {
-  const read = readCheckpointFile(reviewGraphCheckpointPath(cwd));
+async function loadReviewGraphCheckpoint(cwd: string): Promise<LoadedReviewGraphCheckpoint | null> {
+  const read = await readCheckpointFile(await reviewGraphCheckpointPath(cwd));
   if (read.kind === "missing") return null;
   if (read.kind === "corrupt") return discardCheckpoint(cwd, "corrupt");
   const rejection = checkpointHeaderRejection(read.value);
   if (rejection) return discardCheckpoint(cwd, rejection);
   const data = read.value;
   if (!isReviewGraphCheckpointData(data)) return discardCheckpoint(cwd, "corrupt");
-  if (gitStampMismatch(cwd, data.gitStamp)) return discardCheckpoint(cwd, "git_stamp_mismatch");
+  if (await gitStampMismatch(cwd, data.gitStamp)) {
+    return discardCheckpoint(cwd, "git_stamp_mismatch");
+  }
   return loadedCheckpoint(data);
 }
 
@@ -278,7 +313,7 @@ export async function tryResumeFromCheckpoint(
   filesToBuild: string[],
   ignoredIds: ReadonlySet<string> | undefined,
 ): Promise<ResumedBuild | null> {
-  const loaded = loadReviewGraphCheckpoint(cwd);
+  const loaded = await loadReviewGraphCheckpoint(cwd);
   if (!loaded) return null;
   if (loaded.ignoredIdsHash !== hashIgnoredIds(ignoredIds)) {
     logReviewGraph({
@@ -307,15 +342,14 @@ export async function tryResumeFromCheckpoint(
   }
   const reusableHashes = new Map<string, string>();
   const stale: string[] = [];
-  let sinceYield = 0;
-  for (const [file, priorHash] of loaded.processedHashes) {
-    const currentHash = contentHashEntry(file);
+  const processed = [...loaded.processedHashes];
+  const currentHashes = await mapBounded(processed, FS_FAN_OUT_LIMIT, ([file]) =>
+    contentHashEntry(file),
+  );
+  for (const [index, [file, priorHash]] of processed.entries()) {
+    const currentHash = currentHashes[index];
     if (currentHash === priorHash) reusableHashes.set(file, currentHash);
     else stale.push(file);
-    if (++sinceYield >= STAT_YIELD_EVERY) {
-      sinceYield = 0;
-      await yieldToLoop();
-    }
   }
   if (reusableHashes.size === 0) {
     logReviewGraph({
@@ -344,14 +378,14 @@ export async function tryResumeFromCheckpoint(
   return { graph, fileHashes: reusableHashes, remaining };
 }
 
-export function _readReviewGraphCheckpointForTests(cwd: string): {
+export async function _readReviewGraphCheckpointForTests(cwd: string): Promise<{
   inProgress: boolean;
   processedFiles: string[];
   nodeCount: number;
   edgeCount: number;
   persistCoverage: ReviewGraphPersistCoverage | undefined;
-} | null {
-  const loaded = loadReviewGraphCheckpoint(cwd);
+} | null> {
+  const loaded = await loadReviewGraphCheckpoint(cwd);
   if (!loaded) return null;
   return {
     inProgress: loaded.graph.persistCoverage?.inProgress === true,

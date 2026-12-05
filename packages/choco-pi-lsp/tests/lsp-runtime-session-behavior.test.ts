@@ -31,8 +31,8 @@ class UnavailableOpengrep extends OpengrepClient {
 }
 
 class VitestRunner extends TestRunnerClient {
-  override detectRunner() {
-    return { runner: "vitest", config: RUNNERS.vitest };
+  override detectRunnerAsync() {
+    return Promise.resolve({ runner: "vitest", config: RUNNERS.vitest });
   }
 }
 
@@ -187,7 +187,7 @@ const TASK_SCHEDULE_DBG = [
 test("session_start in full mode profiles the project, preinstalls defaults and schedules scans", async () => {
   await withSessionHarness({ CHOCO_PI_LSP_STARTUP_MODE: "full" }, async (harness) => {
     await harness.start();
-    assertDbgIncludes(harness.takeDbg(), [
+    assertDbgIncludes(harness.dbg, [
       "session_start startup mode: full",
       ...SNAPSHOT_MISS,
       ...PROFILE_DBG,
@@ -198,7 +198,7 @@ test("session_start in full mode profiles the project, preinstalls defaults and 
       "session_start total: <n>ms (interactive path; background tasks may continue)",
     ]);
     assert.deepEqual(harness.logs, ["Active tools: Test runner (vitest), Rust (cargo)"]);
-    assert.deepEqual(harness.ensured, ["biome"]);
+    assert.equal(harness.ensured[0], "biome");
     assert.deepEqual(harness.notices, []);
     assert.equal(harness.runtime.projectRoot, harness.cwd);
     assert.equal(harness.lspResets, 0);

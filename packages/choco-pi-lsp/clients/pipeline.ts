@@ -2,9 +2,9 @@ import { isFiniteNumber, type LspDictionaryValue } from "./runtime-guards.ts";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
 import type { PiLensFlagSource } from "./lsp-config.ts";
-import { findNearestContaining, normalizeEphemeralMapKey } from "./path-utils.ts";
+import { findNearestContainingAsync, normalizeEphemeralMapKey } from "./path-utils.ts";
 import {
-  recordFromDispatchDiagnostic,
+  recordFromDispatchDiagnosticAsync,
   type ActionableWarningRecord,
 } from "./actionable-warnings.ts";
 import {
@@ -17,7 +17,7 @@ import { recordDiagnostics } from "./widget-state.ts";
 import { getDiagnosticLogger } from "./diagnostic-logger.ts";
 import { getDiagnosticTracker } from "./diagnostic-tracker.ts";
 import { loadDispatchIntegration } from "./dispatch/lazy.ts";
-import { toRunnerDisplayPath } from "./dispatch/runner-context.ts";
+import { toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
 import {
   type AvailabilityLatch,
   classifyProbeFailure,
@@ -28,10 +28,10 @@ import {
   startHostStallSampler,
   resolveAvailableOrInstall,
   resolveCommandArgsWithInstallFallback,
-  resolveToolCommand,
+  resolveToolCommandAsync,
   resolveToolCommandWithInstallFallback,
 } from "./dispatch/runners/utils/runner-helpers.ts";
-import { findDetektConfig } from "./dispatch/runners/detekt.ts";
+import { findDetektConfigAsync } from "./dispatch/runners/detekt.ts";
 import type { Diagnostic, PiAgentAPI } from "./dispatch/types.ts";
 import { detectFileKind, getFileKindLabel } from "./file-kinds.ts";
 import {
@@ -59,21 +59,22 @@ import type { WordIndex } from "./word-index.ts";
 import { getAmbientAbortSignal, safeSpawnAsync } from "./safe-spawn.ts";
 import { combineAbortSignals } from "./deadline-utils.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import {
   getAutofixPolicyForFile,
   getPreferredAutofixTools,
-  getRubocopCommand,
-  hasBiomeConfig,
-  hasDetektConfig,
-  hasEslintConfig,
-  hasGolangciConfig,
-  hasKtfmtConfig,
-  hasKtlintConfig,
-  hasOxlintConfig,
-  hasRubocopConfig,
-  hasSqlfluffConfig,
-  hasStylelintConfig,
-  markdownlintConfigArgs,
+  getRubocopCommandAsync,
+  hasBiomeConfigAsync,
+  hasDetektConfigAsync,
+  hasEslintConfigAsync,
+  hasGolangciConfigAsync,
+  hasKtfmtConfigAsync,
+  hasKtlintConfigAsync,
+  hasOxlintConfigAsync,
+  hasRubocopConfigAsync,
+  hasSqlfluffConfigAsync,
+  hasStylelintConfigAsync,
+  markdownlintConfigArgsAsync,
   type AutofixPolicyContext,
   type AutofixToolName,
 } from "./tool-policy.ts";
@@ -276,8 +277,6 @@ function createPhaseTracker(toolName: string, filePath: string): PhaseTracker {
   };
 }
 
-export { hasEslintConfig, hasRubocopConfig, hasSqlfluffConfig, hasStylelintConfig };
-
 const ESLINT_FIX_PROBE_BUDGET_MS = 5000;
 
 const _eslintCache = new BoundedLruCache<string, { latch: AvailabilityLatch; bin: string | null }>(
@@ -285,7 +284,7 @@ const _eslintCache = new BoundedLruCache<string, { latch: AvailabilityLatch; bin
 );
 
 async function tryEslintFix(filePath: string, cwd: string): Promise<number> {
-  const userHasConfig = hasEslintConfig(cwd);
+  const userHasConfig = await hasEslintConfigAsync(cwd);
   if (!userHasConfig) return 0;
   const cacheKey = `${path.resolve(cwd)}|${process.env.PATH ?? ""}`;
   let cached = _eslintCache.get(cacheKey);
@@ -294,7 +293,7 @@ async function tryEslintFix(filePath: string, cwd: string): Promise<number> {
     _eslintCache.set(cacheKey, cached);
   }
   if (cached.latch.read() === null) {
-    const candidate = resolveToolCommand(cwd, "eslint") ?? "eslint";
+    const candidate = (await resolveToolCommandAsync(cwd, "eslint")) ?? "eslint";
     const stallSampler = startHostStallSampler();
     const startedAt = Date.now();
     let check: Awaited<ReturnType<typeof safeSpawnAsync>>;
@@ -382,7 +381,7 @@ async function trySqlfluffFix(filePath: string, cwd: string): Promise<number> {
   if (!cmd) return 0;
 
   const args = ["fix", "--force", filePath];
-  if (!hasSqlfluffConfig(cwd)) {
+  if (!(await hasSqlfluffConfigAsync(cwd))) {
     args.splice(2, 0, "--dialect", "ansi");
   }
   return detectFileChangedAfterCommand(filePath, cmd, args, cwd);
@@ -390,7 +389,7 @@ async function trySqlfluffFix(filePath: string, cwd: string): Promise<number> {
 
 async function tryRubocopFix(filePath: string, cwd: string): Promise<number> {
   const resolved = await resolveCommandArgsWithInstallFallback(
-    getRubocopCommand(cwd),
+    await getRubocopCommandAsync(cwd),
     "rubocop",
     cwd,
     ["--version"],
@@ -432,7 +431,7 @@ async function tryGolangciLintFix(filePath: string, cwd: string): Promise<number
 }
 
 async function tryDetektFix(filePath: string, cwd: string): Promise<number> {
-  const configPath = findDetektConfig(cwd);
+  const configPath = await findDetektConfigAsync(cwd);
   if (!configPath) return 0;
   if (!(await detektAutofixChecker.isAvailableAsync(cwd))) return 0;
   const cmd = detektAutofixChecker.getCommand(cwd);
@@ -453,7 +452,7 @@ async function tryMarkdownlintFix(filePath: string, cwd: string): Promise<number
   return detectFileChangedAfterCommand(
     filePath,
     cmd,
-    [...markdownlintConfigArgs(cwd), "--fix", filePath],
+    [...(await markdownlintConfigArgsAsync(cwd)), "--fix", filePath],
     cwd,
     [1],
   );
@@ -469,7 +468,9 @@ async function tryRustClippyFix(filePath: string): Promise<string[]> {
   const check = await safeSpawnAsync("cargo", ["--version"], { timeout: 5000 });
   if (check.error || check.status !== 0) return [];
 
-  const cargoDir = findNearestContaining(path.dirname(path.resolve(filePath)), ["Cargo.toml"]);
+  const cargoDir = await findNearestContainingAsync(path.dirname(path.resolve(filePath)), [
+    "Cargo.toml",
+  ]);
   if (!cargoDir) return [];
 
   const before = await snapshotProjectFiles(cargoDir);
@@ -486,7 +487,9 @@ async function tryDartFix(filePath: string): Promise<string[]> {
   const check = await safeSpawnAsync("dart", ["--version"], { timeout: 5000 });
   if (check.error || check.status !== 0) return [];
 
-  const pubspecDir = findNearestContaining(path.dirname(path.resolve(filePath)), ["pubspec.yaml"]);
+  const pubspecDir = await findNearestContainingAsync(path.dirname(path.resolve(filePath)), [
+    "pubspec.yaml",
+  ]);
   if (!pubspecDir) return [];
 
   const before = await snapshotProjectFiles(pubspecDir);
@@ -636,27 +639,38 @@ function skippedAutofix(skipReason: string): AutofixResult {
   };
 }
 
-function autofixContextFor(cwd: string): AutofixPolicyContext {
-  return {
-    hasEslintConfig: hasEslintConfig(cwd),
-    hasStylelintConfig: hasStylelintConfig(cwd),
-    hasSqlfluffConfig: hasSqlfluffConfig(cwd),
-    hasRubocopConfig: hasRubocopConfig(cwd),
-    hasBiomeConfig: hasBiomeConfig(cwd),
-    hasGolangciConfig: hasGolangciConfig(cwd),
-    hasDetektConfig: hasDetektConfig(cwd),
-    hasKtfmtConfig: hasKtfmtConfig(cwd),
-    hasKtlintConfig: hasKtlintConfig(cwd),
-    hasOxlintConfig: hasOxlintConfig(cwd),
-  };
+const AUTOFIX_CONFIG_DETECTORS: ReadonlyArray<
+  readonly [keyof AutofixPolicyContext, (cwd: string) => Promise<boolean>]
+> = [
+  ["hasEslintConfig", hasEslintConfigAsync],
+  ["hasStylelintConfig", hasStylelintConfigAsync],
+  ["hasSqlfluffConfig", hasSqlfluffConfigAsync],
+  ["hasRubocopConfig", hasRubocopConfigAsync],
+  ["hasBiomeConfig", hasBiomeConfigAsync],
+  ["hasGolangciConfig", hasGolangciConfigAsync],
+  ["hasDetektConfig", hasDetektConfigAsync],
+  ["hasKtfmtConfig", hasKtfmtConfigAsync],
+  ["hasKtlintConfig", hasKtlintConfigAsync],
+  ["hasOxlintConfig", hasOxlintConfigAsync],
+];
+
+export async function autofixContextForAsync(cwd: string): Promise<AutofixPolicyContext> {
+  const verdicts = await mapBounded(
+    AUTOFIX_CONFIG_DETECTORS,
+    FS_FAN_OUT_LIMIT,
+    async ([key, detect]) => [key, await detect(cwd)] as const,
+  );
+  const context: AutofixPolicyContext = {};
+  for (const [key, verdict] of verdicts) context[key] = verdict;
+  return context;
 }
 
-function selectAutofixTools(
+async function selectAutofixTools(
   filePath: string,
   cwd: string,
   dbg: PipelineContext["dbg"],
-): AutofixToolName[] | AutofixResult {
-  const autofixContext = autofixContextFor(cwd);
+): Promise<AutofixToolName[] | AutofixResult> {
+  const autofixContext = await autofixContextForAsync(cwd);
   const autofixPolicy = getAutofixPolicyForFile(filePath, autofixContext);
   const preferredAutofixTools = autofixPolicy?.safe
     ? getPreferredAutofixTools(filePath, autofixContext)
@@ -720,7 +734,7 @@ export async function runAutofix(
     dbg(`autofix: skipped for ${filePath} (--no-autofix${source ? `, source=${source}` : ""})`);
     return skippedAutofix("disabled_by_flag");
   }
-  const selection = selectAutofixTools(filePath, cwd, dbg);
+  const selection = await selectAutofixTools(filePath, cwd, dbg);
   if (!Array.isArray(selection)) return selection;
 
   const target: AutofixTarget = { filePath, cwd, dbg, biomeClient, ruffClient };
@@ -935,7 +949,7 @@ export async function runFormatPhase(
   }
 
   try {
-    fileContent = nodeFs.readFileSync(filePath, "utf-8");
+    fileContent = await nodeFs.promises.readFile(filePath, "utf-8");
   } catch {
     fileContent = undefined;
   }
@@ -985,9 +999,9 @@ interface FormatOutcome {
 type DispatchIntegration = Awaited<ReturnType<typeof loadDispatchIntegration>>;
 type CascadeRun = import("./cascade-types.ts").CascadeRun;
 
-function readFileContent(filePath: string): string | undefined {
+async function readFileContent(filePath: string): Promise<string | undefined> {
   try {
-    return nodeFs.readFileSync(filePath, "utf-8");
+    return await nodeFs.promises.readFile(filePath, "utf-8");
   } catch {
     return undefined;
   }
@@ -1085,7 +1099,7 @@ async function autofixPipelinePhase(run: PipelineRun): Promise<AutofixResult> {
     run.piChangedFiles.add(path.resolve(changedFile));
   }
   if (autofix.changedFiles.length > 0) publishAutofixChanges(run, autofix);
-  if (autofix.needsContentRefresh) run.fileContent = readFileContent(filePath);
+  if (autofix.needsContentRefresh) run.fileContent = await readFileContent(filePath);
   run.phase.end("autofix", {
     fixedCount: autofix.fixedCount,
     tools: autofix.autofixTools,
@@ -1188,9 +1202,9 @@ function formatFailureNote(formatFailures: string[]): string {
   return `\n\n⚠️ Auto-format failed: ${details}${suffix}`;
 }
 
-function changedFileList(run: PipelineRun): string {
-  const changedList = [...run.piChangedFiles].map((changedFile) =>
-    toRunnerDisplayPath(run.ctx.cwd, changedFile),
+async function changedFileList(run: PipelineRun): Promise<string> {
+  const changedList = await mapBounded([...run.piChangedFiles], FS_FAN_OUT_LIMIT, (changedFile) =>
+    toRunnerDisplayPathAsync(run.ctx.cwd, changedFile),
   );
   if (changedList.length === 0) return "";
   const topFiles = changedList
@@ -1211,28 +1225,30 @@ function autofixedTarget(ctx: PipelineContext, autofix: AutofixResult): boolean 
   );
 }
 
-function modifiedFilesNote(run: PipelineRun, autofix: AutofixResult): string {
+async function modifiedFilesNote(run: PipelineRun, autofix: AutofixResult): Promise<string> {
   const { ctx } = run;
-  const fileList = changedFileList(run);
+  const fileList = await changedFileList(run);
   if (autofixedTarget(ctx, autofix)) {
-    return `\n\n⚠️ **The attached full content for ${toRunnerDisplayPath(ctx.cwd, ctx.filePath)} is authoritative after autofix. You MUST re-read any other modified side-effect files before editing them.**${fileList}`;
+    return `\n\n⚠️ **The attached full content for ${await toRunnerDisplayPathAsync(ctx.cwd, ctx.filePath)} is authoritative after autofix. You MUST re-read any other modified side-effect files before editing them.**${fileList}`;
   }
   return `\n\n⚠️ **File was modified by auto-format/fix. You MUST re-read modified file(s) before making any further edits — the content on disk has changed (whitespace, indentation, quotes, or code). Editing from memory will produce mismatches.**${fileList}`;
 }
 
-function composePipelineOutput(
+async function composePipelineOutput(
   run: PipelineRun,
   dispatchResult: DispatchResult,
   format: FormatOutcome,
   autofix: AutofixResult,
-): string {
+): Promise<string> {
   let output = dispatchOutput(dispatchResult, run.fileContent);
   if (autofix.fixedCount > 0) {
     const detail = autofix.autofixTools.length > 0 ? ` (${autofix.autofixTools.join(", ")})` : "";
     output += `\n\n✅ Auto-fixed ${autofix.fixedCount} issue(s)${detail}`;
   }
   if (format.formatFailures.length > 0) output += formatFailureNote(format.formatFailures);
-  if (format.formatChanged || autofix.fixedCount > 0) output += modifiedFilesNote(run, autofix);
+  if (format.formatChanged || autofix.fixedCount > 0) {
+    output += await modifiedFilesNote(run, autofix);
+  }
   return output;
 }
 
@@ -1320,9 +1336,14 @@ async function lintPipelinePhase(
 ): Promise<DispatchReport> {
   const { cwd } = run.ctx;
   const { dispatchResult, integration } = await dispatchLintForFile(run);
-  const actionableWarnings = dispatchResult.warnings
-    .map((diagnostic) => recordFromDispatchDiagnostic(diagnostic, cwd))
-    .filter((warning): warning is ActionableWarningRecord => Boolean(warning));
+  const actionableRecords = await mapBounded(
+    dispatchResult.warnings,
+    FS_FAN_OUT_LIMIT,
+    (diagnostic) => recordFromDispatchDiagnosticAsync(diagnostic, cwd),
+  );
+  const actionableWarnings = actionableRecords.filter(
+    (warning): warning is ActionableWarningRecord => Boolean(warning),
+  );
   const codeQualityWarnings = dispatchResult.warnings
     .map((diagnostic) => recordFromCodeQualityDiagnostic(diagnostic, cwd))
     .filter((warning): warning is CodeQualityWarningRecord => Boolean(warning));
@@ -1331,7 +1352,7 @@ async function lintPipelinePhase(
   if (dispatchResult.resolvedCount > 0) {
     getDiagnosticTracker().trackAgentFixed(dispatchResult.resolvedCount);
   }
-  const output = composePipelineOutput(run, dispatchResult, format, autofix);
+  const output = await composePipelineOutput(run, dispatchResult, format, autofix);
   run.phase.end("dispatch_lint", {
     hasOutput: !!dispatchResult.output,
     diagnosticCount: dispatchResult.diagnostics.length,
@@ -1360,7 +1381,7 @@ export async function runPipeline(
     deps,
     phase,
     piChangedFiles: new Set<string>(),
-    fileContent: readFileContent(filePath),
+    fileContent: await readFileContent(filePath),
   };
   phase.end("read_file");
 

@@ -1,5 +1,5 @@
 import type { EditToolInput } from "@earendil-works/pi-coding-agent";
-import * as fs from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "./host-edit-normalize.ts";
 import {
   boundedEditIndexes,
@@ -178,7 +178,7 @@ export async function applyPartiallyApplicableEdits(
   args: PartialEditApplyArgs,
 ): Promise<PartialEditApplyResult> {
   const startedAt = Date.now();
-  const raw = fs.readFileSync(args.filePath, "utf-8");
+  const raw = await readFile(args.filePath, "utf-8");
   const ending = detectLineEnding(raw);
   const replaced = replaceEachOnce(normalizeToLF(raw), args.edits);
   const { applied, skipped } = replaced;
@@ -187,7 +187,7 @@ export async function applyPartiallyApplicableEdits(
     applied.length > 0 ? "committed" : "no_changes";
   try {
     if (applied.length > 0) {
-      fs.writeFileSync(args.filePath, restoreLineEndings(replaced.content, ending), "utf-8");
+      await writeFile(args.filePath, restoreLineEndings(replaced.content, ending), "utf-8");
     }
   } catch (error) {
     if (wantsBatchSummary(args)) logCommitFailure(args, startedAt);

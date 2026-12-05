@@ -76,10 +76,15 @@ test("concurrent cold read tool_calls leave both nested-ignored targets unrecord
     const runtime = new RuntimeCoordinator();
     runtime.projectRoot = root;
     const recorded: string[] = [];
+    const pending: Promise<void>[] = [];
     const bridge = registerReadBridge({
       getReadGuard: () => ({
-        recordRead: (record) => {
+        recordReadAsync: (record) => {
           recorded.push(relative(root, record.filePath));
+          return Promise.resolve();
+        },
+        trackPendingRead: (_filePath, recording) => {
+          pending.push(recording);
         },
       }),
       getTurnIndex: () => 0,
@@ -92,6 +97,7 @@ test("concurrent cold read tool_calls leave both nested-ignored targets unrecord
     for (const filePath of targets) {
       bridge.recordRead({ filePath, requestedOffset: 1, requestedLimit: 1, consumer: "test" });
     }
+    await Promise.all(pending);
     assert.deepEqual(recorded, []);
   });
 });

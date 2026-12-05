@@ -5,7 +5,7 @@ import {
   readObjectProperty,
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
-import * as nodeFs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { callClient, loadBootstrapClients } from "./bootstrap.ts";
 import type { CacheManager } from "./cache-manager.ts";
@@ -29,6 +29,7 @@ import {
   findUniqueMatchLineRange,
 } from "./oldtext-autopatch.ts";
 import { applyPartiallyApplicableEdits } from "./partial-edit-apply.ts";
+import { pathExists } from "./path-exists.ts";
 import {
   type HostPathVariantResolution,
   isExternalOrVendorFile,
@@ -46,9 +47,9 @@ import {
   countFileLines,
   getTouchedLinesForGuard,
   relocateEditRange,
-  tryCorrectIndentationMismatch,
   tryCorrectIndentationMismatchFromContent,
 } from "./read-guard-tool-lines.ts";
+import type { ReadRecord } from "./read-guard.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "./runtime-tool-result.ts";
 import { isToolCallEventType, resolveToolCallCorrelationId } from "./tool-event.ts";
@@ -152,14 +153,14 @@ function getReadToolInput(toolName: string, input: LspBoundaryValue): ReadToolIn
   };
 }
 
-function getEffectiveReadLimit(
-  filePath: string | undefined,
+async function getEffectiveReadLimit(
+  filePath: string,
   readInput: ReadToolInput | undefined,
-): number | undefined {
+): Promise<number | undefined> {
   if (!filePath || !readInput) return undefined;
   const requestedOffset = readInput.offset ?? 1;
   const requestedLimit = readInput.limit;
-  return requestedLimit ?? Math.max(1, countFileLines(filePath) - requestedOffset + 1);
+  return requestedLimit ?? Math.max(1, (await countFileLines(filePath)) - requestedOffset + 1);
 }
 
 function isLspCapableFile(filePath: string): boolean {
@@ -201,18 +202,9 @@ function countTextOccurrences(haystack: string, needle: string): number {
   return count;
 }
 
-function countOldTextMatches(
-  filePath: string,
-  oldText: string,
-  cachedNormalizedContent?: string,
-): number {
-  try {
-    const content =
-      cachedNormalizedContent ?? normalizeOldTextForMatch(nodeFs.readFileSync(filePath, "utf-8"));
-    return countTextOccurrences(content, normalizeOldTextForMatch(oldText));
-  } catch {
-    return 0;
-  }
+function countOldTextMatches(oldText: string, normalizedContent: string | undefined): number {
+  if (normalizedContent === undefined) return 0;
+  return countTextOccurrences(normalizedContent, normalizeOldTextForMatch(oldText));
 }
 
 function isIndentationOnlyChange(before: string, after: string): boolean {
@@ -285,6 +277,7 @@ interface ToolCallRun {
   readonly deps: ToolCallDeps;
   readonly toolName: string;
   readonly filePath: string;
+  readonly generation: number;
   readonly correlationId: ReturnType<typeof getReadGuardCorrelationId>;
   readonly requestedEditTotal: number;
   readonly requestedEditIndexes: number[];
@@ -325,7 +318,7 @@ interface IndentCorrection extends EditIndentTarget {
 }
 
 type ReadExpansion = NonNullable<Awaited<ReturnType<typeof tryExpandRead>>>;
-type EditGuardCheck = ReturnType<typeof getTouchedLinesForGuard>;
+type EditGuardCheck = Awaited<ReturnType<typeof getTouchedLinesForGuard>>;
 type PartialApplyOutcome = Awaited<ReturnType<typeof applyPartiallyApplicableEdits>>;
 type ReadGuardInstance = RuntimeCoordinator["readGuard"];
 type OpenDocumentSymbols = Awaited<ReturnType<typeof getOpenDocumentSymbols>>;
@@ -333,6 +326,10 @@ type LocatedSymbol = NonNullable<ReturnType<typeof findDocumentSymbolAtLine>>;
 type SymbolAncestor = LocatedSymbol["ancestry"][number];
 
 const AUTO_TOUCH_TOOLS = new Set(["write", "edit", "lsp_navigation"]);
+
+function isCurrentRun(run: ToolCallRun): boolean {
+  return run.deps.runtime.isCurrentSession(run.generation);
+}
 
 function eventToolName(event: ToolCallEvent | undefined): string {
   return event?.toolName ?? "unknown";
@@ -476,11 +473,14 @@ async function admitTarget(
 ): Promise<boolean> {
   const { deps, toolName, filePath } = run;
   const { runtime } = deps;
-  const targetIgnored = await isPathIgnoredByProject(filePath, runtime.projectRoot, false);
+  const [targetIgnored, targetExists] = await Promise.all([
+    isPathIgnoredByProject(filePath, runtime.projectRoot, false),
+    pathExists(filePath),
+  ]);
   if (!runtime.isCurrentSession(generation)) return false;
-  deps.dbg(`tool_call fired for: ${filePath} (exists: ${nodeFs.existsSync(filePath)})`);
+  deps.dbg(`tool_call fired for: ${filePath} (exists: ${targetExists})`);
   const toolCallId = resolveToolCallCorrelationId(deps.event);
-  const targetMissing = !nodeFs.existsSync(filePath);
+  const targetMissing = !targetExists;
   if (toolCallId !== undefined && (toolName === "write" || toolName === "edit")) {
     runtime.recordToolCallAttribution(toolCallId, {
       resolvedPath: filePath,
@@ -511,17 +511,29 @@ function recordReadWarmOutcome(run: ToolCallRun, clientReady: boolean): void {
 
 function touchTargetInBackground(run: ToolCallRun): void {
   const { deps, toolName, filePath } = run;
+  if (toolName === "read") {
+    deps.runtime.markLspReadWarmStarted(filePath);
+    deps.dbg(`lsp read warm started: ${path.basename(filePath)}`);
+  }
+  void touchTargetWithFileContent(run);
+}
+
+async function touchTargetWithFileContent(run: ToolCallRun): Promise<void> {
+  const { deps, toolName, filePath } = run;
   const { runtime, ctx, updateLspStatus } = deps;
+  let fileContent: string;
   try {
-    const fileContent = nodeFs.readFileSync(filePath, "utf-8");
+    fileContent = await readFile(filePath, "utf-8");
+  } catch {
+    if (isCurrentRun(run) && toolName === "read") runtime.clearLspReadWarmState(filePath);
+    return;
+  }
+  if (!isCurrentRun(run)) return;
+  try {
     const maxClientWaitMs =
       toolName === "lsp_navigation"
         ? LSP_TOOLCALL_NAV_TOUCH_BUDGET_MS
         : LSP_TOOLCALL_TOUCH_BUDGET_MS;
-    if (toolName === "read") {
-      runtime.markLspReadWarmStarted(filePath);
-      deps.dbg(`lsp read warm started: ${path.basename(filePath)}`);
-    }
     void getLSPService()
       .touchFile(filePath, fileContent, {
         diagnostics: "none",
@@ -530,10 +542,12 @@ function touchTargetInBackground(run: ToolCallRun): void {
         maxClientWaitMs,
       })
       .then((result) => {
+        if (!isCurrentRun(run)) return;
         if (toolName === "read") recordReadWarmOutcome(run, result !== undefined);
         if (ctx.ui) updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
       })
       .catch((cause: unknown) => {
+        if (!isCurrentRun(run)) return;
         if (toolName === "read") runtime.clearLspReadWarmState(filePath);
         deps.dbg(`lsp auto-touch failed for ${filePath}: ${String(cause)}`);
       });
@@ -678,7 +692,8 @@ async function expandReadToEnclosingSymbol(
   window: ReadWindow,
 ): Promise<void> {
   const { readInput, requestedLimit, client } = request;
-  const totalLines = countFileLines(run.filePath);
+  const totalLines = await countFileLines(run.filePath);
+  if (!isCurrentRun(run)) return;
   try {
     const expansion = await tryExpandRead(
       run.filePath,
@@ -691,10 +706,11 @@ async function expandReadToEnclosingSymbol(
   } catch {}
 }
 
-function recordReadPattern(run: ToolCallRun, window: ReadWindow): void {
+async function recordReadPattern(run: ToolCallRun, window: ReadWindow): Promise<void> {
   const { filePath } = run;
   const { runtime } = run.deps;
-  const totalLines = countFileLines(filePath);
+  const totalLines = await countFileLines(filePath);
+  if (!isCurrentRun(run)) return;
   const deliveredLimit = window.effectiveLimit ?? 1;
   const requestedLimit = window.requestedLimit ?? deliveredLimit;
   logToolReadGuardEvent(run, {
@@ -713,7 +729,7 @@ function recordReadPattern(run: ToolCallRun, window: ReadWindow): void {
       expandedByTs: window.expandedByLsp,
     },
   });
-  runtime.readGuard.recordRead({
+  await runtime.readGuard.recordReadAsync({
     filePath,
     requestedOffset: window.requestedOffset,
     requestedLimit,
@@ -727,8 +743,12 @@ function recordReadPattern(run: ToolCallRun, window: ReadWindow): void {
   });
 }
 
-function finishReadTracking(run: ToolCallRun, window: ReadWindow, isExternalOrVendor: boolean) {
-  if (run.toolName === "read" && !isExternalOrVendor) recordReadPattern(run, window);
+async function finishReadTracking(
+  run: ToolCallRun,
+  window: ReadWindow,
+  isExternalOrVendor: boolean,
+): Promise<void> {
+  if (run.toolName === "read" && !isExternalOrVendor) await recordReadPattern(run, window);
 }
 
 async function trackExpandedRead(
@@ -738,24 +758,30 @@ async function trackExpandedRead(
   isExternalOrVendor: boolean,
 ): Promise<void> {
   await expandReadToEnclosingSymbol(run, request, window);
-  finishReadTracking(run, window, isExternalOrVendor);
+  if (!isCurrentRun(run)) return;
+  await finishReadTracking(run, window, isExternalOrVendor);
 }
 
-function trackRead(run: ToolCallRun, isExternalOrVendor: boolean): Promise<void> | undefined {
+async function trackRead(run: ToolCallRun, isExternalOrVendor: boolean): Promise<void> {
+  if (run.toolName !== "read") return;
   const readInput = getReadToolInput(run.toolName, run.deps.event.input);
   const requestedOffset = readInput?.offset ?? 1;
+  const effectiveLimit = await getEffectiveReadLimit(run.filePath, readInput);
+  if (!isCurrentRun(run)) return;
   const window: ReadWindow = {
     requestedOffset,
     requestedLimit: readInput?.limit,
     effectiveOffset: requestedOffset,
-    effectiveLimit: getEffectiveReadLimit(run.filePath, readInput),
+    effectiveLimit,
     expandedByLsp: false,
     enclosingSymbol: undefined,
   };
   const request = readExpansionRequest(run, readInput, window, isExternalOrVendor);
-  if (request) return trackExpandedRead(run, request, window, isExternalOrVendor);
-  finishReadTracking(run, window, isExternalOrVendor);
-  return undefined;
+  if (request) {
+    await trackExpandedRead(run, request, window, isExternalOrVendor);
+    return;
+  }
+  await finishReadTracking(run, window, isExternalOrVendor);
 }
 
 async function captureComplexityBaseline(run: ToolCallRun, isExternalOrVendor: boolean) {
@@ -768,10 +794,10 @@ async function captureComplexityBaseline(run: ToolCallRun, isExternalOrVendor: b
   const baseline = await callClient(complexityClient, (complexity) =>
     complexity.analyzeFile(filePath),
   );
-  if (!baseline) return;
+  if (!baseline || !isCurrentRun(run)) return;
   runtime.complexityBaselines.set(filePath, baseline);
-  const { captureSnapshot } = await import("./metrics-history.ts");
-  captureSnapshot(filePath, {
+  const { captureSnapshotAsync } = await import("./metrics-history.ts");
+  await captureSnapshotAsync(filePath, {
     maintainabilityIndex: baseline.maintainabilityIndex,
     cognitiveComplexity: baseline.cognitiveComplexity,
     maxNestingDepth: baseline.maxNestingDepth,
@@ -782,26 +808,29 @@ async function captureComplexityBaseline(run: ToolCallRun, isExternalOrVendor: b
   });
 }
 
-function readEditTargetSnapshot(filePath: string): EditTargetSnapshot {
-  const snapshot: EditTargetSnapshot = {};
+async function readEditTargetSnapshot(filePath: string): Promise<EditTargetSnapshot> {
+  let raw: string;
   try {
-    const raw = nodeFs.readFileSync(filePath, "utf-8");
-    snapshot.crlfContent = raw.replace(/\r\n/g, "\n");
-    snapshot.matchNormalizedContent = normalizeOldTextForMatch(raw);
-  } catch {}
-  return snapshot;
+    raw = await readFile(filePath, "utf-8");
+  } catch {
+    return {};
+  }
+  return {
+    crlfContent: raw.replace(/\r\n/g, "\n"),
+    matchNormalizedContent: normalizeOldTextForMatch(raw),
+  };
 }
 
-function recordUniqueMatchRead(
+function uniqueMatchRead(
   run: ToolCallRun,
   matchNormalizedContent: string | undefined,
   matchedText: string,
-): void {
+): ReadRecord | undefined {
   const { runtime } = run.deps;
-  if (matchNormalizedContent === undefined || !runtime.readGuard) return;
+  if (matchNormalizedContent === undefined || !runtime.readGuard) return undefined;
   const range = findUniqueMatchLineRange(matchNormalizedContent, matchedText);
-  if (!range) return;
-  runtime.readGuard.recordRead({
+  if (!range) return undefined;
+  return {
     filePath: run.filePath,
     requestedOffset: range.startLine,
     requestedLimit: range.endLine - range.startLine + 1,
@@ -812,7 +841,7 @@ function recordUniqueMatchRead(
     writeIndex: 0,
 
     timestamp: Date.now(),
-  });
+  };
 }
 
 function autopatchEscapedOldText(
@@ -823,10 +852,10 @@ function autopatchEscapedOldText(
   const { filePath } = run;
   const original = entry.value;
   if (!original.includes("\t") && !original.includes("\n")) return;
-  if (countOldTextMatches(filePath, original, matchNormalizedContent) !== 0) return;
+  if (countOldTextMatches(original, matchNormalizedContent) !== 0) return;
   const escaped = original.replace(/\t/g, "\\t").replace(/\n/g, "\\n");
   if (escaped === original) return;
-  if (countOldTextMatches(filePath, escaped, matchNormalizedContent) !== 1) return;
+  if (countOldTextMatches(escaped, matchNormalizedContent) !== 1) return;
   entry.apply(escaped);
   entry.value = escaped;
   logToolReadGuardEvent(run, {
@@ -842,13 +871,13 @@ function autopatchTrailingWhitespace(
   entry: EditIndentTarget,
   crlfContent: string,
   matchNormalizedContent: string | undefined,
-): void {
+): ReadRecord | undefined {
   const patch = computeTrailingWhitespaceOldTextPatch({
     oldText: entry.value,
     newText: entry.newText,
     fileContent: crlfContent,
   });
-  if (!patch) return;
+  if (!patch) return undefined;
   entry.apply(patch.oldText);
   entry.value = patch.oldText;
   const patchedNewText = patch.newText;
@@ -869,20 +898,17 @@ function autopatchTrailingWhitespace(
       newTextTrailingEmptyLinesPatched: newTextPatched,
     },
   });
-  recordUniqueMatchRead(run, matchNormalizedContent, patch.oldText);
+  return uniqueMatchRead(run, matchNormalizedContent, patch.oldText);
 }
 
 function indentationCorrections(
-  filePath: string,
   oldTexts: EditIndentTarget[],
   snapshot: EditTargetSnapshot,
 ): IndentCorrection[] {
   const { crlfContent, matchNormalizedContent } = snapshot;
+  if (crlfContent === undefined) return [];
   return oldTexts.flatMap((target) => {
-    const corrected =
-      crlfContent !== undefined
-        ? tryCorrectIndentationMismatchFromContent(target.value, crlfContent)
-        : tryCorrectIndentationMismatch(target.value, filePath);
+    const corrected = tryCorrectIndentationMismatchFromContent(target.value, crlfContent);
     if (corrected === undefined) return [];
     return [
       {
@@ -892,8 +918,8 @@ function indentationCorrections(
         corrected,
         apply: target.apply,
         applyNewText: target.applyNewText,
-        currentMatchCount: countOldTextMatches(filePath, target.value, matchNormalizedContent),
-        correctedMatchCount: countOldTextMatches(filePath, corrected, matchNormalizedContent),
+        currentMatchCount: countOldTextMatches(target.value, matchNormalizedContent),
+        correctedMatchCount: countOldTextMatches(corrected, matchNormalizedContent),
         indentationOnly: isIndentationOnlyChange(target.value, corrected),
       },
     ];
@@ -908,7 +934,7 @@ function applyIndentationCorrection(
   run: ToolCallRun,
   entry: IndentCorrection,
   matchNormalizedContent: string | undefined,
-): void {
+): ReadRecord | undefined {
   entry.apply(entry.corrected);
   const correctedNewText = entry.newText
     ? retargetReplacementIndentation(entry.newText, entry.value, entry.corrected)
@@ -925,25 +951,38 @@ function applyIndentationCorrection(
       newTextIndentationPatched: correctedNewText !== undefined,
     },
   });
-  recordUniqueMatchRead(run, matchNormalizedContent, entry.corrected);
+  return uniqueMatchRead(run, matchNormalizedContent, entry.corrected);
 }
 
-function autopatchEditOldTexts(run: ToolCallRun): void {
+async function autopatchEditOldTexts(run: ToolCallRun): Promise<void> {
   const oldTexts = editIndentTargets(readObjectProperty(run.deps.event, "input"));
-  const snapshot = readEditTargetSnapshot(run.filePath);
+  const snapshot = await readEditTargetSnapshot(run.filePath);
+  if (!isCurrentRun(run)) return;
   const { crlfContent, matchNormalizedContent } = snapshot;
+  const matchReads: ReadRecord[] = [];
   if (matchNormalizedContent !== undefined) {
     for (const entry of oldTexts) autopatchEscapedOldText(run, entry, matchNormalizedContent);
   }
   if (crlfContent !== undefined) {
     for (const entry of oldTexts) {
-      autopatchTrailingWhitespace(run, entry, crlfContent, matchNormalizedContent);
+      const read = autopatchTrailingWhitespace(run, entry, crlfContent, matchNormalizedContent);
+      if (read) matchReads.push(read);
     }
   }
-  for (const entry of indentationCorrections(run.filePath, oldTexts, snapshot)) {
-    if (isSafeIndentationCorrection(entry)) {
-      applyIndentationCorrection(run, entry, matchNormalizedContent);
-    }
+  for (const entry of indentationCorrections(oldTexts, snapshot)) {
+    if (!isSafeIndentationCorrection(entry)) continue;
+    const read = applyIndentationCorrection(run, entry, matchNormalizedContent);
+    if (read) matchReads.push(read);
+  }
+  await recordMatchReads(run, matchReads);
+}
+
+async function recordMatchReads(run: ToolCallRun, reads: readonly ReadRecord[]): Promise<void> {
+  for (const read of reads) {
+    const readGuard = run.deps.runtime.readGuard;
+    if (!readGuard) return;
+    await readGuard.recordReadAsync(read);
+    if (!isCurrentRun(run)) return;
   }
 }
 
@@ -1058,10 +1097,10 @@ async function blockPreflightFailure(
   return { block: true, reason: preflightError };
 }
 
-function recordRelocatedRead(run: ToolCallRun, to: readonly [number, number]): void {
+async function recordRelocatedRead(run: ToolCallRun, to: readonly [number, number]): Promise<void> {
   const { runtime } = run.deps;
   const [toStart, toEnd] = to;
-  runtime.readGuard?.recordRead({
+  await runtime.readGuard?.recordReadAsync({
     filePath: run.filePath,
     requestedOffset: toStart,
     requestedLimit: toEnd - toStart + 1,
@@ -1074,21 +1113,23 @@ function recordRelocatedRead(run: ToolCallRun, to: readonly [number, number]): v
   });
 }
 
-function applyReadGuardVerdict(
+async function applyReadGuardVerdict(
   run: ToolCallRun,
   readGuard: ReadGuardInstance,
   check: EditGuardCheck,
-): ToolCallBlock | undefined {
+): Promise<ToolCallBlock | undefined> {
   const verdict =
     readGuard.checkEdit instanceof Function
-      ? readGuard.checkEdit(run.filePath, check.touchedLines, check.editRanges, {
+      ? await readGuard.checkEdit(run.filePath, check.touchedLines, check.editRanges, {
           skipSnapshotCheck: !!check.contentMatchValidated,
           oldTextResolved: !!check.contentMatchValidated,
         })
       : { action: "allow" as const };
+  if (!isCurrentRun(run)) return undefined;
   const relocation = verdict.relocation;
   if (relocation && relocateEditRange(run.deps.event.input, relocation.from, relocation.to)) {
-    recordRelocatedRead(run, relocation.to);
+    await recordRelocatedRead(run, relocation.to);
+    if (!isCurrentRun(run)) return undefined;
     logToolReadGuardEvent(run, {
       event: "edit_range_relocated",
       sessionId: run.deps.runtime.telemetrySessionId,
@@ -1109,14 +1150,16 @@ async function guardEditAgainstReads(
   const { deps, filePath } = run;
   const readGuard = deps.runtime.readGuard;
   const isExistingFile =
-    !(readGuard?.isNewFile instanceof Function) || !readGuard.isNewFile(filePath);
+    !(readGuard?.isNewFile instanceof Function) || !(await readGuard.isNewFile(filePath));
+  if (!isCurrentRun(run)) return undefined;
   if (!readGuard || !isExistingFile || isExternalOrVendor) return undefined;
-  const check = getTouchedLinesForGuard(
+  const check = await getTouchedLinesForGuard(
     deps.event,
     filePath,
     deps.runtime.telemetrySessionId,
     run.correlationId,
   );
+  if (!isCurrentRun(run)) return undefined;
   if (check.preflightError) return blockPreflightFailure(run, check, check.preflightError);
   logToolReadGuardEvent(run, {
     event: "edit_check_started",
@@ -1135,7 +1178,8 @@ async function preflightEdit(
   run: ToolCallRun,
   isExternalOrVendor: boolean,
 ): Promise<ToolCallBlock | undefined> {
-  autopatchEditOldTexts(run);
+  await autopatchEditOldTexts(run);
+  if (!isCurrentRun(run)) return undefined;
   if (run.deps.getFlag("no-read-guard")) return undefined;
   return guardEditAgainstReads(run, isExternalOrVendor);
 }
@@ -1157,22 +1201,22 @@ function exportNames(content: string): string[] {
   return [...content.matchAll(exportRe)].map((match) => match[1]);
 }
 
-function readCurrentFileExports(filePath: string): Set<string> | undefined {
-  if (!nodeFs.existsSync(filePath)) return undefined;
+async function readCurrentFileExports(filePath: string): Promise<Set<string> | undefined> {
   try {
-    return new Set(exportNames(nodeFs.readFileSync(filePath, "utf-8")));
+    return new Set(exportNames(await readFile(filePath, "utf-8")));
   } catch {
     return undefined;
   }
 }
 
-function checkDuplicateExports(run: ToolCallRun): ToolCallBlock | undefined {
+async function checkDuplicateExports(run: ToolCallRun): Promise<ToolCallBlock | undefined> {
   const { runtime } = run.deps;
   const { filePath } = run;
   if (runtime.cachedExports.size === 0) return undefined;
   const newContent = getNewContentFromToolCall(run.deps.event);
   if (!newContent) return undefined;
-  const currentFileExports = readCurrentFileExports(filePath);
+  const currentFileExports = await readCurrentFileExports(filePath);
+  if (!isCurrentRun(run)) return undefined;
   const dupeWarnings = exportNames(newContent).flatMap((name) => {
     const existingFile = runtime.cachedExports.get(name);
     if (!existingFile || path.resolve(existingFile) === path.resolve(filePath)) return [];
@@ -1213,6 +1257,7 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     deps,
     toolName,
     filePath: resolution.path,
+    generation,
     correlationId,
     requestedEditTotal,
     requestedEditIndexes,
@@ -1229,11 +1274,8 @@ async function processAdmittedTarget(
   const { event, runtime } = deps;
   const isExternalOrVendor = isExternalOrVendorFile(run.filePath, deps.runtime.projectRoot);
   warmLspForTarget(run);
-  const readTracking = trackRead(run, isExternalOrVendor);
-  if (readTracking) {
-    await readTracking;
-    if (!runtime.isCurrentSession(generation)) return undefined;
-  }
+  await trackRead(run, isExternalOrVendor);
+  if (!runtime.isCurrentSession(generation)) return undefined;
   await captureComplexityBaseline(run, isExternalOrVendor);
   if (!runtime.isCurrentSession(generation)) return undefined;
 
@@ -1245,5 +1287,7 @@ async function processAdmittedTarget(
     if (!runtime.isCurrentSession(generation)) return undefined;
   }
   if (!mutation) return undefined;
-  return checkDuplicateExports(run);
+  const duplicateExports = await checkDuplicateExports(run);
+  if (!runtime.isCurrentSession(generation)) return undefined;
+  return duplicateExports;
 }

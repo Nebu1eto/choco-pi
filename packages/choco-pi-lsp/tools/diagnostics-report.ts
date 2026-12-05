@@ -4,26 +4,34 @@ import type { RuntimeValue } from "./runtime-values.ts";
 import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "./runtime-values.ts";
 
 import { promises as fs } from "node:fs";
-import * as fsSync from "node:fs";
+import type { Stats } from "node:fs";
 import * as path from "node:path";
 import { arr, bool, num, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
 import {
   anchorsForDiagnostic,
-  applyDispositions,
-  applyWeakDispositions,
-  getDisposition,
+  applyDispositionsAsync,
+  applyWeakDispositionsAsync,
+  getDispositionAsync,
   type DispositionCandidate,
 } from "../clients/diagnostic-dispositions.ts";
 import { applyInlineSuppressions } from "../clients/dispatch/inline-suppressions.ts";
-import { gateFindingsByPathFreshness } from "../clients/advisory-provenance.ts";
-import { normalizeRuleId } from "../clients/dispatch/rule-id-normalize.ts";
+import { gateFindingsByPathFreshnessAsync } from "../clients/advisory-provenance.ts";
+import {
+  loadRuleIdLanguageSuffixes,
+  normalizeRuleId,
+} from "../clients/dispatch/rule-id-normalize.ts";
 import { applyRulePolicy, rulePolicyMapFromConfig } from "../clients/dispatch/rule-policy.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../clients/project-lsp-config.ts";
 import { renderDiagnosticsReportResult } from "./diagnostics-report-render.ts";
 import { combineAbortSignals } from "../clients/deadline-utils.ts";
+import { FS_FAN_OUT_LIMIT, filterBounded, mapBounded } from "../clients/bounded-map.ts";
 import { loadProjectIgnoreMatcher } from "../clients/file-utils.ts";
-import { isAtOrAboveHomeDir, normalizeFilePath } from "../clients/path-utils.ts";
+import {
+  isAtOrAboveHomeDir,
+  normalizeFilePathAsync,
+  normalizeFilePathLexical,
+} from "../clients/path-utils.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
 import { diagnosticServerId, primaryServerId } from "../clients/lsp/config.ts";
 import type { LSPDiagnostic } from "../clients/lsp/client.ts";
@@ -36,10 +44,10 @@ import {
 } from "../clients/lsp/diagnostic-binding.ts";
 import type { CacheManager } from "../clients/cache-manager.ts";
 import {
-  loadProjectDiagnosticsDeltaReport,
-  loadProjectDiagnosticsSnapshot,
+  loadProjectDiagnosticsDeltaReportAsync,
+  loadProjectDiagnosticsSnapshotAsync,
   PROJECT_DIAGNOSTICS_CACHE_VERSION,
-  reconcileProjectDiagnosticsSnapshot,
+  reconcileProjectDiagnosticsSnapshotAsync,
 } from "../clients/project-diagnostics/cache.ts";
 import { formatCacheAge, formatNotRunEntry } from "../clients/project-diagnostics/extractors.ts";
 import type { FreshProjectDiagnosticsResult } from "../clients/project-diagnostics/fresh-fetch.ts";
@@ -70,7 +78,7 @@ import { detectFileRole } from "../clients/file-role.ts";
 import { STALE_LINE_MARKER } from "../clients/stale-marker.ts";
 import { makeProgressReporter } from "./scan-progress.ts";
 import {
-  demotePastEofDiagnostics,
+  demotePastEofDiagnosticsAsync,
   PAST_EOF_STALE_MARKER,
   resyncDocumentOnPastEof,
 } from "../clients/diagnostic-line-freshness.ts";
@@ -369,7 +377,7 @@ export function createLensDiagnosticsTool(
 
       let pathsScope: PathsScope | undefined;
       try {
-        pathsScope = resolvePathsScope(cwd, params.paths);
+        pathsScope = await resolvePathsScope(cwd, params.paths);
       } catch (cause) {
         return pathsErrorResult(request.mode, cause);
       }
@@ -379,6 +387,7 @@ export function createLensDiagnosticsTool(
       await flushPending();
       const staleDropped = await reconcileStaleWidgetFiles();
       await loadProjectLensConfig(cwd);
+      await loadRuleIdLanguageSuffixes();
 
       if (request.mode === "all") {
         return reportAllMode({
@@ -415,19 +424,19 @@ function formatProjectDeltaDiagnostic(diagnostic: ProjectDiagnostic, stale: bool
   return `  ${marker} ${where}  ${rule}  ${diagnostic.message}`;
 }
 
-function appendProjectDiagnosticsDeltaLines(
+async function appendProjectDiagnosticsDeltaLines(
   lines: string[],
   cwd: string,
   report: ProjectDiagnosticsDeltaReport | undefined,
   severity: string,
   includeFile: (filePath: string) => boolean,
-): number {
+): Promise<number> {
   const scoped = (report?.diagnostics ?? []).filter(
     (diagnostic) =>
       includeFile(diagnostic.filePath) &&
       matchesSeverity(projectDiagnosticToWidget(diagnostic), severity),
   );
-  const gated = gateFindingsByPathFreshness({
+  const gated = await gateFindingsByPathFreshnessAsync({
     store: "lens-diagnostics-delta-project",
     findings: scoped,
     cwd,
@@ -454,14 +463,18 @@ function appendProjectDiagnosticsDeltaLines(
   return diagnostics.length;
 }
 
-function filterDeltaReportDispositions(
+async function filterDeltaReportDispositions(
   report: ProjectDiagnosticsDeltaReport | undefined,
   cwd: string,
   policyMap: ReturnType<typeof rulePolicyMapFromConfig>,
-): ProjectDiagnosticsDeltaReport | undefined {
+): Promise<ProjectDiagnosticsDeltaReport | undefined> {
   if (!report?.diagnostics.length) return report;
-  const kept = report.diagnostics.filter(
-    (d) => applyWeakDispositions([projectDiagnosticToWidget(d)], cwd, d.filePath).length === 1,
+  const kept = await filterBounded(
+    report.diagnostics,
+    FS_FAN_OUT_LIMIT,
+    async (d) =>
+      (await applyWeakDispositionsAsync([projectDiagnosticToWidget(d)], cwd, d.filePath)).length ===
+      1,
   );
   const policyKept = applyRulePolicy(kept, policyMap);
   if (policyKept.length === report.diagnostics.length) return report;
@@ -472,18 +485,18 @@ function loadProjectRulePolicyMap(cwd: string) {
   return rulePolicyMapFromConfig(loadPiLensProjectConfig(cwd).rules);
 }
 
-function applyDeltaFreshnessGate<W extends DispositionCandidate>(
+async function applyDeltaFreshnessGate<W extends DispositionCandidate>(
   files: Array<{ filePath: string; warnings: W[] }>,
   cwd: string,
   generatedAt: string | undefined,
-): Array<{ filePath: string; warnings: Array<W & { stale?: boolean }> }> {
+): Promise<Array<{ filePath: string; warnings: Array<W & { stale?: boolean }> }>> {
   if (!generatedAt) return files;
   const flat: Array<{ filePath: string; warning: W }> = [];
   for (const file of files) {
     for (const warning of file.warnings) flat.push({ filePath: file.filePath, warning });
   }
   if (flat.length === 0) return files;
-  const gated = gateFindingsByPathFreshness({
+  const gated = await gateFindingsByPathFreshnessAsync({
     store: "lens-diagnostics-delta",
     findings: flat,
     cwd,
@@ -547,7 +560,7 @@ function countDeltaWarnings(files: DeltaWarningFile[]): number {
   return files.reduce((count, file) => count + file.warnings.length, 0);
 }
 
-function emptyDeltaResult(
+async function emptyDeltaResult(
   cwd: string,
   severity: string,
   scope: {
@@ -556,18 +569,17 @@ function emptyDeltaResult(
     pathsScope: PathsScope | undefined;
     summaries: FileDiagnosticSummary[];
   },
-): DiagnosticsToolResult {
+): Promise<DiagnosticsToolResult> {
   let text = `No ${severity === "all" ? "" : severity + " "}issues in the current turn delta.`;
-  const carried = scope.summaries
-    .filter((f) => scope.includeFile(f.filePath))
-    .map((f) => ({
-      ...f,
-      diagnostics: applyRulePolicy(
-        applyWeakDispositions(f.diagnostics, cwd, f.filePath),
-        scope.policyMap,
-      ),
-    }))
-    .filter((f) => f.diagnostics.length > 0);
+  const scoped = scope.summaries.filter((f) => scope.includeFile(f.filePath));
+  const withPolicies = await mapBounded(scoped, FS_FAN_OUT_LIMIT, async (f) => ({
+    ...f,
+    diagnostics: applyRulePolicy(
+      await applyWeakDispositionsAsync(f.diagnostics, cwd, f.filePath),
+      scope.policyMap,
+    ),
+  }));
+  const carried = withPolicies.filter((f) => f.diagnostics.length > 0);
   const carriedIssues = carried.reduce((n, f) => n + f.diagnostics.length, 0);
   if (carried.length > 0) {
     text += ` ${carriedIssues} finding${pluralSuffix(carriedIssues)} across ${carried.length} file${pluralSuffix(carried.length)} carried over from earlier this session — use mode=all to see them.`;
@@ -579,25 +591,38 @@ function emptyDeltaResult(
   };
 }
 
+async function visibleDeltaWarningFiles<W extends DispositionCandidate>(
+  files: Array<{ filePath: string; warnings?: W[] }> | undefined,
+  cwd: string,
+  includeFile: (filePath: string) => boolean,
+  policyMap: ReturnType<typeof loadProjectRulePolicyMap>,
+): Promise<Array<{ filePath: string; warnings: W[] }>> {
+  const visible = (files ?? []).filter((file) => includeFile(file.filePath));
+  const filtered = await mapBounded(visible, FS_FAN_OUT_LIMIT, async (file) => ({
+    filePath: file.filePath,
+    warnings: applyRulePolicy(
+      await applyWeakDispositionsAsync(file.warnings ?? [], cwd, file.filePath),
+      policyMap,
+    ),
+  }));
+  return filtered.filter((file) => file.warnings.length > 0);
+}
+
 async function formatDeltaMode(
   cacheManager: CacheManager,
   cwd: string,
   severity: string,
   pathsScope?: PathsScope,
 ): Promise<DiagnosticsToolResult> {
-  const actionable = cacheManager.readCache(
-    "actionable-warnings",
-    cwd,
-    isActionableWarningsReport,
+  const actionable = (
+    await cacheManager.readCacheAsync("actionable-warnings", cwd, isActionableWarningsReport)
   )?.data;
-  const quality = cacheManager.readCache(
-    "code-quality-warnings",
-    cwd,
-    isCodeQualityWarningsReport,
+  const quality = (
+    await cacheManager.readCacheAsync("code-quality-warnings", cwd, isCodeQualityWarningsReport)
   )?.data;
   const policyMap = loadProjectRulePolicyMap(cwd);
-  const projectDelta = filterDeltaReportDispositions(
-    loadProjectDiagnosticsDeltaReport(cwd),
+  const projectDelta = await filterDeltaReportDispositions(
+    await loadProjectDiagnosticsDeltaReportAsync(cwd),
     cwd,
     policyMap,
   );
@@ -608,26 +633,13 @@ async function formatDeltaMode(
   );
   const includeFile = (filePath: string) =>
     ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
-  const visibleWarningFiles = <W extends DispositionCandidate>(
-    files: Array<{ filePath: string; warnings?: W[] }> | undefined,
-  ) =>
-    (files ?? [])
-      .filter((file) => includeFile(file.filePath))
-      .map((file) => ({
-        filePath: file.filePath,
-        warnings: applyRulePolicy(
-          applyWeakDispositions(file.warnings ?? [], cwd, file.filePath),
-          policyMap,
-        ),
-      }))
-      .filter((file) => file.warnings.length > 0);
-  const actionableFiles = applyDeltaFreshnessGate(
-    visibleWarningFiles(actionable?.files),
+  const actionableFiles = await applyDeltaFreshnessGate(
+    await visibleDeltaWarningFiles(actionable?.files, cwd, includeFile, policyMap),
     cwd,
     actionable?.generatedAt,
   );
-  const qualityFiles = applyDeltaFreshnessGate(
-    visibleWarningFiles(quality?.files),
+  const qualityFiles = await applyDeltaFreshnessGate(
+    await visibleDeltaWarningFiles(quality?.files, cwd, includeFile, policyMap),
     cwd,
     quality?.generatedAt,
   );
@@ -637,7 +649,7 @@ async function formatDeltaMode(
     appendDeltaWarningLines(lines, actionableFiles, { cwd, marker: "⚠", fileHeader: "always" });
     appendDeltaWarningLines(lines, qualityFiles, { cwd, marker: "ℹ", fileHeader: "once" });
   }
-  const projectDeltaCount = appendProjectDiagnosticsDeltaLines(
+  const projectDeltaCount = await appendProjectDiagnosticsDeltaLines(
     lines,
     cwd,
     projectDelta,
@@ -697,7 +709,18 @@ interface PathsScope {
   hasDirectoryEntries: boolean;
 }
 
-function resolvePathsScope(cwd: string, rawPaths: RuntimeValue): PathsScope | undefined {
+async function statOrUndefined(entry: string): Promise<Stats | undefined> {
+  try {
+    return await fs.stat(entry);
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolvePathsScope(
+  cwd: string,
+  rawPaths: RuntimeValue,
+): Promise<PathsScope | undefined> {
   if (!Array.isArray(rawPaths) || rawPaths.length === 0) return undefined;
   if (rawPaths.length > MAX_PATHS_ENTRIES) {
     throw new Error(
@@ -714,11 +737,10 @@ function resolvePathsScope(cwd: string, rawPaths: RuntimeValue): PathsScope | un
   const fileEntries: string[] = [];
   const existingEntries: string[] = [];
   const dirEntries: string[] = [];
-  for (const entry of entries) {
-    let stat: fsSync.Stats;
-    try {
-      stat = fsSync.statSync(entry);
-    } catch {
+  const stats = await mapBounded(entries, FS_FAN_OUT_LIMIT, statOrUndefined);
+  for (const [index, entry] of entries.entries()) {
+    const stat = stats[index];
+    if (!stat) {
       missing.push(entry);
       fileEntries.push(entry);
       continue;
@@ -731,11 +753,11 @@ function resolvePathsScope(cwd: string, rawPaths: RuntimeValue): PathsScope | un
     }
   }
 
-  const fileKeys = new Set(fileEntries.map((f) => normalizeFilePath(f)));
-  const dirPrefixes = dirEntries.map((d) => normalizeFilePath(d));
+  const fileKeys = new Set(await mapBounded(fileEntries, FS_FAN_OUT_LIMIT, pathsScopeKey));
+  const dirPrefixes = await mapBounded(dirEntries, FS_FAN_OUT_LIMIT, pathsScopeKey);
 
   const includeFile = (filePath: string): boolean => {
-    const key = normalizeFilePath(path.resolve(filePath));
+    const key = normalizeFilePathLexical(path.resolve(filePath));
     if (fileKeys.has(key)) return true;
     return dirPrefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}/`));
   };
@@ -746,6 +768,10 @@ function resolvePathsScope(cwd: string, rawPaths: RuntimeValue): PathsScope | un
     existingEntries,
     hasDirectoryEntries: dirEntries.length > 0,
   };
+}
+
+async function pathsScopeKey(entry: string): Promise<string> {
+  return normalizeFilePathLexical(await normalizeFilePathAsync(entry));
 }
 
 function pathsScopeCacheOnlyNote(scope: PathsScope | undefined): string {
@@ -1039,36 +1065,43 @@ function mergeDiagnosticsWithWidgetSummaries(
   return [...byFile.values()];
 }
 
+async function markFlaggedDiagnostics(
+  cwd: string,
+  filePath: string,
+  diagnostics: WidgetDiagnostic[],
+  content: string,
+): Promise<void> {
+  const entries = await mapBounded(diagnostics, FS_FAN_OUT_LIMIT, (d) =>
+    getDispositionAsync(cwd, anchorsForDiagnostic(cwd, filePath, d, content).weak),
+  );
+  for (const [index, d] of diagnostics.entries()) {
+    if (entries[index]?.disposition === "flagged") d.flagged = true;
+  }
+}
+
 async function applyInlineSuppressionsToSummaries(
   summaries: FileDiagnosticSummary[],
   cwd: string,
   policyMap: ReturnType<typeof rulePolicyMapFromConfig>,
 ): Promise<FileDiagnosticSummary[]> {
-  return Promise.all(
-    summaries.map(async (summary) => {
-      if (!summary.diagnostics.length) return summary;
-      let content: string;
-      try {
-        content = await fs.readFile(summary.filePath, "utf8");
-      } catch {
-        const policyKept = applyRulePolicy(summary.diagnostics, policyMap);
-        return policyKept.length === summary.diagnostics.length
-          ? summary
-          : summarizeDiagnostics(summary.filePath, policyKept, summary.hasFinalSnapshot);
-      }
-      const inlineKept = applyInlineSuppressions(summary.diagnostics, content);
-      const kept = applyDispositions(inlineKept, cwd, summary.filePath, content);
-      const policyKept = applyRulePolicy(kept, policyMap);
-      for (const d of policyKept) {
-        const { weak } = anchorsForDiagnostic(cwd, summary.filePath, d, content);
-        if (getDisposition(cwd, weak)?.disposition === "flagged") {
-          d.flagged = true;
-        }
-      }
-      if (policyKept.length === summary.diagnostics.length) return summary;
-      return summarizeDiagnostics(summary.filePath, policyKept, summary.hasFinalSnapshot);
-    }),
-  );
+  return mapBounded(summaries, FS_FAN_OUT_LIMIT, async (summary) => {
+    if (!summary.diagnostics.length) return summary;
+    let content: string;
+    try {
+      content = await fs.readFile(summary.filePath, "utf8");
+    } catch {
+      const policyKept = applyRulePolicy(summary.diagnostics, policyMap);
+      return policyKept.length === summary.diagnostics.length
+        ? summary
+        : summarizeDiagnostics(summary.filePath, policyKept, summary.hasFinalSnapshot);
+    }
+    const inlineKept = applyInlineSuppressions(summary.diagnostics, content);
+    const kept = await applyDispositionsAsync(inlineKept, cwd, summary.filePath, content);
+    const policyKept = applyRulePolicy(kept, policyMap);
+    await markFlaggedDiagnostics(cwd, summary.filePath, policyKept, content);
+    if (policyKept.length === summary.diagnostics.length) return summary;
+    return summarizeDiagnostics(summary.filePath, policyKept, summary.hasFinalSnapshot);
+  });
 }
 
 function shouldUseCachedProjectDiagnostics(value: RuntimeValue): boolean {
@@ -1130,8 +1163,8 @@ async function getProjectDiagnosticsSnapshotForFullMode(
     });
   }
   if (shouldUseCachedProjectDiagnostics(options.refreshRunners)) {
-    const cached = loadProjectDiagnosticsSnapshot(cwd);
-    return cached ? reconcileProjectDiagnosticsSnapshot(cached).snapshot : undefined;
+    const cached = await loadProjectDiagnosticsSnapshotAsync(cwd);
+    return cached ? (await reconcileProjectDiagnosticsSnapshotAsync(cached)).snapshot : undefined;
   }
   return undefined;
 }
@@ -1315,7 +1348,7 @@ async function mergeFullModeFindings(
 ): Promise<FullModeFindings> {
   const { cwd } = run;
   const policyMap = loadProjectRulePolicyMap(cwd);
-  const deltaReport = loadProjectDiagnosticsDeltaReport(cwd);
+  const deltaReport = await loadProjectDiagnosticsDeltaReportAsync(cwd);
   const widgetSummaries = getFileDiagnosticSummaries();
   const includeFile = await loadRunIncludeFile(
     run,
@@ -1640,9 +1673,9 @@ function applyWeakSummaryPolicies(
   summaries: FileDiagnosticSummary[],
   cwd: string,
   policyMap: ReturnType<typeof loadProjectRulePolicyMap>,
-): FileDiagnosticSummary[] {
-  return summaries.map((s) => {
-    const kept = applyWeakDispositions(s.diagnostics ?? [], cwd, s.filePath);
+): Promise<FileDiagnosticSummary[]> {
+  return mapBounded(summaries, FS_FAN_OUT_LIMIT, async (s) => {
+    const kept = await applyWeakDispositionsAsync(s.diagnostics ?? [], cwd, s.filePath);
     const policyKept = applyRulePolicy(kept, policyMap);
     if (policyKept.length === kept.length && kept.length === (s.diagnostics?.length ?? 0)) {
       return s;
@@ -1654,9 +1687,9 @@ function applyWeakSummaryPolicies(
 function demotePastEofSummaries(
   summaries: FileDiagnosticSummary[],
   cwd: string,
-): FileDiagnosticSummary[] {
-  return summaries.map((s) => {
-    const { diagnostics, demotedCount } = demotePastEofDiagnostics({
+): Promise<FileDiagnosticSummary[]> {
+  return mapBounded(summaries, FS_FAN_OUT_LIMIT, async (s) => {
+    const { diagnostics, demotedCount } = await demotePastEofDiagnosticsAsync({
       store: "diagnostics_report",
       cwd,
       filePath: s.filePath,
@@ -1680,8 +1713,9 @@ async function visibleSessionSummaries(
   const policyMap = loadProjectRulePolicyMap(cwd);
   const dispositioned = isFullMode
     ? summaries
-    : applyWeakSummaryPolicies(summaries, cwd, policyMap);
-  return demotePastEofSummaries(dispositioned, cwd).filter((s) => includeFile(s.filePath));
+    : await applyWeakSummaryPolicies(summaries, cwd, policyMap);
+  const demoted = await demotePastEofSummaries(dispositioned, cwd);
+  return demoted.filter((s) => includeFile(s.filePath));
 }
 
 function hasIssuesAtSeverity(s: FileDiagnosticSummary, severity: string): boolean {

@@ -1,5 +1,6 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
-import * as fs from "node:fs";
+import { stat } from "node:fs/promises";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
@@ -147,12 +148,19 @@ async function applyIncrementalUpdate(
     },
     ctx.cacheEpoch,
   );
-  const persistReason = persistGraph(ctx.cwd, ctx.signature, ctx.fileSignatures, hashes, graph, {
-    buildId: ctx.buildId,
-    projectSeq: ctx.seqAtBuildStart,
-    seqHint: ctx.seqHint,
-    mode: ctx.mode,
-  });
+  const persistReason = await persistGraph(
+    ctx.cwd,
+    ctx.signature,
+    ctx.fileSignatures,
+    hashes,
+    graph,
+    {
+      buildId: ctx.buildId,
+      projectSeq: ctx.seqAtBuildStart,
+      seqHint: ctx.seqHint,
+      mode: ctx.mode,
+    },
+  );
   setGraphBuildInfo(graph, {
     reused: true,
     mode: "incremental",
@@ -179,8 +187,9 @@ export async function tryIncrementalFromCache(
   const filesToUpdate = [...added, ...trulyChanged];
   if (filesToUpdate.length === 0) return reuseUnchangedCachedGraph(cached, ctx, hashes);
 
-  for (const file of added) {
-    hashes.set(file, contentHashEntry(file));
+  const addedHashes = await mapBounded(added, FS_FAN_OUT_LIMIT, contentHashEntry);
+  for (const [index, file] of added.entries()) {
+    hashes.set(file, addedHashes[index]);
   }
   return applyIncrementalUpdate(cached, ctx, filesToUpdate, hashes);
 }
@@ -228,22 +237,23 @@ function filesChangedSinceSeq(
   return [...changedSet];
 }
 
-function isExistingFile(file: string): boolean {
+async function isExistingFile(file: string): Promise<boolean> {
   try {
-    return fs.statSync(file).isFile();
+    return (await stat(file)).isFile();
   } catch {
     return false;
   }
 }
 
-function seqFastpathCandidates(
+async function seqFastpathCandidates(
   changed: string[],
   knownSignatures: Map<string, string>,
-): SeqFastpathCandidates {
+): Promise<SeqFastpathCandidates> {
+  const existing = await mapBounded(changed, FS_FAN_OUT_LIMIT, isExistingFile);
   const candidateFiles: string[] = [];
-  for (const file of changed) {
+  for (const [index, file] of changed.entries()) {
     const known = knownSignatures.has(file);
-    if (!isExistingFile(file)) {
+    if (!existing[index]) {
       if (known) return { fallback: "removed-file" };
       continue;
     }
@@ -252,18 +262,19 @@ function seqFastpathCandidates(
   return { candidateFiles };
 }
 
-function signaturesWithCandidates(run: SeqFastpathRun): Map<string, string> {
+async function signaturesWithCandidates(run: SeqFastpathRun): Promise<Map<string, string>> {
   const nextSignatures = new Map(run.cached.fileSignatures);
-  for (const file of run.candidateFiles) {
-    nextSignatures.set(file, sourceSignatureEntry(file));
+  const signatures = await mapBounded(run.candidateFiles, FS_FAN_OUT_LIMIT, sourceSignatureEntry);
+  for (const [index, file] of run.candidateFiles.entries()) {
+    nextSignatures.set(file, signatures[index]);
   }
   return nextSignatures;
 }
 
-function reuseSeqFastpathGraph(run: SeqFastpathRun): ReviewGraph {
+async function reuseSeqFastpathGraph(run: SeqFastpathRun): Promise<ReviewGraph> {
   const { cached } = run;
+  const nextSignatures = await signaturesWithCandidates(run);
   const graph = reuseGraphForChanges(cached.graph, run.facts, run.normalizedChanged);
-  const nextSignatures = signaturesWithCandidates(run);
   cached.signature = sourceSignatureFromMap(nextSignatures);
   cached.fileSignatures = nextSignatures;
   cached.fileHashes = run.hashes;
@@ -300,7 +311,7 @@ async function applySeqFastpathUpdate(
   }
   refreshGraphBuiltAt(graph);
 
-  const nextSignatures = signaturesWithCandidates(run);
+  const nextSignatures = await signaturesWithCandidates(run);
   const nextSignature = sourceSignatureFromMap(nextSignatures);
 
   const generation = ++reviewGraphBuilderState._graphGenerationCounter;
@@ -319,12 +330,19 @@ async function applySeqFastpathUpdate(
     },
     run.cacheEpoch,
   );
-  const persistReason = persistGraph(run.cwd, nextSignature, nextSignatures, run.hashes, graph, {
-    buildId: run.buildId,
-    projectSeq: run.seqAtBuildStart,
-    seqHint: true,
-    mode: "seq-fastpath",
-  });
+  const persistReason = await persistGraph(
+    run.cwd,
+    nextSignature,
+    nextSignatures,
+    run.hashes,
+    graph,
+    {
+      buildId: run.buildId,
+      projectSeq: run.seqAtBuildStart,
+      seqHint: true,
+      mode: "seq-fastpath",
+    },
+  );
   setGraphBuildInfo(graph, {
     reused: true,
     mode: "seq-fastpath",
@@ -368,7 +386,7 @@ export async function trySeqFastpath(
     return { fallback: "too-many-changes" };
   }
 
-  const candidates = seqFastpathCandidates(changed, cached.fileSignatures);
+  const candidates = await seqFastpathCandidates(changed, cached.fileSignatures);
   if ("fallback" in candidates) return candidates;
 
   const { trulyChanged, hashes } = await confirmContentChanged(
@@ -389,6 +407,6 @@ export async function trySeqFastpath(
     candidateFiles: candidates.candidateFiles,
     hashes,
   };
-  if (trulyChanged.length === 0) return { graph: reuseSeqFastpathGraph(run) };
+  if (trulyChanged.length === 0) return { graph: await reuseSeqFastpathGraph(run) };
   return applySeqFastpathUpdate(run, trulyChanged);
 }

@@ -720,7 +720,7 @@ async function openFileBestEffort(
 ): Promise<void> {
   let fileContent: string | undefined;
   try {
-    fileContent = nodeFs.readFileSync(filePath, "utf-8");
+    fileContent = await nodeFs.promises.readFile(filePath, "utf-8");
   } catch {
     return;
   }

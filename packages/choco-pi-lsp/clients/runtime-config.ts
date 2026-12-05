@@ -1,19 +1,37 @@
 import { toPositiveFinite } from "./env-utils.ts";
-import { loadPiLensGlobalConfig } from "./lsp-config.ts";
+import {
+  loadPiLensGlobalConfig,
+  type PiLensGlobalConfig,
+  readPiLensGlobalConfigAsync,
+} from "./lsp-config.ts";
 
 let _runnerTimeoutFloorCache: number | undefined;
+let runnerTimeoutFloorGeneration = 0;
+
+function runnerTimeoutFloorFrom(config: PiLensGlobalConfig | undefined): number {
+  const configFloor = toPositiveFinite(config?.dispatch?.runnerTimeoutFloorMs);
+  const envFloor = toPositiveFinite(process.env.CHOCO_PI_LSP_RUNNER_TIMEOUT_FLOOR_MS);
+  return Math.max(configFloor, envFloor, 0);
+}
 
 export function getRunnerTimeoutFloorMs(): number {
   if (_runnerTimeoutFloorCache !== undefined) return _runnerTimeoutFloorCache;
-  const config = loadPiLensGlobalConfig();
-  const configFloor = toPositiveFinite(config?.dispatch?.runnerTimeoutFloorMs);
-  const envFloor = toPositiveFinite(process.env.CHOCO_PI_LSP_RUNNER_TIMEOUT_FLOOR_MS);
-  _runnerTimeoutFloorCache = Math.max(configFloor, envFloor, 0);
+  _runnerTimeoutFloorCache = runnerTimeoutFloorFrom(loadPiLensGlobalConfig());
+  return _runnerTimeoutFloorCache;
+}
+
+export async function getRunnerTimeoutFloorMsAsync(): Promise<number> {
+  if (_runnerTimeoutFloorCache !== undefined) return _runnerTimeoutFloorCache;
+  const generation = runnerTimeoutFloorGeneration;
+  const floor = runnerTimeoutFloorFrom(await readPiLensGlobalConfigAsync());
+  if (generation !== runnerTimeoutFloorGeneration) return floor;
+  _runnerTimeoutFloorCache ??= floor;
   return _runnerTimeoutFloorCache;
 }
 
 export function _resetRunnerTimeoutFloorCacheForTests(): void {
   _runnerTimeoutFloorCache = undefined;
+  runnerTimeoutFloorGeneration++;
 }
 
 export const RUNTIME_CONFIG = {

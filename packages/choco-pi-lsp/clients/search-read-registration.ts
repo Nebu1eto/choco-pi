@@ -30,7 +30,7 @@ async function isRegularFile(filePath: string): Promise<boolean> {
 }
 
 export async function registerSearchReads(
-  readGuard: { recordRead: (record: ReadRecord) => void },
+  readGuard: { recordReadAsync: (record: ReadRecord) => Promise<void> },
   locations: SearchReadLocation[],
   opts: RegisterOpts,
 ): Promise<number> {
@@ -56,7 +56,7 @@ export async function registerSearchReads(
     if (seen.has(key)) continue;
     seen.add(key);
 
-    readGuard.recordRead({
+    await readGuard.recordReadAsync({
       filePath: abs,
       requestedOffset: start,
       requestedLimit: limit,
@@ -68,6 +68,7 @@ export async function registerSearchReads(
       timestamp: Date.now(),
     });
     recorded++;
+    if (!opts.isCurrent()) return recorded;
   }
 
   return recorded;

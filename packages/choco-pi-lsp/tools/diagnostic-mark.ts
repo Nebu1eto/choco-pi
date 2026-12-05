@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
 import {
-  markDisposition,
+  markDispositionAsync,
   normalizeMessage,
   type Disposition,
 } from "../clients/diagnostic-dispositions.ts";
@@ -266,7 +266,7 @@ async function markDiagnostic(
     if (writeError !== undefined) return toolError(writeError);
   }
 
-  const anchor = markDisposition(
+  const anchor = await markDispositionAsync(
     cwd,
     {
       cwd,

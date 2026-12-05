@@ -1,13 +1,13 @@
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
 import * as path from "node:path";
 import { logLatency } from "../../latency-logger.ts";
-import { normalizeFilePath, normalizeMapKey } from "../../path-utils.ts";
+import { normalizeFilePathAsync, normalizeMapKey } from "../../path-utils.ts";
 import {
   makeReviewGraphBuildMetadata,
   type ReviewGraphBuildMode,
   type ReviewGraphBuildMetadata,
 } from "../../review-graph-logger.ts";
-import { resolveGitIdentity } from "../git-identity.ts";
+import { resolveGitIdentityAsync } from "../git-identity.ts";
 import type { ReviewGraph } from "../types.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { _sizeSkipVerdicts } from "./source-files.ts";
@@ -208,13 +208,13 @@ export function _resetCwdWorktreeMismatchLogForTests(): void {
   _cwdWorktreeCheckedCwds.clear();
 }
 
-export function logCwdWorktreeMismatchOnce(cwd: string): void {
+export async function logCwdWorktreeMismatchOnce(cwd: string): Promise<void> {
   const key = normalizeMapKey(cwd);
   if (_cwdWorktreeCheckedCwds.has(key)) return;
   _cwdWorktreeCheckedCwds.add(key);
-  const identity = resolveGitIdentity(cwd);
+  const identity = await resolveGitIdentityAsync(cwd);
   if (!identity) return;
-  if (identity.worktreeRoot === normalizeFilePath(path.resolve(cwd))) return;
+  if (identity.worktreeRoot === (await normalizeFilePathAsync(path.resolve(cwd)))) return;
   logLatency({
     type: "phase",
     phase: "review_graph_cwd_worktree_mismatch",

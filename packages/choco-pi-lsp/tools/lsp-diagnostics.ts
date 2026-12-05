@@ -17,8 +17,8 @@ import {
 } from "../clients/lsp/index.ts";
 import {
   buildScopeKey,
-  createWorkspaceDiagnosticsCacheContext,
-  type WorkspaceDiagnosticsCacheContext,
+  createWorkspaceDiagnosticsCacheContextAsync,
+  type WorkspaceDiagnosticsCacheContextAsync,
 } from "../clients/lsp/workspace-diagnostics-cache.ts";
 import {
   diagnosticServerId,
@@ -896,7 +896,7 @@ async function statCheckedFile(file: string): Promise<{ stat: fs.Stats } | { err
 }
 
 interface WorkspaceCacheSlot {
-  cacheCtx: WorkspaceDiagnosticsCacheContext;
+  cacheCtx: WorkspaceDiagnosticsCacheContextAsync;
   scopeKey: string;
 }
 
@@ -905,7 +905,7 @@ async function cachedFileDiagnosticResult(
   slot: WorkspaceCacheSlot,
 ): Promise<FileDiagnosticResult | undefined> {
   const { file, cwd } = check;
-  const cached = slot.cacheCtx.lookup(file, slot.scopeKey);
+  const cached = await slot.cacheCtx.lookup(file, slot.scopeKey);
   if (!cached || cached.binding.boundToCurrentDisk === false) return undefined;
   const confirmation: "clean" | undefined = cached.diagnostics.length === 0 ? "clean" : undefined;
   const cachedDiags = await demoteInferredForFile(file, cached.diagnostics, cwd, check.lspService);
@@ -1207,7 +1207,7 @@ interface BatchFileContext {
   severity: string;
   lspService: NonNullable<ReturnType<typeof getLSPService>>;
   options: BatchOptions;
-  cacheCtx: ReturnType<typeof createWorkspaceDiagnosticsCacheContext>;
+  cacheCtx: WorkspaceDiagnosticsCacheContextAsync;
   scopeKey: ReturnType<typeof buildScopeKey>;
   resolvedCwd: string;
 }
@@ -1305,7 +1305,7 @@ async function collectBatchDiagnostics(
     severity,
     lspService,
     options,
-    cacheCtx: createWorkspaceDiagnosticsCacheContext(resolvedCwd),
+    cacheCtx: await createWorkspaceDiagnosticsCacheContextAsync(resolvedCwd),
     scopeKey: buildScopeKey(options.serverScope ?? "all"),
     resolvedCwd,
   };
@@ -1317,7 +1317,7 @@ async function collectBatchDiagnostics(
     options.signal,
     options.onProgress,
   );
-  context.cacheCtx.persist();
+  await context.cacheCtx.persist();
   return summarizeBatchResults(files, results);
 }
 

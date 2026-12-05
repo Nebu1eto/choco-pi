@@ -1,5 +1,6 @@
-import * as nodeFs from "node:fs";
+import { stat } from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, filterBounded } from "./bounded-map.ts";
 import { isReadableSourceFile } from "./file-kinds.ts";
 import { countFileLines } from "./read-guard-tool-lines.ts";
 import type { SearchReadLocation } from "./search-read-registration.ts";
@@ -262,15 +263,18 @@ interface ReadableFile {
   total: number;
 }
 
-function resolveReadableFile(token: string, cwd: string): ReadableFile | null {
-  const abs = resolveCandidate(token, cwd);
-  if (!abs) return null;
+async function isRegularFile(filePath: string): Promise<boolean> {
   try {
-    if (!nodeFs.statSync(abs).isFile()) return null;
+    return (await stat(filePath)).isFile();
   } catch {
-    return null;
+    return false;
   }
-  return { abs, total: countFileLines(abs) };
+}
+
+async function resolveReadableFile(token: string, cwd: string): Promise<ReadableFile | null> {
+  const abs = resolveCandidate(token, cwd);
+  if (!abs || !(await isRegularFile(abs))) return null;
+  return { abs, total: await countFileLines(abs) };
 }
 
 interface ReadSpanCollector {
@@ -279,14 +283,12 @@ interface ReadSpanCollector {
   readonly seen: Set<string>;
 }
 
-function addReadSpan(
+function addResolvedReadSpan(
   collector: ReadSpanCollector,
-  token: string,
+  file: ReadableFile,
   start: number,
   count: number,
 ): void {
-  const file = resolveReadableFile(token, collector.cwd);
-  if (!file) return;
   const offset = Math.min(Math.max(1, start), file.total);
   const limit = Math.min(count, file.total - offset + 1);
   if (limit < 1) return;
@@ -296,8 +298,18 @@ function addReadSpan(
   collector.spans.push({ filePath: file.abs, offset, limit });
 }
 
-function collectWholeFileReads(collector: ReadSpanCollector, args: string[]): void {
-  for (const arg of args) addReadSpan(collector, arg, 1, Number.MAX_SAFE_INTEGER);
+async function addReadSpan(
+  collector: ReadSpanCollector,
+  token: string,
+  start: number,
+  count: number,
+): Promise<void> {
+  const file = await resolveReadableFile(token, collector.cwd);
+  if (file) addResolvedReadSpan(collector, file, start, count);
+}
+
+async function collectWholeFileReads(collector: ReadSpanCollector, args: string[]): Promise<void> {
+  for (const arg of args) await addReadSpan(collector, arg, 1, Number.MAX_SAFE_INTEGER);
 }
 
 interface HeadTailArgs {
@@ -325,14 +337,18 @@ function parseHeadTailArgs(args: string[]): HeadTailArgs {
   return { count, files };
 }
 
-function collectHeadTailReads(collector: ReadSpanCollector, args: string[], verb: string): void {
+async function collectHeadTailReads(
+  collector: ReadSpanCollector,
+  args: string[],
+  verb: string,
+): Promise<void> {
   const { count, files } = parseHeadTailArgs(args);
   const lineCount = count ?? 10;
   for (const fileArg of files) {
-    const file = resolveReadableFile(fileArg, collector.cwd);
+    const file = await resolveReadableFile(fileArg, collector.cwd);
     if (!file) continue;
     const start = verb === "head" ? 1 : file.total - lineCount + 1;
-    addReadSpan(collector, fileArg, start, lineCount);
+    addResolvedReadSpan(collector, file, start, lineCount);
   }
 }
 
@@ -346,14 +362,20 @@ function findSedPrintRange(args: string[]): { start: number; end: number } | und
   return undefined;
 }
 
-function collectSedRangeReads(collector: ReadSpanCollector, args: string[]): void {
+async function collectSedRangeReads(collector: ReadSpanCollector, args: string[]): Promise<void> {
   if (args.includes("-i")) return;
   const range = findSedPrintRange(args);
   if (!range) return;
-  for (const arg of args) addReadSpan(collector, arg, range.start, range.end - range.start + 1);
+  for (const arg of args) {
+    await addReadSpan(collector, arg, range.start, range.end - range.start + 1);
+  }
 }
 
-type ReadCommandCollector = (collector: ReadSpanCollector, args: string[], verb: string) => void;
+type ReadCommandCollector = (
+  collector: ReadSpanCollector,
+  args: string[],
+  verb: string,
+) => Promise<void>;
 
 const READ_COMMAND_COLLECTORS = new Map<string, ReadCommandCollector>([
   ["cat", collectWholeFileReads],
@@ -366,12 +388,15 @@ const READ_COMMAND_COLLECTORS = new Map<string, ReadCommandCollector>([
   ["sed", collectSedRangeReads],
 ]);
 
-export function extractReadPathsFromCommand(command: string, cwd: string): ReadSpan[] {
+export async function extractReadPathsFromCommand(
+  command: string,
+  cwd: string,
+): Promise<ReadSpan[]> {
   const collector: ReadSpanCollector = { cwd, spans: [], seen: new Set<string>() };
   for (const tokens of commandSegments(command)) {
     if (tokens.length === 0) continue;
     const verb = path.basename(tokens[0] ?? "");
-    READ_COMMAND_COLLECTORS.get(verb)?.(collector, tokens.slice(1), verb);
+    await READ_COMMAND_COLLECTORS.get(verb)?.(collector, tokens.slice(1), verb);
   }
   return collector.spans;
 }
@@ -400,8 +425,8 @@ const GREP_OPTIONS_WITH_VALUE = new Set([
   "--context",
 ]);
 
-function extractGrepSearchFiles(args: string[], cwd: string): string[] {
-  const files: string[] = [];
+function extractGrepSearchCandidates(args: string[], cwd: string): string[] {
+  const candidates: string[] = [];
   let patternSeen = false;
   let endOfOptions = false;
   for (let i = 0; i < args.length; i++) {
@@ -421,15 +446,9 @@ function extractGrepSearchFiles(args: string[], cwd: string): string[] {
       continue;
     }
     const abs = resolveCandidate(token, cwd);
-    if (!abs) continue;
-    try {
-      if (!nodeFs.statSync(abs).isFile()) continue;
-    } catch {
-      continue;
-    }
-    files.push(abs);
+    if (abs) candidates.push(abs);
   }
-  return files;
+  return candidates;
 }
 
 function parseGrepLineWithFile(line: string, cwd: string): SearchReadLocation | undefined {
@@ -439,11 +458,6 @@ function parseGrepLineWithFile(line: string, cwd: string): SearchReadLocation | 
   if (!Number.isFinite(lineNumber) || lineNumber < 1) return undefined;
   const abs = resolveCandidate(match[1], cwd);
   if (!abs) return undefined;
-  try {
-    if (!nodeFs.statSync(abs).isFile()) return undefined;
-  } catch {
-    return undefined;
-  }
   return { file: abs, startLine: lineNumber, endLine: lineNumber };
 }
 
@@ -455,8 +469,13 @@ function parseGrepLineWithoutFile(line: string, file: string): SearchReadLocatio
   return { file, startLine: lineNumber, endLine: lineNumber };
 }
 
-function collectGrepCommandFiles(command: string, cwd: string) {
-  const files = new Set<string>();
+async function regularFiles(candidates: readonly string[]): Promise<Set<string>> {
+  const unique = [...new Set(candidates)];
+  return new Set(await filterBounded(unique, FS_FAN_OUT_LIMIT, isRegularFile));
+}
+
+async function collectGrepCommandFiles(command: string, cwd: string) {
+  const candidates: string[] = [];
   let hasLineNumberGrep = false;
   for (const tokens of commandSegments(command)) {
     const verb = path.basename(stripQuotes(tokens[0] ?? ""));
@@ -464,9 +483,11 @@ function collectGrepCommandFiles(command: string, cwd: string) {
     const args = tokens.slice(1);
     if (!grepHasLineNumbers(args)) continue;
     hasLineNumberGrep = true;
-    for (const file of extractGrepSearchFiles(args, cwd)) files.add(file);
+    for (const candidate of extractGrepSearchCandidates(args, cwd)) candidates.push(candidate);
   }
-  return { hasLineNumberGrep, files };
+  if (!hasLineNumberGrep) return { hasLineNumberGrep, files: new Set<string>() };
+  const regular = await regularFiles(candidates);
+  return { hasLineNumberGrep, files: new Set(candidates.filter((file) => regular.has(file))) };
 }
 
 function dedupePushSearchRead(
@@ -481,29 +502,37 @@ function dedupePushSearchRead(
   out.push(loc);
 }
 
-function parseGrepOutputSearchReads(
+async function parseGrepOutputSearchReads(
   output: string,
   cwd: string,
   singleFile?: string,
-): SearchReadLocation[] {
-  const out: SearchReadLocation[] = [];
-  const seen = new Set<string>();
+): Promise<SearchReadLocation[]> {
+  const parsed: Array<{ withFile?: SearchReadLocation; withoutFile?: SearchReadLocation }> = [];
   for (const rawLine of output.split(/\r?\n/)) {
     if (!rawLine) continue;
-    dedupePushSearchRead(out, seen, parseGrepLineWithFile(rawLine, cwd));
-    if (singleFile) {
-      dedupePushSearchRead(out, seen, parseGrepLineWithoutFile(rawLine, singleFile));
-    }
+    parsed.push({
+      withFile: parseGrepLineWithFile(rawLine, cwd),
+      withoutFile: singleFile ? parseGrepLineWithoutFile(rawLine, singleFile) : undefined,
+    });
+  }
+  const regular = await regularFiles(
+    parsed.flatMap((entry) => (entry.withFile ? [entry.withFile.file] : [])),
+  );
+  const out: SearchReadLocation[] = [];
+  const seen = new Set<string>();
+  for (const { withFile, withoutFile } of parsed) {
+    if (withFile && regular.has(withFile.file)) dedupePushSearchRead(out, seen, withFile);
+    dedupePushSearchRead(out, seen, withoutFile);
   }
   return out;
 }
 
-export function extractGrepSearchReadsFromOutput(
+export async function extractGrepSearchReadsFromOutput(
   command: string,
   cwd: string,
   output: string,
-): SearchReadLocation[] {
-  const { hasLineNumberGrep, files } = collectGrepCommandFiles(command, cwd);
+): Promise<SearchReadLocation[]> {
+  const { hasLineNumberGrep, files } = await collectGrepCommandFiles(command, cwd);
   if (!hasLineNumberGrep) return [];
   const singleFile = files.size === 1 ? [...files][0] : undefined;
   return parseGrepOutputSearchReads(output, cwd, singleFile);

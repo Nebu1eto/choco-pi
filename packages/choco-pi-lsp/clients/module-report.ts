@@ -1,13 +1,13 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isFiniteNumber, isString, type LspBoundaryValue } from "./runtime-guards.ts";
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { detectFileKind } from "./file-kinds.ts";
 import { logLatency } from "./latency-logger.ts";
 import { annotateMiddleMan } from "./middle-man-analysis.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
 import {
-  loadCallGraph,
+  loadCallGraphAsync,
   type CallGraphCacheIdentity,
   type CallGraphEvidenceCoverage,
   type ResolvedCallEdge,
@@ -502,20 +502,26 @@ function looksInternal(source: string, languageId: string): boolean {
   );
 }
 
-function coldImports(
+async function coldImports(
   imports: ImportRef[],
   languageId: string,
   absPath: string,
   projectRoot: string,
   importResolution: ImportResolution,
-): ColdImportsResultContract {
+): Promise<ColdImportsResultContract> {
   const external = new Set<string>();
   const internal = new Set<string>();
   const warnings: string[] = [];
   for (const imp of imports) {
     let files: string[] = [];
     try {
-      files = resolveImportToFiles(projectRoot, absPath, languageId, imp.source, importResolution);
+      files = await resolveImportToFiles(
+        projectRoot,
+        absPath,
+        languageId,
+        imp.source,
+        importResolution,
+      );
     } catch (err) {
       const message = diagnosticMessage(err);
       warnings.push(`Failed to resolve import "${imp.source}": ${message}`);
@@ -1503,14 +1509,14 @@ function callGraphRelation(
   );
 }
 
-function readCallGraph(
+async function readCallGraph(
   projectRoot: string,
   normalizedPath: string,
   maxEntries: number,
   graphFileCap: number | undefined,
   identity: CallGraphCacheIdentity | undefined,
   reviewGraph: ReviewGraph | undefined,
-): ModuleCallGraph {
+): Promise<ModuleCallGraph> {
   if (graphFileCap !== undefined) return unavailableCallGraph("file-cap");
   if (!reviewGraph) return unavailableCallGraph("review-graph-missing");
   if (reviewGraph.persistCoverage?.partial || reviewGraph.persistCoverage?.inProgress) {
@@ -1518,7 +1524,7 @@ function readCallGraph(
   }
   if (!identity) return unavailableCallGraph("identity-missing");
   if (!reviewGraph.fileNodes.has(normalizedPath)) return unavailableCallGraph("stale");
-  const cached = loadCallGraph(projectRoot, identity);
+  const cached = await loadCallGraphAsync(projectRoot, identity);
   if (!cached) return unavailableCallGraph("stale");
 
   const callers: ModuleCallGraphRelation[] = [];
@@ -1592,9 +1598,9 @@ function emptyExtraction(): ModuleExtraction {
   };
 }
 
-function readModuleSource(absPath: string): string | undefined {
+async function readModuleSource(absPath: string): Promise<string | undefined> {
   try {
-    return fs.readFileSync(absPath, "utf-8");
+    return await readFile(absPath, "utf-8");
   } catch {
     return undefined;
   }
@@ -1616,9 +1622,14 @@ function toCallGraphIdentity(
 async function loadReviewGraphContext(cwd: string): Promise<ReviewGraphContext> {
   let graphFileCap: number | undefined;
   try {
-    const { getCachedReviewGraph, getReviewGraphCacheIdentity, getReviewGraphSizeSkipVerdict } =
-      await import("./review-graph/builder.ts");
-    const graph = getCachedReviewGraph(cwd);
+    const [
+      { getReviewGraphCacheIdentity, getReviewGraphSizeSkipVerdict },
+      { getCachedReviewGraphAsync },
+    ] = await Promise.all([
+      import("./review-graph/builder.ts"),
+      import("./review-graph/builder/graph-state.ts"),
+    ]);
+    const graph = await getCachedReviewGraphAsync(cwd);
     graphFileCap = getReviewGraphSizeSkipVerdict(cwd)?.maxFileCount;
     const callGraphIdentity = graph
       ? toCallGraphIdentity(getReviewGraphCacheIdentity(cwd, graph))
@@ -1689,7 +1700,7 @@ async function resolveReportImports(source: ImportSource): Promise<ReportImports
     source.absPath,
     source.extractedImports.map((entry) => entry.source),
   );
-  const cold = coldImports(
+  const cold = await coldImports(
     source.extractedImports,
     languageId,
     source.absPath,
@@ -1880,7 +1891,7 @@ async function reportExtractedModule(
         )
       : undefined;
   const callGraph = options?.callGraph
-    ? readCallGraph(
+    ? await readCallGraph(
         cwd,
         normalizedPath,
         normalizeMaxCallGraphEntries(options.maxCallGraphEntries),
@@ -1927,7 +1938,7 @@ export async function moduleReport(
 ): Promise<ModuleReport> {
   const startedAt = Date.now();
   const absPath = path.resolve(cwd, file);
-  const content = readModuleSource(absPath);
+  const content = await readModuleSource(absPath);
   if (content === undefined) return unavailableReport(toDisplayPath(absPath, cwd));
 
   const kind = detectFileKind(absPath);
@@ -2283,7 +2294,7 @@ export async function readSymbol(
     });
   };
 
-  const content = readModuleSource(absPath);
+  const content = await readModuleSource(absPath);
   const languageId =
     content === undefined ? undefined : tsLangForFile(absPath, detectFileKind(absPath));
   if (content === undefined || !languageId) {
@@ -2595,7 +2606,7 @@ export async function readEnclosing(
     });
   };
 
-  const content = readModuleSource(absPath);
+  const content = await readModuleSource(absPath);
   const languageId =
     content === undefined ? undefined : tsLangForFile(absPath, detectFileKind(absPath));
   if (content === undefined || !languageId) {

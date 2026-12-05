@@ -1,5 +1,6 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
-import * as fs from "node:fs";
+import { stat } from "node:fs/promises";
+import { FS_FAN_OUT_LIMIT, filterBounded } from "../../bounded-map.ts";
 import { lazyEnvNumber } from "../../env-utils.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
@@ -9,7 +10,6 @@ import { collectProjectSourceFilesWithBudgetAsync } from "../../project-scan-pol
 import { getReviewGraphMaxFilesDerived } from "../../project-scale.ts";
 import { RUNTIME_CONFIG } from "../../runtime-config.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
-import { STAT_YIELD_EVERY, yieldToLoop } from "./graph-state.ts";
 import { persistObservability, type PendingPersist } from "./persist-worker-client.ts";
 import { MAIN_KINDS, MAIN_KIND_EXTENSIONS } from "./workspace-cache.ts";
 
@@ -25,9 +25,9 @@ function getReviewGraphMaxFileBytes(): number {
     : RUNTIME_CONFIG.reviewGraph.maxFileBytes;
 }
 
-function isWithinReviewGraphSizeLimit(file: string): boolean {
+async function isWithinReviewGraphSizeLimit(file: string): Promise<boolean> {
   try {
-    return fs.statSync(file).size <= getReviewGraphMaxFileBytes();
+    return (await stat(file)).size <= getReviewGraphMaxFileBytes();
   } catch {
     return false;
   }
@@ -221,24 +221,13 @@ export async function getGraphSourceFiles(cwd: string): Promise<GraphSourceFiles
       entryBudgetExceeded,
     };
   }
-  const result: string[] = [];
-  let sinceYield = 0;
-  for (const raw of collected) {
-    const file = normalizeMapKey(raw);
-    const kind = detectFileKind(file);
-    if (
-      !!kind &&
-      MAIN_KINDS.has(kind) &&
-      detectFileRole(file) !== "test" &&
-      isWithinReviewGraphSizeLimit(file)
-    ) {
-      result.push(file);
-    }
-    if (++sinceYield >= STAT_YIELD_EVERY) {
-      sinceYield = 0;
-      await yieldToLoop();
-    }
-  }
+  const eligible = collected
+    .map((raw) => normalizeMapKey(raw))
+    .filter((file) => {
+      const kind = detectFileKind(file);
+      return !!kind && MAIN_KINDS.has(kind) && detectFileRole(file) !== "test";
+    });
+  const result = await filterBounded(eligible, FS_FAN_OUT_LIMIT, isWithinReviewGraphSizeLimit);
   return {
     files: result,
     sourceFileCount: result.length,

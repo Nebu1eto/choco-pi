@@ -1,10 +1,12 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
 import * as fs from "node:fs";
+import { mkdir, rename, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { writeFileAtomic } from "../../atomic-write.ts";
+import { writeFileAtomicAsync } from "../../atomic-write.ts";
+import { pathExists } from "../../path-exists.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import {
@@ -59,6 +61,9 @@ export const _pendingPersist = new Map<string, PendingPersist>();
 export const _persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
 export const _persistGenerations = new Map<string, number>();
 export const _workerRequests = new Map<number, { key: string; pending: PendingPersist }>();
+export const _mainThreadWrites = new Map<number, { key: string; pending: PendingPersist }>();
+const _promotionTails = new Map<string, Promise<void>>();
+const _promotingCheckpointIds = new Set<number>();
 const _retiredPersistWorkers = new WeakSet<Worker>();
 
 interface PendingCheckpointWrite {
@@ -268,16 +273,75 @@ function logPersistSuccess(
   });
 }
 
+function serializePromotion(key: string, promote: () => Promise<void>): Promise<void> {
+  const previous = _promotionTails.get(key) ?? Promise.resolve();
+  const next = previous.then(promote, promote);
+  _promotionTails.set(key, next);
+  return next.finally(() => {
+    if (_promotionTails.get(key) === next) _promotionTails.delete(key);
+  });
+}
+
+function trackMainThreadWrite(
+  key: string,
+  pending: PendingPersist,
+  write: () => Promise<void>,
+): Promise<void> {
+  const id = ++reviewGraphBuilderState._persistWorkerRequestId;
+  _mainThreadWrites.set(id, { key, pending });
+  ensurePersistExitHook();
+  return serializePromotion(key, write).finally(() => {
+    _mainThreadWrites.delete(id);
+    settleReviewGraphPersistQueue();
+  });
+}
+
+function isSupersededPersist(key: string, pending: PendingPersist): boolean {
+  return _persistGenerations.get(key) !== pending.generation;
+}
+
+function logSupersededPersist(
+  key: string,
+  pending: PendingPersist,
+  workerState: { started: boolean; completed: boolean },
+): void {
+  logReviewGraph({
+    cwd: key,
+    phase: "persist_skipped",
+    reason: "superseded",
+    observability: persistObservability(pending, {
+      status: "superseded",
+      supersededByGeneration: _persistGenerations.get(key),
+      reason: "newer_generation_scheduled",
+      workerStarted: workerState.started,
+      workerCompleted: workerState.completed,
+    }),
+  });
+}
+
+interface MainThreadWorkerState {
+  started: boolean;
+  completed: boolean;
+  fallbackReason?: string;
+}
+
 export function writePendingOnMainThread(
   key: string,
   pending: PendingPersist,
   reason?: string,
-  workerState: {
-    started: boolean;
-    completed: boolean;
-    fallbackReason?: string;
-  } = { started: false, completed: false },
-): void {
+  workerState: MainThreadWorkerState = { started: false, completed: false },
+): Promise<void> {
+  return trackMainThreadWrite(key, pending, () =>
+    writePendingNow(key, pending, reason, workerState),
+  );
+}
+
+async function writePendingNow(
+  key: string,
+  pending: PendingPersist,
+  reason: string | undefined,
+  workerState: MainThreadWorkerState,
+): Promise<void> {
   const serializeStarted = performance.now();
   try {
     const json = JSON.stringify(persistedData(pending));
@@ -285,9 +349,13 @@ export function writePendingOnMainThread(
     const rawBytes = Buffer.byteLength(json);
     const writeStarted = performance.now();
     const gzip = gzipSync(json);
-    fs.mkdirSync(pending.cacheDir, { recursive: true });
-    writeFileAtomic(pending.cachePath, gzip, { bestEffort: false });
-    fs.rmSync(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
+    await mkdir(pending.cacheDir, { recursive: true });
+    if (isSupersededPersist(key, pending)) {
+      logSupersededPersist(key, pending, workerState);
+      return;
+    }
+    await writeFileAtomicAsync(pending.cachePath, gzip, { bestEffort: false });
+    await rm(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
       force: true,
     });
     logPersistSuccess(
@@ -344,27 +412,7 @@ function handleWorkerResult(result: ReviewGraphPersistWorkerResult): void {
   const { key, pending } = request;
   const currentGeneration = _persistGenerations.get(key);
   if (currentGeneration !== result.generation) {
-    try {
-      fs.rmSync(result.stagePath, { force: true });
-    } catch (reapErr) {
-      logReviewGraph({
-        cwd: key,
-        phase: "persist_failed",
-        reason: `superseded-stage reap failed: ${String(reapErr)}`,
-      });
-    }
-    logReviewGraph({
-      cwd: key,
-      phase: "persist_skipped",
-      reason: "superseded",
-      observability: persistObservability(pending, {
-        status: "superseded",
-        supersededByGeneration: currentGeneration,
-        reason: "newer_generation_scheduled",
-        workerStarted: true,
-        workerCompleted: true,
-      }),
-    });
+    void reapSupersededStage(key, pending, result.stagePath, currentGeneration);
     return;
   }
   if (
@@ -375,35 +423,76 @@ function handleWorkerResult(result: ReviewGraphPersistWorkerResult): void {
     result.writeMs === undefined
   ) {
     fs.rm(result.stagePath, { force: true }, () => {});
-    writePendingOnMainThread(key, pending, result.error ?? "invalid worker result", {
+    void writePendingOnMainThread(key, pending, result.error ?? "invalid worker result", {
       started: true,
       completed: true,
       fallbackReason: result.error ? "worker_error" : "invalid_worker_result",
     });
     return;
   }
+  const stats = {
+    rawBytes: result.rawBytes,
+    gzBytes: result.gzBytes,
+    serializeMs: result.serializeMs,
+    writeMs: result.writeMs,
+    offloaded: true,
+  };
+  void trackMainThreadWrite(key, pending, () =>
+    promoteWorkerResult(key, pending, result.stagePath, stats),
+  );
+}
+
+async function reapSupersededStage(
+  key: string,
+  pending: PendingPersist,
+  stagePath: string,
+  currentGeneration: number | undefined,
+): Promise<void> {
   try {
-    fs.renameSync(result.stagePath, pending.cachePath);
-    fs.rmSync(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
+    await rm(stagePath, { force: true });
+  } catch (reapErr) {
+    logReviewGraph({
+      cwd: key,
+      phase: "persist_failed",
+      reason: `superseded-stage reap failed: ${String(reapErr)}`,
+    });
+  }
+  logReviewGraph({
+    cwd: key,
+    phase: "persist_skipped",
+    reason: "superseded",
+    observability: persistObservability(pending, {
+      status: "superseded",
+      supersededByGeneration: currentGeneration,
+      reason: "newer_generation_scheduled",
+      workerStarted: true,
+      workerCompleted: true,
+    }),
+  });
+}
+
+async function promoteWorkerResult(
+  key: string,
+  pending: PendingPersist,
+  stagePath: string,
+  stats: Parameters<typeof logPersistSuccess>[2],
+): Promise<void> {
+  const workerState = { started: true, completed: true };
+  if (isSupersededPersist(key, pending)) {
+    fs.rm(stagePath, { force: true }, () => {});
+    logSupersededPersist(key, pending, workerState);
+    return;
+  }
+  try {
+    await rename(stagePath, pending.cachePath);
+    await rm(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
       force: true,
     });
-    logPersistSuccess(
-      key,
-      pending,
-      {
-        rawBytes: result.rawBytes,
-        gzBytes: result.gzBytes,
-        serializeMs: result.serializeMs,
-        writeMs: result.writeMs,
-        offloaded: true,
-      },
-      { started: true, completed: true },
-    );
+    logPersistSuccess(key, pending, stats, workerState);
   } catch (err) {
-    fs.rm(result.stagePath, { force: true }, () => {});
-    writePendingOnMainThread(key, pending, err instanceof Error ? err.message : String(err), {
-      started: true,
-      completed: true,
+    fs.rm(stagePath, { force: true }, () => {});
+    await writePendingNow(key, pending, err instanceof Error ? err.message : String(err), {
+      ...workerState,
       fallbackReason: "promotion_failed",
     });
   }
@@ -413,8 +502,8 @@ function handleCheckpointWorkerResult(
   cp: PendingCheckpointWrite,
   result: ReviewGraphPersistWorkerResult,
 ): void {
-  _checkpointWorkerRequests.delete(result.id);
   if (result.error || result.gzBytes === undefined) {
+    _checkpointWorkerRequests.delete(result.id);
     logReviewGraph({
       cwd: cp.cwd,
       phase: "checkpoint_write_failed",
@@ -425,11 +514,27 @@ function handleCheckpointWorkerResult(
     return;
   }
   if (_checkpointGenerations.get(cp.cwd) !== cp.generation) {
+    _checkpointWorkerRequests.delete(result.id);
     fs.rm(result.stagePath, { force: true }, () => {});
     return;
   }
+  _promotingCheckpointIds.add(result.id);
+  void serializePromotion(`checkpoint:${cp.cwd}`, () =>
+    promoteCheckpoint(cp, result.stagePath),
+  ).finally(() => {
+    _promotingCheckpointIds.delete(result.id);
+    _checkpointWorkerRequests.delete(result.id);
+    settleReviewGraphPersistQueue();
+  });
+}
+
+async function promoteCheckpoint(cp: PendingCheckpointWrite, stagePath: string): Promise<void> {
+  if (_checkpointGenerations.get(cp.cwd) !== cp.generation) {
+    fs.rm(stagePath, { force: true }, () => {});
+    return;
+  }
   try {
-    fs.renameSync(result.stagePath, cp.checkpointPath);
+    await rename(stagePath, cp.checkpointPath);
     logReviewGraph({
       cwd: cp.cwd,
       phase: "checkpoint_written",
@@ -446,7 +551,7 @@ function handleCheckpointWorkerResult(
       reason: "promote_failed",
       error: err instanceof Error ? err.message : String(err),
     });
-    fs.rm(result.stagePath, { force: true }, () => {});
+    fs.rm(stagePath, { force: true }, () => {});
   }
 }
 
@@ -472,15 +577,17 @@ function handleWorkerDeath(reason: string): void {
       });
       continue;
     }
-    writePendingOnMainThread(key, pending, reason, {
+    void writePendingOnMainThread(key, pending, reason, {
       started: true,
       completed: false,
       fallbackReason: "worker_death",
     });
   }
-  const checkpoints = [..._checkpointWorkerRequests.values()];
-  _checkpointWorkerRequests.clear();
-  for (const cp of checkpoints) {
+  const checkpoints = [..._checkpointWorkerRequests].filter(
+    ([id]) => !_promotingCheckpointIds.has(id),
+  );
+  for (const [id, cp] of checkpoints) {
+    _checkpointWorkerRequests.delete(id);
     logReviewGraph({
       cwd: cp.cwd,
       phase: "checkpoint_write_failed",
@@ -491,7 +598,7 @@ function handleWorkerDeath(reason: string): void {
   }
 }
 
-function resolvePersistWorkerPath(): string | undefined {
+async function resolvePersistWorkerPath(): Promise<string | undefined> {
   const candidates = [
     new URL("../persist-worker.js", import.meta.url),
     new URL("../clients/review-graph/persist-worker.js", import.meta.url),
@@ -499,17 +606,19 @@ function resolvePersistWorkerPath(): string | undefined {
   for (const url of candidates) {
     try {
       const resolved = fileURLToPath(url);
-      if (fs.existsSync(resolved)) return resolved;
+      if (await pathExists(resolved)) return resolved;
     } catch {}
   }
   return undefined;
 }
 
-export function getPersistWorker(): Worker | undefined {
+export async function getPersistWorker(): Promise<Worker | undefined> {
   if (reviewGraphBuilderState._workerDisabled) return undefined;
   if (reviewGraphBuilderState._persistWorker) return reviewGraphBuilderState._persistWorker;
   try {
-    const workerPath = resolvePersistWorkerPath();
+    const workerPath = await resolvePersistWorkerPath();
+    if (reviewGraphBuilderState._workerDisabled) return undefined;
+    if (reviewGraphBuilderState._persistWorker) return reviewGraphBuilderState._persistWorker;
     if (workerPath === undefined) {
       handleWorkerDeath("persist worker script not found in any layout");
       return undefined;
@@ -548,6 +657,16 @@ export function getPersistWorker(): Worker | undefined {
 }
 
 export function writePending(key: string): void {
+  void writePendingWhenWorkerKnown(key);
+}
+
+export async function getLivePersistWorker(): Promise<Worker | undefined> {
+  const worker = await getPersistWorker();
+  return worker === reviewGraphBuilderState._persistWorker ? worker : undefined;
+}
+
+async function writePendingWhenWorkerKnown(key: string): Promise<void> {
+  const worker = await getLivePersistWorker();
   const pending = _pendingPersist.get(key);
   if (!pending) return;
   _pendingPersist.delete(key);
@@ -556,16 +675,14 @@ export function writePending(key: string): void {
     clearTimeout(timer);
     _persistTimers.delete(key);
   }
-  const worker = getPersistWorker();
   if (!worker) {
     const unavailableReason =
       reviewGraphBuilderState._persistWorkerUnavailableReason ?? "persist worker unavailable";
-    writePendingOnMainThread(key, pending, unavailableReason, {
+    await writePendingOnMainThread(key, pending, unavailableReason, {
       started: false,
       completed: false,
       fallbackReason: unavailableReason,
     });
-    settleReviewGraphPersistQueue();
     return;
   }
   const id = ++reviewGraphBuilderState._persistWorkerRequestId;
@@ -595,6 +712,7 @@ function flushPendingReviewGraphPersistsAtExit(): void {
   const keys = new Set([
     ..._pendingPersist.keys(),
     ...[..._workerRequests.values()].map((request) => request.key),
+    ...[..._mainThreadWrites.values()].map((request) => request.key),
   ]);
   for (const key of keys) {
     flushReviewGraphPersist(key, "exit_hook");
@@ -614,7 +732,12 @@ export function ensurePersistExitHook(): void {
 }
 
 export function settleReviewGraphPersistQueue(): void {
-  if (_pendingPersist.size > 0 || _workerRequests.size > 0 || _checkpointWorkerRequests.size > 0) {
+  if (
+    _pendingPersist.size > 0 ||
+    _workerRequests.size > 0 ||
+    _checkpointWorkerRequests.size > 0 ||
+    _mainThreadWrites.size > 0
+  ) {
     return;
   }
   if (_persistExitHookRegistered) {
@@ -633,6 +756,7 @@ export function getReviewGraphPersistLifetimeForTests() {
     workerAlive: reviewGraphBuilderState._persistWorker !== undefined,
     exitHookRegistered: _persistExitHookRegistered,
     pendingPersists: _pendingPersist.size,
-    inFlightRequests: _workerRequests.size + _checkpointWorkerRequests.size,
+    inFlightRequests:
+      _workerRequests.size + _checkpointWorkerRequests.size + _mainThreadWrites.size,
   };
 }

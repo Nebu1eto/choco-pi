@@ -1,5 +1,5 @@
 import { arr, bool, compile, map, obj, opt, str } from "@earendil-works/pi-schema";
-import * as nodeFs from "node:fs";
+import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import {
   finite,
@@ -14,12 +14,14 @@ import type { InlineBlockerRecord, RuntimeCoordinator } from "./runtime-coordina
 import { findIgnoredProjectFiles } from "./file-utils.ts";
 import { tokenizeShellCommand } from "./bash-file-access.ts";
 import { logLatency } from "./latency-logger.ts";
-import type { RuntimeGuard } from "../tools/runtime-values.ts";
+import { normalizeMapKey } from "./path-utils.ts";
+import type { RuntimeGuard, RuntimeValue } from "../tools/runtime-values.ts";
 import {
-  advisoryFileHash,
+  advisoryFileHashAsync,
   advisoryPathKey,
   MAX_ADVISORY_AFFECTED_FILES,
   snapshotAdvisoryProvenance,
+  snapshotAdvisoryProvenanceAsync,
   type AdvisoryProvenance,
 } from "./advisory-provenance.ts";
 
@@ -75,18 +77,14 @@ function guardPathKey(filePath: string, cwd: string): string {
   return advisoryPathKey(filePath, cwd);
 }
 
-function fileFingerprint(filePath: string): string {
-  return advisoryFileHash(filePath);
-}
-
-function currentFileFingerprint(filePath: string): string {
+async function currentFileFingerprint(filePath: string): Promise<string> {
   try {
-    nodeFs.statSync(filePath);
-    return fileFingerprint(filePath);
+    await stat(filePath);
   } catch (err) {
     const code = hasErrorCode(err) ? err.code : undefined;
     return code === "ENOENT" ? "missing" : `unreadable:${code ?? "unknown"}`;
   }
+  return advisoryFileHashAsync(filePath);
 }
 
 function capAffectedFiles(files: string[], cwd: string) {
@@ -449,20 +447,55 @@ export function isGitCommitOrPushAttempt(toolName: string, input: LspBoundaryVal
   return tokenizeShellCommand(canonical).some((segment) => containsCommitOrPush(segment.tokens, 0));
 }
 
+const TURN_END_FINDINGS = "turn-end-findings";
+
+const findingsCacheChains = new Map<string, Promise<void>>();
+
+export function withFindingsCacheLock<T>(
+  cwd: string,
+  scanner: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const key = `${normalizeMapKey(path.resolve(cwd))}\u0000${scanner}`;
+  const run = (findingsCacheChains.get(key) ?? Promise.resolve()).then(task);
+  const settled = run
+    .then(() => {})
+    .catch(() => {})
+    .finally(() => {
+      if (findingsCacheChains.get(key) === settled) findingsCacheChains.delete(key);
+    });
+  findingsCacheChains.set(key, settled);
+  return run;
+}
+
 function cacheRecord(cacheManager: CacheManager, cwd: string): TurnEndFindingsCache | undefined {
-  return cacheManager.readCache("turn-end-findings", cwd, isTurnEndFindingsCache)?.data;
+  return cacheManager.readCache(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache)?.data;
+}
+
+async function cacheRecordAsync(
+  cacheManager: CacheManager,
+  cwd: string,
+): Promise<TurnEndFindingsCache | undefined> {
+  return (await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache))?.data;
 }
 
 function markCacheUnknown(runtime: RuntimeCoordinator, reason: string): void {
   runtime.markGitGuardCacheUnknown(reason);
 }
 
-export function writeGitGuardRecord(
-  cacheManager: CacheManager,
+type GuardProvenanceArgs = Parameters<typeof snapshotAdvisoryProvenanceAsync>[0];
+
+interface PreparedGuardRecord {
+  readonly capped: { files: string[]; truncated: boolean };
+  readonly fileSeqByPath: Record<string, number>;
+  readonly provenanceArgs: GuardProvenanceArgs;
+}
+
+function prepareGuardRecord(
   runtime: RuntimeCoordinator,
   cwd: string,
   record: TurnEndFindingsCache,
-): boolean {
+): PreparedGuardRecord {
   const capped = capAffectedFiles(
     Array.isArray(record.affectedFiles) ? record.affectedFiles : [],
     cwd,
@@ -472,35 +505,99 @@ export function writeGitGuardRecord(
     const key = guardPathKey(file, cwd);
     fileSeqByPath[key] ??= runtime.getFileSeq(resolveGuardPath(file, cwd));
   }
-  const currentProvenance = snapshotAdvisoryProvenance({
-    cwd,
-    runtime,
-    generation: 0,
-    files: capped.files.map((file) => ({ path: file, role: "affected" as const })),
-    truncated: capped.truncated,
-  });
+  return {
+    capped,
+    fileSeqByPath,
+    provenanceArgs: {
+      cwd,
+      runtime,
+      generation: 0,
+      files: capped.files.map((file) => ({ path: file, role: "affected" as const })),
+      truncated: capped.truncated,
+    },
+  };
+}
+
+function guardRecordData(
+  record: TurnEndFindingsCache,
+  cwd: string,
+  prepared: PreparedGuardRecord,
+  currentProvenance: AdvisoryProvenance,
+): TurnEndFindingsCache {
   const fileContentHashes = Object.fromEntries(
     currentProvenance.files.map((file) => [guardPathKey(file.path, cwd), file.sha256]),
   );
-  const data: TurnEndFindingsCache = {
+  return {
     ...record,
-    affectedFiles: capped.files,
-    affectedFilesTruncated: capped.truncated,
-    fileSeqByPath,
+    affectedFiles: prepared.capped.files,
+    affectedFilesTruncated: prepared.capped.truncated,
+    fileSeqByPath: prepared.fileSeqByPath,
     blockingFiles: Array.isArray(record.blockingFiles)
       ? capAffectedFiles(record.blockingFiles, cwd).files
       : undefined,
     fileContentHashes,
     provenance: record.provenance ?? currentProvenance,
   };
+}
+
+function writeGitGuardRecord(
+  cacheManager: CacheManager,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+  record: TurnEndFindingsCache,
+): boolean {
+  const prepared = prepareGuardRecord(runtime, cwd, record);
+  const provenance = snapshotAdvisoryProvenance(prepared.provenanceArgs);
+  const data = guardRecordData(record, cwd, prepared, provenance);
   try {
-    cacheManager.writeCache("turn-end-findings", data, cwd);
+    cacheManager.writeCache(TURN_END_FINDINGS, data, cwd);
     runtime.clearGitGuardCacheUnknown();
     return true;
   } catch {
     markCacheUnknown(runtime, "cache_write_failed");
     return false;
   }
+}
+
+async function writeHeldGuardRecord(
+  cacheManager: CacheManager,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+  record: TurnEndFindingsCache,
+  generation: number,
+): Promise<boolean> {
+  const prepared = prepareGuardRecord(runtime, cwd, record);
+  const provenance = await snapshotAdvisoryProvenanceAsync(prepared.provenanceArgs);
+  if (!runtime.isCurrentSession(generation)) return false;
+  const data = guardRecordData(record, cwd, prepared, provenance);
+  try {
+    await cacheManager.writeCacheAsync(TURN_END_FINDINGS, data, cwd);
+  } catch {
+    if (runtime.isCurrentSession(generation)) markCacheUnknown(runtime, "cache_write_failed");
+    return false;
+  }
+  if (!runtime.isCurrentSession(generation)) return false;
+  runtime.clearGitGuardCacheUnknown();
+  return true;
+}
+
+export function updateGitGuardRecordAsync<T extends RuntimeValue>(args: {
+  cacheManager: CacheManager;
+  runtime: RuntimeCoordinator;
+  cwd: string;
+  isRecord: RuntimeGuard<T>;
+  build: (existing: T | undefined) => TurnEndFindingsCache | undefined;
+}): Promise<boolean> {
+  const { cacheManager, runtime, cwd } = args;
+  const generation = runtime.sessionGeneration;
+  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+    const existing = (await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, args.isRecord))
+      ?.data;
+    if (!runtime.isCurrentSession(generation)) return false;
+    const record = args.build(existing);
+    if (!record) return false;
+    return writeHeldGuardRecord(cacheManager, runtime, cwd, record, generation);
+  });
 }
 
 type GitDecisionMetadataValue =
@@ -538,7 +635,7 @@ function unknown(cwd: string, reasonCategory: string, metadata = {}): GuardDecis
   };
 }
 
-export function retireInlineBlockerAndResyncGuard(args: {
+interface RetireInlineBlockerArgs {
   runtime: RuntimeCoordinator;
   cacheManager: CacheManager;
   cwd: string;
@@ -546,7 +643,9 @@ export function retireInlineBlockerAndResyncGuard(args: {
   writeIndex?: number;
   coveredSources: readonly string[];
   lensGuardEnabled: boolean;
-}): boolean {
+}
+
+export function retireInlineBlockerAndResyncGuard(args: RetireInlineBlockerArgs): boolean {
   const retired = args.runtime.retireInlineBlockerOnConfirmedClean(
     args.filePath,
     args.writeIndex,
@@ -556,6 +655,25 @@ export function retireInlineBlockerAndResyncGuard(args: {
   args.runtime.updateGitGuardStatus(false, "");
   if (args.lensGuardEnabled) {
     syncGitGuardRecord(args.runtime, args.cacheManager, args.cwd, args.filePath);
+  }
+  return true;
+}
+
+export async function retireInlineBlockerAndResyncGuardAsync(
+  args: RetireInlineBlockerArgs,
+): Promise<boolean> {
+  const { runtime } = args;
+  const generation = runtime.sessionGeneration;
+  const retired = runtime.retireInlineBlockerOnConfirmedClean(
+    args.filePath,
+    args.writeIndex,
+    args.coveredSources,
+  );
+  if (!retired) return false;
+  await runtime.updateGitGuardStatusAsync(false, "");
+  if (!runtime.isCurrentSession(generation)) return true;
+  if (args.lensGuardEnabled) {
+    await syncGitGuardRecordAsync(runtime, args.cacheManager, args.cwd, args.filePath);
   }
   return true;
 }
@@ -618,13 +736,12 @@ function blockerContentAfterEdit(
   return clearedLastKnownBlocker ? undefined : sync.existing?.blockerContent;
 }
 
-function writeSyncedGuardRecord(
+function syncedGuardRecord(
   runtime: RuntimeCoordinator,
-  cacheManager: CacheManager,
   sync: GuardRecordSync,
   fileSeqByPath: Record<string, number>,
-): void {
-  const { cwd, existing } = sync;
+): TurnEndFindingsCache | undefined {
+  const { existing } = sync;
   const remainingBlockingFiles = blockingFilesAfterEdit(sync);
   const blockerContent = blockerContentAfterEdit(sync, remainingBlockingFiles);
   const hasTestFailures = existing?.testFailures === true;
@@ -632,11 +749,8 @@ function writeSyncedGuardRecord(
   const content = [blockerContent, hasTestFailures ? existing?.testFailureContent : undefined]
     .filter((value): value is string => !!value)
     .join("\n\n");
-  if (!hasBlockers && !content) {
-    cacheManager.clearCache("turn-end-findings", cwd);
-    return;
-  }
-  writeGitGuardRecord(cacheManager, runtime, cwd, {
+  if (!hasBlockers && !content) return undefined;
+  return {
     content: content || (existing?.content ?? ""),
     blockerContent,
     blockingFiles: sync.inlineBlockers.length > 0 ? sync.inlineFiles : remainingBlockingFiles,
@@ -651,7 +765,47 @@ function writeSyncedGuardRecord(
     testFailures: existing?.testFailures,
     testFailureContent: existing?.testFailureContent,
     testFailureFiles: existing?.testFailureFiles,
-  });
+  };
+}
+
+interface GuardRecordSyncInput {
+  readonly cwd: string;
+  readonly editedFilePath: string | undefined;
+  readonly inlineBlockers: InlineBlockerRecord[];
+  readonly inspection: string;
+  readonly existing: TurnEndFindingsCache | undefined;
+}
+
+type GuardRecordSyncPlan = { unknownReason: string } | { record: TurnEndFindingsCache | undefined };
+
+function planGuardRecordSync(
+  runtime: RuntimeCoordinator,
+  input: GuardRecordSyncInput,
+): GuardRecordSyncPlan {
+  const { cwd, existing, inlineBlockers } = input;
+  const untrustedReason = untrustedGuardCacheReason(
+    runtime,
+    existing,
+    input.inspection,
+    inlineBlockers.length > 0,
+  );
+  if (untrustedReason) return { unknownReason: untrustedReason };
+  const fileSeqByPath = guardFileSeqByPath(runtime, cwd);
+  const sync: GuardRecordSync = {
+    cwd,
+    existing,
+    inlineBlockers,
+    inlineFiles: inlineBlockers.map((entry) => resolveGuardPath(entry.filePath, cwd)),
+    existingBlockingFiles: existing?.blockingFiles ?? [],
+    editedKey: input.editedFilePath ? guardPathKey(input.editedFilePath, cwd) : undefined,
+  };
+  if (
+    existing?.blockerContent &&
+    !hasCompleteBlockingProvenance(existing.blockerContent, sync.existingBlockingFiles, cwd)
+  ) {
+    return { unknownReason: "blocking_provenance_untrusted" };
+  }
+  return { record: syncedGuardRecord(runtime, sync, fileSeqByPath) };
 }
 
 export function syncGitGuardRecord(
@@ -661,45 +815,74 @@ export function syncGitGuardRecord(
   editedFilePath?: string,
 ): void {
   const inlineBlockers = runtime.getInlineBlockersSnapshot?.() ?? [];
-  const inspection = cacheManager.inspectCache("turn-end-findings", cwd);
+  const inspection = cacheManager.inspectCache(TURN_END_FINDINGS, cwd);
   const existing = cacheRecord(cacheManager, cwd);
-  const untrustedReason = untrustedGuardCacheReason(
-    runtime,
-    existing,
-    inspection,
-    inlineBlockers.length > 0,
-  );
-  if (untrustedReason) {
-    markCacheUnknown(runtime, untrustedReason);
-    return;
-  }
-  const fileSeqByPath = guardFileSeqByPath(runtime, cwd);
-  const sync: GuardRecordSync = {
+  const plan = planGuardRecordSync(runtime, {
     cwd,
-    existing,
+    editedFilePath,
     inlineBlockers,
-    inlineFiles: inlineBlockers.map((entry) => resolveGuardPath(entry.filePath, cwd)),
-    existingBlockingFiles: existing?.blockingFiles ?? [],
-    editedKey: editedFilePath ? guardPathKey(editedFilePath, cwd) : undefined,
-  };
-  if (
-    existing?.blockerContent &&
-    !hasCompleteBlockingProvenance(existing.blockerContent, sync.existingBlockingFiles, cwd)
-  ) {
-    markCacheUnknown(runtime, "blocking_provenance_untrusted");
+    inspection,
+    existing,
+  });
+  if ("unknownReason" in plan) {
+    markCacheUnknown(runtime, plan.unknownReason);
     return;
   }
-  writeSyncedGuardRecord(runtime, cacheManager, sync, fileSeqByPath);
+  if (!plan.record) {
+    cacheManager.clearCache(TURN_END_FINDINGS, cwd);
+    return;
+  }
+  writeGitGuardRecord(cacheManager, runtime, cwd, plan.record);
 }
 
-export function mergeGitGuardTestFailure(
+async function syncHeldGuardRecord(
+  runtime: RuntimeCoordinator,
   cacheManager: CacheManager,
+  cwd: string,
+  editedFilePath: string | undefined,
+  generation: number,
+): Promise<void> {
+  const inlineBlockers = (await runtime.getInlineBlockersSnapshotAsync?.()) ?? [];
+  const inspection = await cacheManager.inspectCacheAsync(TURN_END_FINDINGS, cwd);
+  const existing = await cacheRecordAsync(cacheManager, cwd);
+  if (!runtime.isCurrentSession(generation)) return;
+  const plan = planGuardRecordSync(runtime, {
+    cwd,
+    editedFilePath,
+    inlineBlockers,
+    inspection,
+    existing,
+  });
+  if ("unknownReason" in plan) {
+    markCacheUnknown(runtime, plan.unknownReason);
+    return;
+  }
+  if (!plan.record) {
+    await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+    return;
+  }
+  await writeHeldGuardRecord(cacheManager, runtime, cwd, plan.record, generation);
+}
+
+export function syncGitGuardRecordAsync(
+  runtime: RuntimeCoordinator,
+  cacheManager: CacheManager,
+  cwd: string,
+  editedFilePath?: string,
+): Promise<void> {
+  const generation = runtime.sessionGeneration;
+  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
+    syncHeldGuardRecord(runtime, cacheManager, cwd, editedFilePath, generation),
+  );
+}
+
+function mergedTestFailureRecord(
+  existing: TurnEndFindingsCache | undefined,
   cwd: string,
   runtime: RuntimeCoordinator,
   content: string,
   files: string[],
-): void {
-  const existing = cacheRecord(cacheManager, cwd);
+): TurnEndFindingsCache {
   const fileSeqByPath = guardFileSeqByPath(runtime, cwd);
   const failedFiles = files.map((file) => resolveGuardPath(file, cwd));
   const blockerContent = existing?.blockerContent;
@@ -708,7 +891,7 @@ export function mergeGitGuardTestFailure(
       all.findIndex((candidate) => guardPathKey(candidate, cwd) === guardPathKey(file, cwd)) ===
       index,
   );
-  writeGitGuardRecord(cacheManager, runtime, cwd, {
+  return {
     content: [blockerContent, content].filter(Boolean).join("\n\n"),
     blockerContent,
     blockingFiles: existing?.blockingFiles ?? [],
@@ -723,17 +906,34 @@ export function mergeGitGuardTestFailure(
     fileContentHashes: {},
     consumed: false,
     testFailures: true,
-  });
+  };
 }
 
-export function clearGitGuardTestFailure(
+export function mergeGitGuardTestFailure(
   cacheManager: CacheManager,
   cwd: string,
   runtime: RuntimeCoordinator,
-  passedFiles: string[] = [],
-): void {
-  const existing = cacheRecord(cacheManager, cwd);
-  if (!existing?.testFailures) return;
+  content: string,
+  files: string[],
+): Promise<void> {
+  const generation = runtime.sessionGeneration;
+  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+    const existing = await cacheRecordAsync(cacheManager, cwd);
+    if (!runtime.isCurrentSession(generation)) return;
+    const record = mergedTestFailureRecord(existing, cwd, runtime, content, files);
+    await writeHeldGuardRecord(cacheManager, runtime, cwd, record, generation);
+  });
+}
+
+type ClearedTestFailure = { clear: true } | { record: TurnEndFindingsCache } | undefined;
+
+function clearedTestFailureRecord(
+  existing: TurnEndFindingsCache | undefined,
+  cwd: string,
+  runtime: RuntimeCoordinator,
+  passedFiles: string[],
+): ClearedTestFailure {
+  if (!existing?.testFailures) return undefined;
   const passedKeys = new Set(
     (passedFiles.length > 0 ? passedFiles : (existing.testFailureFiles ?? [])).map((file) =>
       guardPathKey(file, cwd),
@@ -743,10 +943,7 @@ export function clearGitGuardTestFailure(
     (file) => !passedKeys.has(guardPathKey(file, cwd)),
   );
   const blockerContent = existing.blockerContent ?? "";
-  if (!blockerContent && remainingFiles.length === 0) {
-    cacheManager.clearCache("turn-end-findings", cwd);
-    return;
-  }
+  if (!blockerContent && remainingFiles.length === 0) return { clear: true };
   const blockingKeys = new Set(
     (existing.blockingFiles ?? []).map((file) => guardPathKey(file, cwd)),
   );
@@ -755,22 +952,44 @@ export function clearGitGuardTestFailure(
       blockingKeys.has(guardPathKey(file, cwd)) ||
       remainingFiles.some((testFile) => guardPathKey(testFile, cwd) === guardPathKey(file, cwd)),
   );
-  writeGitGuardRecord(cacheManager, runtime, cwd, {
-    ...existing,
-    content: blockerContent,
-    blockerContent,
-    affectedFiles,
-    testFailures: remainingFiles.length > 0,
-    testFailureContent: remainingFiles.length > 0 ? existing.testFailureContent : undefined,
-    testFailureFiles: remainingFiles.length > 0 ? remainingFiles : undefined,
-    hasBlockers: !!blockerContent || remainingFiles.length > 0,
-    sessionId: runtime.telemetrySessionId,
-    projectSeqStart: runtime.turnStartProjectSeq,
-    projectSeqEnd: runtime.projectSeq,
-    fileSeqByPath: Object.fromEntries(
-      runtime.getFileSeqEntries().map(([filePath, seq]) => [guardPathKey(filePath, cwd), seq]),
-    ),
-    fileContentHashes: {},
+  return {
+    record: {
+      ...existing,
+      content: blockerContent,
+      blockerContent,
+      affectedFiles,
+      testFailures: remainingFiles.length > 0,
+      testFailureContent: remainingFiles.length > 0 ? existing.testFailureContent : undefined,
+      testFailureFiles: remainingFiles.length > 0 ? remainingFiles : undefined,
+      hasBlockers: !!blockerContent || remainingFiles.length > 0,
+      sessionId: runtime.telemetrySessionId,
+      projectSeqStart: runtime.turnStartProjectSeq,
+      projectSeqEnd: runtime.projectSeq,
+      fileSeqByPath: Object.fromEntries(
+        runtime.getFileSeqEntries().map(([filePath, seq]) => [guardPathKey(filePath, cwd), seq]),
+      ),
+      fileContentHashes: {},
+    },
+  };
+}
+
+export function clearGitGuardTestFailure(
+  cacheManager: CacheManager,
+  cwd: string,
+  runtime: RuntimeCoordinator,
+  passedFiles: string[] = [],
+): Promise<void> {
+  const generation = runtime.sessionGeneration;
+  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+    const existing = await cacheRecordAsync(cacheManager, cwd);
+    if (!runtime.isCurrentSession(generation)) return;
+    const cleared = clearedTestFailureRecord(existing, cwd, runtime, passedFiles);
+    if (!cleared) return;
+    if ("clear" in cleared) {
+      await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+      return;
+    }
+    await writeHeldGuardRecord(cacheManager, runtime, cwd, cleared.record, generation);
   });
 }
 
@@ -795,14 +1014,17 @@ function runtimeBlockerDecision(
 
 type GuardRecordRead = { decision: GuardDecision } | { record: TurnEndFindingsCache };
 
-function readBlockingRecord(cacheManager: CacheManager, cwd: string): GuardRecordRead {
-  const inspection = cacheManager.inspectCache("turn-end-findings", cwd);
+async function readBlockingRecord(
+  cacheManager: CacheManager,
+  cwd: string,
+): Promise<GuardRecordRead> {
+  const inspection = await cacheManager.inspectCacheAsync(TURN_END_FINDINGS, cwd);
   if (inspection === "missing") {
     logDecision(cwd, "allowed", "no_record");
     return { decision: { block: false } };
   }
   if (inspection !== "fresh") return { decision: unknown(cwd, `cache_${inspection}`) };
-  const pending = cacheManager.readCache("turn-end-findings", cwd, isTurnEndFindingsCache);
+  const pending = await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache);
   if (!pending) return { decision: unknown(cwd, "cache_malformed") };
   if (!pending.data.hasBlockers) {
     logDecision(cwd, "allowed", "advisory_only");
@@ -838,14 +1060,14 @@ function contentHashChanged(expectedHash: string | undefined, currentHash: strin
 
 type AffectedFileCheck = { decision: GuardDecision } | { live: boolean };
 
-function liveAffectedFileCheck(
+async function liveAffectedFileCheck(
   resolved: string,
   expectedHash: string | undefined,
   ignoredByProject: boolean,
   cwd: string,
-): AffectedFileCheck {
+): Promise<AffectedFileCheck> {
   if (ignoredByProject) return { live: false };
-  const currentHash = currentFileFingerprint(resolved);
+  const currentHash = await currentFileFingerprint(resolved);
   if (currentHash === "missing") return { live: false };
   if (contentHashChanged(expectedHash, currentHash)) {
     return { decision: unknown(cwd, "file_content_changed", { file: resolved }) };
@@ -853,13 +1075,13 @@ function liveAffectedFileCheck(
   return { live: true };
 }
 
-function checkAffectedFile(
+async function checkAffectedFile(
   file: string,
   record: TurnEndFindingsCache,
   runtime: RuntimeCoordinator,
   cwd: string,
   ignored: ReadonlySet<string> | undefined,
-): AffectedFileCheck {
+): Promise<AffectedFileCheck> {
   const resolved = resolveGuardPath(file, cwd);
   const key = guardPathKey(resolved, cwd);
   const recordedSeq = record.fileSeqByPath[key];
@@ -868,7 +1090,7 @@ function checkAffectedFile(
   }
   if (!ignored) return { decision: unknown(cwd, "file_unreadable", { file: resolved }) };
   try {
-    return liveAffectedFileCheck(
+    return await liveAffectedFileCheck(
       resolved,
       record.fileContentHashes[key],
       ignored.has(resolved),
@@ -901,7 +1123,7 @@ async function affectedFilesDecision(
   const ignored = await ignoredAffectedFiles(record, runtime, cwd);
   let liveFileCount = 0;
   for (const file of record.affectedFiles) {
-    const check = checkAffectedFile(file, record, runtime, cwd, ignored);
+    const check = await checkAffectedFile(file, record, runtime, cwd, ignored);
     if ("decision" in check) return check.decision;
     if (check.live) liveFileCount += 1;
   }
@@ -924,7 +1146,9 @@ export async function evaluateGitGuard(
 ): Promise<GuardDecision> {
   const runtimeDecision = runtimeBlockerDecision(runtime, cwd);
   if (runtimeDecision) return runtimeDecision;
-  const read = readBlockingRecord(cacheManager, cwd);
+  const read = await withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
+    readBlockingRecord(cacheManager, cwd),
+  );
   if ("decision" in read) return read.decision;
   return (
     recordRevisionMismatch(read.record, runtime, cwd) ??

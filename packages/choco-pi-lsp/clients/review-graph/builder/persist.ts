@@ -1,7 +1,7 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectDataDir } from "../../file-utils.ts";
+import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { realIsPidAlive } from "../../instance-reaper.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
@@ -10,7 +10,7 @@ import {
   type ReviewGraphBuildMode,
   type ReviewGraphPersistenceMetadata,
 } from "../../review-graph-logger.ts";
-import { resolveGitIdentity } from "../git-identity.ts";
+import { resolveGitIdentityAsync, type GitIdentity } from "../git-identity.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { graphLogMetadata } from "./build-info.ts";
@@ -214,14 +214,75 @@ function armPersistTimer(key: string): void {
   _persistTimers.set(key, timer);
 }
 
-export function persistGraph(
+const _persistRequests = new Map<string, number>();
+
+function claimPersistRequest(cwd: string): () => boolean {
+  const key = normalizeMapKey(cwd);
+  const request = (_persistRequests.get(key) ?? 0) + 1;
+  _persistRequests.set(key, request);
+  return () => _persistRequests.get(key) === request;
+}
+
+interface PersistTarget {
+  cacheDir: string;
+  cachePath: string;
+  gitStamp: GitIdentity | undefined;
+}
+
+async function resolvePersistTarget(cwd: string): Promise<PersistTarget> {
+  const cacheDir = path.join(await getProjectDataDirAsync(cwd), "cache");
+  return {
+    cacheDir,
+    cachePath: path.join(cacheDir, GRAPH_CACHE_FILENAME),
+    gitStamp: await resolveGitIdentityAsync(cwd),
+  };
+}
+
+interface PersistContent {
+  signature: string;
+  fileSignatures: Map<string, string>;
+  fileHashes: Map<string, string> | undefined;
+  options: PersistGraphOptions;
+  sourceFileCount: number;
+}
+
+function schedulePersist(plan: PersistPlan, content: PersistContent, target: PersistTarget): void {
+  const { persistedGraph } = plan;
+  sweepStaleStageFiles(target.cacheDir);
+  const slot = claimPersistSlot(plan.cwd);
+  const pending: PendingPersist = {
+    cacheDir: target.cacheDir,
+    cachePath: target.cachePath,
+    signature: content.signature,
+    fileSignatures: content.fileSignatures,
+    fileHashes: content.fileHashes,
+    graph: persistedGraph,
+    gitStamp: target.gitStamp,
+    elementCount: plan.elementCount,
+    generation: slot.generation,
+    attemptId: slot.attemptId,
+    graphMetadata: graphLogMetadata(persistedGraph, {
+      ...content.options,
+      sourceFileCount: content.sourceFileCount,
+      sourceFileCountTruncated: persistedGraph.persistCoverage?.sourceFilesTruncated === true,
+    }),
+    persistenceMetadata: scheduledPersistenceMetadata(slot),
+  };
+  logSupersededPersist(slot);
+  _pendingPersist.set(slot.key, pending);
+  logPersistScheduled(plan, pending);
+  ensurePersistExitHook();
+  armPersistTimer(slot.key);
+}
+
+export async function persistGraph(
   cwd: string,
   signature: string,
   fileSignatures: Map<string, string>,
   fileHashes: Map<string, string> | undefined,
   graph: ReviewGraph,
   options: PersistGraphOptions = {},
-): string | undefined {
+): Promise<string | undefined> {
   const totalElementCount = graph.nodes.size + graph.edges.length;
   const cap = graphPersistMaxElements();
   const sourceFileCount = options.sourceFileCount ?? fileSignatures.size;
@@ -247,34 +308,13 @@ export function persistGraph(
   } else if (plan.sourceWalkPartial) {
     persistReason = "persisted partial review graph (source walk entry budget)";
   }
-
-  const cacheDir = path.join(getProjectDataDir(cwd), "cache");
-  const cachePath = path.join(cacheDir, GRAPH_CACHE_FILENAME);
-  sweepStaleStageFiles(cacheDir);
-  const gitStamp = resolveGitIdentity(cwd);
-  const slot = claimPersistSlot(cwd);
-  const pending: PendingPersist = {
-    cacheDir,
-    cachePath,
-    signature,
-    fileSignatures,
-    fileHashes,
-    graph: persistedGraph,
-    gitStamp,
-    elementCount: plan.elementCount,
-    generation: slot.generation,
-    attemptId: slot.attemptId,
-    graphMetadata: graphLogMetadata(persistedGraph, {
-      ...options,
-      sourceFileCount,
-      sourceFileCountTruncated: persistedGraph.persistCoverage?.sourceFilesTruncated === true,
-    }),
-    persistenceMetadata: scheduledPersistenceMetadata(slot),
-  };
-  logSupersededPersist(slot);
-  _pendingPersist.set(slot.key, pending);
-  logPersistScheduled(plan, pending);
-  ensurePersistExitHook();
-  armPersistTimer(slot.key);
+  const isCurrentRequest = claimPersistRequest(cwd);
+  const target = await resolvePersistTarget(cwd);
+  if (!isCurrentRequest()) return persistReason;
+  schedulePersist(
+    plan,
+    { signature, fileSignatures, fileHashes, options, sourceFileCount },
+    target,
+  );
   return persistReason;
 }

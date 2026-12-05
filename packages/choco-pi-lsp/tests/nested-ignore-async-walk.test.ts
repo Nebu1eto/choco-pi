@@ -173,10 +173,15 @@ test("a bridge read of a file under a nested-ignored directory is not recorded a
     const runtime = new RuntimeCoordinator();
     runtime.projectRoot = root;
     const recorded: string[] = [];
+    const pending: Promise<void>[] = [];
     const bridge = registerReadBridge({
       getReadGuard: () => ({
-        recordRead: (record) => {
+        recordReadAsync: (record) => {
           recorded.push(relative(root, record.filePath));
+          return Promise.resolve();
+        },
+        trackPendingRead: (_filePath, recording) => {
+          pending.push(recording);
         },
       }),
       getTurnIndex: () => 0,
@@ -200,6 +205,7 @@ test("a bridge read of a file under a nested-ignored directory is not recorded a
       });
       bridge.recordRead({ filePath, requestedOffset: 1, requestedLimit: 1, consumer: "test" });
     }
+    await Promise.all(pending);
     assert.deepEqual(recorded, [join("pkg", "keep.ts")]);
   });
 });

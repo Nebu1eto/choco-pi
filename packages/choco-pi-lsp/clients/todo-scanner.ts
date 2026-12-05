@@ -1,6 +1,7 @@
-import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { collectSourceFiles } from "./source-filter.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 
 export interface TodoItem {
   type: TodoType;
@@ -58,19 +59,19 @@ export class TodoScanner {
     );
   }
 
-  scanFile(filePath: string): TodoItem[] {
+  async scanFile(filePath: string): Promise<TodoItem[]> {
     const absolutePath = path.resolve(filePath);
 
     try {
-      const stat = fs.statSync(absolutePath);
-      if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) return [];
+      const fileStat = await stat(absolutePath);
+      if (!fileStat.isFile() || fileStat.size > MAX_SCAN_FILE_BYTES) return [];
     } catch {
       return [];
     }
 
     let content: string;
     try {
-      content = fs.readFileSync(absolutePath, "utf-8");
+      content = await readFile(absolutePath, "utf-8");
     } catch {
       return [];
     }
@@ -100,16 +101,20 @@ export class TodoScanner {
     return items;
   }
 
-  scanFiles(filePaths: string[]): TodoScanResult {
+  async scanFiles(filePaths: string[]): Promise<TodoScanResult> {
+    const scannable = filePaths.filter(
+      (filePath) =>
+        !filePath.endsWith("todo-scanner.ts") &&
+        !filePath.endsWith("todo-scanner.js") &&
+        !/\.(test|spec)\.[jt]sx?$/.test(filePath),
+    );
+    const perFile = await mapBounded(scannable, FS_FAN_OUT_LIMIT, (filePath) =>
+      this.scanFile(filePath),
+    );
     const items: TodoItem[] = [];
-
-    for (const filePath of filePaths) {
-      if (filePath.endsWith("todo-scanner.ts") || filePath.endsWith("todo-scanner.js")) continue;
-      if (/\.(test|spec)\.[jt]sx?$/.test(filePath)) continue;
-
-      items.push(...this.scanFile(filePath));
+    for (const fileItems of perFile) {
+      for (const item of fileItems) items.push(item);
     }
-
     return this.groupResults(items);
   }
 

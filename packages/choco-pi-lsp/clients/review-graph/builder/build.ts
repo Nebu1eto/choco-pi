@@ -1,6 +1,6 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import { collectUntrackedIgnoredIds } from "../../git-tracked-ignore.ts";
@@ -31,7 +31,7 @@ import {
   graphCheckpointMinIntervalMs,
   tryResumeFromCheckpoint,
   writeReviewGraphCheckpoint,
-  writeReviewGraphCheckpointSync,
+  writeReviewGraphCheckpointOnMainThread,
 } from "./checkpoint.ts";
 import { addFileToGraph, resolveDeferredSymbolEdges } from "./file-update.ts";
 import {
@@ -284,7 +284,7 @@ async function fromDiskCache(
   run: GraphBuildRun,
   sources: SignedGraphSources,
 ): Promise<ReviewGraph | undefined> {
-  const diskCached = sources.truncated ? null : loadPersistedGraph(run.cwd);
+  const diskCached = sources.truncated ? null : await loadPersistedGraph(run.cwd);
   if (!diskCached) return undefined;
   if (diskCached.signature === sources.signature) {
     return reuseDiskCachedGraph(run, sources, diskCached);
@@ -301,9 +301,12 @@ async function fromDiskCache(
   return withSeqFastpathFallback(run, incremental);
 }
 
-function readSourceForGraph(file: string, fileHashes: Map<string, string>): string | null {
+async function readSourceForGraph(
+  file: string,
+  fileHashes: Map<string, string>,
+): Promise<string | null> {
   try {
-    const bytes = fs.readFileSync(file);
+    const bytes = await readFile(file);
     const content = bytes.toString("utf-8");
     fileHashes.set(file, createHash("sha256").update(bytes).digest("hex"));
     return content;
@@ -329,15 +332,15 @@ function reachedCheckpointTestStop(schedule: CheckpointSchedule): boolean {
   return Number.isFinite(testStopAfter) && testStopAfter > 0 && schedule.extracted >= testStopAfter;
 }
 
-function abortAtCheckpointTestStop(
+async function abortAtCheckpointTestStop(
   cwd: string,
   sources: GraphSources,
   extraction: GraphExtraction,
-): never {
+): Promise<never> {
   const { graph, fileHashes } = extraction;
-  writeReviewGraphCheckpointSync(
+  await writeReviewGraphCheckpointOnMainThread(
     cwd,
-    buildReviewGraphCheckpointData(
+    await buildReviewGraphCheckpointData(
       cwd,
       graph,
       fileHashes,
@@ -350,16 +353,17 @@ function abortAtCheckpointTestStop(
       processed: fileHashes.size,
       target: sources.files.length,
     },
+    undefined,
   );
   throw new Error("__review_graph_checkpoint_test_abort__");
 }
 
-function writeCheckpointWhenDue(
+async function writeCheckpointWhenDue(
   cwd: string,
   sources: GraphSources,
   extraction: GraphExtraction,
   schedule: CheckpointSchedule,
-): void {
+): Promise<void> {
   const remainingAfter = extraction.filesToExtract.length - schedule.extracted;
   if (
     schedule.sinceCheckpoint < schedule.every ||
@@ -368,7 +372,7 @@ function writeCheckpointWhenDue(
   ) {
     return;
   }
-  writeReviewGraphCheckpoint(
+  await writeReviewGraphCheckpoint(
     cwd,
     extraction.graph,
     extraction.fileHashes,
@@ -387,7 +391,7 @@ async function extractSourceFiles(
 ): Promise<void> {
   const { graph } = extraction;
   for (const file of extraction.filesToExtract) {
-    const content = readSourceForGraph(file, extraction.fileHashes);
+    const content = await readSourceForGraph(file, extraction.fileHashes);
     await addFileToGraph(graph, run.cwd, file, run.facts, sources.ignoredIds, content);
     if (run.normalizedChangedSet.has(file)) {
       upsertChangedSymbols(graph, run.facts, file);
@@ -395,8 +399,8 @@ async function extractSourceFiles(
     schedule.extracted++;
     schedule.sinceCheckpoint++;
     if (reachedCheckpointTestStop(schedule))
-      abortAtCheckpointTestStop(run.cwd, sources, extraction);
-    writeCheckpointWhenDue(run.cwd, sources, extraction, schedule);
+      await abortAtCheckpointTestStop(run.cwd, sources, extraction);
+    await writeCheckpointWhenDue(run.cwd, sources, extraction, schedule);
   }
 }
 
@@ -430,11 +434,11 @@ async function extractWithParseCacheStats(
   });
 }
 
-function finalizeFullGraph(
+async function finalizeFullGraph(
   run: GraphBuildRun,
   sources: SignedGraphSources,
   extraction: GraphExtraction,
-): ReviewGraph {
+): Promise<ReviewGraph> {
   const { graph, fileHashes } = extraction;
   resolveDeferredSymbolEdges(graph);
   graph.version = REVIEW_GRAPH_VERSION;
@@ -459,7 +463,7 @@ function finalizeFullGraph(
     },
     run.cacheEpoch,
   );
-  const persistReason = persistGraph(
+  const persistReason = await persistGraph(
     run.cwd,
     sources.signature,
     sources.fileSignatures,
@@ -542,7 +546,7 @@ async function _doBuildGraph(
   if (_reviewGraphBuildGateForTests) await _reviewGraphBuildGateForTests();
   const normalizedChanged = changedFiles.map((file) => normalizeMapKey(file));
   const normalizedChangedSet = new Set(normalizedChanged);
-  logCwdWorktreeMismatchOnce(cwd);
+  await logCwdWorktreeMismatchOnce(cwd);
 
   if (isAtOrAboveHomeDir(path.resolve(cwd)))
     return skippedUnsafeRootGraph(facts, normalizedChanged);

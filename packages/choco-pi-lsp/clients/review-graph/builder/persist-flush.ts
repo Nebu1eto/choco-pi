@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { writeFileAtomic } from "../../atomic-write.ts";
-import { getProjectDataDir } from "../../file-utils.ts";
+import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
@@ -12,6 +12,7 @@ import { GRAPH_CACHE_FILENAME, LEGACY_GRAPH_CACHE_FILENAME } from "./persist-loa
 import {
   _checkpointGenerations,
   _checkpointWorkerRequests,
+  _mainThreadWrites,
   _pendingPersist,
   _persistGenerations,
   _persistTimers,
@@ -24,7 +25,8 @@ import {
 } from "./persist-worker-client.ts";
 import { recordPersistFailure } from "./source-files.ts";
 
-export function flushReviewGraphPersistsForTests(): void {
+export async function flushReviewGraphPersistsForTests(): Promise<void> {
+  const writes: Promise<void>[] = [];
   for (const key of Array.from(_pendingPersist.keys())) {
     const pending = _pendingPersist.get(key);
     if (!pending) continue;
@@ -32,15 +34,17 @@ export function flushReviewGraphPersistsForTests(): void {
     const timer = _persistTimers.get(key);
     if (timer) clearTimeout(timer);
     _persistTimers.delete(key);
-    writePendingOnMainThread(key, pending);
+    writes.push(writePendingOnMainThread(key, pending));
   }
+  await Promise.all(writes);
   settleReviewGraphPersistQueue();
 }
 
 export async function waitForReviewGraphPersistsForTests(): Promise<void> {
   for (
     let attempts = 0;
-    attempts < 200 && (_workerRequests.size > 0 || _checkpointWorkerRequests.size > 0);
+    attempts < 200 &&
+    (_workerRequests.size > 0 || _checkpointWorkerRequests.size > 0 || _mainThreadWrites.size > 0);
     attempts++
   ) {
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -80,8 +84,8 @@ export interface ReviewGraphPersistFlushResult {
   coverage?: ReviewGraphPersistCoverage;
 }
 
-export function reviewGraphCachePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", GRAPH_CACHE_FILENAME);
+export async function reviewGraphCachePath(cwd: string): Promise<string> {
+  return path.join(await getProjectDataDirAsync(cwd), "cache", GRAPH_CACHE_FILENAME);
 }
 
 export function flushReviewGraphPersist(
@@ -107,16 +111,25 @@ function takeWorkerRequests(key: string, queued: PendingPersist | undefined): Fl
     selectedWorkerRequest: undefined,
     removedWorkerRequests: [],
   };
-  for (const [id, request] of Array.from(_workerRequests)) {
+  takeRequestsForKey(_workerRequests, key, selection);
+  takeRequestsForKey(_mainThreadWrites, key, selection);
+  return selection;
+}
+
+function takeRequestsForKey(
+  requests: Map<number, { key: string; pending: PendingPersist }>,
+  key: string,
+  selection: FlushSelection,
+): void {
+  for (const [id, request] of Array.from(requests)) {
     if (request.key !== key) continue;
-    _workerRequests.delete(id);
+    requests.delete(id);
     selection.removedWorkerRequests.push(request.pending);
     if (!selection.pending || request.pending.generation > selection.pending.generation) {
       selection.pending = request.pending;
       selection.selectedWorkerRequest = request.pending;
     }
   }
-  return selection;
 }
 
 function logSupersededWorkerRequests(key: string, selection: FlushSelection): void {

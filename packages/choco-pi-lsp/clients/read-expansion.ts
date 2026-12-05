@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import { withBudget } from "./deadline-utils.ts";
 import type { Node } from "./deps/web-tree-sitter.ts";
 import type { TreeSitterClient } from "./tree-sitter-client.ts";
@@ -313,7 +313,7 @@ export async function tryExpandRead(
   const startedAt = Date.now();
 
   try {
-    const content = fs.readFileSync(filePath, "utf8");
+    const content = await readFile(filePath, "utf8");
     if (ext === ".md" || ext === ".mdx") {
       const result = tryExpandMarkdownSection(
         content,

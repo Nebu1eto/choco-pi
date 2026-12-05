@@ -93,7 +93,7 @@ export async function extractForwardImportPaths(cwd: string, filePath: string): 
 
   let content: string;
   try {
-    content = fs.readFileSync(filePath, "utf-8");
+    content = await fs.promises.readFile(filePath, "utf-8");
   } catch {
     return [];
   }
@@ -114,7 +114,7 @@ export async function extractForwardImportPaths(cwd: string, filePath: string): 
     outcome.value.map((ref) => ref.source),
   );
   for (const ref of outcome.value) {
-    for (const target of resolveImportToFiles(
+    for (const target of await resolveImportToFiles(
       cwd,
       filePath,
       languageId,
@@ -205,6 +205,25 @@ async function detectDrift(
   return { drifted, truncated };
 }
 
+interface FreshnessSweepEntry {
+  filePath: string;
+  stale?: boolean;
+  recordedAtMs?: number;
+  sources?: readonly string[];
+}
+
+type DriftCheck = { skip: "alreadyStale" | "kept" } | { recordedAtMs: number };
+
+function driftCheckFor(entry: FreshnessSweepEntry): DriftCheck {
+  if (entry.stale) return { skip: "alreadyStale" };
+  if (entry.recordedAtMs === undefined) return { skip: "kept" };
+  const isLspSourced =
+    entry.sources !== undefined &&
+    entry.sources.length > 0 &&
+    entry.sources.every((source) => source === "lsp");
+  return isLspSourced ? { recordedAtMs: entry.recordedAtMs } : { skip: "kept" };
+}
+
 export async function sweepInlineBlockerFreshness(
   runtime: RuntimeCoordinator,
   cwd: string,
@@ -218,6 +237,7 @@ export async function sweepInlineBlockerFreshness(
     truncatedImports: 0,
   };
   const resolveForwardImports = options?.resolveForwardImports ?? extractForwardImportPaths;
+  const generation = runtime.sessionGeneration;
   let turnIndex: number | undefined;
   try {
     turnIndex = runtime.turnIndex;
@@ -225,45 +245,31 @@ export async function sweepInlineBlockerFreshness(
     turnIndex = undefined;
   }
 
-  let entries: Array<{
-    filePath: string;
-    stale?: boolean;
-    recordedAtMs?: number;
-    sources?: readonly string[];
-  }>;
+  let entries: FreshnessSweepEntry[];
   try {
-    entries = runtime.getInlineBlockersSnapshot();
+    entries = await runtime.getInlineBlockersSnapshotAsync();
   } catch {
     return counts;
   }
+  if (!runtime.isCurrentSession(generation)) return counts;
   counts.total = entries.length;
 
   for (const entry of entries) {
     try {
-      if (entry.stale) {
-        counts.alreadyStale += 1;
-        continue;
-      }
-      if (entry.recordedAtMs === undefined) {
-        counts.kept += 1;
-        continue;
-      }
-      const isLspSourced =
-        entry.sources !== undefined &&
-        entry.sources.length > 0 &&
-        entry.sources.every((source) => source === "lsp");
-      if (!isLspSourced) {
-        counts.kept += 1;
+      const check = driftCheckFor(entry);
+      if ("skip" in check) {
+        counts[check.skip] += 1;
         continue;
       }
       const { drifted, truncated } = await detectDrift(
         cwd,
         entry.filePath,
-        entry.recordedAtMs,
+        check.recordedAtMs,
         resolveForwardImports,
         turnIndex,
       );
       if (truncated) counts.truncatedImports += 1;
+      if (!runtime.isCurrentSession(generation)) return counts;
       if (drifted.length > 0) {
         runtime.markInlineBlockerStale(entry.filePath, "dependency-drift");
         counts.revalidated += 1;

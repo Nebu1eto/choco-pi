@@ -6,7 +6,11 @@ import {
   logReadGuardEvent,
   type ReadGuardEditBatchSummary,
 } from "./read-guard-logger.ts";
-import { appendProjectChange } from "./project-changes.ts";
+import {
+  appendProjectChange,
+  appendProjectChangeAsync,
+  type ProjectChangeEntry,
+} from "./project-changes.ts";
 import type { AppliedWorkspaceEdit } from "./lsp/edits.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
@@ -37,6 +41,18 @@ export interface LspMutationCacheManager {
     cwd: string,
     sessionId?: string,
   ) => LspBoundaryValue;
+  addModifiedRangeAsync: (
+    filePath: string,
+    range: { start: number; end: number },
+    importsChanged: boolean,
+    cwd: string,
+    sessionId?: string,
+  ) => Promise<LspBoundaryValue>;
+}
+
+export interface LspMutationReadGuard {
+  recordWritten: (filePath: string) => void;
+  recordWrittenAsync: (filePath: string) => Promise<void>;
 }
 
 export interface LspMutationContext {
@@ -45,7 +61,7 @@ export interface LspMutationContext {
   tool: string;
   source: "lsp-edit" | "autofix";
   runtime?: LspMutationRuntime;
-  readGuard?: { recordWritten: (filePath: string) => void };
+  readGuard?: LspMutationReadGuard;
   cacheManager?: LspMutationCacheManager;
   publishFilesTouched?: (paths: string[]) => void;
   recordAutofix?: (filePath: string) => void;
@@ -179,8 +195,42 @@ function stampReadGuard(context: LspMutationContext, filePath: string): void {
   try {
     context.readGuard.recordWritten(filePath);
   } catch (err) {
-    context.dbg?.(`lsp mutation read-guard stamp failed for ${filePath}: ${String(err)}`);
+    reportStampFailure(context, filePath, String(err));
   }
+}
+
+async function stampReadGuardAsync(context: LspMutationContext, filePath: string): Promise<void> {
+  if (!context.readGuard) return;
+  try {
+    await context.readGuard.recordWrittenAsync(filePath);
+  } catch (err) {
+    reportStampFailure(context, filePath, String(err));
+  }
+}
+
+function reportStampFailure(context: LspMutationContext, filePath: string, detail: string): void {
+  context.dbg?.(`lsp mutation read-guard stamp failed for ${filePath}: ${detail}`);
+}
+
+function mutationProjectChangeEntry(
+  context: LspMutationContext,
+  filePath: string,
+  detail: MutationFileDetail,
+): ProjectChangeEntry | undefined {
+  const runtime = context.runtime;
+  if (!runtime?.bumpFileSeq) return undefined;
+  const { projectSeq, fileSeq } = runtime.bumpFileSeq(filePath);
+  return {
+    seq: projectSeq,
+    timestamp: new Date().toISOString(),
+    sessionId: runtime.telemetrySessionId ?? "unknown",
+    turnIndex: runtime.turnIndex ?? 0,
+
+    source: context.source,
+    filePath,
+    fileSeq,
+    changedRange: detail.range,
+  };
 }
 
 function appendMutationProjectChange(
@@ -188,24 +238,31 @@ function appendMutationProjectChange(
   filePath: string,
   detail: MutationFileDetail,
 ): void {
-  const runtime = context.runtime;
-  if (!runtime?.bumpFileSeq) return;
-  const { projectSeq, fileSeq } = runtime.bumpFileSeq(filePath);
+  const entry = mutationProjectChangeEntry(context, filePath, detail);
+  if (!entry) return;
   try {
-    appendProjectChange(context.cwd, {
-      seq: projectSeq,
-      timestamp: new Date().toISOString(),
-      sessionId: runtime.telemetrySessionId ?? "unknown",
-      turnIndex: runtime.turnIndex ?? 0,
-
-      source: context.source,
-      filePath,
-      fileSeq,
-      changedRange: detail.range,
-    });
+    appendProjectChange(context.cwd, entry);
   } catch (err) {
-    context.dbg?.(`lsp mutation project change append failed for ${filePath}: ${String(err)}`);
+    reportAppendFailure(context, filePath, String(err));
   }
+}
+
+async function appendMutationProjectChangeAsync(
+  context: LspMutationContext,
+  filePath: string,
+  detail: MutationFileDetail,
+): Promise<void> {
+  const entry = mutationProjectChangeEntry(context, filePath, detail);
+  if (!entry) return;
+  try {
+    await appendProjectChangeAsync(context.cwd, entry);
+  } catch (err) {
+    reportAppendFailure(context, filePath, String(err));
+  }
+}
+
+function reportAppendFailure(context: LspMutationContext, filePath: string, detail: string): void {
+  context.dbg?.(`lsp mutation project change append failed for ${filePath}: ${detail}`);
 }
 
 function trackMutationRange(
@@ -223,8 +280,31 @@ function trackMutationRange(
       context.runtime?.telemetrySessionId,
     );
   } catch (err) {
-    context.dbg?.(`lsp mutation modified-range tracking failed for ${filePath}: ${String(err)}`);
+    reportTrackFailure(context, filePath, String(err));
   }
+}
+
+async function trackMutationRangeAsync(
+  context: LspMutationContext,
+  filePath: string,
+  detail: MutationFileDetail,
+): Promise<void> {
+  if (!context.cacheManager) return;
+  try {
+    await context.cacheManager.addModifiedRangeAsync(
+      filePath,
+      detail.range ?? { start: 1, end: 1 },
+      detail.importsChanged ?? true,
+      context.cwd,
+      context.runtime?.telemetrySessionId,
+    );
+  } catch (err) {
+    reportTrackFailure(context, filePath, String(err));
+  }
+}
+
+function reportTrackFailure(context: LspMutationContext, filePath: string, detail: string): void {
+  context.dbg?.(`lsp mutation modified-range tracking failed for ${filePath}: ${detail}`);
 }
 
 function recordAutofixOnce(context: LspMutationContext, filePath: string): void {
@@ -251,6 +331,23 @@ function bookkeepLspMutation(
     stampReadGuard(context, filePath);
     appendMutationProjectChange(context, filePath, detail);
     trackMutationRange(context, filePath, detail);
+    recordAutofixOnce(context, filePath);
+  }
+  if (context.publishFilesTouched && files.length > 0) {
+    context.publishFilesTouched(files);
+  }
+}
+
+async function bookkeepLspMutationAsync(
+  context: LspMutationContext,
+  files: string[],
+  fileDetails: AppliedWorkspaceEdit["fileDetails"],
+): Promise<void> {
+  for (const detail of uniqueDetails(files, fileDetails)) {
+    const filePath = path.resolve(detail.filePath);
+    await stampReadGuardAsync(context, filePath);
+    await appendMutationProjectChangeAsync(context, filePath, detail);
+    await trackMutationRangeAsync(context, filePath, detail);
     recordAutofixOnce(context, filePath);
   }
   if (context.publishFilesTouched && files.length > 0) {
@@ -320,11 +417,29 @@ export function recordLspMutation(
   context: LspMutationContext,
   options: LspMutationSummaryOptions = {},
 ): LspMutationTelemetry {
-  const results = allResults(options);
-  const combined = combineResults(results);
+  const combined = combineResults(allResults(options));
   if (options.bookkeep !== false && combined.files.length > 0) {
     bookkeepLspMutation(context, combined.files, combined.fileDetails);
   }
+  return emitLspMutationSummary(context, options, combined.files);
+}
+
+export async function recordLspMutationAsync(
+  context: LspMutationContext,
+  options: LspMutationSummaryOptions = {},
+): Promise<LspMutationTelemetry> {
+  const combined = combineResults(allResults(options));
+  if (options.bookkeep !== false && combined.files.length > 0) {
+    await bookkeepLspMutationAsync(context, combined.files, combined.fileDetails);
+  }
+  return emitLspMutationSummary(context, options, combined.files);
+}
+
+function emitLspMutationSummary(
+  context: LspMutationContext,
+  options: LspMutationSummaryOptions,
+  files: string[],
+): LspMutationTelemetry {
   const telemetry = telemetryFor(context, options);
   if (context.emitSummary !== false) {
     const summaryCount = context.summaryCount ?? 0;
@@ -334,7 +449,7 @@ export function recordLspMutation(
       logReadGuardEvent({
         event: "edit_batch_summary",
         correlationId: context.correlationId,
-        filePath: combined.files[0] ?? context.cwd,
+        filePath: files[0] ?? context.cwd,
         metadata: {
           tool: context.tool,
           source: context.source,
@@ -355,7 +470,7 @@ export function recordLspMutation(
       logReadGuardEvent({
         event: "edit_batch_summary_overflow",
         correlationId: context.correlationId,
-        filePath: combined.files[0] ?? context.cwd,
+        filePath: files[0] ?? context.cwd,
         metadata: {
           tool: context.tool,
           source: context.source,

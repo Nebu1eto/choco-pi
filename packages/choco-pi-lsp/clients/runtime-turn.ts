@@ -1,30 +1,32 @@
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 import * as path from "node:path";
 import {
-  appendActionableWarningsHistory,
+  appendActionableWarningsHistoryAsync,
   buildActionableWarningsReport,
   formatActionableWarningsAdvisory,
-  writeActionableWarningsReport,
+  writeActionableWarningsReportAsync,
 } from "./actionable-warnings.ts";
 import { logActionableWarningsEvent } from "./actionable-warnings-logger.ts";
 import {
-  appendCodeQualityWarningsHistory,
+  appendCodeQualityWarningsHistoryAsync,
   buildCodeQualityWarningsReport,
   formatCodeQualityWarningsAdvisory,
-  writeCodeQualityWarningsReport,
+  writeCodeQualityWarningsReportAsync,
 } from "./code-quality-warnings.ts";
-import type { CacheManager } from "./cache-manager.ts";
+import type { CacheManager, TurnState, TurnStateOwner } from "./cache-manager.ts";
 import type { CascadeResult, CascadeRun, CascadeSkipReason } from "./cascade-types.ts";
 import {
   clearGitGuardTestFailure,
   mergeGitGuardTestFailure,
   isTurnEndFindingsCache,
-  writeGitGuardRecord,
+  updateGitGuardRecordAsync,
+  withFindingsCacheLock,
 } from "./git-guard.ts";
 import { cascadeSettleWaitMs } from "./cascade-budget.ts";
 import { logCascade } from "./cascade-logger.ts";
 import { normalizeMapKey } from "./path-utils.ts";
-import { resolveRunnerPath, toRunnerDisplayPath } from "./dispatch/runner-context.ts";
+import { resolveRunnerPathAsync, toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import {
   getFullScanWallClockMs,
   isWorkspaceSweepActive,
@@ -34,7 +36,7 @@ import {
 import { isTestRoleCollateral } from "./collateral-test-role.ts";
 import {
   PROJECT_DIAGNOSTICS_CACHE_VERSION,
-  writeProjectDiagnosticsDeltaReport,
+  writeProjectDiagnosticsDeltaReportAsync,
 } from "./project-diagnostics/cache.ts";
 import type { ProjectDiagnostic } from "./project-diagnostics/types.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -44,13 +46,12 @@ import { emitLensTurnFindings } from "./lsp-events.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
 import { isSubagentSession } from "./subagent-mode.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
-import type { TurnStateOwner } from "./cache-manager.ts";
 import { formatRunDurationMs } from "./run-duration.ts";
-import type { TestResult, TestRunnerClient } from "./test-runner-client.ts";
+import type { TestResult, TestRunnerClient, TestRunTarget } from "./test-runner-client.ts";
 import { callClient, type ClientSlot } from "./bootstrap.ts";
 import {
   MAX_ADVISORY_AFFECTED_FILES,
-  snapshotAdvisoryProvenance,
+  snapshotAdvisoryProvenanceAsync,
   type AdvisoryProvenance,
 } from "./advisory-provenance.ts";
 import { sweepInlineBlockerFreshness } from "./blocker-freshness.ts";
@@ -61,6 +62,10 @@ import {
   isTestRunnerFindingsCache,
   isTurnEndFindingsSignature,
 } from "./cache-record-schemas.ts";
+import type { TestRunnerFindingsCache } from "./project-diagnostics/runner-adapters/runner-findings.ts";
+
+const TURN_END_FINDINGS = "turn-end-findings";
+const TEST_RUNNER_FINDINGS = "test-runner-findings";
 
 interface TurnEndDeps {
   ctxCwd?: string;
@@ -193,7 +198,7 @@ interface TestRunLaunch {
   firedAtTurn: number;
   firedSessionId: string;
   testRunGeneration: number;
-  provenanceFiles: Parameters<typeof snapshotAdvisoryProvenance>[0]["files"];
+  provenanceFiles: Parameters<typeof snapshotAdvisoryProvenanceAsync>[0]["files"];
   launchedFrom: AdvisoryProvenance;
 }
 
@@ -254,45 +259,53 @@ function ownsGitGuard(launch: TestRunLaunch): boolean {
   );
 }
 
-function publishTestFailures(
+async function claimTestPublication(
+  launch: TestRunLaunch,
+  record: TestRunnerFindingsCache,
+): Promise<boolean> {
+  const { cwd, cacheManager, testRunGeneration, dbg } = launch;
+  return withFindingsCacheLock(cwd, TEST_RUNNER_FINDINGS, async () => {
+    const currentGeneration = (
+      await cacheManager.readCacheAsync(TEST_RUNNER_FINDINGS, cwd, isTestRunnerFindingsCache)
+    )?.data?.testRunGeneration;
+    if (currentGeneration !== undefined && currentGeneration > testRunGeneration) {
+      dbg(`turn_end: test generation ${testRunGeneration} superseded by ${currentGeneration}`);
+      return false;
+    }
+    await cacheManager.writeCacheAsync(TEST_RUNNER_FINDINGS, record, cwd);
+    return true;
+  });
+}
+
+async function publishTestFailures(
   launch: TestRunLaunch,
   outcome: TestOutcomes & { stale: boolean },
   publishedAgainst: AdvisoryProvenance,
-): void {
+): Promise<void> {
   const { cwd, cacheManager, runtime, testRunGeneration, dbg } = launch;
   const { failures, resultValues, stale } = outcome;
-  const currentGeneration = cacheManager.readCache(
-    "test-runner-findings",
-    cwd,
-    isTestRunnerFindingsCache,
-  )?.data?.testRunGeneration;
-  if (currentGeneration !== undefined && currentGeneration > testRunGeneration) {
-    dbg(`turn_end: test generation ${testRunGeneration} superseded by ${currentGeneration}`);
-    return;
-  }
   const content = stale
     ? `[from a prior turn — the edit that triggered this run had already been superseded by the time results came back]\n\n${failures.join("\n\n")}`
     : failures.join("\n\n");
-  cacheManager.writeCache(
-    "test-runner-findings",
-    {
-      content,
-      stale,
-      results: resultValues,
-      testRunGeneration,
-      launchedFrom: launch.launchedFrom,
-      publishedAgainst,
-      provenance: publishedAgainst,
-      superseded: isProvenanceSuperseded(launch.launchedFrom, publishedAgainst),
-    },
-    cwd,
-  );
+  const published = await claimTestPublication(launch, {
+    content,
+    stale,
+    results: resultValues,
+    testRunGeneration,
+    launchedFrom: launch.launchedFrom,
+    publishedAgainst,
+    provenance: publishedAgainst,
+    superseded: isProvenanceSuperseded(launch.launchedFrom, publishedAgainst),
+  });
+  if (!published) return;
   if (ownsGitGuard(launch)) {
     const cleanFiles = resultValues
       .filter((value) => value.failed === 0 && !value.error)
       .map((value) => value.file);
-    if (cleanFiles.length > 0) clearGitGuardTestFailure(cacheManager, cwd, runtime, cleanFiles);
-    mergeGitGuardTestFailure(
+    if (cleanFiles.length > 0) {
+      await clearGitGuardTestFailure(cacheManager, cwd, runtime, cleanFiles);
+    }
+    await mergeGitGuardTestFailure(
       cacheManager,
       cwd,
       runtime,
@@ -305,11 +318,11 @@ function publishTestFailures(
   );
 }
 
-function publishTestRunResults(
+async function publishTestRunResults(
   results: PromiseSettledResult<TestResult>[],
   launch: TestRunLaunch,
-): void {
-  const publishedAgainst = snapshotAdvisoryProvenance({
+): Promise<void> {
+  const publishedAgainst = await snapshotAdvisoryProvenanceAsync({
     cwd: launch.cwd,
     runtime: launch.runtime,
     generation: launch.testRunGeneration,
@@ -318,12 +331,12 @@ function publishTestRunResults(
   const stale = launch.runtime.turnIndex !== launch.firedAtTurn;
   const { failures, resultValues } = collectTestOutcomes(results, launch, stale);
   if (failures.length > 0) {
-    publishTestFailures(launch, { failures, resultValues, stale }, publishedAgainst);
+    await publishTestFailures(launch, { failures, resultValues, stale }, publishedAgainst);
     return;
   }
   if (results.length === 0) return;
   if (ownsGitGuard(launch)) {
-    clearGitGuardTestFailure(
+    await clearGitGuardTestFailure(
       launch.cacheManager,
       launch.cwd,
       launch.runtime,
@@ -335,8 +348,8 @@ function publishTestRunResults(
   );
 }
 
-type TurnState = ReturnType<CacheManager["readTurnState"]>;
-type TestRunTarget = NonNullable<ReturnType<TestRunnerClient["getTestRunTarget"]>>;
+type TestFileSuggestions = Awaited<ReturnType<TestRunnerClient["suggestTestFilesAsync"]>>;
+type RunnerPathResolver = (filePath: string) => Promise<string>;
 type CallGraphModule = typeof import("./call-graph.ts");
 type CallGraphImpactResults = ReturnType<CallGraphModule["impact"]>;
 type FunctionCallGraph = NonNullable<RuntimeCoordinator["callGraph"]>;
@@ -353,10 +366,12 @@ interface TurnEndRun {
   readonly deps: TurnEndDeps;
   readonly cwd: string;
   readonly currentOwner: TurnStateOwner;
+  readonly sessionGeneration: number;
   readonly turnState: TurnState;
   readonly files: string[];
   readonly turnEndStart: number;
   readonly findings: TurnEndFindings;
+  readonly completion: Promise<void>;
 }
 
 interface TestCandidate {
@@ -399,6 +414,10 @@ interface CallGraphImpactSummary {
   impactFindings: CallGraphImpactFinding[];
 }
 
+function isCurrentRun(run: TurnEndRun): boolean {
+  return run.deps.runtime.isCurrentSession(run.sessionGeneration);
+}
+
 const ADVISORY_LABEL = "ℹ️ Advisory — no action required this turn:";
 
 function resolveTurnOwner(deps: TurnEndDeps): TurnStateOwner {
@@ -421,14 +440,14 @@ function isSameProcessPiSessionHandoff(owner: TurnStateOwner, turnState: TurnSta
   );
 }
 
-function claimTurnState(
+async function claimTurnState(
   deps: TurnEndDeps,
   cwd: string,
   owner: TurnStateOwner,
-): TurnState | undefined {
+): Promise<TurnState | undefined> {
   const { cacheManager, dbg } = deps;
-  const turnState = cacheManager.readTurnState(cwd);
-  const access = cacheManager.getTurnStateAccess(cwd, owner);
+  const turnState = await cacheManager.readTurnStateAsync(cwd);
+  const access = await cacheManager.getTurnStateAccessAsync(cwd, owner);
   if (access === "foreign-live" && !isSameProcessPiSessionHandoff(owner, turnState)) {
     dbg(
       `turn_end: foreign live owner retained (${turnState.owner?.kind ?? "legacy"}:${turnState.owner?.id ?? turnState.sessionId})`,
@@ -439,29 +458,36 @@ function claimTurnState(
     return turnState;
   }
   dbg("turn_end: evicting stale turn-state owner");
-  cacheManager.clearTurnState(cwd, owner);
-  return cacheManager.readTurnState(cwd);
+  await cacheManager.clearTurnStateAsync(cwd, owner);
+  return cacheManager.readTurnStateAsync(cwd);
 }
 
-function clearOwnGuardRecord(deps: TurnEndDeps, cwd: string): void {
+function clearOwnGuardRecord(deps: TurnEndDeps, cwd: string): Promise<void> {
   const { cacheManager, runtime } = deps;
-  const guardRecord = cacheManager.readCache(
-    "turn-end-findings",
-    cwd,
-    isPartialTurnEndFindingsCache,
-  )?.data;
-  if (guardRecord?.sessionId !== runtime.telemetrySessionId) return;
-  if (guardRecord.testFailures === true) return;
-  cacheManager.clearCache("turn-end-findings", cwd);
+  const sessionId = runtime.telemetrySessionId;
+  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+    const guardRecord = (
+      await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isPartialTurnEndFindingsCache)
+    )?.data;
+    if (guardRecord?.sessionId !== sessionId) return;
+    if (guardRecord.testFailures === true) return;
+    await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+  });
 }
 
-function endIdleTurn(deps: TurnEndDeps, cwd: string): void {
+async function endIdleTurn(
+  deps: TurnEndDeps,
+  cwd: string,
+  sessionGeneration: number,
+): Promise<void> {
   const { getFlag, runtime, dbg } = deps;
-  if (getFlag("lens-guard") && !runtime.gitGuardHasBlockers) clearOwnGuardRecord(deps, cwd);
+  if (getFlag("lens-guard") && !runtime.gitGuardHasBlockers) {
+    await clearOwnGuardRecord(deps, cwd);
+    if (!runtime.isCurrentSession(sessionGeneration)) return;
+  }
   const idleResetMs = getEffectiveLspIdleResetMs();
   dbg(`turn_end: no modified files, scheduling LSP idle reset (${idleResetMs / 1000}s)`);
   if (!getFlag("no-lsp")) {
-    const sessionGeneration = runtime.sessionGeneration;
     scheduleLSPIdleReset(deps.resetLSPService, idleResetMs, {
       isCurrentSession: () => runtime.isCurrentSession(sessionGeneration),
       onError: (err) => {
@@ -478,9 +504,15 @@ function cancelIdleResetForActiveEditing(deps: TurnEndDeps): void {
   deps.dbg("turn_end: cancelled pending LSP idle reset (active editing)");
 }
 
-function forceThroughMaxCycles(deps: TurnEndDeps, cwd: string, owner: TurnStateOwner): void {
+async function forceThroughMaxCycles(
+  deps: TurnEndDeps,
+  cwd: string,
+  owner: TurnStateOwner,
+  sessionGeneration: number,
+): Promise<void> {
   deps.dbg("turn_end: max cycles exceeded, clearing state and forcing through");
-  deps.cacheManager.clearTurnState(cwd, owner);
+  await deps.cacheManager.clearTurnStateAsync(cwd, owner);
+  if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
   deps.runtime.fixedThisTurn.clear();
   deps.resetFormatService();
 }
@@ -522,10 +554,15 @@ async function sweepInlineBlockers(run: TurnEndRun): Promise<void> {
   });
 }
 
-function collectUnresolvedBlockers(run: TurnEndRun): void {
+async function collectUnresolvedBlockers(run: TurnEndRun): Promise<void> {
   const { blockerParts, advisoryParts } = run.findings;
-  for (const { filePath, summary, stale } of run.deps.runtime.getInlineBlockersSnapshot()) {
-    const displayPath = toRunnerDisplayPath(run.cwd, filePath);
+  const blockers = await run.deps.runtime.getInlineBlockersSnapshotAsync();
+  const displayed = await mapBounded(blockers, FS_FAN_OUT_LIMIT, async (blocker) => ({
+    displayPath: await toRunnerDisplayPathAsync(run.cwd, blocker.filePath),
+    summary: blocker.summary,
+    stale: blocker.stale,
+  }));
+  for (const { displayPath, summary, stale } of displayed) {
     if (stale) {
       advisoryParts.push(`${STALE_LINE_MARKER} ${displayPath}:\n${summary}`);
     } else {
@@ -645,19 +682,19 @@ function suggestTestFilesFor(
   testRunner: TestRunnerClient,
   sourceFiles: string[],
   cwd: string,
-): ReturnType<TestRunnerClient["suggestTestFiles"]> | undefined {
-  if (!(testRunner.suggestTestFiles instanceof Function)) return undefined;
-  return testRunner.suggestTestFiles(sourceFiles, cwd);
+): Promise<TestFileSuggestions> | undefined {
+  if (!(testRunner.suggestTestFilesAsync instanceof Function)) return undefined;
+  return testRunner.suggestTestFilesAsync(sourceFiles, cwd);
 }
 
-function suggestNeighborTests(
+async function suggestNeighborTests(
   run: TurnEndRun,
   cascadeResults: CascadeResult[],
   logFilePath: string,
-): NeighborTestSuggestions {
+): Promise<NeighborTestSuggestions> {
   const uniqueNeighborFiles = neighborFilesWithErrors(cascadeResults);
   if (uniqueNeighborFiles.length === 0) return { section: undefined, count: 0 };
-  const testSuggestions = callClient(run.deps.testRunnerClient, (testRunner) =>
+  const testSuggestions = await callClient(run.deps.testRunnerClient, (testRunner) =>
     suggestTestFilesFor(testRunner, uniqueNeighborFiles, run.cwd),
   );
   if (!testSuggestions) return { section: undefined, count: 0 };
@@ -674,19 +711,24 @@ function suggestNeighborTests(
     },
   });
   if (testSuggestions.length === 0) return { section: undefined, count: 0 };
-  const testLines = testSuggestions
-    .slice(0, 5)
-    .map((s) => `  ${toRunnerDisplayPath(run.cwd, s.testFile)} (${s.runner})`);
+  const testLines = await mapBounded(
+    testSuggestions.slice(0, 5),
+    FS_FAN_OUT_LIMIT,
+    async (s) => `  ${await toRunnerDisplayPathAsync(run.cwd, s.testFile)} (${s.runner})`,
+  );
   let section = `🧪 Likely tests for affected neighbors:\n${testLines.join("\n")}`;
   if (testSuggestions.length > 5) section += `\n  ... and ${testSuggestions.length - 5} more`;
   return { section, count: testSuggestions.length };
 }
 
-function injectCascadeResults(run: TurnEndRun, cascadeResults: CascadeResult[]): void {
+async function injectCascadeResults(
+  run: TurnEndRun,
+  cascadeResults: CascadeResult[],
+): Promise<void> {
   const logFilePath = cascadeResults[0]?.filePath ?? run.files[0] ?? run.cwd;
   const seen = latestCascadeResultPerFile(cascadeResults);
   const sections = collectOwnedCascadeSections(seen);
-  const tests = suggestNeighborTests(run, cascadeResults, logFilePath);
+  const tests = await suggestNeighborTests(run, cascadeResults, logFilePath);
   if (tests.section) sections.parts.push(tests.section);
   if (sections.parts.length > 0) {
     const section = sections.parts.join("\n\n");
@@ -715,17 +757,21 @@ function injectCascadeResults(run: TurnEndRun, cascadeResults: CascadeResult[]):
   });
 }
 
-function buildIndeterminateAdvisory(
+async function buildIndeterminateAdvisory(
   cwd: string,
   runs: CascadeRun[],
   frame: IndeterminateAdvisoryFrame,
-): string | undefined {
+): Promise<string | undefined> {
   if (runs.length === 0) return undefined;
+  const displayed = await mapBounded(runs, FS_FAN_OUT_LIMIT, async (r) => ({
+    r,
+    displayPath: await toRunnerDisplayPathAsync(cwd, r.filePath),
+  }));
   const byDetail = new Map<string, string[]>();
-  for (const r of runs) {
+  for (const { r, displayPath } of displayed) {
     const detail = r.indeterminate?.detail ?? frame.fallbackDetail(r);
     const files = byDetail.get(detail) ?? [];
-    files.push(toRunnerDisplayPath(cwd, r.filePath));
+    files.push(displayPath);
     byDetail.set(detail, files);
   }
   const lines: string[] = [];
@@ -797,9 +843,9 @@ function isBudgetIndeterminate(r: CascadeRun): boolean {
   return r.indeterminate?.reason === "budget_truncated" || r.indeterminate?.budget !== undefined;
 }
 
-function describeIndeterminateRun(cwd: string, r: CascadeRun) {
+async function describeIndeterminateRun(cwd: string, r: CascadeRun) {
   return {
-    file: toRunnerDisplayPath(cwd, r.filePath),
+    file: await toRunnerDisplayPathAsync(cwd, r.filePath),
     reason: r.indeterminate?.reason,
     ...(r.indeterminate?.detail && { detail: r.indeterminate.detail }),
     ...(r.indeterminate?.budget && { budget: { ...r.indeterminate.budget } }),
@@ -809,22 +855,25 @@ function describeIndeterminateRun(cwd: string, r: CascadeRun) {
   };
 }
 
-function reportIndeterminateCascades(run: TurnEndRun, cascadeRuns: CascadeRun[]): void {
+async function reportIndeterminateCascades(
+  run: TurnEndRun,
+  cascadeRuns: CascadeRun[],
+): Promise<void> {
   const { cwd } = run;
   const indeterminateRuns = cascadeRuns.filter((r) => r.indeterminate);
   if (indeterminateRuns.length === 0) return;
   const advisories = [
-    buildIndeterminateAdvisory(
+    await buildIndeterminateAdvisory(
       cwd,
       indeterminateRuns.filter(isGraphIndeterminate),
       GRAPH_ADVISORY_FRAME,
     ),
-    buildIndeterminateAdvisory(
+    await buildIndeterminateAdvisory(
       cwd,
       indeterminateRuns.filter(isBindingIndeterminate),
       BINDING_ADVISORY_FRAME,
     ),
-    buildIndeterminateAdvisory(
+    await buildIndeterminateAdvisory(
       cwd,
       indeterminateRuns.filter(isBudgetIndeterminate),
       BUDGET_ADVISORY_FRAME,
@@ -834,7 +883,9 @@ function reportIndeterminateCascades(run: TurnEndRun, cascadeRuns: CascadeRun[])
     if (advisory) run.findings.advisoryParts.push(advisory);
   }
   const fileCount = new Set(indeterminateRuns.map((r) => normalizeMapKey(r.filePath))).size;
-  const byFile = indeterminateRuns.map((r) => describeIndeterminateRun(cwd, r));
+  const byFile = await mapBounded(indeterminateRuns, FS_FAN_OUT_LIMIT, (r) =>
+    describeIndeterminateRun(cwd, r),
+  );
   logCascade({
     phase: "cascade_indeterminate",
     filePath: indeterminateRuns[0]?.filePath ?? run.files[0] ?? cwd,
@@ -883,45 +934,59 @@ function logCascadeMerge(
 async function mergeCascadeRuns(run: TurnEndRun): Promise<CascadeResult[]> {
   const { runtime } = run.deps;
   await settleCascadeRuns(run);
+  if (!isCurrentRun(run)) return [];
   const mergeStart = Date.now();
   const cascadeRuns = runtime
     .consumeCascadeRuns()
     .filter((cascadeRun) => !isSupersededCascadeRun(runtime, cascadeRun));
   const cascadeResults = cascadeRuns.flatMap((r) => (r.result ? [r.result] : []));
-  if (cascadeResults.length > 0) injectCascadeResults(run, cascadeResults);
-  reportIndeterminateCascades(run, cascadeRuns);
+  if (cascadeResults.length > 0) await injectCascadeResults(run, cascadeResults);
+  await reportIndeterminateCascades(run, cascadeRuns);
   logCascadeMerge(run, cascadeRuns, cascadeResults, mergeStart);
   return cascadeResults;
 }
 
-function collectTestCandidates(run: TurnEndRun, cascadeResults: CascadeResult[]): TestCandidate[] {
+async function collectTestCandidates(
+  run: TurnEndRun,
+  cascadeResults: CascadeResult[],
+): Promise<TestCandidate[]> {
   const { cwd } = run;
+  const sources = [
+    ...run.files.map((filePath) => ({ filePath, isNeighbor: false })),
+    ...cascadeResults
+      .flatMap((result) => result.neighbors)
+      .map((neighbor) => ({ filePath: neighbor.filePath, isNeighbor: true })),
+  ];
+  const resolved = await mapBounded(sources, FS_FAN_OUT_LIMIT, async (source) => ({
+    display: source.filePath,
+    abs:
+      source.isNeighbor && path.isAbsolute(source.filePath)
+        ? source.filePath
+        : await resolveRunnerPathAsync(cwd, source.filePath),
+    isNeighbor: source.isNeighbor,
+  }));
   const candidates: TestCandidate[] = [];
   const seenCandidateKeys = new Set<string>();
-  const addCandidate = (display: string, abs: string, isNeighbor: boolean): void => {
-    const key = normalizeMapKey(abs);
-    if (seenCandidateKeys.has(key)) return;
+  for (const candidate of resolved) {
+    const key = normalizeMapKey(candidate.abs);
+    if (seenCandidateKeys.has(key)) continue;
     seenCandidateKeys.add(key);
-    candidates.push({ display, abs, isNeighbor });
-  };
-  for (const file of run.files) addCandidate(file, resolveRunnerPath(cwd, file), false);
-  for (const neighbor of cascadeResults.flatMap((result) => result.neighbors)) {
-    const abs = path.isAbsolute(neighbor.filePath)
-      ? neighbor.filePath
-      : resolveRunnerPath(cwd, neighbor.filePath);
-    addCandidate(neighbor.filePath, abs, true);
+    candidates.push(candidate);
   }
   return candidates;
 }
 
-function resolveTestTargets(run: TurnEndRun, candidates: TestCandidate[]): TestRunTarget[] {
+async function resolveTestTargets(
+  run: TurnEndRun,
+  candidates: TestCandidate[],
+): Promise<TestRunTarget[]> {
   const { cwd } = run;
   const { testRunnerClient, dbg } = run.deps;
   const seen = new Set<string>();
   const targets: TestRunTarget[] = [];
   for (const { display, abs, isNeighbor } of candidates) {
-    const target = callClient(testRunnerClient, (testRunner) =>
-      testRunner.getTestRunTarget(abs, cwd),
+    const target = await callClient(testRunnerClient, (testRunner) =>
+      testRunner.getTestRunTargetAsync(abs, cwd),
     );
     if (!target) {
       dbg(`turn_end: ${display} → no test file found${isNeighbor ? " (cascade-neighbor)" : ""}`);
@@ -937,38 +1002,49 @@ function resolveTestTargets(run: TurnEndRun, candidates: TestCandidate[]): TestR
   return targets;
 }
 
-function fireTestRuns(
+async function claimTestRunGeneration(
+  run: TurnEndRun,
+  provenanceFiles: TestRunLaunch["provenanceFiles"],
+): Promise<Pick<TestRunLaunch, "testRunGeneration" | "launchedFrom">> {
+  const { cwd } = run;
+  const { runtime, cacheManager } = run.deps;
+  return withFindingsCacheLock(cwd, TEST_RUNNER_FINDINGS, async () => {
+    const priorTestCache = (
+      await cacheManager.readCacheAsync(TEST_RUNNER_FINDINGS, cwd, isTestRunnerFindingsCache)
+    )?.data;
+    const testRunGeneration = (priorTestCache?.testRunGeneration ?? 0) + 1;
+    const launchedFrom = await snapshotAdvisoryProvenanceAsync({
+      cwd,
+      runtime,
+      generation: testRunGeneration,
+      files: provenanceFiles,
+    });
+    await cacheManager.writeCacheAsync(
+      TEST_RUNNER_FINDINGS,
+      { ...(priorTestCache ?? { content: "" }), testRunGeneration },
+      cwd,
+    );
+    return { testRunGeneration, launchedFrom };
+  });
+}
+
+async function fireTestRuns(
   run: TurnEndRun,
   testRunnerClient: TestRunnerClient,
   candidates: TestCandidate[],
   targets: TestRunTarget[],
-) {
+): Promise<void> {
   const { cwd } = run;
   const { runtime, cacheManager, getFlag, dbg } = run.deps;
   dbg(`turn_end: firing ${targets.length} test target(s) async (non-blocking)`);
   const firedAtTurn = runtime.turnIndex;
   const firedSessionId = runtime.telemetrySessionId;
-  const priorTestCache = cacheManager.readCache(
-    "test-runner-findings",
-    cwd,
-    isTestRunnerFindingsCache,
-  )?.data;
-  const testRunGeneration = (priorTestCache?.testRunGeneration ?? 0) + 1;
   const provenanceFiles = [
     ...candidates.map((candidate) => ({ path: candidate.abs, role: "source" as const })),
     ...targets.map((target) => ({ path: target.testFile, role: "test" as const })),
   ];
-  const launchedFrom = snapshotAdvisoryProvenance({
-    cwd,
-    runtime,
-    generation: testRunGeneration,
-    files: provenanceFiles,
-  });
-  cacheManager.writeCache(
-    "test-runner-findings",
-    { ...(priorTestCache ?? { content: "" }), testRunGeneration },
-    cwd,
-  );
+  const { testRunGeneration, launchedFrom } = await claimTestRunGeneration(run, provenanceFiles);
+  if (!isCurrentRun(run)) return;
   const launch: TestRunLaunch = {
     cwd,
     runtime,
@@ -982,31 +1058,30 @@ function fireTestRuns(
     provenanceFiles,
     launchedFrom,
   };
-  Promise.allSettled(
+  const testRuns = Promise.allSettled(
     targets.map((t) => testRunnerClient.runTestFileAsync(t.testFile, cwd, t.runner, t.config)),
-  )
-    .then((results) => {
-      publishTestRunResults(results, launch);
-    })
+  );
+  Promise.all([testRuns, run.completion])
+    .then(([results]) => publishTestRunResults(results, launch))
     .catch(() => {});
 }
 
-function launchTestRuns(run: TurnEndRun, cascadeResults: CascadeResult[]): void {
+async function launchTestRuns(run: TurnEndRun, cascadeResults: CascadeResult[]): Promise<void> {
   if (run.deps.getFlag("no-tests") || run.files.length === 0) return;
-  const candidates = collectTestCandidates(run, cascadeResults);
-  const targets = resolveTestTargets(run, candidates);
-  if (targets.length === 0) return;
-  callClient(run.deps.testRunnerClient, (testRunner) => {
-    fireTestRuns(run, testRunner, candidates, targets);
-  });
+  const candidates = await collectTestCandidates(run, cascadeResults);
+  const targets = await resolveTestTargets(run, candidates);
+  if (targets.length === 0 || !isCurrentRun(run)) return;
+  await callClient(run.deps.testRunnerClient, (testRunner) =>
+    fireTestRuns(run, testRunner, candidates, targets),
+  );
 }
 
-function markErrorDebt(run: TurnEndRun): void {
+async function markErrorDebt(run: TurnEndRun): Promise<void> {
   const { runtime, cacheManager, dbg } = run.deps;
   const baseline = runtime.errorDebtBaseline;
   if (!baseline || run.files.length === 0) return;
   dbg("turn_end: marking error debt check for next session");
-  cacheManager.writeCache(
+  await cacheManager.writeCacheAsync(
     "errorDebt",
     {
       pendingCheck: true,
@@ -1016,43 +1091,61 @@ function markErrorDebt(run: TurnEndRun): void {
   );
 }
 
-function calleeKeysForFile(
-  run: TurnEndRun,
+function memoizedRunnerPathResolver(cwd: string): RunnerPathResolver {
+  const resolved = new Map<string, Promise<string>>();
+  return (filePath) => {
+    let pending = resolved.get(filePath);
+    if (!pending) {
+      pending = resolveRunnerPathAsync(cwd, filePath);
+      resolved.set(filePath, pending);
+    }
+    return pending;
+  };
+}
+
+async function calleeKeysForFile(
   callGraph: FunctionCallGraph,
   graphModule: CallGraphModule,
   filePath: string,
-): string[] {
-  const { cwd } = run;
-  const changedFileKey = normalizeMapKey(resolveRunnerPath(cwd, filePath));
-  return [...callGraph.callers.keys()].filter((k) => {
+  resolvePath: RunnerPathResolver,
+): Promise<string[]> {
+  const changedFileKey = normalizeMapKey(await resolvePath(filePath));
+  const calleeKeys = [...callGraph.callers.keys()];
+  const graphFileKeys = await mapBounded(calleeKeys, FS_FAN_OUT_LIMIT, async (k) => {
     const graphFilePath = graphModule.parseSymbolKey(k).filePath;
-    return normalizeMapKey(resolveRunnerPath(cwd, graphFilePath)) === changedFileKey;
+    return normalizeMapKey(await resolvePath(graphFilePath));
   });
+  return calleeKeys.filter((_, index) => graphFileKeys[index] === changedFileKey);
 }
 
-function nonTestCallerImpact(
-  run: TurnEndRun,
+async function nonTestCallerImpact(
   callGraph: FunctionCallGraph,
   graphModule: CallGraphModule,
   calleeKey: string,
-): CallGraphImpactResults {
-  return graphModule.impact(callGraph, calleeKey).filter((r) => {
+  resolvePath: RunnerPathResolver,
+): Promise<CallGraphImpactResults> {
+  const results = graphModule.impact(callGraph, calleeKey);
+  const kept = await mapBounded(results, FS_FAN_OUT_LIMIT, async (r) => {
     const callerFile = graphModule.parseSymbolKey(r.symbolKey).filePath;
-    return !callerFile || !isTestRoleCollateral(resolveRunnerPath(run.cwd, callerFile));
+    return !callerFile || !isTestRoleCollateral(await resolvePath(callerFile));
   });
+  return results.filter((_, index) => kept[index]);
 }
 
-function collectCallGraphImpact(
+async function collectCallGraphImpact(
   run: TurnEndRun,
   callGraph: FunctionCallGraph,
   graphModule: CallGraphModule,
-): CallGraphImpactSummary {
+): Promise<CallGraphImpactSummary> {
   const impactLines: string[] = [];
   const impactFindings: CallGraphImpactFinding[] = [];
+  const resolvePath = memoizedRunnerPathResolver(run.cwd);
   for (const filePath of run.files.slice(0, 5)) {
-    const calleeKeys = calleeKeysForFile(run, callGraph, graphModule, filePath).slice(0, 3);
+    const calleeKeys = (
+      await calleeKeysForFile(callGraph, graphModule, filePath, resolvePath)
+    ).slice(0, 3);
     for (const calleeKey of calleeKeys) {
-      const results = nonTestCallerImpact(run, callGraph, graphModule, calleeKey);
+      const results = await nonTestCallerImpact(callGraph, graphModule, calleeKey, resolvePath);
       if (results.length === 0) continue;
       impactFindings.push({ calleeKey, results });
       const summary = graphModule.formatImpact(results, run.cwd);
@@ -1076,7 +1169,7 @@ async function collectCallGraphImpactFindings(run: TurnEndRun): Promise<void> {
     await import("./project-diagnostics/runner-adapters/call-graph-impact.ts");
   const callGraph = run.deps.runtime.callGraph;
   if (!callGraph) return;
-  const { impactLines, impactFindings } = collectCallGraphImpact(run, callGraph, graphModule);
+  const { impactLines, impactFindings } = await collectCallGraphImpact(run, callGraph, graphModule);
   const { findings } = run;
   if (impactLines.length > 0) {
     findings.advisoryParts.push(
@@ -1101,12 +1194,12 @@ function startCallGraphImpactReport(run: TurnEndRun): Promise<void> | undefined 
   return undefined;
 }
 
-function writeProjectDiagnosticsDelta(run: TurnEndRun): void {
+async function writeProjectDiagnosticsDelta(run: TurnEndRun): Promise<void> {
   const { cwd } = run;
   const { runtime } = run.deps;
   const { projectDiagnosticsDelta, projectDiagnosticsSources } = run.findings;
   if (projectDiagnosticsDelta.length === 0) return;
-  writeProjectDiagnosticsDeltaReport(cwd, {
+  await writeProjectDiagnosticsDeltaReportAsync(cwd, {
     version: PROJECT_DIAGNOSTICS_CACHE_VERSION,
     cwd,
     generatedAt: new Date().toISOString(),
@@ -1119,19 +1212,22 @@ function writeProjectDiagnosticsDelta(run: TurnEndRun): void {
   });
 }
 
-function modifiedRangesByResolvedFile(run: TurnEndRun): ModifiedRangesByFile {
-  return new Map(
-    Object.entries(run.turnState.files).map(([file, state]) => [
-      normalizeMapKey(resolveRunnerPath(run.cwd, file)),
-      state.modifiedRanges,
-    ]),
+async function modifiedRangesByResolvedFile(run: TurnEndRun): Promise<ModifiedRangesByFile> {
+  const entries = await mapBounded(
+    Object.entries(run.turnState.files),
+    FS_FAN_OUT_LIMIT,
+    async ([file, state]) =>
+      [normalizeMapKey(await resolveRunnerPathAsync(run.cwd, file)), state.modifiedRanges] as const,
   );
+  return new Map(entries);
 }
 
-function fileSeqsByResolvedPath(run: TurnEndRun): Map<string, number> {
+async function fileSeqsByResolvedPath(run: TurnEndRun): Promise<Map<string, number>> {
+  const filePaths = await mapBounded(run.files, FS_FAN_OUT_LIMIT, async (file) =>
+    normalizeMapKey(await resolveRunnerPathAsync(run.cwd, file)),
+  );
   const fileSeqByPath = new Map<string, number>();
-  for (const file of run.files) {
-    const filePath = normalizeMapKey(resolveRunnerPath(run.cwd, file));
+  for (const filePath of filePaths) {
     fileSeqByPath.set(filePath, run.deps.runtime.getFileSeq(filePath));
   }
   return fileSeqByPath;
@@ -1179,8 +1275,8 @@ async function writeActionableWarnings(
       deltaOnly: !getFlag("lens-actionable-warning-all"),
       dbg,
     });
-    writeActionableWarningsReport(cacheManager, cwd, report);
-    appendActionableWarningsHistory(cwd, report);
+    await writeActionableWarningsReportAsync(cacheManager, cwd, report);
+    await appendActionableWarningsHistoryAsync(cwd, report);
     const advisory = formatActionableWarningsAdvisory(report);
     if (advisory) run.findings.advisoryParts.push(advisory);
     logActionableWarningsEvent({
@@ -1205,11 +1301,11 @@ async function writeActionableWarnings(
   }
 }
 
-function writeCodeQualityWarnings(
+async function writeCodeQualityWarnings(
   run: TurnEndRun,
   modifiedRangesByFile: ModifiedRangesByFile,
   fileSeqByPath: Map<string, number>,
-): void {
+): Promise<void> {
   const { cwd } = run;
   const { runtime, cacheManager, dbg } = run.deps;
   const startedAt = Date.now();
@@ -1224,8 +1320,8 @@ function writeCodeQualityWarnings(
       projectSeqEnd: runtime.projectSeq,
       fileSeqByPath,
     });
-    writeCodeQualityWarningsReport(cacheManager, cwd, qualityReport);
-    appendCodeQualityWarningsHistory(cwd, qualityReport);
+    await writeCodeQualityWarningsReportAsync(cacheManager, cwd, qualityReport);
+    await appendCodeQualityWarningsHistoryAsync(cwd, qualityReport);
     const advisory = formatCodeQualityWarningsAdvisory(qualityReport);
     if (advisory) run.findings.advisoryParts.push(advisory);
     logLatency({
@@ -1249,18 +1345,18 @@ async function writeAllWarningReports(
   startedAt: number,
 ): Promise<void> {
   await writeActionableWarnings(run, modifiedRangesByFile, fileSeqByPath, startedAt);
-  writeCodeQualityWarnings(run, modifiedRangesByFile, fileSeqByPath);
+  await writeCodeQualityWarnings(run, modifiedRangesByFile, fileSeqByPath);
 }
 
-function startWarningReports(run: TurnEndRun): Promise<void> | undefined {
+async function writeWarningReports(run: TurnEndRun): Promise<void> {
   const startedAt = Date.now();
-  const modifiedRangesByFile = modifiedRangesByResolvedFile(run);
-  const fileSeqByPath = fileSeqsByResolvedPath(run);
+  const modifiedRangesByFile = await modifiedRangesByResolvedFile(run);
+  const fileSeqByPath = await fileSeqsByResolvedPath(run);
   if (run.deps.getFlag("lens-actionable-warnings")) {
-    return writeAllWarningReports(run, modifiedRangesByFile, fileSeqByPath, startedAt);
+    await writeAllWarningReports(run, modifiedRangesByFile, fileSeqByPath, startedAt);
+    return;
   }
-  writeCodeQualityWarnings(run, modifiedRangesByFile, fileSeqByPath);
-  return undefined;
+  await writeCodeQualityWarnings(run, modifiedRangesByFile, fileSeqByPath);
 }
 
 function normalizedFileSeqRecord(runtime: RuntimeCoordinator): Record<string, number> {
@@ -1276,126 +1372,154 @@ function blockerContentOf(run: TurnEndRun): string | undefined {
   return blockerParts.length > 0 ? capTurnEndMessage(blockerParts.join("\n\n")) : undefined;
 }
 
-function refreshDuplicateGuardRecord(run: TurnEndRun, content: string): void {
+function refreshDuplicateGuardRecord(run: TurnEndRun, content: string): Promise<boolean> {
   const { cwd } = run;
   const { cacheManager, runtime } = run.deps;
-  const existingGuard = cacheManager.readCache(
-    "turn-end-findings",
+  return updateGitGuardRecordAsync({
+    cacheManager,
+    runtime,
     cwd,
-    isTurnEndFindingsCache,
-  )?.data;
-  if (!existingGuard) return;
-  const hasBlockerParts = run.findings.blockerParts.length > 0;
-  writeGitGuardRecord(cacheManager, runtime, cwd, {
-    ...existingGuard,
-    content,
-    blockerContent: blockerContentOf(run),
-    hasBlockers: hasBlockerParts || existingGuard.testFailures === true,
-    blockingFiles: hasBlockerParts ? existingGuard.affectedFiles : undefined,
-    projectSeqStart: runtime.turnStartProjectSeq,
-    projectSeqEnd: runtime.projectSeq,
-    fileSeqByPath: normalizedFileSeqRecord(runtime),
-    fileContentHashes: {},
-    consumed: false,
+    isRecord: isTurnEndFindingsCache,
+    build: (existingGuard) => {
+      if (!existingGuard) return undefined;
+      const hasBlockerParts = run.findings.blockerParts.length > 0;
+      return {
+        ...existingGuard,
+        content,
+        blockerContent: blockerContentOf(run),
+        hasBlockers: hasBlockerParts || existingGuard.testFailures === true,
+        blockingFiles: hasBlockerParts ? existingGuard.affectedFiles : undefined,
+        projectSeqStart: runtime.turnStartProjectSeq,
+        projectSeqEnd: runtime.projectSeq,
+        fileSeqByPath: normalizedFileSeqRecord(runtime),
+        fileContentHashes: {},
+        consumed: false,
+      };
+    },
   });
 }
 
-function suppressDuplicateFindings(run: TurnEndRun, content: string): void {
+async function suppressDuplicateFindings(run: TurnEndRun, content: string): Promise<void> {
   const { deps, cwd } = run;
   deps.dbg("turn_end: duplicate findings detected (same session), suppressing re-prompt");
-  if (deps.getFlag("lens-guard")) refreshDuplicateGuardRecord(run, content);
-  deps.cacheManager.clearTurnState(cwd, run.currentOwner);
+  if (deps.getFlag("lens-guard")) {
+    await refreshDuplicateGuardRecord(run, content);
+    if (!isCurrentRun(run)) return;
+  }
+  await deps.cacheManager.clearTurnStateAsync(cwd, run.currentOwner);
+  if (!isCurrentRun(run)) return;
   deps.runtime.fixedThisTurn.clear();
   deps.resetFormatService();
 }
 
-function cascadeNeighborsWithErrors(run: TurnEndRun, cascadeResults: CascadeResult[]): string[] {
-  return cascadeResults.flatMap((result) =>
-    result.neighbors
-      .filter((neighbor) => neighbor.diagnostics.length > 0)
-      .map((neighbor) => resolveRunnerPath(run.cwd, neighbor.filePath)),
+function cascadeNeighborsWithErrors(
+  run: TurnEndRun,
+  cascadeResults: CascadeResult[],
+): Promise<string[]> {
+  const neighbors = cascadeResults.flatMap((result) =>
+    result.neighbors.filter((neighbor) => neighbor.diagnostics.length > 0),
+  );
+  return mapBounded(neighbors, FS_FAN_OUT_LIMIT, (neighbor) =>
+    resolveRunnerPathAsync(run.cwd, neighbor.filePath),
   );
 }
 
-function writeGuardFindings(run: TurnEndRun, content: string, cascadeResults: CascadeResult[]) {
-  const { cwd, files } = run;
+function resolveTurnFiles(run: TurnEndRun): Promise<string[]> {
+  return mapBounded(run.files, FS_FAN_OUT_LIMIT, (file) => resolveRunnerPathAsync(run.cwd, file));
+}
+
+async function writeGuardFindings(
+  run: TurnEndRun,
+  content: string,
+  cascadeResults: CascadeResult[],
+): Promise<void> {
+  const { cwd } = run;
   const { cacheManager, runtime } = run.deps;
   const fileSeqByPath = normalizedFileSeqRecord(runtime);
-  const existingGuard = cacheManager.readCache(
-    "turn-end-findings",
-    cwd,
-    isPartialTurnEndFindingsCache,
-  )?.data;
   const blockingContent = blockerContentOf(run);
-  const affectedFiles = [
-    ...(existingGuard?.affectedFiles ?? []),
-    ...files.map((file) => resolveRunnerPath(cwd, file)),
-    ...cascadeNeighborsWithErrors(run, cascadeResults),
-  ];
-  writeGitGuardRecord(cacheManager, runtime, cwd, {
-    content: [content, existingGuard?.testFailureContent]
-      .filter((value): value is string => !!value)
-      .join("\n\n"),
-    blockerContent: blockingContent,
-    blockingFiles: run.findings.blockerParts.length > 0 ? affectedFiles : undefined,
-    hasBlockers: !!blockingContent || existingGuard?.testFailures === true,
-    affectedFiles,
-    sessionId: runtime.telemetrySessionId,
-    projectSeqStart: runtime.turnStartProjectSeq,
-    projectSeqEnd: runtime.projectSeq,
-    fileSeqByPath,
-    fileContentHashes: {},
-    consumed: false,
-    testFailures: existingGuard?.testFailures,
-    testFailureContent: existingGuard?.testFailureContent,
-    testFailureFiles: existingGuard?.testFailureFiles,
+  const resolvedFiles = await resolveTurnFiles(run);
+  const neighborsWithErrors = await cascadeNeighborsWithErrors(run, cascadeResults);
+  await updateGitGuardRecordAsync({
+    cacheManager,
+    runtime,
+    cwd,
+    isRecord: isPartialTurnEndFindingsCache,
+    build: (existingGuard) => {
+      const affectedFiles = [
+        ...(existingGuard?.affectedFiles ?? []),
+        ...resolvedFiles,
+        ...neighborsWithErrors,
+      ];
+      return {
+        content: [content, existingGuard?.testFailureContent]
+          .filter((value): value is string => !!value)
+          .join("\n\n"),
+        blockerContent: blockingContent,
+        blockingFiles: run.findings.blockerParts.length > 0 ? affectedFiles : undefined,
+        hasBlockers: !!blockingContent || existingGuard?.testFailures === true,
+        affectedFiles,
+        sessionId: runtime.telemetrySessionId,
+        projectSeqStart: runtime.turnStartProjectSeq,
+        projectSeqEnd: runtime.projectSeq,
+        fileSeqByPath,
+        fileContentHashes: {},
+        consumed: false,
+        testFailures: existingGuard?.testFailures,
+        testFailureContent: existingGuard?.testFailureContent,
+        testFailureFiles: existingGuard?.testFailureFiles,
+      };
+    },
   });
 }
 
-function writeAdvisoryFindings(run: TurnEndRun, content: string, cascadeResults: CascadeResult[]) {
+async function writeAdvisoryFindings(
+  run: TurnEndRun,
+  content: string,
+  cascadeResults: CascadeResult[],
+): Promise<void> {
   const { cwd } = run;
   const { cacheManager, runtime } = run.deps;
   const allAffectedFiles = [
-    ...run.files.map((file) => resolveRunnerPath(cwd, file)),
-    ...cascadeNeighborsWithErrors(run, cascadeResults),
+    ...(await resolveTurnFiles(run)),
+    ...(await cascadeNeighborsWithErrors(run, cascadeResults)),
   ];
   const affectedFiles = [...new Set(allAffectedFiles)].slice(0, MAX_ADVISORY_AFFECTED_FILES);
   const affectedFilesTruncated = new Set(allAffectedFiles).size > affectedFiles.length;
-  cacheManager.writeCache(
-    "turn-end-findings",
-    {
-      content,
-      affectedFiles,
-      affectedFilesTruncated,
-      provenance: snapshotAdvisoryProvenance({
-        cwd,
-        runtime,
-        generation: 0,
-        files: affectedFiles.map((file) => ({
-          path: file,
-          role: "affected" as const,
-        })),
-        truncated: affectedFilesTruncated,
-      }),
-    },
+  const provenance = await snapshotAdvisoryProvenanceAsync({
     cwd,
+    runtime,
+    generation: 0,
+    files: affectedFiles.map((file) => ({
+      path: file,
+      role: "affected" as const,
+    })),
+    truncated: affectedFilesTruncated,
+  });
+  if (!isCurrentRun(run)) return;
+  await withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
+    cacheManager.writeCacheAsync(
+      TURN_END_FINDINGS,
+      { content, affectedFiles, affectedFilesTruncated, provenance },
+      cwd,
+    ),
   );
 }
 
-function recordFindings(
+async function recordFindings(
   run: TurnEndRun,
   content: string,
   signature: string,
   cascadeResults: CascadeResult[],
-): void {
-  const { cwd, files } = run;
+): Promise<void> {
+  const { cwd } = run;
   const { cacheManager, runtime, getFlag } = run.deps;
   if (getFlag("lens-guard")) {
-    writeGuardFindings(run, content, cascadeResults);
+    await writeGuardFindings(run, content, cascadeResults);
   } else {
-    writeAdvisoryFindings(run, content, cascadeResults);
+    await writeAdvisoryFindings(run, content, cascadeResults);
   }
-  cacheManager.writeCache(
+  if (!isCurrentRun(run)) return;
+  await cacheManager.writeCacheAsync(
     "turn-end-findings-last",
     {
       signature,
@@ -1405,9 +1529,11 @@ function recordFindings(
     },
     cwd,
   );
+  const filePaths = await resolveTurnFiles(run);
+  if (!isCurrentRun(run)) return;
   emitLensTurnFindings({
     cwd,
-    filePaths: files.map((file) => resolveRunnerPath(cwd, file)),
+    filePaths,
     sessionId: runtime.telemetrySessionId,
     turnIndex: runtime.turnIndex,
     blockerSections: run.findings.blockerParts.length,
@@ -1416,9 +1542,9 @@ function recordFindings(
   });
 }
 
-function isDuplicateFindings(run: TurnEndRun, signature: string): boolean {
+async function isDuplicateFindings(run: TurnEndRun, signature: string): Promise<boolean> {
   const { cacheManager, runtime } = run.deps;
-  const last = cacheManager.readCache(
+  const last = await cacheManager.readCacheAsync(
     "turn-end-findings-last",
     run.cwd,
     isTurnEndFindingsSignature,
@@ -1428,7 +1554,10 @@ function isDuplicateFindings(run: TurnEndRun, signature: string): boolean {
   );
 }
 
-function persistFindings(run: TurnEndRun, cascadeResults: CascadeResult[]): "duplicate" | "done" {
+async function persistFindings(
+  run: TurnEndRun,
+  cascadeResults: CascadeResult[],
+): Promise<"duplicate" | "done"> {
   const { blockerParts, advisoryParts } = run.findings;
   const labeledAdvisoryParts = advisoryParts.map((p) => `${ADVISORY_LABEL}\n${p}`);
   const findingParts = [...blockerParts, ...labeledAdvisoryParts];
@@ -1439,22 +1568,24 @@ function persistFindings(run: TurnEndRun, cascadeResults: CascadeResult[]): "dup
   const content = capTurnEndMessage(findingParts.join("\n\n"));
   const sortedFiles = run.files.slice().sort((a, b) => a.localeCompare(b));
   const signature = `${sortedFiles.join("|")}::${content}`;
-  if (isDuplicateFindings(run, signature)) {
-    suppressDuplicateFindings(run, content);
+  if (await isDuplicateFindings(run, signature)) {
+    if (isCurrentRun(run)) await suppressDuplicateFindings(run, content);
     return "duplicate";
   }
-  recordFindings(run, content, signature, cascadeResults);
+  if (isCurrentRun(run)) await recordFindings(run, content, signature, cascadeResults);
   return "done";
 }
 
-function finishTurnEnd(run: TurnEndRun): void {
+async function finishTurnEnd(run: TurnEndRun): Promise<void> {
   const { deps, cwd, files } = run;
   const { runtime, cacheManager, getFlag } = deps;
   const { blockerParts, advisoryParts } = run.findings;
   if (blockerParts.length === 0) {
-    cacheManager.clearTurnState(cwd, run.currentOwner);
+    await cacheManager.clearTurnStateAsync(cwd, run.currentOwner);
+    if (!isCurrentRun(run)) return;
     if (getFlag("lens-guard") && advisoryParts.length === 0 && !runtime.gitGuardHasBlockers) {
-      clearOwnGuardRecord(deps, cwd);
+      await clearOwnGuardRecord(deps, cwd);
+      if (!isCurrentRun(run)) return;
     }
   }
   runtime.fixedThisTurn.clear();
@@ -1476,51 +1607,73 @@ function finishTurnEnd(run: TurnEndRun): void {
   deps.resetFormatService();
 }
 
+async function runTurnEnd(run: TurnEndRun): Promise<void> {
+  await sweepInlineBlockers(run);
+  if (!isCurrentRun(run)) return;
+  await collectUnresolvedBlockers(run);
+  if (!isCurrentRun(run)) return;
+  const cascadeResults = await mergeCascadeRuns(run);
+  if (!isCurrentRun(run)) return;
+  await launchTestRuns(run, cascadeResults);
+  if (!isCurrentRun(run)) return;
+  await markErrorDebt(run);
+  const callGraphReport = startCallGraphImpactReport(run);
+  if (callGraphReport) await callGraphReport;
+  if (!isCurrentRun(run)) return;
+  await writeProjectDiagnosticsDelta(run);
+  await writeWarningReports(run);
+  if (!isCurrentRun(run)) return;
+  await run.deps.cacheManager.incrementTurnCycleAsync(run.cwd, run.currentOwner);
+  if (!isCurrentRun(run)) return;
+  if ((await persistFindings(run, cascadeResults)) === "duplicate") return;
+  if (!isCurrentRun(run)) return;
+  await finishTurnEnd(run);
+}
+
 export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
   void updateHeartbeat().catch(() => {});
   const cwd = deps.ctxCwd ?? process.cwd();
+  const sessionGeneration = deps.runtime.sessionGeneration;
   const currentOwner = resolveTurnOwner(deps);
-  const turnState = claimTurnState(deps, cwd, currentOwner);
-  if (!turnState) return;
+  const turnState = await claimTurnState(deps, cwd, currentOwner);
+  if (!turnState || !deps.runtime.isCurrentSession(sessionGeneration)) return;
   const files = Object.keys(turnState.files);
   if (files.length === 0 && !deps.runtime.hasCascadeRuns()) {
-    endIdleTurn(deps, cwd);
+    await endIdleTurn(deps, cwd, sessionGeneration);
     return;
   }
   cancelIdleResetForActiveEditing(deps);
   deps.dbg(
     `turn_end: ${files.length} file(s) modified, cycles: ${turnState.turnCycles}/${turnState.maxCycles}`,
   );
-  if (deps.cacheManager.isMaxCyclesExceeded(cwd)) {
-    forceThroughMaxCycles(deps, cwd, currentOwner);
+  const maxCyclesExceeded = await deps.cacheManager.isMaxCyclesExceededAsync(cwd);
+  if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
+  if (maxCyclesExceeded) {
+    await forceThroughMaxCycles(deps, cwd, currentOwner, sessionGeneration);
     return;
   }
-
-  const run: TurnEndRun = {
-    deps,
-    cwd,
-    currentOwner,
-    turnState,
-    files,
-    turnEndStart: Date.now(),
-    findings: {
-      blockerParts: [],
-      advisoryParts: [],
-      projectDiagnosticsDelta: [],
-      projectDiagnosticsSources: new Set(),
-    },
-  };
-  await sweepInlineBlockers(run);
-  collectUnresolvedBlockers(run);
-  const cascadeResults = await mergeCascadeRuns(run);
-  launchTestRuns(run, cascadeResults);
-  markErrorDebt(run);
-  const callGraphReport = startCallGraphImpactReport(run);
-  if (callGraphReport) await callGraphReport;
-  writeProjectDiagnosticsDelta(run);
-  const warningReports = startWarningReports(run);
-  if (warningReports) await warningReports;
-  deps.cacheManager.incrementTurnCycle(cwd, currentOwner);
-  if (persistFindings(run, cascadeResults) === "duplicate") return;
-  finishTurnEnd(run);
+  let resolveCompletion = (): void => {};
+  const completion = new Promise<void>((resolve) => {
+    resolveCompletion = resolve;
+  });
+  try {
+    await runTurnEnd({
+      deps,
+      cwd,
+      currentOwner,
+      sessionGeneration,
+      turnState,
+      files,
+      turnEndStart: Date.now(),
+      findings: {
+        blockerParts: [],
+        advisoryParts: [],
+        projectDiagnosticsDelta: [],
+        projectDiagnosticsSources: new Set(),
+      },
+      completion,
+    });
+  } finally {
+    resolveCompletion();
+  }
 }

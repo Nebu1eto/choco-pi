@@ -468,7 +468,9 @@ test("tsconfig path aliases and project references resolve without blocking fs",
         const resolution = await loadImportResolution(root, "typescript", importer, sources);
         hasModuleGraph = resolution.moduleGraph !== null;
         for (const source of sources) {
-          resolved.push(resolveImportToFiles(root, importer, "typescript", source, resolution));
+          resolved.push(
+            await resolveImportToFiles(root, importer, "typescript", source, resolution),
+          );
         }
       },
     );

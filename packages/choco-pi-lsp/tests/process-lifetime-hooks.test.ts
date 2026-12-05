@@ -108,7 +108,7 @@ if (${JSON.stringify(mode)} === "exit") {
   console.log(JSON.stringify({ pendingListeners }));
   process.exit(0);
 }
-builder.flushReviewGraphPersistsForTests();
+await builder.flushReviewGraphPersistsForTests();
 console.log(JSON.stringify({
   pendingListeners,
   drainedListeners: process.listenerCount("exit") - before,
@@ -146,7 +146,7 @@ test("pending review-graph persists are still flushed at process exit", async ()
     assert.ok(Number(report.pendingListeners) >= 1, JSON.stringify(report));
     const pathReport = await runChild(
       `const b = await import(${JSON.stringify(builderUrl)});
-       console.log(JSON.stringify({ cachePath: b.reviewGraphCachePath(${JSON.stringify(cwd)}) }));`,
+       console.log(JSON.stringify({ cachePath: await b.reviewGraphCachePath(${JSON.stringify(cwd)}) }));`,
       root,
     );
     await access(String(pathReport.cachePath));

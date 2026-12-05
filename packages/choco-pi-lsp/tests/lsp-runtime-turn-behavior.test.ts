@@ -16,14 +16,14 @@ import { getEffectiveLspIdleResetMs, handleTurnEnd } from "../clients/runtime-tu
 import { RUNNERS, TestRunnerClient, type TestResult } from "../clients/test-runner-client.ts";
 
 class ScriptedTestRunner extends TestRunnerClient {
-  override getTestRunTarget(sourceFilePath: string, cwd: string) {
-    if (!sourceFilePath.endsWith("a.ts")) return null;
-    return {
+  override getTestRunTargetAsync(sourceFilePath: string, cwd: string) {
+    if (!sourceFilePath.endsWith("a.ts")) return Promise.resolve(null);
+    return Promise.resolve({
       testFile: join(cwd, "a.test.ts"),
       runner: "vitest",
       config: RUNNERS.vitest,
       strategy: "related" as const,
-    };
+    });
   }
 
   override runTestFileAsync(testFile: string): Promise<TestResult> {
@@ -39,12 +39,14 @@ class ScriptedTestRunner extends TestRunnerClient {
     });
   }
 
-  override suggestTestFiles(sourceFiles: string[]) {
-    return sourceFiles.map((sourceFile) => ({
-      testFile: sourceFile.replace(".ts", ".test.ts"),
-      sourceFile,
-      runner: "vitest",
-    }));
+  override suggestTestFilesAsync(sourceFiles: string[]) {
+    return Promise.resolve(
+      sourceFiles.map((sourceFile) => ({
+        testFile: sourceFile.replace(".ts", ".test.ts"),
+        sourceFile,
+        runner: "vitest",
+      })),
+    );
   }
 }
 

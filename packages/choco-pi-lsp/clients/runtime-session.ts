@@ -17,14 +17,14 @@ import { resetLazyInstallAttempts } from "./dispatch/runners/utils/lazy-installe
 import { resetDispatchAvailabilityState } from "./dispatch/runners/utils/runner-helpers.ts";
 import type { FileKind } from "./file-kinds.ts";
 import { clearAllSessions as clearFileTimeSessions } from "./file-time.ts";
-import { getGlobalPiLensDir, getProjectDataDir } from "./file-utils.ts";
+import { getGlobalPiLensDir, getProjectDataDirAsync } from "./file-utils.ts";
 import type { GoClient } from "./go-client.ts";
 import { sweepAtomicWriteStages } from "./instance-reaper.ts";
 import { canRunStartupHeavyScans, type ProjectLanguageProfile } from "./language-policy.ts";
 import { detectProjectLanguageProfile, getDefaultStartupTools } from "./language-profile.ts";
 import { registerIdleTimerRelease } from "./idle-timer-release.ts";
 import { logLatency } from "./latency-logger.ts";
-import { runLogCleanup } from "./log-cleanup.ts";
+import { runLogCleanupAsync } from "./log-cleanup.ts";
 import type { LSPShutdownOptions } from "./lsp/client.ts";
 import { initLSPConfig, loadLSPConfig } from "./lsp/config.ts";
 import { loadLspService } from "./lsp-lazy.ts";
@@ -33,34 +33,34 @@ import type { OpengrepClient } from "./opengrep-client.ts";
 import { resetManagedToolRefreshSession } from "./installer/managed-tool-refresh-session.ts";
 import { _resetPackageManagerCache } from "./package-manager.ts";
 import { isAtOrAboveHomeDir } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
 import { isPrintMode } from "./print-mode.ts";
 import {
   type ProjectSequenceBase,
   type ProjectSequenceIndex,
-  readLatestProjectSequence,
   readLatestProjectSequenceAsync,
 } from "./project-changes.ts";
 import {
-  getProjectSnapshotPath,
+  getProjectSnapshotPathsAsync,
   hydrateRuntimeFromProjectSnapshot,
   isProjectSnapshotFresh,
   isProjectSnapshotMetaStale,
-  loadProjectSnapshot,
+  loadProjectSnapshotAsync,
   PROJECT_SNAPSHOT_VERSION,
   type ProjectSnapshot,
-  readProjectSnapshotMeta,
-  saveRuntimeProjectSnapshot,
+  readProjectSnapshotMetaAsync,
+  saveRuntimeProjectSnapshotAsync,
 } from "./project-snapshot.ts";
 import { clearTsconfigPathsCache } from "./review-graph/tsconfig-paths.ts";
 import type { RuffClient } from "./ruff-client.ts";
-import { scanProjectRules } from "./rules-scanner.ts";
+import { scanProjectRulesAsync } from "./rules-scanner.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import type { RustClient } from "./rust-client.ts";
 import { resetSafeSpawnWindowsCommandCache } from "./safe-spawn.ts";
 import { runLanguageServerPrewarm, shouldPrewarmLanguageServers } from "./session-warmup-config.ts";
-import { getSlowFsVerdict, isSlowFs, slowFsDegradationNotice } from "./slow-fs.ts";
+import { getSlowFsVerdictAsync, slowFsDegradationNotice } from "./slow-fs.ts";
 import {
-  countRecentSmells,
+  countRecentSmellsAsync,
   formatSmellsSessionStartLine,
   resetSmellsSessionState,
 } from "./smells-rollup.ts";
@@ -130,8 +130,8 @@ async function resolveSnapshotRoot(cwd: string): Promise<string> {
   return nearest;
 }
 
-function snapshotSequenceBase(root: string): ProjectSequenceBase | undefined {
-  const meta = readProjectSnapshotMeta(root);
+async function snapshotSequenceBase(root: string): Promise<ProjectSequenceBase | undefined> {
+  const meta = await readProjectSnapshotMetaAsync(root);
   if (!meta || meta.version !== PROJECT_SNAPSHOT_VERSION) return undefined;
   const index = meta.sequenceIndex;
   if (!index) return undefined;
@@ -142,12 +142,12 @@ function snapshotSequenceBase(root: string): ProjectSequenceBase | undefined {
   };
 }
 
-function loadSnapshotBodyUnlessStale(args: {
+async function loadSnapshotBodyUnlessStale(args: {
   root: string;
   currentProjectSeq: number;
   dbg: (msg: string) => void;
-}): LoadSnapshotBodyUnlessStaleResultContract {
-  const meta = readProjectSnapshotMeta(args.root);
+}): Promise<LoadSnapshotBodyUnlessStaleResultContract> {
+  const meta = await readProjectSnapshotMetaAsync(args.root);
   if (meta && isProjectSnapshotMetaStale(meta, args.currentProjectSeq)) {
     args.dbg(
       `project_snapshot: meta gate stale (metaSeq=${meta.seq} metaVersion=${meta.version} current=${args.currentProjectSeq}) — skipping body parse`,
@@ -157,7 +157,7 @@ function loadSnapshotBodyUnlessStale(args: {
   }
 
   return {
-    snapshot: loadProjectSnapshot(args.root),
+    snapshot: await loadProjectSnapshotAsync(args.root),
     skippedStale: false,
   };
 }
@@ -173,11 +173,12 @@ function describeSnapshotMiss(snapshot: ProjectSnapshot | null, currentProjectSe
 function logProjectSnapshotProbe(args: {
   dbg: (msg: string) => void;
   root: string;
+  snapshotPath: string;
   currentProjectSeq: number;
   snapshot: ProjectSnapshot | null;
 }): void {
   args.dbg(
-    `project_snapshot: probe root=${args.root} path=${getProjectSnapshotPath(args.root)} currentSeq=${args.currentProjectSeq}`,
+    `project_snapshot: probe root=${args.root} path=${args.snapshotPath} currentSeq=${args.currentProjectSeq}`,
   );
   if (isProjectSnapshotFresh(args.snapshot, args.currentProjectSeq)) {
     args.dbg(
@@ -278,6 +279,40 @@ async function readSequenceWithBudget(args: {
   };
 }
 
+type WarmLspService = ReturnType<Awaited<ReturnType<typeof loadLspService>>["getLSPService"]>;
+
+type WarmFileOutcome = "loaded" | "error" | "stale";
+
+async function warmOneFile(
+  cwd: string,
+  relPath: string,
+  lspService: WarmLspService,
+  isCurrent: () => boolean,
+  dbg: (msg: string) => void,
+): Promise<WarmFileOutcome> {
+  const filePath = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
+  const exists = await pathExists(filePath);
+  if (!isCurrent()) return "stale";
+  if (!exists) {
+    dbg(`session_start lsp-warm: not found: ${relPath}`);
+    return "error";
+  }
+  try {
+    const content = await nodeFs.promises.readFile(filePath, "utf-8");
+    if (!isCurrent()) return "stale";
+    await lspService.touchFile(filePath, content, {
+      diagnostics: "none",
+      source: "startup-warm",
+      clientScope: "primary",
+      maxClientWaitMs: 2000,
+    });
+    return "loaded";
+  } catch (err) {
+    dbg(`session_start lsp-warm: error ${relPath}: ${String(err)}`);
+    return "error";
+  }
+}
+
 async function igniteWarmFiles(
   cwd: string,
   warmFiles: string[],
@@ -296,27 +331,13 @@ async function igniteWarmFiles(
     let loaded = 0;
     let errors = 0;
 
+    const isCurrent = (): boolean => runtime.isCurrentSession(sessionGeneration);
     for (const relPath of warmFiles) {
-      if (!runtime.isCurrentSession(sessionGeneration)) return;
-      const filePath = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
-      if (!nodeFs.existsSync(filePath)) {
-        dbg(`session_start lsp-warm: not found: ${relPath}`);
-        errors++;
-        continue;
-      }
-      try {
-        const content = nodeFs.readFileSync(filePath, "utf-8");
-        await lspService.touchFile(filePath, content, {
-          diagnostics: "none",
-          source: "startup-warm",
-          clientScope: "primary",
-          maxClientWaitMs: 2000,
-        });
-        loaded++;
-      } catch (err) {
-        dbg(`session_start lsp-warm: error ${relPath}: ${String(err)}`);
-        errors++;
-      }
+      if (!isCurrent()) return;
+      const outcome = await warmOneFile(cwd, relPath, lspService, isCurrent, dbg);
+      if (outcome === "stale") return;
+      if (outcome === "loaded") loaded++;
+      else errors++;
     }
 
     dbg(`session_start lsp-warm: ${loaded}/${total} opened (${errors} err)`);
@@ -475,14 +496,19 @@ async function probePrettierInstall(
 
 type TodoScannerLike = {
   scanDirectory: (root: string) => Promise<{ items: unknown[] }>;
-  scanFile?: (filePath: string) => unknown[];
+  scanFile?: (filePath: string) => Promise<unknown[]>;
 };
 
-function scanOneTodoFile(scanner: TodoScannerLike, filePath: string, items: unknown[]): void {
+async function scanOneTodoFile(
+  scanner: TodoScannerLike,
+  filePath: string,
+  items: unknown[],
+): Promise<void> {
   if (!isFunction(scanner.scanFile)) return;
   try {
-    const result = scanner.scanFile(filePath);
-    if (Array.isArray(result)) items.push(...result);
+    const result = await scanner.scanFile(filePath);
+    if (!Array.isArray(result)) return;
+    for (const item of result) items.push(item);
   } catch {}
 }
 
@@ -507,9 +533,8 @@ async function collectTodoBaselineItems(
     const deadline = createDeadline(8);
     for (const file of files) {
       if (!stillCurrent()) return items;
-      callClient(scanner, (todo) => {
-        scanOneTodoFile(todo, file, items);
-      });
+      await callClient(scanner, (todo) => scanOneTodoFile(todo, file, items));
+      if (!stillCurrent()) return items;
       await yieldIfOverBudget(deadline);
     }
   } catch {
@@ -565,6 +590,7 @@ interface ProjectScope {
   snapshotRoot: string;
   startupScan: StartupScanContext;
   languageProfile: LanguageProfile;
+  slowFilesystem: boolean;
 }
 
 interface AnalysisRoots {
@@ -583,7 +609,10 @@ interface CallGraphIdentity {
   reviewGraphSignature: string;
 }
 
-type StartupScanScope = Pick<ProjectScope, "sessionGeneration" | "analysisRoot" | "snapshotRoot">;
+type StartupScanScope = Pick<
+  ProjectScope,
+  "sessionGeneration" | "analysisRoot" | "snapshotRoot" | "slowFilesystem"
+>;
 
 interface StartupScanTasks extends StartupScanScope {
   readonly deps: SessionStartDeps;
@@ -664,38 +693,40 @@ async function rebuildWordIndex(
   }
   if (!isCurrent()) return undefined;
   runtime.wordIndex = rebuiltIndex;
-  saveRuntimeProjectSnapshot({ cwd: snapshotRoot, runtime, dbg });
+  await saveRuntimeProjectSnapshotAsync({ cwd: snapshotRoot, runtime, dbg, isCurrent });
+  if (!isCurrent()) return undefined;
   dbg(
     `session_start word-index: rebuilt (absent/stale, seq=${timings.effectiveSeq}) ` +
-      `${runtime.wordIndex.docCount} files, ${runtime.wordIndex.postings.size} tokens (${Date.now() - timings.startMs}ms)`,
+      `${rebuiltIndex.docCount} files, ${rebuiltIndex.postings.size} tokens (${Date.now() - timings.startMs}ms)`,
   );
   logWordIndex({
     phase: "full_rebuild",
     cwd: snapshotRoot,
     trigger: "session_start",
     durationMs: Date.now() - timings.startMs,
-    indexedFileCount: runtime.wordIndex.docCount,
-    tokens: runtime.wordIndex.postings.size,
-    truncated: runtime.wordIndex.truncated,
+    indexedFileCount: rebuiltIndex.docCount,
+    tokens: rebuiltIndex.postings.size,
+    truncated: rebuiltIndex.truncated,
     skipped: docs.skipped,
   });
   return {
     mode: "full",
-    refreshed: runtime.wordIndex.docCount,
+    refreshed: rebuiltIndex.docCount,
     dropped: 0,
     skipped: docs.skipped,
     reused: 0,
   };
 }
 
-function adoptRefreshedWordIndex(
+async function adoptRefreshedWordIndex(
   args: WordIndexRefreshArgs,
   snapshot: ProjectSnapshot,
   index: WordIndex,
   result: IncrementalRefreshDone,
   timings: WordIndexTimings & { deserializeMs: number; serializedTruncated: boolean | undefined },
-): WordIndexWarmupResult {
-  const { runtime, snapshotRoot, dbg } = args;
+): Promise<WordIndexWarmupResult | undefined> {
+  const { runtime, sessionGeneration, snapshotRoot, dbg } = args;
+  const isCurrent = () => runtime.isCurrentSession(sessionGeneration);
   const { startMs, effectiveSeq, snapshotLoadMs, deserializeMs } = timings;
   runtime.wordIndex = index;
   let snapshotSaveSyncMs = 0;
@@ -706,7 +737,8 @@ function adoptRefreshedWordIndex(
     timings.serializedTruncated !== index.truncated
   ) {
     const serializeSaveEnqueueStartMs = Date.now();
-    saveRuntimeProjectSnapshot({ cwd: snapshotRoot, runtime, dbg });
+    await saveRuntimeProjectSnapshotAsync({ cwd: snapshotRoot, runtime, dbg, isCurrent });
+    if (!isCurrent()) return undefined;
     snapshotSaveSyncMs = Date.now() - serializeSaveEnqueueStartMs;
   }
   const phases =
@@ -778,10 +810,8 @@ async function refreshSnapshotWordIndex(
     }
     const serializedTruncated = serialized.truncated;
     const adoptTimings = { ...timings, deserializeMs, serializedTruncated };
-    return {
-      kind: "refreshed",
-      result: adoptRefreshedWordIndex(args, snapshot, index, result, adoptTimings),
-    };
+    const adopted = await adoptRefreshedWordIndex(args, snapshot, index, result, adoptTimings);
+    return adopted ? { kind: "refreshed", result: adopted } : { kind: "superseded" };
   } catch (err) {
     if (!isCurrent()) {
       dbg("session_start word-index: incremental refresh superseded");
@@ -802,10 +832,13 @@ async function buildOrRefreshWordIndex(
   const { runtime, sessionGeneration, snapshotRoot } = args;
   if (!runtime.isCurrentSession(sessionGeneration)) return undefined;
   const startMs = Date.now();
-  const latestSeq = readLatestProjectSequence(snapshotRoot, snapshotSequenceBase(snapshotRoot));
+  const base = await snapshotSequenceBase(snapshotRoot);
+  const latestSeq = await readLatestProjectSequenceAsync(snapshotRoot, base);
+  if (!runtime.isCurrentSession(sessionGeneration)) return undefined;
   const effectiveSeq = runtime.projectSeq ?? latestSeq.projectSeq;
   const snapshotLoadStartMs = Date.now();
-  const snapshot = loadProjectSnapshot(snapshotRoot);
+  const snapshot = await loadProjectSnapshotAsync(snapshotRoot);
+  if (!runtime.isCurrentSession(sessionGeneration)) return undefined;
   const timings = { startMs, effectiveSeq, snapshotLoadMs: Date.now() - snapshotLoadStartMs };
   const serialized = snapshot?.wordIndex;
   const incremental: IncrementalOutcome =
@@ -877,7 +910,7 @@ async function scanTodoBaseline(tasks: StartupScanTasks): Promise<void> {
   );
   if (!isCurrentScanTask(tasks)) return;
   tasks.deps.dbg(`session_start TODO scan: ${items.length} items (baseline stored)`);
-  tasks.deps.cacheManager.writeCache("todo-baseline", { items }, analysisRoot);
+  await tasks.deps.cacheManager.writeCacheAsync("todo-baseline", { items }, analysisRoot);
 }
 
 async function scanOpengrep(tasks: StartupScanTasks): Promise<void> {
@@ -891,9 +924,9 @@ async function scanOpengrep(tasks: StartupScanTasks): Promise<void> {
     return;
   }
   if (!isCurrent()) return;
-  const cached = cacheManager.readCache("opengrep", analysisRoot, isOpengrepResult);
+  const cached = await cacheManager.readCacheAsync("opengrep", analysisRoot, isOpengrepResult);
+  if (!isCurrent()) return;
   if (cached) {
-    if (!isCurrent()) return;
     dbg(`session_start opengrep: cache hit (${cached.data.findings.length} findings)`);
     return;
   }
@@ -901,16 +934,17 @@ async function scanOpengrep(tasks: StartupScanTasks): Promise<void> {
   const result = await opengrepClient.client.scan(analysisRoot);
   if (!isCurrent()) return;
   if (result.success) {
-    cacheManager.writeCache("opengrep", result, analysisRoot, {
+    await cacheManager.writeCacheAsync("opengrep", result, analysisRoot, {
       scanDurationMs: Date.now() - startMs,
     });
+    if (!isCurrent()) return;
   }
   dbg(`session_start opengrep: ${result.findings.length} findings (${Date.now() - startMs}ms)`);
 }
 
 function scheduleOpengrepScan(tasks: StartupScanTasks): void {
   const isSubagent = isSubagentSession();
-  const skipHeavyweightScans = isSlowFs(tasks.analysisRoot) || isSubagent;
+  const skipHeavyweightScans = tasks.slowFilesystem || isSubagent;
   if (!skipHeavyweightScans) {
     void runStartupTask(tasks, "opengrep", () => scanOpengrep(tasks));
     return;
@@ -929,7 +963,8 @@ async function buildStartupCallGraph(
   const { FactStore } = await import("./dispatch/fact-store.ts");
   const { buildOrUpdateGraph, extractSymbolsAndRefsFromGraph, getReviewGraphCacheIdentity } =
     await import("./review-graph/builder.ts");
-  const { buildCallGraph, saveCallGraph, loadCallGraph } = await import("./call-graph.ts");
+  const { buildCallGraph, saveCallGraphAsync, loadCallGraphAsync } =
+    await import("./call-graph.ts");
   if (!isCurrentScanTask(tasks)) return undefined;
   const startMs = Date.now();
   const graph = await buildOrUpdateGraph(analysisRoot, [], new FactStore());
@@ -943,7 +978,8 @@ async function buildStartupCallGraph(
     reviewGraphVersion: identity.version,
     reviewGraphSignature: identity.signature,
   };
-  const cached = loadCallGraph(snapshotRoot, { ...callGraphIdentity });
+  const cached = await loadCallGraphAsync(snapshotRoot, { ...callGraphIdentity });
+  if (!isCurrentScanTask(tasks)) return undefined;
   if (cached) {
     runtime.callGraph = cached.graph;
     dbg(
@@ -954,7 +990,8 @@ async function buildStartupCallGraph(
   const { allSymbols, allRefs, coverage } = extractSymbolsAndRefsFromGraph(graph);
   const callGraph = buildCallGraph(allSymbols, allRefs, coverage);
   runtime.callGraph = callGraph;
-  saveCallGraph(snapshotRoot, callGraph, { ...callGraphIdentity });
+  await saveCallGraphAsync(snapshotRoot, callGraph, { ...callGraphIdentity });
+  if (!isCurrentScanTask(tasks)) return undefined;
   dbg(
     `session_start call-graph: built ${callGraph.edges.length} edges, ${callGraph.callers.size} callee entries (${Date.now() - startMs}ms)`,
   );
@@ -969,7 +1006,7 @@ async function buildStartupCodebaseModel(
   const { runtime, dbg } = tasks.deps;
   const callGraphIdentity = await callGraphTask;
   if (!callGraphIdentity || !isCurrentScanTask(tasks) || !runtime.callGraph) return;
-  const { buildCodebaseModel, saveCodebaseModel, DEFAULT_CODEBASE_MODEL_TOKEN_BUDGET } =
+  const { buildCodebaseModel, saveCodebaseModelAsync, DEFAULT_CODEBASE_MODEL_TOKEN_BUDGET } =
     await import("./codebase-model.ts");
   if (!isCurrentScanTask(tasks) || !runtime.callGraph) return;
   const model = await buildCodebaseModel(
@@ -979,7 +1016,8 @@ async function buildStartupCodebaseModel(
     callGraphIdentity,
   );
   if (!isCurrentScanTask(tasks)) return;
-  saveCodebaseModel(snapshotRoot, model);
+  await saveCodebaseModelAsync(snapshotRoot, model);
+  if (!isCurrentScanTask(tasks)) return;
   const top3 = model.entries
     .slice(0, 3)
     .map((e) => e.name)
@@ -999,7 +1037,12 @@ async function scanStartupExports(tasks: StartupScanTasks): Promise<void> {
   if (!isCurrentScanTask(tasks)) return;
   dbg(`session_start exports scan: ${exports.size} functions found`);
   for (const [name, file] of exports) runtime.cachedExports.set(name, file);
-  saveRuntimeProjectSnapshot({ cwd: snapshotRoot, runtime, dbg });
+  await saveRuntimeProjectSnapshotAsync({
+    cwd: snapshotRoot,
+    runtime,
+    dbg,
+    isCurrent: () => isCurrentScanTask(tasks),
+  });
 }
 
 async function refreshStartupWordIndex(tasks: StartupScanTasks): Promise<void> {
@@ -1022,6 +1065,7 @@ function scheduleStartupScans(
     sessionGeneration: scope.sessionGeneration,
     analysisRoot: scope.analysisRoot,
     snapshotRoot: scope.snapshotRoot,
+    slowFilesystem: scope.slowFilesystem,
   };
   const canRunJsTsHeavyScans = canRunStartupHeavyScans(scope.languageProfile, "jsts");
   const scanNames = canRunJsTsHeavyScans ? ["todo", "ast-grep exports", "project index"] : ["todo"];
@@ -1311,7 +1355,8 @@ async function resolveWarmupScanContext(
   const warmupDbg = deps.dbg;
   const warmupCwd = owner.cwd;
   const { startupScanModule, warmupSnapshotRoot, warmupStartedAt, scanContextStartedAt } = request;
-  const cachedVerdict = loadProjectSnapshot(warmupSnapshotRoot)?.startupScan;
+  const cachedVerdict = (await loadProjectSnapshotAsync(warmupSnapshotRoot))?.startupScan;
+  if (!isSessionOwner(deps, owner)) return undefined;
   if (cachedVerdict && startupScanModule.isStartupScanVerdictFresh(cachedVerdict)) {
     const scan = { ...cachedVerdict, cwd: path.resolve(warmupCwd) };
     const reason = scan.reason ? `, reason=${scan.reason}` : "";
@@ -1332,12 +1377,14 @@ async function resolveWarmupScanContext(
   warmupDbg(
     `warmup: scan-context done in ${Date.now() - warmupStartedAt}ms (canWarm=${scan.canWarmCaches})`,
   );
-  saveRuntimeProjectSnapshot({
+  await saveRuntimeProjectSnapshotAsync({
     cwd: warmupSnapshotRoot,
     runtime: deps.runtime,
     startupScan: scan,
     dbg: warmupDbg,
+    isCurrent: () => isSessionOwner(deps, owner),
   });
+  if (!isSessionOwner(deps, owner)) return undefined;
   logWarmupScanContext(warmupCwd, scanContextStartedAt);
   return scan;
 }
@@ -1404,31 +1451,44 @@ function resetSessionState(
   });
 }
 
-function scheduleDeferredLogCleanup(deps: SessionStartDeps, startupMode: StartupMode): void {
-  const cleanupCwd = deps.ctxCwd ?? process.cwd();
+function scheduleDeferredLogCleanup(
+  deps: SessionStartDeps,
+  startupMode: StartupMode,
+  owner: SessionOwner,
+): void {
   setImmediate(() => {
-    const logCleanupStartedAt = Date.now();
-    try {
-      const logCleanup = runLogCleanup(deps.dbg);
-      logLatency({
-        type: "phase",
-        phase: "session_start_log_cleanup",
-        filePath: cleanupCwd,
-        startedAt: new Date(logCleanupStartedAt).toISOString(),
-        durationMs: Date.now() - logCleanupStartedAt,
-        metadata: {
-          mode: startupMode,
-          reason: deps.sessionReason,
-          deferred: true,
-        },
-      });
-      if (logCleanup.cleaned > 0 || logCleanup.rotated > 0) {
-        deps.notify(`🧹 ${logCleanup.report}`, "info");
-      }
-    } catch (err) {
-      deps.dbg(`session_start: deferred log cleanup failed: ${String(err)}`);
-    }
+    void runDeferredLogCleanup(deps, startupMode, owner);
   });
+}
+
+async function runDeferredLogCleanup(
+  deps: SessionStartDeps,
+  startupMode: StartupMode,
+  owner: SessionOwner,
+): Promise<void> {
+  const logCleanupStartedAt = Date.now();
+  try {
+    const logCleanup = await runLogCleanupAsync(deps.dbg);
+    if (!isSessionOwner(deps, owner)) return;
+    logLatency({
+      type: "phase",
+      phase: "session_start_log_cleanup",
+      filePath: owner.cwd,
+      startedAt: new Date(logCleanupStartedAt).toISOString(),
+      durationMs: Date.now() - logCleanupStartedAt,
+      metadata: {
+        mode: startupMode,
+        reason: deps.sessionReason,
+        deferred: true,
+      },
+    });
+    if (logCleanup.cleaned > 0 || logCleanup.rotated > 0) {
+      deps.notify(`🧹 ${logCleanup.report}`, "info");
+    }
+  } catch (err) {
+    if (!isSessionOwner(deps, owner)) return;
+    deps.dbg(`session_start: deferred log cleanup failed: ${String(err)}`);
+  }
 }
 
 function resetLspForSession(deps: SessionStartDeps): void {
@@ -1440,17 +1500,17 @@ function resetLspForSession(deps: SessionStartDeps): void {
   );
 }
 
-function sweepStaleAtomicWriteStages(cwd: string): void {
-  const projectDataDir = getProjectDataDir(cwd);
+async function sweepStaleAtomicWriteStages(cwd: string): Promise<void> {
+  const projectDataDir = await getProjectDataDirAsync(cwd);
   const globalDir = getGlobalPiLensDir();
-  void sweepAtomicWriteStages([
+  await sweepAtomicWriteStages([
     projectDataDir,
     path.join(projectDataDir, "cache"),
     path.join(projectDataDir, "sessions"),
     globalDir,
     path.join(globalDir, "bin"),
     path.join(globalDir, "tools"),
-  ]).catch(() => {});
+  ]);
 }
 
 async function readSessionSequence(
@@ -1461,9 +1521,11 @@ async function readSessionSequence(
 ): Promise<SessionSequence | undefined> {
   const { runtime, dbg } = deps;
   const { cwd, sessionGeneration } = owner;
+  const base = await snapshotSequenceBase(snapshotRoot);
+  if (!isSessionOwner(deps, owner)) return undefined;
   const { latestSeq, timedOut } = await readSequenceWithBudget({
     snapshotRoot,
-    base: snapshotSequenceBase(snapshotRoot),
+    base,
     cwd,
     runtime,
     sessionGeneration,
@@ -1486,25 +1548,26 @@ async function readSessionSequence(
   return { freshnessSeq: timedOut ? UNKNOWN_PROJECT_SEQ : effectiveSeq, timedOut };
 }
 
-function snapshotFileBytes(snapshotRoot: string): number {
+async function snapshotFileBytes(snapshotPath: string): Promise<number> {
   try {
-    return nodeFs.statSync(getProjectSnapshotPath(snapshotRoot)).size;
+    return (await nodeFs.promises.stat(snapshotPath)).size;
   } catch {
     return 0;
   }
 }
 
-function loadFreshSnapshot(
+async function loadFreshSnapshot(
   deps: SessionStartDeps,
   cwd: string,
   snapshotRoot: string,
   sequence: SessionSequence,
-): ProjectSnapshot | null {
+): Promise<ProjectSnapshot | null> {
   const { dbg } = deps;
   const { freshnessSeq } = sequence;
   const snapshotLoadStartedAt = Date.now();
-  const snapshotBytes = snapshotFileBytes(snapshotRoot);
-  const snapshotGate = loadSnapshotBodyUnlessStale({
+  const snapshotPath = (await getProjectSnapshotPathsAsync(snapshotRoot)).gzPath;
+  const snapshotBytes = await snapshotFileBytes(snapshotPath);
+  const snapshotGate = await loadSnapshotBodyUnlessStale({
     root: snapshotRoot,
     currentProjectSeq: freshnessSeq,
     dbg,
@@ -1527,7 +1590,13 @@ function loadFreshSnapshot(
       () => ({ sequenceUnknown: true }),
     ),
   });
-  logProjectSnapshotProbe({ dbg, root: snapshotRoot, currentProjectSeq: freshnessSeq, snapshot });
+  logProjectSnapshotProbe({
+    dbg,
+    root: snapshotRoot,
+    snapshotPath,
+    currentProjectSeq: freshnessSeq,
+    snapshot,
+  });
   return freshSnapshot;
 }
 
@@ -1540,27 +1609,28 @@ async function loadSessionSnapshot(
   if (!isSessionOwner(deps, owner)) return undefined;
   const sequence = await readSessionSequence(deps, owner, snapshotRoot, startedAt);
   if (!sequence || !isSessionOwner(deps, owner)) return undefined;
-  const freshSnapshot = loadFreshSnapshot(deps, owner.cwd, snapshotRoot, sequence);
+  const freshSnapshot = await loadFreshSnapshot(deps, owner.cwd, snapshotRoot, sequence);
+  if (!isSessionOwner(deps, owner)) return undefined;
   if (freshSnapshot) hydrateRuntimeFromProjectSnapshot(deps.runtime, freshSnapshot);
   return { snapshotRoot, freshSnapshot };
 }
 
-function logSessionStartTotal(
+async function logSessionStartTotal(
   deps: SessionStartDeps,
-  cwd: string,
+  owner: SessionOwner,
   timing: StartupTiming & { suffix: string },
-): void {
+): Promise<void> {
   const totalDurationMs = Date.now() - timing.sessionStartMs;
   deps.dbg(`session_start total: ${totalDurationMs}ms (${timing.suffix})`);
   logLatency({
     type: "phase",
     phase: "session_start_total",
-    filePath: cwd,
+    filePath: owner.cwd,
     startedAt: new Date(timing.sessionStartMs).toISOString(),
     durationMs: totalDurationMs,
     metadata: { mode: timing.startupMode, reason: deps.sessionReason },
   });
-  emitSmellsSessionStartLine(deps.dbg, timing.sessionStartMs);
+  await emitSmellsSessionStartLine(deps, owner, timing.sessionStartMs);
 }
 
 async function startQuickSession(
@@ -1578,7 +1648,7 @@ async function startQuickSession(
   dbg(
     "session_start: quick mode active - skipping slow tool probes, language profiling, preinstall, scans, and error debt baseline",
   );
-  logSessionStartTotal(deps, owner.cwd, { ...timing, suffix: "interactive path" });
+  await logSessionStartTotal(deps, owner, { ...timing, suffix: "interactive path" });
 }
 
 async function cleanStaleBuildInfo(session: FullSessionContext): Promise<void> {
@@ -1674,8 +1744,13 @@ function logSessionRoots(
   }
 }
 
-function probeSlowFilesystem(deps: SessionStartDeps, analysisRoot: string): void {
-  const slowFsVerdict = getSlowFsVerdict(analysisRoot);
+async function probeSlowFilesystem(
+  deps: SessionStartDeps,
+  owner: SessionOwner,
+  analysisRoot: string,
+): Promise<boolean> {
+  const slowFsVerdict = await getSlowFsVerdictAsync(analysisRoot);
+  if (!isSessionOwner(deps, owner)) return slowFsVerdict.slow;
   logLatency({
     type: "phase",
     phase: "slow_fs_probe",
@@ -1690,11 +1765,12 @@ function probeSlowFilesystem(deps: SessionStartDeps, analysisRoot: string): void
   deps.dbg(
     `session_start slow-fs probe: slow=${slowFsVerdict.slow} medianStatMicros=${slowFsVerdict.medianStatMicros.toFixed(1)} samples=${slowFsVerdict.samples}`,
   );
-  if (!slowFsVerdict.slow) return;
+  if (!slowFsVerdict.slow) return false;
   deps.notify(
     `🐢 Slow filesystem detected (median ${slowFsVerdict.medianStatMicros.toFixed(0)}µs/stat) — reduced-scan mode engaged (set CHOCO_PI_LSP_ALLOW_SLOW_FS_SCAN=1 to override).`,
     "warning",
   );
+  return true;
 }
 
 function reportLightModes(deps: SessionStartDeps, analysisRoot: string): LightModes {
@@ -1773,9 +1849,10 @@ async function detectActiveTools(
 ): Promise<string[]> {
   const { deps } = session;
   const activeTools = [...tools];
-  const detectedRunner = callClient(deps.testRunnerClient, (testRunner) =>
-    testRunner.detectRunner(analysisRoot),
+  const detectedRunner = await callClient(deps.testRunnerClient, (testRunner) =>
+    testRunner.detectRunnerAsync(analysisRoot),
   );
+  if (!isSessionOwner(deps, session)) return activeTools;
   session.phase("test-runner-detect");
   if (detectedRunner) activeTools.push(`Test runner (${detectedRunner.runner})`);
   const goAvailable = await callClient(deps.goClient, (go) => go.isGoAvailableAsync());
@@ -1785,26 +1862,29 @@ async function detectActiveTools(
   return activeTools;
 }
 
-function recordProjectRules(
-  session: FullSessionContext,
-  scope: Omit<ProjectScope, "sessionGeneration">,
-): void {
-  const { runtime, dbg } = session.deps;
-  runtime.projectRulesScan = scanProjectRules(scope.analysisRoot);
-  saveRuntimeProjectSnapshot({
+async function recordProjectRules(session: FullSessionContext, scope: ProjectScope): Promise<void> {
+  const { deps } = session;
+  const { runtime, dbg } = deps;
+  const isCurrent = () => isSessionOwner(deps, session);
+  const projectRulesScan = await scanProjectRulesAsync(scope.analysisRoot);
+  if (!isCurrent()) return;
+  runtime.projectRulesScan = projectRulesScan;
+  await saveRuntimeProjectSnapshotAsync({
     cwd: scope.snapshotRoot,
     runtime,
     startupScan: scope.startupScan,
     languageProfile: scope.languageProfile,
     dbg,
+    isCurrent,
   });
+  if (!isCurrent()) return;
   session.phase("project-rules");
-  if (!runtime.projectRulesScan.hasCustomRules) {
+  if (!projectRulesScan.hasCustomRules) {
     dbg("session_start: no project rules found");
     return;
   }
-  const ruleCount = runtime.projectRulesScan.rules.length;
-  const sources = [...new Set(runtime.projectRulesScan.rules.map((r) => r.source))];
+  const ruleCount = projectRulesScan.rules.length;
+  const sources = [...new Set(projectRulesScan.rules.map((r) => r.source))];
   dbg(`session_start: found ${ruleCount} project rule(s) from ${sources.join(", ")}`);
 }
 
@@ -1892,6 +1972,29 @@ async function prewarmLanguageServers(
   }
 }
 
+async function recordSessionTools(
+  session: FullSessionContext,
+  scope: ProjectScope,
+): Promise<boolean> {
+  const { deps } = session;
+  const activeTools = await detectActiveTools(
+    session,
+    scope.analysisRoot,
+    deps.getFlag("no-lsp") ? [] : ["LSP Service"],
+  );
+  if (!isSessionOwner(deps, session)) return false;
+  deps.log(`Active tools: ${activeTools.join(", ")}`);
+  deps.dbg(`session_start tools: ${activeTools.join(", ")}`);
+  await recordProjectRules(session, scope);
+  if (!isSessionOwner(deps, session)) return false;
+  await deps.cacheManager.writeCacheAsync(
+    "session-start-guidance",
+    { content: SESSION_START_GUIDANCE.join("\n") },
+    scope.analysisRoot,
+  );
+  return isSessionOwner(deps, session);
+}
+
 async function startFullSession(session: FullSessionContext): Promise<void> {
   const { deps, cwd, sessionGeneration } = session;
   const { runtime } = deps;
@@ -1913,34 +2016,23 @@ async function startFullSession(session: FullSessionContext): Promise<void> {
   );
   if (!languageProfile || !isSessionOwner(deps, session)) return;
   logSessionRoots(session, startupScan, roots, languageProfile);
-  probeSlowFilesystem(deps, analysisRoot);
+  const slowFilesystem = await probeSlowFilesystem(deps, session, analysisRoot);
+  if (!isSessionOwner(deps, session)) return;
   const lightModes = reportLightModes(deps, analysisRoot);
   scheduleToolSetup(session, languageProfile, startupScan, analysisRoot);
-  const activeTools = await detectActiveTools(
-    session,
-    analysisRoot,
-    deps.getFlag("no-lsp") ? [] : ["LSP Service"],
-  );
-  if (!isSessionOwner(deps, session)) return;
-  deps.log(`Active tools: ${activeTools.join(", ")}`);
-  deps.dbg(`session_start tools: ${activeTools.join(", ")}`);
-  recordProjectRules(session, { analysisRoot, snapshotRoot, startupScan, languageProfile });
-  deps.cacheManager.writeCache(
-    "session-start-guidance",
-    { content: SESSION_START_GUIDANCE.join("\n") },
-    analysisRoot,
-  );
   const scope: ProjectScope = {
     sessionGeneration,
     analysisRoot,
     snapshotRoot,
     startupScan,
     languageProfile,
+    slowFilesystem,
   };
+  if (!(await recordSessionTools(session, scope))) return;
   scheduleBackgroundScans(session, scope);
   scheduleLanguageServerPrewarm(session, lightModes, scope);
   setSessionLanguages(languageProfile.detectedKinds);
-  logSessionStartTotal(deps, cwd, {
+  await logSessionStartTotal(deps, session, {
     sessionStartMs: session.sessionStartMs,
     startupMode: session.startupMode,
     suffix: "interactive path; background tasks may continue",
@@ -1961,11 +2053,11 @@ export async function handleSessionStart(deps: SessionStartDeps): Promise<void> 
     sessionGeneration: deps.runtime.sessionGeneration,
   };
   scheduleColdStartWarmup(deps, startupMode, owner);
-  scheduleDeferredLogCleanup(deps, startupMode);
+  scheduleDeferredLogCleanup(deps, startupMode, owner);
   deps.dbg(`session_start startup mode: ${startupMode}`);
   resetLspForSession(deps);
 
-  sweepStaleAtomicWriteStages(owner.cwd);
+  void sweepStaleAtomicWriteStages(owner.cwd).catch(() => {});
   if (startupMode === "quick") {
     await startQuickSession(deps, owner, { sessionStartMs, startupMode });
     return;
@@ -1980,9 +2072,15 @@ export async function handleSessionStart(deps: SessionStartDeps): Promise<void> 
   });
 }
 
-function emitSmellsSessionStartLine(dbg: (msg: string) => void, sessionStartMs: number): void {
+async function emitSmellsSessionStartLine(
+  deps: SessionStartDeps,
+  owner: SessionOwner,
+  sessionStartMs: number,
+): Promise<void> {
   try {
-    const line = formatSmellsSessionStartLine(countRecentSmells(undefined, sessionStartMs));
-    if (line) dbg(line);
+    const counts = await countRecentSmellsAsync(undefined, sessionStartMs);
+    if (!isSessionOwner(deps, owner)) return;
+    const line = formatSmellsSessionStartLine(counts);
+    if (line) deps.dbg(line);
   } catch {}
 }

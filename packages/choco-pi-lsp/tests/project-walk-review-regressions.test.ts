@@ -98,15 +98,17 @@ test("alias-only resolution does not pin a project-reference miss", async () => 
   await withProject(REFERENCE_FILES, async (root) => {
     const importer = join(root, "src", "main.ts");
     const aliasOnly = await loadImportResolution(root, "typescript", importer, ["@app/util"]);
-    assert.deepEqual(resolveImportToFiles(root, importer, "typescript", "@app/util", aliasOnly), [
-      normalizeMapKey(join(root, "src", "util.ts")),
-    ]);
+    assert.deepEqual(
+      await resolveImportToFiles(root, importer, "typescript", "@app/util", aliasOnly),
+      [normalizeMapKey(join(root, "src", "util.ts"))],
+    );
     await mkdir(join(root, "lib", "src"), { recursive: true });
     await writeFile(join(root, "lib", "src", "index.ts"), "export const lib = 1;\n");
     const referenced = await loadImportResolution(root, "typescript", importer, ["@test/lib"]);
-    assert.deepEqual(resolveImportToFiles(root, importer, "typescript", "@test/lib", referenced), [
-      normalizeMapKey(join(root, "lib", "src", "index.ts")),
-    ]);
+    assert.deepEqual(
+      await resolveImportToFiles(root, importer, "typescript", "@test/lib", referenced),
+      [normalizeMapKey(join(root, "lib", "src", "index.ts"))],
+    );
   });
 });
 

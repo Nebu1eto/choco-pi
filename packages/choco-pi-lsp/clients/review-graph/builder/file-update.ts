@@ -1,5 +1,6 @@
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
+import { pathExists } from "../../path-exists.ts";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import { featureHintMetadata } from "../../feature-hints.ts";
@@ -47,7 +48,11 @@ export function ensureFileNode(
   return fileNodeId;
 }
 
-function resolveCxxInclude(cwd: string, filePath: string, source: string): string | undefined {
+async function resolveCxxInclude(
+  cwd: string,
+  filePath: string,
+  source: string,
+): Promise<string | undefined> {
   const candidates = [
     path.resolve(path.dirname(filePath), source),
     path.resolve(cwd, source),
@@ -57,7 +62,7 @@ function resolveCxxInclude(cwd: string, filePath: string, source: string): strin
   const root = path.resolve(cwd);
   for (const candidate of candidates) {
     if (!candidate.startsWith(root + path.sep) && candidate !== root) continue;
-    if (fs.existsSync(candidate) && detectFileKind(candidate) === "cxx") {
+    if (detectFileKind(candidate) === "cxx" && (await pathExists(candidate))) {
       return normalizeMapKey(candidate);
     }
   }
@@ -70,17 +75,17 @@ function parseLocalCxxInclude(line: string): string | undefined {
   return LOCAL_CXX_INCLUDE.exec(line)?.[1];
 }
 
-function addCxxIncludeEdges(
+async function addCxxIncludeEdges(
   graph: ReviewGraph,
   cwd: string,
   filePath: string,
   ignoredIds?: ReadonlySet<string>,
   contentOverride?: string | null,
-): void {
+): Promise<void> {
   let content = contentOverride;
   if (content === undefined) {
     try {
-      content = fs.readFileSync(filePath, "utf-8");
+      content = await readFile(filePath, "utf-8");
     } catch {
       return;
     }
@@ -90,7 +95,7 @@ function addCxxIncludeEdges(
   for (const line of content.split(/\r?\n/)) {
     const source = parseLocalCxxInclude(line);
     if (!source) continue;
-    const target = resolveCxxInclude(cwd, filePath, source);
+    const target = await resolveCxxInclude(cwd, filePath, source);
     if (!target || ignoredIds?.has(target)) continue;
     const languageId = mapKindToTreeSitterLanguage("cxx", target) ?? "cpp";
     const toNode = ensureFileNode(graph, target, cwd, languageId);
@@ -179,7 +184,7 @@ async function addJsTsFileToGraph(update: FileGraphUpdate): Promise<void> {
       normalized,
       imports.map((entry) => entry.source),
     );
-    addJsTsFile(graph, cwd, file, facts, importResolution, update.ignoredIds);
+    await addJsTsFile(graph, cwd, file, facts, importResolution, update.ignoredIds);
   } finally {
     if (!dispatchOwnsContent) facts.deleteFileFact(file, "file.content");
   }
@@ -219,12 +224,12 @@ async function addTreeSitterFileToGraph(update: FileGraphUpdate, kind: FileKind)
     file,
     extracted.imports.map((entry) => entry.source),
   );
-  addTreeSitterFile(graph, cwd, file, languageId, extracted, importResolution, ignoredIds);
+  await addTreeSitterFile(graph, cwd, file, languageId, extracted, importResolution, ignoredIds);
   if (extracted.symbols.length === 0) {
     await addLspSymbolFallback(update, languageId);
   }
   if (kind === "cxx") {
-    addCxxIncludeEdges(graph, cwd, file, ignoredIds, contentOverride);
+    await addCxxIncludeEdges(graph, cwd, file, ignoredIds, contentOverride);
   }
 }
 

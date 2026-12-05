@@ -3,7 +3,7 @@ import { compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import * as nodeCrypto from "node:crypto";
-import * as nodeFs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { noteAuthoritativeContentAttachment } from "./agent-nudge.ts";
 import {
@@ -23,6 +23,8 @@ import { isPathIgnoredByProject } from "./file-utils.ts";
 import type { ReadGuard } from "./read-guard.ts";
 import { getFormatService } from "./format-service.ts";
 import { isExternalOrVendorFile, normalizeEphemeralMapKey, pathsEqual } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
 import { resolveLanguageRootForFile } from "./language-profile.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -40,13 +42,13 @@ import { notifyExternalFileChange } from "./lsp/index.ts";
 import type { MetricsClient } from "./metrics-client.ts";
 import { runPipeline, type PipelineResult } from "./pipeline.ts";
 import {
-  appendProjectChange,
+  appendProjectChangeAsync,
   type ProjectChangeRange,
   type ProjectChangeSource,
 } from "./project-changes.ts";
 import type { RuffClient } from "./ruff-client.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
-import { syncGitGuardRecord } from "./git-guard.ts";
+import { syncGitGuardRecordAsync } from "./git-guard.ts";
 import { scheduleWordIndexPersist } from "./word-index.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
 
@@ -276,9 +278,9 @@ function scheduleDebounced(
   return promise;
 }
 
-function getFileStateHash(filePath: string): string {
+async function getFileStateHash(filePath: string): Promise<string> {
   try {
-    const content = nodeFs.readFileSync(filePath);
+    const content = await readFile(filePath);
     return nodeCrypto.createHash("sha256").update(content).digest("hex");
   } catch (err) {
     const code = errorCode(err) ?? "unknown";
@@ -310,18 +312,18 @@ function singleRange(
   return ranges?.length === 1 ? ranges[0] : undefined;
 }
 
-function recordProjectChange(args: {
+async function recordProjectChange(args: {
   runtime: RuntimeCoordinator;
   cwd: string;
   filePath: string;
   source: ProjectChangeSource;
   changedRange?: ProjectChangeRange;
   dbg: (msg: string) => void;
-}): void {
+}): Promise<void> {
   if (!args.runtime.bumpFileSeq) return;
   const { projectSeq, fileSeq } = args.runtime.bumpFileSeq(args.filePath);
   try {
-    appendProjectChange(args.cwd, {
+    await appendProjectChangeAsync(args.cwd, {
       seq: projectSeq,
       timestamp: new Date().toISOString(),
       sessionId: args.runtime.telemetrySessionId,
@@ -369,6 +371,7 @@ interface MutationRun {
   readonly filePath: string;
   readonly resolutionBasis: string;
   readonly workspaceRoot: string;
+  readonly generation: number;
   readonly correlationId: string;
   readonly requestedEditIndexes: number[];
   readonly requestedEditTotal: number;
@@ -550,7 +553,10 @@ async function analyzeShellWrites(
   const budget = { bytes: 0 };
   for (const writtenPath of written) {
     if (!runtime.isCurrentSession(generation)) return content;
-    if (!deps.getFlag("no-read-guard")) deps.readGuard?.recordWritten(writtenPath);
+    if (!deps.getFlag("no-read-guard")) {
+      await deps.readGuard?.recordWrittenAsync(writtenPath);
+      if (!runtime.isCurrentSession(generation)) return content;
+    }
     const autofixMode = runtime.recordMutationToolReceipt(writtenPath, "write").autofixMode;
     const syntheticResult = await handleToolResult({
       ...deps,
@@ -577,10 +583,11 @@ async function recordShellReads(
   const { runtime } = deps;
   if (deps.event.isError === true || deps.getFlag("no-read-guard")) return;
   const generation = runtime.sessionGeneration;
-  for (const span of extractReadPathsFromCommand(command, workspaceRoot)) {
+  const spans = await extractReadPathsFromCommand(command, workspaceRoot);
+  for (const span of spans) {
     if (!(await isProjectPath(span.filePath, workspaceRoot))) continue;
     if (!runtime.isCurrentSession(generation)) return;
-    deps.readGuard?.recordRead({
+    await deps.readGuard?.recordReadAsync({
       filePath: span.filePath,
       requestedOffset: span.offset,
       requestedLimit: span.limit,
@@ -591,6 +598,7 @@ async function recordShellReads(
       writeIndex: runtime.peekWriteIndex(),
       timestamp: Date.now(),
     });
+    if (!runtime.isCurrentSession(generation)) return;
   }
 }
 
@@ -606,7 +614,8 @@ async function forgetShellDeletedPaths(
     if (!(await isProjectPath(deletedPath, workspaceRoot))) continue;
     if (!runtime.isCurrentSession(generation)) return;
     if (!readGuard || !readGuard.hasKnownPath(deletedPath)) continue;
-    if (nodeFs.existsSync(deletedPath)) continue;
+    if (await pathExists(deletedPath)) continue;
+    if (!runtime.isCurrentSession(generation)) return;
     readGuard.forgetPath(deletedPath);
     void notifyExternalFileChange(deletedPath, 3).catch((cause: unknown) => {
       deps.dbg(`tool_result: external-delete notify failed for ${deletedPath}: ${String(cause)}`);
@@ -629,7 +638,10 @@ function textOutput(event: ToolResultEvent): string {
     .join("\n");
 }
 
-function collectSearchReads(event: ToolResultEvent, workspaceRoot: string): SearchReadLocation[] {
+async function collectSearchReads(
+  event: ToolResultEvent,
+  workspaceRoot: string,
+): Promise<SearchReadLocation[]> {
   const searchReads: SearchReadLocation[] = [];
   const detailSearchReads = readObjectProperty(event.details, "searchReads");
   if (Array.isArray(detailSearchReads)) {
@@ -638,9 +650,12 @@ function collectSearchReads(event: ToolResultEvent, workspaceRoot: string): Sear
   }
   const command = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
   if (command !== undefined) {
-    searchReads.push(
-      ...extractGrepSearchReadsFromOutput(command, workspaceRoot, textOutput(event)),
+    const grepReads = await extractGrepSearchReadsFromOutput(
+      command,
+      workspaceRoot,
+      textOutput(event),
     );
+    for (const grepRead of grepReads) searchReads.push(grepRead);
   }
   return searchReads;
 }
@@ -651,9 +666,10 @@ async function registerResultSearchReads(
 ): Promise<void> {
   const { readGuard, runtime } = deps;
   if (!readGuard || deps.event.isError === true || deps.getFlag("no-read-guard")) return;
-  const searchReads = collectSearchReads(deps.event, workspaceRoot);
-  if (searchReads.length === 0) return;
   const generation = runtime.sessionGeneration;
+  const searchReads = await collectSearchReads(deps.event, workspaceRoot);
+  if (!runtime.isCurrentSession(generation)) return;
+  if (searchReads.length === 0) return;
   await registerSearchReads(readGuard, searchReads, {
     projectRoot: workspaceRoot,
     turnIndex: runtime.turnIndex,
@@ -717,19 +733,33 @@ function debounceMutation(
   });
 }
 
-function refreshCachedExports(runtime: RuntimeCoordinator, filePath: string): void {
-  if (runtime.cachedExports.size === 0 || !nodeFs.existsSync(filePath)) return;
+async function readOptionalText(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function refreshCachedExports(run: MutationRun): Promise<void> {
+  const { runtime } = run.deps;
+  const { filePath } = run;
+  if (runtime.cachedExports.size === 0 || !(await pathExists(filePath))) return;
+  const freshContent = await readOptionalText(filePath);
+  if (!isCurrentMutation(run)) return;
   const exportRe = /export\s+(?:async\s+)?(?:function|class|const|let|type|interface)\s+(\w+)/g;
   for (const [name, file] of runtime.cachedExports) {
     if (path.resolve(file) === path.resolve(filePath)) runtime.cachedExports.delete(name);
   }
-  try {
-    const freshContent = nodeFs.readFileSync(filePath, "utf-8");
-    for (const match of freshContent.matchAll(exportRe)) {
-      const name = match[1];
-      if (!runtime.cachedExports.has(name)) runtime.cachedExports.set(name, filePath);
-    }
-  } catch {}
+  if (freshContent === undefined) return;
+  for (const match of freshContent.matchAll(exportRe)) {
+    const name = match[1];
+    if (!runtime.cachedExports.has(name)) runtime.cachedExports.set(name, filePath);
+  }
+}
+
+function isCurrentMutation(run: MutationRun): boolean {
+  return run.deps.runtime.isCurrentSession(run.generation);
 }
 
 async function joinInFlightPipeline(run: MutationRun, inFlight: InFlightPipeline): Promise<void> {
@@ -747,6 +777,13 @@ function wasAnalyzedThisTurn(run: MutationRun, stateHash: string): boolean {
   return true;
 }
 
+async function stampAnalyzedFile(run: MutationRun): Promise<void> {
+  const { deps, filePath } = run;
+  await createFileTime("default").readAsync(filePath);
+  if (!isCurrentMutation(run) || deps.getFlag("no-read-guard")) return;
+  await deps.runtime.readGuard.recordWrittenAsync(filePath);
+}
+
 function beginAnalysis(
   run: MutationRun,
   autofixMode: AutofixMode,
@@ -755,9 +792,6 @@ function beginAnalysis(
 ): MutationAnalysis | undefined {
   const { deps, filePath, workspaceRoot } = run;
   const { runtime, dbg } = deps;
-  const sessionFileTime = createFileTime("default");
-  sessionFileTime.read(filePath);
-  if (!deps.getFlag("no-read-guard")) runtime.readGuard.recordWritten(filePath);
   const toolResultStart = Date.now();
   dbg(`tool_result: tracking turn state for ${run.event.toolName} on ${filePath}`);
   if (placement.ignoredByProject) {
@@ -773,12 +807,12 @@ function beginAnalysis(
   return { autofixMode, toolResultStart, dispatchCwd, turnStateCwd, writeIndex, initialStateHash };
 }
 
-function trackDiffRanges(
+async function trackDiffRanges(
   run: MutationRun,
   diff: string,
   turnStateCwd: string,
   tracked: TrackedRanges,
-): void {
+): Promise<void> {
   const { dbg, cacheManager, runtime } = run.deps;
   dbg(`tool_result: diff content (first 500 chars): ${diff.substring(0, 500)}`);
   const ranges = parseDiffRanges(diff);
@@ -787,7 +821,7 @@ function trackDiffRanges(
   dbg(`tool_result: parsed ${ranges.length} ranges, importsChanged=${importsChanged}`);
   for (const range of ranges) {
     dbg(`tool_result: adding range ${range.start}-${range.end} for ${run.filePath}`);
-    cacheManager.addModifiedRange(
+    await cacheManager.addModifiedRangeAsync(
       run.filePath,
       range,
       importsChanged,
@@ -795,17 +829,20 @@ function trackDiffRanges(
       runtime.telemetrySessionId,
     );
   }
-  dbg(
-    `tool_result: turn state after add: ${JSON.stringify(cacheManager.readTurnState(turnStateCwd))}`,
-  );
+  const turnState = await cacheManager.readTurnStateAsync(turnStateCwd);
+  dbg(`tool_result: turn state after add: ${JSON.stringify(turnState)}`);
 }
 
-function trackWholeFileRange(run: MutationRun, turnStateCwd: string, tracked: TrackedRanges): void {
-  const content = nodeFs.readFileSync(run.filePath, "utf-8");
+async function trackWholeFileRange(
+  run: MutationRun,
+  turnStateCwd: string,
+  tracked: TrackedRanges,
+  content: string,
+): Promise<void> {
   const lineCount = content.split("\n").length;
   const hasImports = /^import\s/m.test(content);
   tracked.ranges = [{ start: 1, end: lineCount }];
-  run.deps.cacheManager.addModifiedRange(
+  await run.deps.cacheManager.addModifiedRangeAsync(
     run.filePath,
     { start: 1, end: lineCount },
     hasImports,
@@ -814,7 +851,39 @@ function trackWholeFileRange(run: MutationRun, turnStateCwd: string, tracked: Tr
   );
 }
 
-function trackModifiedRanges(run: MutationRun, turnStateCwd: string): LineRange[] | undefined {
+type WrittenContent =
+  | { readonly kind: "absent" }
+  | { readonly kind: "loaded"; readonly content: string }
+  | { readonly kind: "failed"; readonly text: string; readonly stack: string | undefined };
+
+async function readWrittenContent(run: MutationRun): Promise<WrittenContent> {
+  if (run.tool !== "write" || !(await pathExists(run.filePath))) return { kind: "absent" };
+  try {
+    return { kind: "loaded", content: await readFile(run.filePath, "utf-8") };
+  } catch (error) {
+    return {
+      kind: "failed",
+      text: String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+    };
+  }
+}
+
+function logTurnStateTrackingError(
+  dbg: (msg: string) => void,
+  text: string,
+  stack: string | undefined,
+): void {
+  dbg(`turn state tracking error: ${text}`);
+
+  dbg(`turn state tracking error stack: ${stack}`);
+}
+
+async function trackModifiedRanges(
+  run: MutationRun,
+  turnStateCwd: string,
+  written: WrittenContent,
+): Promise<LineRange[] | undefined> {
   const { dbg } = run.deps;
   const tracked: TrackedRanges = {};
   try {
@@ -824,25 +893,25 @@ function trackModifiedRanges(run: MutationRun, turnStateCwd: string): LineRange[
       `tool_result: details.diff=${diff ? "present" : "missing"}, details keys: ${Object.keys(run.event.details ?? {}).join(", ")}`,
     );
     if (run.tool === "edit" && diff) {
-      trackDiffRanges(run, diff, turnStateCwd, tracked);
-    } else if (run.tool === "write" && nodeFs.existsSync(run.filePath)) {
-      trackWholeFileRange(run, turnStateCwd, tracked);
+      await trackDiffRanges(run, diff, turnStateCwd, tracked);
+    } else if (written.kind === "loaded") {
+      await trackWholeFileRange(run, turnStateCwd, tracked, written.content);
+    } else if (written.kind === "failed") {
+      logTurnStateTrackingError(dbg, written.text, written.stack);
     }
   } catch (err) {
-    dbg(`turn state tracking error: ${String(err)}`);
-
-    dbg(`turn state tracking error stack: ${err instanceof Error ? err.stack : undefined}`);
+    logTurnStateTrackingError(dbg, String(err), err instanceof Error ? err.stack : undefined);
   }
   return tracked.ranges;
 }
 
-function recordTurnStateTracking(
+async function recordTurnStateTracking(
   run: MutationRun,
   analysis: MutationAnalysis,
   modifiedRanges: LineRange[] | undefined,
-): void {
+): Promise<void> {
   const { deps, filePath, event } = run;
-  recordProjectChange({
+  await recordProjectChange({
     runtime: deps.runtime,
     cwd: analysis.turnStateCwd,
     filePath,
@@ -906,6 +975,20 @@ function startPipeline(
       fixedThisTurn: runtime.fixedThisTurn,
     },
   );
+}
+
+async function trackThenStartPipeline(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  written: WrittenContent,
+): Promise<PipelineResult | undefined> {
+  await stampAnalyzedFile(run);
+  if (!isCurrentMutation(run)) return undefined;
+  const modifiedRanges = await trackModifiedRanges(run, analysis.turnStateCwd, written);
+  if (!isCurrentMutation(run)) return undefined;
+  await recordTurnStateTracking(run, analysis, modifiedRanges);
+  if (!isCurrentMutation(run)) return undefined;
+  return startPipeline(run, analysis, modifiedRanges);
 }
 
 function pipelineParticipants(run: MutationRun): PipelineParticipants {
@@ -995,12 +1078,12 @@ function reportPipelineCrash(
 async function runAnalysisPipeline(
   run: MutationRun,
   analysis: MutationAnalysis,
-  modifiedRanges: LineRange[] | undefined,
+  written: WrittenContent,
   behaviorWarnings: BehaviorWarning[],
 ): Promise<ToolResultReturn> {
   const { filePath } = run;
   const { initialStateHash } = analysis;
-  const pipelinePromise = startPipeline(run, analysis, modifiedRanges);
+  const pipelinePromise = trackThenStartPipeline(run, analysis, written);
   const participants = pipelineParticipants(run);
   const telemetry: InFlightPipeline = {
     promise: pipelinePromise,
@@ -1013,7 +1096,7 @@ async function runAnalysisPipeline(
     inFlightPipelines.set(filePath, filePipelines);
   }
   filePipelines.set(initialStateHash, telemetry);
-  let result: PipelineResult;
+  let result: PipelineResult | undefined;
   try {
     result = await pipelinePromise;
   } catch (pipelineErr) {
@@ -1022,17 +1105,62 @@ async function runAnalysisPipeline(
     filePipelines.delete(initialStateHash);
     if (filePipelines.size === 0) inFlightPipelines.delete(filePath);
   }
+  if (!result) return undefined;
   return settleAnalysis(run, analysis, result, telemetry, behaviorWarnings);
 }
 
-function markChangedFilesWritten(run: MutationRun, result: PipelineResult): void {
-  if (run.deps.getFlag("no-read-guard")) return;
-  const changedForReadGuard = new Set([
-    path.resolve(run.filePath),
-    ...(result.changedFiles ?? []).map((changedFile) => path.resolve(changedFile)),
+interface SettledFileState {
+  readonly stateHash: string;
+  readonly existing: ReadonlySet<string>;
+  readonly sideEffectContents: ReadonlyMap<string, string | Error>;
+}
+
+function changedFilePaths(run: MutationRun, result: PipelineResult): string[] {
+  return [
+    ...new Set([
+      path.resolve(run.filePath),
+      ...(result.changedFiles ?? []).map((changedFile) => path.resolve(changedFile)),
+    ]),
+  ];
+}
+
+async function readSideEffectContent(changedPath: string): Promise<string | Error> {
+  try {
+    return await readFile(changedPath, "utf-8");
+  } catch (err) {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+async function loadSettledFileState(
+  run: MutationRun,
+  result: PipelineResult,
+): Promise<SettledFileState> {
+  const candidates = changedFilePaths(run, result);
+  const [stateHash, existence] = await Promise.all([
+    getFileStateHash(run.filePath),
+    mapBounded(candidates, FS_FAN_OUT_LIMIT, pathExists),
   ]);
-  for (const changedFile of changedForReadGuard) {
-    if (nodeFs.existsSync(changedFile)) run.deps.readGuard?.recordWritten(changedFile);
+  const existing = new Set(candidates.filter((_candidate, index) => existence[index]));
+  const primary = path.resolve(run.filePath);
+  const sideEffectPaths = [...existing].filter((candidate) => candidate !== primary);
+  const contents = await mapBounded(sideEffectPaths, FS_FAN_OUT_LIMIT, readSideEffectContent);
+  const sideEffectContents = new Map(
+    sideEffectPaths.map((sideEffectPath, index) => [sideEffectPath, contents[index]] as const),
+  );
+  return { stateHash, existing, sideEffectContents };
+}
+
+async function markChangedFilesWritten(
+  run: MutationRun,
+  result: PipelineResult,
+  existing: ReadonlySet<string>,
+): Promise<void> {
+  if (run.deps.getFlag("no-read-guard")) return;
+  for (const changedFile of changedFilePaths(run, result)) {
+    if (!existing.has(changedFile)) continue;
+    await run.deps.readGuard?.recordWrittenAsync(changedFile);
+    if (!isCurrentMutation(run)) return;
   }
 }
 
@@ -1040,9 +1168,10 @@ function queueDeferredAutofix(
   run: MutationRun,
   analysis: MutationAnalysis,
   result: PipelineResult,
+  fileExists: boolean,
 ): boolean {
   const { deps, filePath } = run;
-  if (result.isError || analysis.autofixMode !== "deferred" || !nodeFs.existsSync(filePath)) {
+  if (result.isError || analysis.autofixMode !== "deferred" || !fileExists) {
     return false;
   }
   const newlyQueued = deps.runtime.deferMutation(
@@ -1062,11 +1191,12 @@ function shouldQueueDeferredFormat(
   run: MutationRun,
   analysis: MutationAnalysis,
   result: PipelineResult,
+  fileExists: boolean,
 ): boolean {
   const { getFlag } = run.deps;
   if (result.isError || getFlag("no-autoformat", run.filePath)) return false;
   if (analysis.autofixMode !== "deferred" && getFlag("immediate-format")) return false;
-  return nodeFs.existsSync(run.filePath);
+  return fileExists;
 }
 
 function queueDeferredFormat(
@@ -1107,9 +1237,10 @@ function queueDeferredMutations(
   run: MutationRun,
   analysis: MutationAnalysis,
   result: PipelineResult,
+  fileExists: boolean,
 ): void {
-  const autofixNewlyQueued = queueDeferredAutofix(run, analysis, result);
-  const formatQueued = shouldQueueDeferredFormat(run, analysis, result);
+  const autofixNewlyQueued = queueDeferredAutofix(run, analysis, result, fileExists);
+  const formatQueued = shouldQueueDeferredFormat(run, analysis, result, fileExists);
   if (formatQueued) queueDeferredFormat(run, analysis, autofixNewlyQueued);
   if (!autofixNewlyQueued || formatQueued) return;
   publishFormatQueued({
@@ -1121,13 +1252,22 @@ function queueDeferredMutations(
   });
 }
 
-function trackSideEffectChange(run: MutationRun, turnStateCwd: string, changedPath: string): void {
+async function trackSideEffectChange(
+  run: MutationRun,
+  turnStateCwd: string,
+  changedPath: string,
+  content: string | Error | undefined,
+): Promise<void> {
   const { dbg, cacheManager } = run.deps;
+  if (content === undefined) return;
+  if (content instanceof Error) {
+    dbg(`tool_result: side-effect tracking failed for ${changedPath}: ${String(content)}`);
+    return;
+  }
   try {
-    const content = nodeFs.readFileSync(changedPath, "utf-8");
     const lineCount = content.split("\n").length;
     const hasImports = /^import\s/m.test(content);
-    cacheManager.addModifiedRange(
+    await cacheManager.addModifiedRangeAsync(
       changedPath,
       { start: 1, end: lineCount },
       hasImports,
@@ -1139,23 +1279,31 @@ function trackSideEffectChange(run: MutationRun, turnStateCwd: string, changedPa
   }
 }
 
-function trackSideEffectChanges(
+async function trackSideEffectChanges(
   run: MutationRun,
   turnStateCwd: string,
   result: PipelineResult,
-): void {
+  fileState: SettledFileState,
+): Promise<void> {
   for (const changedFile of result.changedFiles ?? []) {
     const resolvedChanged = path.resolve(changedFile);
-    if (!nodeFs.existsSync(resolvedChanged)) continue;
-    recordProjectChange({
+    if (!fileState.existing.has(resolvedChanged)) continue;
+    await recordProjectChange({
       runtime: run.deps.runtime,
       cwd: turnStateCwd,
       filePath: resolvedChanged,
       source: "autofix",
       dbg: run.deps.dbg,
     });
+    if (!isCurrentMutation(run)) return;
     if (resolvedChanged === path.resolve(run.filePath)) continue;
-    trackSideEffectChange(run, turnStateCwd, resolvedChanged);
+    await trackSideEffectChange(
+      run,
+      turnStateCwd,
+      resolvedChanged,
+      fileState.sideEffectContents.get(resolvedChanged),
+    );
+    if (!isCurrentMutation(run)) return;
   }
 }
 
@@ -1215,11 +1363,17 @@ function syncInlineBlockers(run: MutationRun, analysis: MutationAnalysis, result
   );
 }
 
-function syncGitGuard(run: MutationRun, analysis: MutationAnalysis, result: PipelineResult) {
+async function syncGitGuard(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+): Promise<void> {
   const { runtime, cacheManager, getFlag } = run.deps;
-  runtime.updateGitGuardStatus(result.hasBlockers, result.output);
+  await runtime.updateGitGuardStatusAsync(result.hasBlockers, result.output);
+  if (!isCurrentMutation(run)) return;
   if (!getFlag("lens-guard")) return;
-  syncGitGuardRecord(runtime, cacheManager, analysis.turnStateCwd, run.filePath);
+  await syncGitGuardRecordAsync(runtime, cacheManager, analysis.turnStateCwd, run.filePath);
+  if (!isCurrentMutation(run)) return;
   if (result.isError && !result.hasBlockers) runtime.markGitGuardCacheUnknown("pipeline_error");
 }
 
@@ -1286,29 +1440,34 @@ function buildToolResultOutput(
   };
 }
 
-function settleAnalysis(
+async function settleAnalysis(
   run: MutationRun,
   analysis: MutationAnalysis,
   result: PipelineResult,
   telemetry: InFlightPipeline,
   behaviorWarnings: BehaviorWarning[],
-): ToolResultReturn {
+): Promise<ToolResultReturn> {
   const { deps, filePath, event } = run;
+  const fileState = await loadSettledFileState(run, result);
+  if (!isCurrentMutation(run)) return undefined;
   if (readObjectProperty(event.details, "piLensPartialApply") !== true) {
     if (result.isError) logPostEditPipelineFailed(run);
     logCommittedBatchSummary(run, analysis, telemetry, result.isError ? "failed" : "succeeded");
   }
   lastAnalyzedStateByFile.set(filePath, {
     turnIndex: deps.runtime.turnIndex,
-    stateHash: getFileStateHash(filePath),
+    stateHash: fileState.stateHash,
   });
-  markChangedFilesWritten(run, result);
-  queueDeferredMutations(run, analysis, result);
-  trackSideEffectChanges(run, analysis.turnStateCwd, result);
+  await markChangedFilesWritten(run, result, fileState.existing);
+  if (!isCurrentMutation(run)) return undefined;
+  queueDeferredMutations(run, analysis, result, fileState.existing.has(path.resolve(filePath)));
+  await trackSideEffectChanges(run, analysis.turnStateCwd, result, fileState);
+  if (!isCurrentMutation(run)) return undefined;
   recordPipelineWarnings(deps.runtime, result);
   if (deps.getFlag("lens-turn-summary")) recordTurnSummary(run, result);
   syncInlineBlockers(run, analysis, result);
-  syncGitGuard(run, analysis, result);
+  await syncGitGuard(run, analysis, result);
+  if (!isCurrentMutation(run)) return undefined;
   if (result.isError) {
     return { content: [...event.content, { type: "text", text: result.output }], isError: true };
   }
@@ -1327,9 +1486,15 @@ async function analyzeMutation(
   const debounced = debounceMutation(run, autofixMode);
   if (debounced) return debounced;
 
-  run.deps.readGuard?.recordWritten(run.filePath);
-  refreshCachedExports(run.deps.runtime, run.filePath);
-  const initialStateHash = getFileStateHash(run.filePath);
+  await run.deps.readGuard?.recordWrittenAsync(run.filePath);
+  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  await refreshCachedExports(run);
+  if (!run.deps.runtime.isCurrentSession(generation)) return;
+  const [initialStateHash, writtenContent] = await Promise.all([
+    getFileStateHash(run.filePath),
+    readWrittenContent(run),
+  ]);
+  if (!run.deps.runtime.isCurrentSession(generation)) return;
   const inFlight = inFlightPipelines.get(run.filePath)?.get(initialStateHash);
   if (inFlight) {
     await joinInFlightPipeline(run, inFlight);
@@ -1339,9 +1504,7 @@ async function analyzeMutation(
 
   const analysis = beginAnalysis(run, autofixMode, initialStateHash, placement);
   if (!analysis) return;
-  const modifiedRanges = trackModifiedRanges(run, analysis.turnStateCwd);
-  recordTurnStateTracking(run, analysis, modifiedRanges);
-  return runAnalysisPipeline(run, analysis, modifiedRanges, behaviorWarnings);
+  return runAnalysisPipeline(run, analysis, writtenContent, behaviorWarnings);
 }
 
 export async function handleToolResult(deps: ToolResultDeps): Promise<{
@@ -1390,6 +1553,7 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
       filePath,
       resolutionBasis: target.resolutionBasis,
       workspaceRoot,
+      generation,
       correlationId: getReadGuardCorrelationId(event),
       requestedEditIndexes: getRequestedEditIndexes(event),
       requestedEditTotal: getRequestedEditCount(event),

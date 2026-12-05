@@ -168,9 +168,9 @@ type ReadRecord = {
   endLine: number;
 };
 
-type ReadRecorder = (filePath: string, symbol: ReadRecord) => void;
+type ReadRecorder = (filePath: string, symbol: ReadRecord) => void | Promise<void>;
 
-function recordReadCoverage(
+async function recordReadCoverage(
   recordSymbolRead: ReadRecorder,
   result: {
     path: string;
@@ -180,7 +180,7 @@ function recordReadCoverage(
     endLine?: number;
   },
   phase: string,
-): boolean {
+): Promise<boolean> {
   if (
     !result.name ||
     !result.kind ||
@@ -190,7 +190,7 @@ function recordReadCoverage(
     return false;
   }
   try {
-    recordSymbolRead(result.path, {
+    await recordSymbolRead(result.path, {
       name: result.name,
       kind: result.kind,
       startLine: result.startLine,
@@ -341,7 +341,11 @@ async function executeReadSymbol(
     };
   }
   if (!result.found) return symbolNotFoundResult(result, params.symbol, absFile);
-  const readRecorded = recordReadCoverage(recordSymbolRead, result, "read_symbol_guard_error");
+  const readRecorded = await recordReadCoverage(
+    recordSymbolRead,
+    result,
+    "read_symbol_guard_error",
+  );
   return symbolFoundResult(result, readRecorded);
 }
 
@@ -528,7 +532,11 @@ async function executeReadEnclosing(
       details: enclosingNotFoundDetails(result),
     };
   }
-  const readRecorded = recordReadCoverage(recordSymbolRead, result, "read_enclosing_guard_error");
+  const readRecorded = await recordReadCoverage(
+    recordSymbolRead,
+    result,
+    "read_enclosing_guard_error",
+  );
   return enclosingFoundResult(result, readRecorded);
 }
 

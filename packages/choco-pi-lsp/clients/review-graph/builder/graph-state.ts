@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import type { DispatchContext } from "../../dispatch/types.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import type { ReviewGraph, ReviewGraphEdge, ReviewGraphNode } from "../types.ts";
-import { loadPersistedGraph } from "./persist-load.ts";
+import {
+  loadPersistedGraph,
+  loadPersistedGraphSync,
+  type LoadedPersistedGraph,
+} from "./persist-load.ts";
 import { getReviewGraphSizeSkipVerdict } from "./source-files.ts";
 import {
   REVIEW_GRAPH_VERSION,
@@ -21,19 +26,15 @@ function ensureIndexed(graph: ReviewGraph): void {
   }
 }
 
-export function getCachedReviewGraph(cwd: string): ReviewGraph | undefined {
-  const key = normalizeMapKey(cwd);
-  if (getReviewGraphSizeSkipVerdict(cwd)) return undefined;
+function cachedWorkspaceGraph(key: string): ReviewGraph | undefined {
   const cached = _workspaceGraphCache.get(key);
-  if (cached) {
-    touchWorkspaceGraph(key);
-    ensureIndexed(cached.graph);
-    return cached.graph;
-  }
-  const disk = loadPersistedGraph(cwd, {
-    verifyGitStamp: true,
-    allowPartial: true,
-  });
+  if (!cached) return undefined;
+  touchWorkspaceGraph(key);
+  ensureIndexed(cached.graph);
+  return cached.graph;
+}
+
+function adoptDiskGraph(key: string, disk: LoadedPersistedGraph | null): ReviewGraph | undefined {
   if (!disk) return undefined;
   setWorkspaceGraph(key, {
     signature: disk.signature,
@@ -42,6 +43,25 @@ export function getCachedReviewGraph(cwd: string): ReviewGraph | undefined {
     graph: disk.graph,
   });
   return disk.graph;
+}
+
+const CACHED_GRAPH_LOAD_OPTIONS = { verifyGitStamp: true, allowPartial: true };
+
+export function getCachedReviewGraph(cwd: string): ReviewGraph | undefined {
+  const key = normalizeMapKey(cwd);
+  if (getReviewGraphSizeSkipVerdict(cwd)) return undefined;
+  const cached = cachedWorkspaceGraph(key);
+  if (cached) return cached;
+  return adoptDiskGraph(key, loadPersistedGraphSync(cwd, CACHED_GRAPH_LOAD_OPTIONS));
+}
+
+export async function getCachedReviewGraphAsync(cwd: string): Promise<ReviewGraph | undefined> {
+  const key = normalizeMapKey(cwd);
+  if (getReviewGraphSizeSkipVerdict(cwd)) return undefined;
+  const cached = cachedWorkspaceGraph(key);
+  if (cached) return cached;
+  const disk = await loadPersistedGraph(cwd, CACHED_GRAPH_LOAD_OPTIONS);
+  return cachedWorkspaceGraph(key) ?? adoptDiskGraph(key, disk);
 }
 
 export function makeCtx(filePath: string, cwd: string, facts: FactStore): DispatchContext {
@@ -98,31 +118,18 @@ export function refreshGraphBuiltAt(graph: ReviewGraph): void {
   graph.builtAt = new Date().toISOString();
 }
 
-export function sourceSignatureEntry(file: string): string {
+export async function sourceSignatureEntry(file: string): Promise<string> {
   try {
-    const stat = fs.statSync(file);
-    return `${stat.size}:${stat.mtimeMs}`;
+    const fileStat = await stat(file);
+    return `${fileStat.size}:${fileStat.mtimeMs}`;
   } catch {
     return "missing";
   }
 }
 
-export const STAT_YIELD_EVERY = 100;
-
-export const yieldToLoop = (): Promise<void> =>
-  new Promise<void>((resolve) => setImmediate(resolve));
-
 export async function sourceSignatureMapAsync(files: string[]): Promise<Map<string, string>> {
-  const signatures = new Map<string, string>();
-  let sinceYield = 0;
-  for (const file of files) {
-    signatures.set(file, sourceSignatureEntry(file));
-    if (++sinceYield >= STAT_YIELD_EVERY) {
-      sinceYield = 0;
-      await yieldToLoop();
-    }
-  }
-  return signatures;
+  const entries = await mapBounded(files, FS_FAN_OUT_LIMIT, sourceSignatureEntry);
+  return new Map(files.map((file, index) => [file, entries[index]]));
 }
 
 export function sourceSignatureFromMap(signatures: Map<string, string>): string {
@@ -132,9 +139,11 @@ export function sourceSignatureFromMap(signatures: Map<string, string>): string 
     .join("|");
 }
 
-export function contentHashEntry(file: string): string {
+export async function contentHashEntry(file: string): Promise<string> {
   try {
-    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    return createHash("sha256")
+      .update(await readFile(file))
+      .digest("hex");
   } catch {
     return "missing";
   }
@@ -147,15 +156,11 @@ export async function confirmContentChanged(
   const prior = previousHashes ?? new Map<string, string>();
   const hashes = new Map(prior);
   const trulyChanged: string[] = [];
-  let sinceYield = 0;
-  for (const file of candidates) {
-    const hash = contentHashEntry(file);
+  const candidateHashes = await mapBounded(candidates, FS_FAN_OUT_LIMIT, contentHashEntry);
+  for (const [index, file] of candidates.entries()) {
+    const hash = candidateHashes[index];
     hashes.set(file, hash);
     if (prior.get(file) !== hash) trulyChanged.push(file);
-    if (++sinceYield >= STAT_YIELD_EVERY) {
-      sinceYield = 0;
-      await yieldToLoop();
-    }
   }
   return { trulyChanged, hashes };
 }

@@ -1,9 +1,12 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isString, type LspDictionaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { createFileTime, type FileTime } from "./file-time.ts";
 import { hashDiagnosticContent } from "./lsp/diagnostic-binding.ts";
-import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
+import { normalizeEphemeralMapKey, normalizeFilePathLexical } from "./path-utils.ts";
 import { logReadGuardEvent } from "./read-guard-logger.ts";
 
 type CurrentLinesMatchReadSnapshotResultContract = {
@@ -139,59 +142,86 @@ const READ_GUARD_MAX_FILES = 256;
 const READ_GUARD_MAX_UNCONSUMED_FILES = 4096;
 const READ_GUARD_IDLE_EVICT_MS_DEFAULT = 30 * 60_000;
 
-export function captureReadContentBinding(
-  filePath: string,
+function contentBindingFrom(
+  content: string,
   offset: number,
   limit: number,
 ): ReadContentBinding | undefined {
-  try {
-    if (fs.statSync(filePath).size > READ_BINDING_MAX_BYTES) return undefined;
-    const content = fs.readFileSync(filePath, "utf-8");
-    const lines = splitLinesThrough(content, READ_HASH_MAX_LINES + 1);
-    if (lines.length <= READ_HASH_MAX_LINES) {
-      return {
-        hash: hashDiagnosticContent(content),
-        fullFile: true,
-        offset: 1,
-        limit: lines.length,
-      };
-    }
-    const scopedOffset = Math.max(1, offset);
-    const scopedLimit = Math.min(Math.max(0, limit), READ_HASH_MAX_LINES);
-    if (scopedLimit === 0) return undefined;
-    const rangeLines = splitLinesThrough(content, scopedOffset - 1 + scopedLimit);
-    const scopedContent = rangeLines
-      .slice(scopedOffset - 1, scopedOffset - 1 + scopedLimit)
-      .join("\n");
+  const lines = splitLinesThrough(content, READ_HASH_MAX_LINES + 1);
+  if (lines.length <= READ_HASH_MAX_LINES) {
     return {
-      hash: hashDiagnosticContent(scopedContent),
-      fullFile: false,
-      offset: scopedOffset,
-      limit: scopedLimit,
+      hash: hashDiagnosticContent(content),
+      fullFile: true,
+      offset: 1,
+      limit: lines.length,
     };
+  }
+  const scopedOffset = Math.max(1, offset);
+  const scopedLimit = Math.min(Math.max(0, limit), READ_HASH_MAX_LINES);
+  if (scopedLimit === 0) return undefined;
+  const rangeLines = splitLinesThrough(content, scopedOffset - 1 + scopedLimit);
+  const scopedContent = rangeLines
+    .slice(scopedOffset - 1, scopedOffset - 1 + scopedLimit)
+    .join("\n");
+  return {
+    hash: hashDiagnosticContent(scopedContent),
+    fullFile: false,
+    offset: scopedOffset,
+    limit: scopedLimit,
+  };
+}
+
+export async function captureReadContentBindingAsync(
+  filePath: string,
+  offset: number,
+  limit: number,
+): Promise<ReadContentBinding | undefined> {
+  try {
+    if ((await stat(filePath)).size > READ_BINDING_MAX_BYTES) return undefined;
+    return contentBindingFrom(await readFile(filePath, "utf-8"), offset, limit);
   } catch {
     return undefined;
   }
 }
 
-export function _currentContentMatchesBindingForTests(
-  filePath: string,
-  binding: ReadContentBinding,
-): boolean {
+function contentMatchesBinding(content: string | undefined, binding: ReadContentBinding): boolean {
+  if (content === undefined) return false;
+  const boundContent = binding.fullFile
+    ? content
+    : splitLines(content)
+        .slice(binding.offset - 1, binding.offset - 1 + binding.limit)
+        .join("\n");
+  return hashDiagnosticContent(boundContent) === binding.hash;
+}
+
+function readLinesSync(filePath: string): string[] | undefined {
   try {
-    const content = fs.readFileSync(filePath, "utf-8");
-    const boundContent = binding.fullFile
-      ? content
-      : splitLines(content)
-          .slice(binding.offset - 1, binding.offset - 1 + binding.limit)
-          .join("\n");
-    return hashDiagnosticContent(boundContent) === binding.hash;
+    return splitLines(fs.readFileSync(filePath, "utf-8"));
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-const currentContentMatchesBinding = _currentContentMatchesBindingForTests;
+async function readText(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function readLines(filePath: string): Promise<string[] | undefined> {
+  const content = await readText(filePath);
+  return content === undefined ? undefined : splitLines(content);
+}
+
+async function readMtimeMs(filePath: string): Promise<number | undefined> {
+  try {
+    return (await stat(filePath)).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
 
 const RELOCATION_WINDOW_MIN = Math.max(
   1,
@@ -251,27 +281,44 @@ function readEffectiveRangeCoversRange(
   return readRangeCoversLine(read, startLine) && readRangeCoversLine(read, endLine);
 }
 
+function isHashableLimit(limit: number): boolean {
+  return limit > 0 && limit <= READ_HASH_MAX_LINES;
+}
+
+function lineHashesFromLines(
+  lines: readonly string[] | undefined,
+  offset: number,
+  limit: number,
+): Record<number, string> | undefined {
+  if (!lines || !isHashableLimit(limit)) return undefined;
+  const hashes: Record<number, string> = {};
+  const end = Math.min(lines.length, offset + limit - 1);
+  for (let lineNo = Math.max(1, offset); lineNo <= end; lineNo++) {
+    hashes[lineNo] = lineContentHash(lines[lineNo - 1] ?? "");
+  }
+  return Object.keys(hashes).length > 0 ? hashes : undefined;
+}
+
 function captureLineHashes(
   filePath: string,
   offset: number,
   limit: number,
 ): Record<number, string> | undefined {
-  if (limit <= 0 || limit > READ_HASH_MAX_LINES) return undefined;
-  try {
-    const lines = splitLines(fs.readFileSync(filePath, "utf-8"));
-    const hashes: Record<number, string> = {};
-    const end = Math.min(lines.length, offset + limit - 1);
-    for (let lineNo = Math.max(1, offset); lineNo <= end; lineNo++) {
-      hashes[lineNo] = lineContentHash(lines[lineNo - 1] ?? "");
-    }
-    return Object.keys(hashes).length > 0 ? hashes : undefined;
-  } catch {
-    return undefined;
-  }
+  if (!isHashableLimit(limit)) return undefined;
+  return lineHashesFromLines(readLinesSync(filePath), offset, limit);
+}
+
+async function captureLineHashesAsync(
+  filePath: string,
+  offset: number,
+  limit: number,
+): Promise<Record<number, string> | undefined> {
+  if (!isHashableLimit(limit)) return undefined;
+  return lineHashesFromLines(await readLines(filePath), offset, limit);
 }
 
 export function currentLinesMatchReadSnapshot(
-  filePath: string,
+  lines: readonly string[] | undefined,
   read: ReadRecord,
   [startLine, endLine]: [number, number],
 ): CurrentLinesMatchReadSnapshotResultContract {
@@ -287,10 +334,7 @@ export function currentLinesMatchReadSnapshot(
     return { checked: false, matches: false, missingLines, mismatchedLines };
   }
 
-  let lines: string[];
-  try {
-    lines = splitLines(fs.readFileSync(filePath, "utf-8"));
-  } catch {
+  if (!lines) {
     return {
       checked: true,
       matches: false,
@@ -331,6 +375,7 @@ interface CheckEditOptions {
 
 interface EditCheck {
   readonly filePath: string;
+  readonly file: EditFileState;
   readonly touchedLines: LineRange | undefined;
   readonly editRanges: LineRange[] | undefined;
   readonly options: CheckEditOptions | undefined;
@@ -340,6 +385,68 @@ interface EditCheck {
 interface StalenessWaiver {
   ignoredOwnEditStaleness: boolean;
   ignoredHashStaleness: boolean;
+}
+
+interface EditFileState {
+  readonly mtimeMs: number | undefined;
+  readonly content: string | undefined;
+  readonly lines: string[] | undefined;
+  readonly changedSinceRead: boolean;
+}
+
+interface ImportCandidate {
+  readonly filePath: string;
+  readonly records: ReadRecord[];
+}
+
+interface ImportDecision {
+  readonly imported: ReadRecord[];
+  readonly dropped: number;
+}
+
+function symbolReadRecord(
+  filePath: string,
+  symbol: { name: string; kind: string; startLine: number; endLine: number },
+  turnIndex: number,
+  writeIndex: number,
+): ReadRecord {
+  const span = Math.max(1, symbol.endLine - symbol.startLine + 1);
+  return {
+    filePath,
+    requestedOffset: symbol.startLine,
+    requestedLimit: span,
+    effectiveOffset: symbol.startLine,
+    effectiveLimit: span,
+    expandedByLsp: false,
+    enclosingSymbol: {
+      name: symbol.name,
+      kind: symbol.kind,
+      startLine: symbol.startLine,
+      endLine: symbol.endLine,
+    },
+    turnIndex,
+    writeIndex,
+    timestamp: Date.now(),
+  };
+}
+
+function creationReadRecord(
+  filePath: string,
+  lineCount: number,
+  turnIndex: number,
+  writeIndex: number,
+): ReadRecord {
+  return {
+    filePath,
+    requestedOffset: 1,
+    requestedLimit: lineCount,
+    effectiveOffset: 1,
+    effectiveLimit: lineCount,
+    expandedByLsp: false,
+    turnIndex,
+    writeIndex,
+    timestamp: Date.now(),
+  };
 }
 
 interface ReadFreshness {
@@ -395,14 +502,6 @@ function rereadCommand(filePath: string, [editStart, editEnd]: LineRange): strin
   return `\`read path="${filePath}" offset=${Math.max(1, editStart - 5)} limit=${Math.min(30, editEnd - editStart + 10)}\``;
 }
 
-function readFileLines(filePath: string): string[] | undefined {
-  try {
-    return splitLines(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return undefined;
-  }
-}
-
 function hashSequence(
   hashes: Record<number, string> | undefined,
   startLine: number,
@@ -451,6 +550,8 @@ export class ReadGuard {
   private readonly pendingCreations = new Map<string, { turnIndex: number; writeIndex: number }>();
   private readonly writtenThisSession = new Set<string>();
   private readonly knownPathIndex = new Map<string, string>();
+  private readonly unstampedCreationReads = new Set<string>();
+  private readonly pendingReads = new Map<string, Set<Promise<void>>>();
   private readonly sessionId: string;
   private readonly sessionStartMs: number;
 
@@ -462,7 +563,7 @@ export class ReadGuard {
   }
 
   private key(filePath: string): string {
-    return normalizeFilePath(filePath);
+    return normalizeFilePathLexical(filePath);
   }
 
   private idleEvictMs(): number {
@@ -522,13 +623,57 @@ export class ReadGuard {
 
   recordRead(record: ReadRecord): void {
     const filePath = this.key(record.filePath);
+    this.storeRead(
+      record,
+      record.lineHashes ??
+        captureLineHashes(filePath, record.effectiveOffset, record.effectiveLimit),
+    );
+    this.fileTime.read(filePath);
+  }
+
+  async recordReadAsync(record: ReadRecord): Promise<void> {
+    const filePath = this.key(record.filePath);
+    const [lineHashes] = await Promise.all([
+      record.lineHashes ??
+        captureLineHashesAsync(filePath, record.effectiveOffset, record.effectiveLimit),
+      this.fileTime.readAsync(filePath),
+    ]);
+    this.storeRead(record, lineHashes);
+  }
+
+  trackPendingRead(filePath: string, recording: Promise<void>): void {
+    const key = this.key(filePath);
+    const pending = this.pendingReads.get(key) ?? new Set<Promise<void>>();
+    this.pendingReads.set(key, pending);
+    const settled: Promise<void> = recording
+      .catch((cause: unknown) => {
+        logReadGuardEvent({
+          event: "read_record_failed",
+          sessionId: this.sessionId,
+          filePath: key,
+          metadata: { error: String(cause) },
+        });
+      })
+      .finally(() => {
+        pending.delete(settled);
+        if (pending.size === 0 && this.pendingReads.get(key) === pending)
+          this.pendingReads.delete(key);
+      });
+    pending.add(settled);
+  }
+
+  async settlePendingReads(filePath: string): Promise<void> {
+    const pending = this.pendingReads.get(this.key(filePath));
+    if (pending !== undefined) await Promise.all(pending);
+  }
+
+  private storeRead(record: ReadRecord, lineHashes: Record<number, string> | undefined): void {
+    const filePath = this.key(record.filePath);
     this.knownPathIndex.set(normalizeEphemeralMapKey(record.filePath), filePath);
     const storedRecord: ReadRecord = {
       ...record,
       filePath,
-      lineHashes:
-        record.lineHashes ??
-        captureLineHashes(filePath, record.effectiveOffset, record.effectiveLimit),
+      lineHashes,
     };
     const arr = this.reads.get(storedRecord.filePath) ?? [];
     this.consumedReadFiles.delete(storedRecord.filePath);
@@ -560,8 +705,6 @@ export class ReadGuard {
         }),
       },
     });
-
-    this.fileTime.read(storedRecord.filePath);
   }
 
   recordSymbolRead(
@@ -570,33 +713,55 @@ export class ReadGuard {
     turnIndex: number,
     writeIndex: number,
   ): void {
-    const span = Math.max(1, symbol.endLine - symbol.startLine + 1);
-    this.recordRead({
-      filePath,
-      requestedOffset: symbol.startLine,
-      requestedLimit: span,
-      effectiveOffset: symbol.startLine,
-      effectiveLimit: span,
-      expandedByLsp: false,
-      enclosingSymbol: {
-        name: symbol.name,
-        kind: symbol.kind,
-        startLine: symbol.startLine,
-        endLine: symbol.endLine,
-      },
-      turnIndex,
-      writeIndex,
-      timestamp: Date.now(),
-    });
+    this.recordRead(symbolReadRecord(filePath, symbol, turnIndex, writeIndex));
   }
 
-  checkEdit(
+  async recordSymbolReadAsync(
+    filePath: string,
+    symbol: { name: string; kind: string; startLine: number; endLine: number },
+    turnIndex: number,
+    writeIndex: number,
+  ): Promise<void> {
+    await this.recordReadAsync(symbolReadRecord(filePath, symbol, turnIndex, writeIndex));
+  }
+
+  async checkEdit(
     filePath: string,
     touchedLines?: LineRange,
     editRanges?: LineRange[],
     options?: CheckEditOptions,
-  ): ReadGuardVerdict {
-    filePath = this.key(filePath);
+  ): Promise<ReadGuardVerdict> {
+    const key = this.key(filePath);
+    await this.settlePendingReads(key);
+    const file = await this.loadEditFileState(key);
+    const verdict = this.checkLoadedEdit({
+      filePath: key,
+      file,
+      touchedLines,
+      editRanges,
+      options,
+      effectiveMode: undefined,
+    });
+    if (this.unstampedCreationReads.delete(key)) await this.fileTime.readAsync(key);
+    return verdict;
+  }
+
+  private async loadEditFileState(filePath: string): Promise<EditFileState> {
+    const [mtimeMs, content, changedSinceRead] = await Promise.all([
+      readMtimeMs(filePath),
+      readText(filePath),
+      this.fileTime.hasChangedAsync(filePath),
+    ]);
+    return {
+      mtimeMs,
+      content,
+      lines: content === undefined ? undefined : splitLines(content),
+      changedSinceRead,
+    };
+  }
+
+  private checkLoadedEdit(request: EditCheck): ReadGuardVerdict {
+    const { filePath, touchedLines } = request;
     if (this.reads.has(filePath) || this.edits.has(filePath)) this.touchFile(filePath);
 
     if (this.exemptions.has(filePath)) {
@@ -612,10 +777,7 @@ export class ReadGuard {
     }
 
     const check: EditCheck = {
-      filePath,
-      touchedLines,
-      editRanges,
-      options,
+      ...request,
       effectiveMode: exemptionMode === "warn" ? "warn" : undefined,
     };
     const fileReads = this.reads.get(filePath);
@@ -649,8 +811,10 @@ export class ReadGuard {
 
   private checkUnreadEdit(check: EditCheck): ReadGuardVerdict {
     const { filePath } = check;
-    if (this.wasWrittenThisSession(filePath)) {
-      this.injectCreationRead(filePath, 0, 0);
+    if (this.wasWrittenThisSession(filePath, check.file.mtimeMs)) {
+      if (this.storeCreationRead(filePath, check.file.lines, 0, 0)) {
+        this.unstampedCreationReads.add(filePath);
+      }
       return this.allowEdit(filePath, check.touchedLines, { reasonKind: "session_authored" });
     }
     const verdict = this.blockOrWarn(
@@ -671,7 +835,7 @@ export class ReadGuard {
       .reverse()
       .find((read) => read.contentBinding !== undefined);
     if (!lastBoundRead?.contentBinding) return undefined;
-    if (currentContentMatchesBinding(filePath, lastBoundRead.contentBinding)) return undefined;
+    if (contentMatchesBinding(check.file.content, lastBoundRead.contentBinding)) return undefined;
     const verdict = this.blockOrWarn(
       "file-modified",
       `🔄 RETRYABLE — File modified since read\n\nYou last read \`${filePath}\` at ${new Date(lastBoundRead.timestamp).toISOString()}.\nThe file content no longer matches the bridge-recorded read.\n\nYour mental model is out of sync with the actual file content.\nTo proceed:\n  1. Re-read the file: \`read path="${filePath}"\``,
@@ -690,7 +854,7 @@ export class ReadGuard {
     const waiver: StalenessWaiver = { ignoredOwnEditStaleness: false, ignoredHashStaleness: false };
     const bindingVerdict = this.checkContentBinding(check, fileReads);
     if (bindingVerdict) return { verdict: bindingVerdict, waiver };
-    if (!this.fileTime.hasChanged(filePath)) return { waiver };
+    if (!check.file.changedSinceRead) return { waiver };
 
     const lastRead = fileReads[fileReads.length - 1];
     if (this.canTreatStalenessAsOwnPriorEdit(filePath, lastRead.timestamp)) {
@@ -698,7 +862,12 @@ export class ReadGuard {
       return { waiver };
     }
     if (
-      this.canIgnoreStalenessByHashes(filePath, fileReads, check.touchedLines, check.editRanges)
+      this.canIgnoreStalenessByHashes(
+        check.file.lines,
+        fileReads,
+        check.touchedLines,
+        check.editRanges,
+      )
     ) {
       waiver.ignoredHashStaleness = true;
       return { waiver };
@@ -725,7 +894,11 @@ export class ReadGuard {
     const rangesToCheck = editRangesToCheck(touchedLines, check.editRanges) ?? [touchedLines];
     let viaSymbol = false;
     for (const range of rangesToCheck) {
-      const snapshotValidation = this.validateRangeSnapshot(check.filePath, range);
+      const snapshotValidation = this.validateRangeSnapshot(
+        check.filePath,
+        range,
+        check.file.lines,
+      );
       const coverage = this.checkCoverage(check.filePath, range);
       if (!coverage.covered) return this.refuseOutOfRange(check, fileReads, range);
       if (snapshotValidation.shouldBlock && !check.options?.skipSnapshotCheck) {
@@ -791,7 +964,7 @@ export class ReadGuard {
     const graceActive =
       staleness.waiver.ignoredOwnEditStaleness &&
       Date.now() - lastRead.timestamp < RANGE_STALE_GRACE_MS;
-    const relocation = this.findRelocation(filePath, fileReads, range);
+    const relocation = this.findRelocation(filePath, fileReads, range, check.file.lines);
     const relocationNote = relocation
       ? `\n\n📍 The content you read at lines ${relocation.from[0]}-${relocation.from[1]} now appears unchanged at lines ${relocation.to[0]}-${relocation.to[1]} — it shifted position. Re-target your edit to lines ${relocation.to[0]}-${relocation.to[1]}.`
       : "";
@@ -826,12 +999,8 @@ export class ReadGuard {
     });
   }
 
-  isNewFile(filePath: string): boolean {
-    try {
-      return !fs.existsSync(filePath);
-    } catch {
-      return true;
-    }
+  async isNewFile(filePath: string): Promise<boolean> {
+    return !(await pathExists(filePath));
   }
 
   hasKnownPath(filePath: string): boolean {
@@ -850,17 +1019,46 @@ export class ReadGuard {
 
   recordWritten(rawFilePath: string): void {
     const filePath = this.key(rawFilePath);
-    this.knownPathIndex.set(normalizeEphemeralMapKey(rawFilePath), filePath);
     this.fileTime.read(filePath);
+    const creation = this.notePathWritten(rawFilePath);
+    if (
+      creation &&
+      this.storeCreationRead(
+        filePath,
+        readLinesSync(filePath),
+        creation.turnIndex,
+        creation.writeIndex,
+      )
+    ) {
+      this.fileTime.read(filePath);
+    }
+  }
+
+  async recordWrittenAsync(rawFilePath: string): Promise<void> {
+    const filePath = this.key(rawFilePath);
+    const creation = this.pendingCreations.get(filePath);
+    const [, lines] = await Promise.all([
+      this.fileTime.readAsync(filePath),
+      creation ? readLines(filePath) : undefined,
+    ]);
+    const pending = this.notePathWritten(rawFilePath);
+    if (!pending) return;
+    const creationLines = pending === creation ? lines : await readLines(filePath);
+    this.storeCreationRead(filePath, creationLines, pending.turnIndex, pending.writeIndex);
+  }
+
+  private notePathWritten(
+    rawFilePath: string,
+  ): { turnIndex: number; writeIndex: number } | undefined {
+    const filePath = this.key(rawFilePath);
+    this.knownPathIndex.set(normalizeEphemeralMapKey(rawFilePath), filePath);
     this.writtenThisSession.add(filePath);
     if (this.reads.has(filePath)) this.consumedReadFiles.add(filePath);
     this.touchFile(filePath);
     this.enforceFileCap();
     const creation = this.pendingCreations.get(filePath);
-    if (creation) {
-      this.pendingCreations.delete(filePath);
-      this.injectCreationRead(filePath, creation.turnIndex, creation.writeIndex);
-    }
+    if (creation) this.pendingCreations.delete(filePath);
+    return creation;
   }
 
   addExemption(filePath: string): void {
@@ -930,36 +1128,62 @@ export class ReadGuard {
 
   importState(state: PersistedReadGuardState | undefined): ImportStateResultContract {
     const result = { imported: 0, dropped: 0 };
+    for (const candidate of this.importCandidates(state)) {
+      const decision = this.decideImport(candidate, readLinesSync(candidate.filePath));
+      for (const record of decision.imported) this.recordRead(record);
+      result.imported += decision.imported.length;
+      result.dropped += decision.dropped;
+    }
+    return result;
+  }
 
-    if (!state || state.version !== READ_GUARD_STATE_VERSION) return result;
+  async importStateAsync(
+    state: PersistedReadGuardState | undefined,
+  ): Promise<ImportStateResultContract> {
+    const candidates = this.importCandidates(state);
+    const decisions = await mapBounded(candidates, FS_FAN_OUT_LIMIT, async (candidate) =>
+      this.decideImport(candidate, await readLines(candidate.filePath)),
+    );
+    const importedFiles = candidates
+      .filter((_candidate, index) => decisions[index].imported.length > 0)
+      .map((candidate) => candidate.filePath);
+    await mapBounded(importedFiles, FS_FAN_OUT_LIMIT, (filePath) =>
+      this.fileTime.readAsync(filePath),
+    );
+    const result = { imported: 0, dropped: 0 };
+    for (const decision of decisions) {
+      for (const record of decision.imported) this.storeRead(record, record.lineHashes);
+      result.imported += decision.imported.length;
+      result.dropped += decision.dropped;
+    }
+    return result;
+  }
 
-    if (!Array.isArray(state.reads)) return result;
+  private importCandidates(state: PersistedReadGuardState | undefined): ImportCandidate[] {
+    if (!state || state.version !== READ_GUARD_STATE_VERSION) return [];
+    if (!Array.isArray(state.reads)) return [];
+    const candidates: ImportCandidate[] = [];
     for (const entry of state.reads) {
       if (!Array.isArray(entry) || entry.length !== 2) continue;
       const [rawPath, records] = entry;
-
       if (!isString(rawPath)) continue;
       if (!Array.isArray(records) || records.length === 0) continue;
-      const filePath = this.key(rawPath);
-      let lines: string[];
-      try {
-        lines = splitLines(fs.readFileSync(filePath, "utf-8"));
-      } catch {
-        result.dropped += records.length;
-        continue;
-      }
-      for (const record of records) {
-        const rehydrated: ReadRecord = { ...record, filePath };
-        if (this.readHashesStillMatch(rehydrated, lines)) {
-          this.recordRead(rehydrated);
-          result.imported += 1;
-        } else {
-          result.dropped += 1;
-        }
-      }
+      candidates.push({ filePath: this.key(rawPath), records });
     }
+    return candidates;
+  }
 
-    return result;
+  private decideImport(
+    candidate: ImportCandidate,
+    lines: readonly string[] | undefined,
+  ): ImportDecision {
+    if (!lines) return { imported: [], dropped: candidate.records.length };
+    const imported: ReadRecord[] = [];
+    for (const record of candidate.records) {
+      const rehydrated: ReadRecord = { ...record, filePath: candidate.filePath };
+      if (this.readHashesStillMatch(rehydrated, lines)) imported.push(rehydrated);
+    }
+    return { imported, dropped: candidate.records.length - imported.length };
   }
 
   getEditHistory(filePath: string): EditRecord[] {
@@ -968,34 +1192,23 @@ export class ReadGuard {
     return this.edits.get(key) ?? [];
   }
 
-  private injectCreationRead(filePath: string, turnIndex: number, writeIndex: number): void {
-    let lineCount = 0;
-    try {
-      lineCount = splitLines(fs.readFileSync(filePath, "utf-8")).length;
-    } catch {
-      return;
-    }
-    if (lineCount === 0) return;
-    this.recordRead({
-      filePath,
-      requestedOffset: 1,
-      requestedLimit: lineCount,
-      effectiveOffset: 1,
-      effectiveLimit: lineCount,
-      expandedByLsp: false,
-      turnIndex,
-      writeIndex,
-      timestamp: Date.now(),
-    });
+  private storeCreationRead(
+    filePath: string,
+    lines: readonly string[] | undefined,
+    turnIndex: number,
+    writeIndex: number,
+  ): boolean {
+    if (!lines || lines.length === 0) return false;
+    this.storeRead(
+      creationReadRecord(filePath, lines.length, turnIndex, writeIndex),
+      lineHashesFromLines(lines, 1, lines.length),
+    );
+    return true;
   }
 
-  private wasWrittenThisSession(filePath: string): boolean {
+  private wasWrittenThisSession(filePath: string, mtimeMs: number | undefined): boolean {
     if (this.writtenThisSession.has(filePath)) return true;
-    try {
-      return fs.statSync(filePath).mtimeMs >= this.sessionStartMs;
-    } catch {
-      return false;
-    }
+    return mtimeMs !== undefined && mtimeMs >= this.sessionStartMs;
   }
 
   private canTreatStalenessAsOwnPriorEdit(filePath: string, lastReadTimestamp: number): boolean {
@@ -1008,17 +1221,12 @@ export class ReadGuard {
   }
 
   private canIgnoreStalenessByHashes(
-    filePath: string,
+    lines: string[] | undefined,
     reads: ReadRecord[],
     touchedLines?: [number, number],
     editRanges?: [number, number][],
   ): boolean {
-    let lines: string[];
-    try {
-      lines = splitLines(fs.readFileSync(filePath, "utf-8"));
-    } catch {
-      return false;
-    }
+    if (!lines) return false;
 
     const rangesToCheck = editRangesToCheck(touchedLines, editRanges);
     if (!rangesToCheck) {
@@ -1045,6 +1253,7 @@ export class ReadGuard {
   private validateRangeSnapshot(
     filePath: string,
     range: [number, number],
+    lines: readonly string[] | undefined,
   ): ValidateRangeSnapshotResultContract {
     const reads = this.reads.get(filePath) ?? [];
     const candidates = reads.filter((read) => this.readCoversRange(read, range));
@@ -1058,7 +1267,7 @@ export class ReadGuard {
     let lastMismatchTimestamp = -Infinity;
     let lastUnavailableTimestamp = -Infinity;
     for (let i = 0; i < candidates.length; i += 1) {
-      const validation = currentLinesMatchReadSnapshot(filePath, candidates[i], range);
+      const validation = currentLinesMatchReadSnapshot(lines, candidates[i], range);
       if (!validation.checked) {
         unavailableCandidateCount += 1;
         if (readEffectiveRangeCoversRange(candidates[i], range)) {
@@ -1124,7 +1333,7 @@ export class ReadGuard {
 
   private readRangeHashesStillMatch(
     read: ReadRecord,
-    lines: string[],
+    lines: readonly string[],
     [startLine, endLine]: [number, number],
   ): boolean {
     const hashes = read.lineHashes ?? {};
@@ -1144,12 +1353,12 @@ export class ReadGuard {
     filePath: string,
     reads: ReadRecord[],
     [startLine, endLine]: LineRange,
+    lines: readonly string[] | undefined,
   ): RelocationTarget | undefined {
     const span = endLine - startLine + 1;
     if (span < 2) return undefined;
     const wanted = latestReadHashSequence(reads, startLine, endLine);
     if (!wanted) return undefined;
-    const lines = readFileLines(filePath);
     if (!lines) return undefined;
     const currentHashes = lines.map((line) => lineContentHash(line));
     const newStart = this.pickRelocationStart(filePath, sequenceStarts(currentHashes, wanted), [
@@ -1180,7 +1389,7 @@ export class ReadGuard {
     return local.length === 1 ? local[0] : undefined;
   }
 
-  private readHashesStillMatch(read: ReadRecord, lines: string[]): boolean {
+  private readHashesStillMatch(read: ReadRecord, lines: readonly string[]): boolean {
     const entries = Object.entries(read.lineHashes ?? {});
     if (entries.length === 0) return false;
     for (const [lineText, expected] of entries) {

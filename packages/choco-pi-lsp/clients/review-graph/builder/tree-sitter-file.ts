@@ -1,5 +1,6 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import { featureHintMetadata } from "../../feature-hints.ts";
@@ -96,7 +97,7 @@ export async function extractTreeSitterSymbols(
   if (!initialized) return empty;
   const extractor = await getExtractor(languageId);
   if (!extractor) return empty;
-  const content = contentOverride ?? fs.readFileSync(filePath, "utf-8");
+  const content = contentOverride ?? (await readFile(filePath, "utf-8"));
   const extracted = await treeSitterClient.withParsedTree(filePath, languageId, content, (tree) =>
     extractor.extract(tree, filePath, content),
   );
@@ -337,19 +338,31 @@ function addUnresolvedImportEdge(file: TreeSitterFileContext, imp: ExtractedImpo
   });
 }
 
+function resolveTreeSitterImports(
+  context: Pick<TreeSitterFileContext, "cwd" | "filePath" | "languageId" | "importResolution">,
+  imports: ExtractedSymbols["imports"],
+  ignoredIds: ReadonlySet<string> | undefined,
+): Promise<string[][]> {
+  return mapBounded(imports, FS_FAN_OUT_LIMIT, async (imp) =>
+    (
+      await resolveImportToFiles(
+        context.cwd,
+        context.filePath,
+        context.languageId,
+        imp.source,
+        context.importResolution,
+      )
+    ).filter((target) => !ignoredIds?.has(target)),
+  );
+}
+
 function addTreeSitterImportEdges(
   file: TreeSitterFileContext,
   imports: ExtractedSymbols["imports"],
-  ignoredIds: ReadonlySet<string> | undefined,
+  resolvedImports: readonly string[][],
 ): void {
-  for (const imp of imports) {
-    const resolved = resolveImportToFiles(
-      file.cwd,
-      file.filePath,
-      file.languageId,
-      imp.source,
-      file.importResolution,
-    ).filter((target) => !ignoredIds?.has(target));
+  for (const [index, imp] of imports.entries()) {
+    const resolved = resolvedImports[index];
     if (resolved.length > 0) {
       addResolvedImportEdges(file, imp, resolved);
     } else {
@@ -358,7 +371,7 @@ function addTreeSitterImportEdges(
   }
 }
 
-export function addTreeSitterFile(
+export async function addTreeSitterFile(
   graph: ReviewGraph,
   cwd: string,
   filePath: string,
@@ -366,7 +379,12 @@ export function addTreeSitterFile(
   extracted: ExtractedSymbols,
   importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
-): void {
+): Promise<void> {
+  const resolvedImports = await resolveTreeSitterImports(
+    { cwd, filePath, languageId, importResolution },
+    extracted.imports,
+    ignoredIds,
+  );
   const normalized = normalizeMapKey(filePath);
   const file: TreeSitterFileContext = {
     graph,
@@ -390,7 +408,7 @@ export function addTreeSitterFile(
   });
   addTreeSitterSymbols(file, extracted.symbols);
   addReferenceEdges(file, extracted.refs);
-  addTreeSitterImportEdges(file, extracted.imports, ignoredIds);
+  addTreeSitterImportEdges(file, extracted.imports, resolvedImports);
 }
 
 export function addLspFallbackSymbols(

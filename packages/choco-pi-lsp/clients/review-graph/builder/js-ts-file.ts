@@ -1,7 +1,7 @@
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import { includePropertiesWhen } from "../../optional-properties.ts";
-import * as fs from "node:fs";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import type { FunctionSummary } from "../../dispatch/facts/function-facts.ts";
 import type { ImportEntry } from "../../dispatch/facts/import-facts.ts";
@@ -9,6 +9,7 @@ import { fileContentProvider } from "../../dispatch/facts/file-content.ts";
 import { featureHintMetadata } from "../../feature-hints.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
+import { pathExists } from "../../path-exists.ts";
 import { normalizeMapKey, toProjectRelativePath } from "../../path-utils.ts";
 import {
   jsTsCandidatePaths,
@@ -24,14 +25,14 @@ import type { ReviewGraph } from "../types.ts";
 import { addEdge, addNode, escapeRegExp, makeCtx } from "./graph-state.ts";
 import { CHANGED_SYMBOLS_PREFIX } from "./workspace-cache.ts";
 
-function resolveBareImport(
+async function resolveBareImport(
   cwd: string,
   source: string,
   importResolution: ImportResolution,
-): string[] {
-  const aliased = resolveAliasedImport(cwd, source, importResolution.tsconfig);
+): Promise<string[]> {
+  const aliased = await resolveAliasedImport(cwd, source, importResolution.tsconfig);
   if (aliased.length) return aliased;
-  const referenced = resolveProjectReferenceImport(cwd, source, importResolution.tsconfig);
+  const referenced = await resolveProjectReferenceImport(cwd, source, importResolution.tsconfig);
   if (referenced.length) return referenced;
   return resolveWorkspacePackageImport(cwd, source, importResolution.moduleGraph);
 }
@@ -43,21 +44,21 @@ function isOutsideRoot(root: string, candidate: string): boolean {
   return escapesRoot || path.isAbsolute(relative);
 }
 
-function localImportToFile(
+async function localImportToFile(
   cwd: string,
   filePath: string,
   source: string,
   importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
-): string | undefined {
+): Promise<string | undefined> {
   if (!source.startsWith(".")) {
-    return resolveBareImport(cwd, source, importResolution).find(
+    return (await resolveBareImport(cwd, source, importResolution)).find(
       (normalized) => !ignoredIds?.has(normalized),
     );
   }
   const root = path.resolve(cwd);
   for (const candidate of jsTsCandidatePaths(filePath, source)) {
-    if (isOutsideRoot(root, candidate) || !fs.existsSync(candidate)) continue;
+    if (isOutsideRoot(root, candidate) || !(await pathExists(candidate))) continue;
     const normalized = normalizeMapKey(candidate);
     if (ignoredIds?.has(normalized)) continue;
     return normalized;
@@ -183,21 +184,12 @@ function addImportEdge(
 }
 
 function importedNamesByFile(
-  cwd: string,
-  normalized: string,
   imports: ImportEntry[],
-  importResolution: ImportResolution,
-  ignoredIds: ReadonlySet<string> | undefined,
+  localFiles: readonly (string | undefined)[],
 ): Map<string, string> {
   const importedNameToFile = new Map<string, string>();
-  for (const entry of imports) {
-    const localFile = localImportToFile(
-      cwd,
-      normalized,
-      entry.source,
-      importResolution,
-      ignoredIds,
-    );
+  for (const [index, entry] of imports.entries()) {
+    const localFile = localFiles[index];
     if (!localFile) continue;
     for (const name of entry.names) importedNameToFile.set(name, localFile);
     if (entry.defaultName) importedNameToFile.set(entry.defaultName, localFile);
@@ -384,15 +376,19 @@ function addFunctionCallEdges(context: CallEdgeContext): void {
   }
 }
 
-export function addJsTsFile(
+export async function addJsTsFile(
   graph: ReviewGraph,
   cwd: string,
   filePath: string,
   facts: FactStore,
   importResolution: ImportResolution,
   ignoredIds?: ReadonlySet<string>,
-): void {
+): Promise<void> {
   const normalized = normalizeMapKey(filePath);
+  const imports = facts.getFileFact(normalized, "file.imports") ?? [];
+  const localFiles = await mapBounded(imports, FS_FAN_OUT_LIMIT, (entry) =>
+    localImportToFile(cwd, normalized, entry.source, importResolution, ignoredIds),
+  );
   const file: JsTsFileContext = {
     normalized,
     hintPath: toProjectRelativePath(normalized, cwd),
@@ -401,26 +397,12 @@ export function addJsTsFile(
   };
   addJsTsFileNode(graph, facts, file);
 
-  const imports = facts.getFileFact(normalized, "file.imports") ?? [];
   const functions = facts.getFileFact(normalized, "file.functionSummaries") ?? [];
-  for (const entry of imports) {
-    const localFile = localImportToFile(
-      cwd,
-      normalized,
-      entry.source,
-      importResolution,
-      ignoredIds,
-    );
-    addImportEdge(graph, file.fileNodeId, entry.source, localFile);
+  for (const [index, entry] of imports.entries()) {
+    addImportEdge(graph, file.fileNodeId, entry.source, localFiles[index]);
   }
 
-  const importedNameToFile = importedNamesByFile(
-    cwd,
-    normalized,
-    imports,
-    importResolution,
-    ignoredIds,
-  );
+  const importedNameToFile = importedNamesByFile(imports, localFiles);
   const methodsByQualifiedName = addFunctionSymbols(graph, file, functions);
   for (const fn of functions) {
     addFunctionCallEdges({

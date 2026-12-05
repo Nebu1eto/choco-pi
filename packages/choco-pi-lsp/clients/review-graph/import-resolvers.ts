@@ -2,8 +2,9 @@ import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { isObjectRecord, readObjectProperty, type LspDictionaryValue } from "../runtime-guards.ts";
 import { manifestStringField, parsePackageManifest } from "../package-manifest.ts";
 
-import * as fs from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, filterBounded } from "../bounded-map.ts";
 import { normalizeMapKey } from "../path-utils.ts";
 import {
   aliasedImportTargets,
@@ -37,14 +38,19 @@ export async function loadImportResolution(
   const bareSources = [...sources].filter((source) => !source.startsWith("."));
   if (bareSources.length === 0) return NO_IMPORT_RESOLUTION;
   const pathContext = await loadTsconfigImportContext(path.dirname(filePath));
-  const unaliased = bareSources.filter(
-    (source) => resolveAliasedImport(cwd, source, pathContext).length === 0,
-  );
+  const unaliased: string[] = [];
+  for (const source of bareSources) {
+    if ((await resolveAliasedImport(cwd, source, pathContext)).length === 0) unaliased.push(source);
+  }
   if (unaliased.length === 0) return { moduleGraph: null, tsconfig: pathContext };
   const tsconfig = await withReferencedProjects(pathContext);
-  const fallback = unaliased.some(
-    (source) => resolveProjectReferenceImport(cwd, source, tsconfig).length === 0,
-  );
+  let fallback = false;
+  for (const source of unaliased) {
+    if ((await resolveProjectReferenceImport(cwd, source, tsconfig)).length === 0) {
+      fallback = true;
+      break;
+    }
+  }
   return { moduleGraph: fallback ? await loadModuleGraph(cwd) : null, tsconfig };
 }
 
@@ -54,34 +60,33 @@ function isWithin(cwd: string, p: string): boolean {
   return rp === root || rp.startsWith(root + path.sep);
 }
 
-function isFile(p: string): boolean {
+async function isFile(p: string): Promise<boolean> {
   try {
-    return fs.statSync(p).isFile();
+    return (await stat(p)).isFile();
   } catch {
     return false;
   }
 }
 
-function isDir(p: string): boolean {
+async function isDir(p: string): Promise<boolean> {
   try {
-    return fs.statSync(p).isDirectory();
+    return (await stat(p)).isDirectory();
   } catch {
     return false;
   }
 }
 
-function firstExistingFile(cwd: string, candidates: string[]): string[] {
+async function firstExistingFile(cwd: string, candidates: string[]): Promise<string[]> {
   for (const c of candidates) {
-    if (isWithin(cwd, c) && isFile(c)) return [normalizeMapKey(c)];
+    if (isWithin(cwd, c) && (await isFile(c))) return [normalizeMapKey(c)];
   }
   return [];
 }
 
-function sourceFilesIn(cwd: string, dir: string, ext: string): string[] {
-  if (!isWithin(cwd, dir) || !isDir(dir)) return [];
+async function sourceFilesIn(cwd: string, dir: string, ext: string): Promise<string[]> {
+  if (!isWithin(cwd, dir) || !(await isDir(dir))) return [];
   try {
-    return fs
-      .readdirSync(dir)
+    return (await readdir(dir))
       .filter((n) => n.endsWith(ext))
       .map((n) => normalizeMapKey(path.join(dir, n)))
       .sort();
@@ -90,12 +95,17 @@ function sourceFilesIn(cwd: string, dir: string, ext: string): string[] {
   }
 }
 
-function resolveRelative(cwd: string, filePath: string, source: string, exts: string[]): string[] {
+function resolveRelative(
+  cwd: string,
+  filePath: string,
+  source: string,
+  exts: string[],
+): Promise<string[]> {
   const base = path.resolve(path.dirname(filePath), source);
   return firstExistingFile(cwd, [base, ...exts.map((e) => base + e)]);
 }
 
-function resolveDart(cwd: string, filePath: string, source: string): string[] {
+async function resolveDart(cwd: string, filePath: string, source: string): Promise<string[]> {
   if (source.startsWith("package:") || source.startsWith("dart:")) return [];
   return resolveRelative(cwd, filePath, source, [".dart"]);
 }
@@ -172,9 +182,9 @@ function pickExportsMain(exportsField: LspDictionaryValue): string | undefined {
   return undefined;
 }
 
-function readWorkspaceMain(pkgRoot: string): string | undefined {
+async function readWorkspaceMain(pkgRoot: string): Promise<string | undefined> {
   try {
-    const pkg = parsePackageManifest(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf-8"));
+    const pkg = parsePackageManifest(await readFile(path.join(pkgRoot, "package.json"), "utf-8"));
     return (
       pickExportsMain(pkg?.exports) ??
       manifestStringField(pkg, "module") ??
@@ -185,14 +195,16 @@ function readWorkspaceMain(pkgRoot: string): string | undefined {
   }
 }
 
-function workspaceEntryCandidates(pkgRoot: string): string[] {
-  const main = readWorkspaceMain(pkgRoot);
+async function workspaceEntryCandidates(pkgRoot: string): Promise<string[]> {
+  const main = await readWorkspaceMain(pkgRoot);
   const candidates: string[] = [];
   if (main) {
     const mainPath = path.resolve(pkgRoot, main);
     const ext = path.extname(mainPath).toLowerCase();
     const stripped = mainPath.replace(JS_TS_EXT_RE, "");
-    candidates.push(...jsTsExtensionCandidates(mainPath, stripped, ext));
+    for (const candidate of jsTsExtensionCandidates(mainPath, stripped, ext)) {
+      candidates.push(candidate);
+    }
   }
   for (const base of [pkgRoot, path.join(pkgRoot, "src")]) {
     candidates.push(
@@ -217,54 +229,54 @@ function workspaceSubpathCandidates(pkgRoot: string, subpath: string): string[] 
   return jsTsExtensionCandidates(base, strippedBase, ext);
 }
 
-export function resolveAliasedImport(
+export async function resolveAliasedImport(
   cwd: string,
   specifier: string,
   tsconfig: TsconfigImportContext,
-): string[] {
+): Promise<string[]> {
   for (const target of aliasedImportTargets(specifier, tsconfig)) {
     const ext = path.extname(target).toLowerCase();
     const stripped = target.replace(JS_TS_EXT_RE, "");
-    const found = firstExistingFile(cwd, jsTsExtensionCandidates(target, stripped, ext));
+    const found = await firstExistingFile(cwd, jsTsExtensionCandidates(target, stripped, ext));
     if (found.length) return found;
   }
   return [];
 }
 
-export function resolveProjectReferenceImport(
+export async function resolveProjectReferenceImport(
   cwd: string,
   specifier: string,
   tsconfig: TsconfigImportContext,
-): string[] {
+): Promise<string[]> {
   const target = referencedProjectImportTarget(specifier, tsconfig);
   return target ? firstExistingFile(cwd, [target]) : [];
 }
 
-export function resolveWorkspacePackageImport(
+export async function resolveWorkspacePackageImport(
   cwd: string,
   source: string,
   moduleGraph: ModuleGraph | null,
-): string[] {
+): Promise<string[]> {
   if (source.startsWith(".")) return [];
   if (!moduleGraph) return [];
   const match = findWorkspaceModuleForSpecifier(moduleGraph.modules.values(), source);
   if (!match) return [];
   const candidates = match.subpath
     ? workspaceSubpathCandidates(match.mod.root, match.subpath)
-    : workspaceEntryCandidates(match.mod.root);
+    : await workspaceEntryCandidates(match.mod.root);
   return firstExistingFile(cwd, candidates);
 }
 
-function resolveJsTs(
+async function resolveJsTs(
   cwd: string,
   filePath: string,
   source: string,
   resolution: ImportResolution,
-): string[] {
+): Promise<string[]> {
   if (!source.startsWith(".")) {
-    const aliased = resolveAliasedImport(cwd, source, resolution.tsconfig);
+    const aliased = await resolveAliasedImport(cwd, source, resolution.tsconfig);
     if (aliased.length) return aliased;
-    const referenced = resolveProjectReferenceImport(cwd, source, resolution.tsconfig);
+    const referenced = await resolveProjectReferenceImport(cwd, source, resolution.tsconfig);
     return referenced.length
       ? referenced
       : resolveWorkspacePackageImport(cwd, source, resolution.moduleGraph);
@@ -272,7 +284,7 @@ function resolveJsTs(
   return firstExistingFile(cwd, jsTsCandidatePaths(filePath, source));
 }
 
-function resolveCxx(cwd: string, filePath: string, source: string): string[] {
+async function resolveCxx(cwd: string, filePath: string, source: string): Promise<string[]> {
   if (source.startsWith("<")) return [];
   const dir = path.dirname(path.resolve(filePath));
   return firstExistingFile(cwd, [
@@ -283,19 +295,19 @@ function resolveCxx(cwd: string, filePath: string, source: string): string[] {
   ]);
 }
 
-function pythonRoots(cwd: string, fileDir: string): string[] {
+async function pythonRoots(cwd: string, fileDir: string): Promise<string[]> {
   let p = fileDir;
   const root = path.resolve(cwd);
-  while (isWithin(cwd, p) && isFile(path.join(p, "__init__.py"))) {
+  while (isWithin(cwd, p) && (await isFile(path.join(p, "__init__.py")))) {
     const parent = path.dirname(p);
     if (parent === p) break;
     p = parent;
   }
   const roots = new Set([p, root, path.join(root, "src")]);
-  return [...roots].filter((r) => isDir(r));
+  return filterBounded([...roots], FS_FAN_OUT_LIMIT, isDir);
 }
 
-function resolvePython(cwd: string, filePath: string, source: string): string[] {
+async function resolvePython(cwd: string, filePath: string, source: string): Promise<string[]> {
   const fileDir = path.dirname(path.resolve(filePath));
   if (source.startsWith(".")) {
     const m = /^(\.+)(.*)$/.exec(source);
@@ -308,23 +320,23 @@ function resolvePython(cwd: string, filePath: string, source: string): string[] 
     return firstExistingFile(cwd, [`${target}.py`, path.join(target, "__init__.py")]);
   }
   const parts = source.split(".");
-  for (const root of pythonRoots(cwd, fileDir)) {
+  for (const root of await pythonRoots(cwd, fileDir)) {
     const target = path.join(root, ...parts);
-    const found = firstExistingFile(cwd, [`${target}.py`, path.join(target, "__init__.py")]);
+    const found = await firstExistingFile(cwd, [`${target}.py`, path.join(target, "__init__.py")]);
     if (found.length) return found;
   }
   return [];
 }
 
-function findGoModule(
+async function findGoModule(
   cwd: string,
   filePath: string,
-): { moduleDir: string; modulePath: string } | null {
+): Promise<{ moduleDir: string; modulePath: string } | null> {
   let dir = path.dirname(path.resolve(filePath));
   const root = path.resolve(cwd);
   while (true) {
     try {
-      const content = fs.readFileSync(path.join(dir, "go.mod"), "utf-8");
+      const content = await readFile(path.join(dir, "go.mod"), "utf-8");
       const m = /^\s*module\s+(\S+)/m.exec(content);
       if (m) return { moduleDir: dir, modulePath: m[1] };
     } catch {}
@@ -336,8 +348,8 @@ function findGoModule(
   return null;
 }
 
-function resolveGo(cwd: string, filePath: string, source: string): string[] {
-  const mod = findGoModule(cwd, filePath);
+async function resolveGo(cwd: string, filePath: string, source: string): Promise<string[]> {
+  const mod = await findGoModule(cwd, filePath);
   if (!mod) return [];
   if (source !== mod.modulePath && !source.startsWith(`${mod.modulePath}/`)) {
     return [];
@@ -346,7 +358,7 @@ function resolveGo(cwd: string, filePath: string, source: string): string[] {
   return sourceFilesIn(cwd, path.join(mod.moduleDir, rel), ".go");
 }
 
-function javaSourceRoots(cwd: string, filePath: string): string[] {
+function javaSourceRoots(cwd: string, filePath: string): Promise<string[]> {
   const root = path.resolve(cwd);
   const roots = new Set<string>();
   for (const c of ["src/main/java", "src/test/java", "src", ""]) {
@@ -360,31 +372,33 @@ function javaSourceRoots(cwd: string, filePath: string): string[] {
     if (parent === p || !isWithin(cwd, parent)) break;
     p = parent;
   }
-  return [...roots].filter((r) => isDir(r));
+  return filterBounded([...roots], FS_FAN_OUT_LIMIT, isDir);
 }
 
-function resolveJava(cwd: string, filePath: string, source: string): string[] {
+async function resolveJava(cwd: string, filePath: string, source: string): Promise<string[]> {
   const parts = source.split(".");
-  for (const root of javaSourceRoots(cwd, filePath)) {
-    const asFile = firstExistingFile(cwd, [`${path.join(root, ...parts)}.java`]);
+  for (const root of await javaSourceRoots(cwd, filePath)) {
+    const asFile = await firstExistingFile(cwd, [`${path.join(root, ...parts)}.java`]);
     if (asFile.length) return asFile;
-    const asPkg = sourceFilesIn(cwd, path.join(root, ...parts), ".java");
+    const asPkg = await sourceFilesIn(cwd, path.join(root, ...parts), ".java");
     if (asPkg.length) return asPkg;
     if (parts.length > 1) {
-      const dropLast = firstExistingFile(cwd, [`${path.join(root, ...parts.slice(0, -1))}.java`]);
+      const dropLast = await firstExistingFile(cwd, [
+        `${path.join(root, ...parts.slice(0, -1))}.java`,
+      ]);
       if (dropLast.length) return dropLast;
     }
   }
   return [];
 }
 
-export function resolveImportToFiles(
+export async function resolveImportToFiles(
   cwd: string,
   filePath: string,
   languageId: string,
   source: string,
   resolution: ImportResolution,
-): string[] {
+): Promise<string[]> {
   switch (languageId) {
     case "typescript":
     case "tsx":
