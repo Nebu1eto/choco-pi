@@ -30,7 +30,7 @@ import { loadProjectIgnoreMatcher } from "../clients/file-utils.ts";
 import {
   isAtOrAboveHomeDir,
   normalizeFilePathAsync,
-  normalizeFilePathLexical,
+  normalizeFilePath,
 } from "../clients/path-utils.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
 import { diagnosticServerId, primaryServerId } from "../clients/lsp/config.ts";
@@ -757,7 +757,7 @@ async function resolvePathsScope(
   const dirPrefixes = await mapBounded(dirEntries, FS_FAN_OUT_LIMIT, pathsScopeKey);
 
   const includeFile = (filePath: string): boolean => {
-    const key = normalizeFilePathLexical(path.resolve(filePath));
+    const key = normalizeFilePath(path.resolve(filePath));
     if (fileKeys.has(key)) return true;
     return dirPrefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}/`));
   };
@@ -771,7 +771,7 @@ async function resolvePathsScope(
 }
 
 async function pathsScopeKey(entry: string): Promise<string> {
-  return normalizeFilePathLexical(await normalizeFilePathAsync(entry));
+  return normalizeFilePath(await normalizeFilePathAsync(entry));
 }
 
 function pathsScopeCacheOnlyNote(scope: PathsScope | undefined): string {

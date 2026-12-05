@@ -1,4 +1,4 @@
-import { type Dirent, existsSync, realpathSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import { realpath } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -34,25 +34,6 @@ export function splitPathSegments(filePath: string): string[] {
   return filePath.split(/[\\/]+/).filter(Boolean);
 }
 
-export function normalizeFilePath(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/");
-
-  if (process.platform !== "win32" && !isWindowsPath(normalized)) {
-    return normalized;
-  }
-
-  try {
-    const canonical = realpathSync.native(filePath);
-    return canonical.replace(/\\/g, "/");
-  } catch {
-    try {
-      return resolveNonExisting(filePath);
-    } catch {
-      return lexicalWin32Key(filePath);
-    }
-  }
-}
-
 function lexicalWin32Key(filePath: string): string {
   return win32.normalize(win32.resolve(filePath)).replace(/\\/g, "/").toLowerCase();
 }
@@ -61,7 +42,7 @@ function needsWin32Canonicalization(filePath: string): boolean {
   return process.platform === "win32" || isWindowsPath(filePath.replace(/\\/g, "/"));
 }
 
-export function normalizeFilePathLexical(filePath: string): string {
+export function normalizeFilePath(filePath: string): string {
   if (!needsWin32Canonicalization(filePath)) return filePath.replace(/\\/g, "/");
   return lexicalWin32Key(filePath);
 }
@@ -95,32 +76,6 @@ async function resolveNonExistingAsync(filePath: string): Promise<string | undef
     }
     const parent = win32.dirname(current);
     if (parent === current) return undefined;
-    nonExistentParts.push(win32.basename(current));
-    current = parent;
-  }
-}
-
-function resolveNonExisting(filePath: string): string {
-  const resolved = win32.resolve(filePath);
-  let current = resolved;
-  const nonExistentParts: string[] = [];
-
-  while (true) {
-    if (existsSync(current)) {
-      const canonical = realpathSync.native(current);
-      if (nonExistentParts.length === 0) {
-        return canonical.replace(/\\/g, "/");
-      }
-      const tail = nonExistentParts.reverse().join("/").toLowerCase();
-      const base = canonical.replace(/\\/g, "/");
-      return base.endsWith("/") ? base + tail : `${base}/${tail}`;
-    }
-
-    const parent = win32.dirname(current);
-    if (parent === current) {
-      throw new Error("No existing parent found");
-    }
-
     nonExistentParts.push(win32.basename(current));
     current = parent;
   }
@@ -172,10 +127,6 @@ export function normalizeEphemeralMapKey(filePath: string): string {
 
 export function pathsEqual(a: string, b: string): boolean {
   return normalizeFilePath(a) === normalizeFilePath(b);
-}
-
-export function pathsEqualLexical(a: string, b: string): boolean {
-  return normalizeFilePathLexical(a) === normalizeFilePathLexical(b);
 }
 
 export function* walkUpDirs(startDir: string): Generator<string> {
@@ -251,13 +202,6 @@ export function isAtOrAboveHomeDir(dir: string, homeDir: string = os.homedir()):
 export function isUnderDir(child: string, parent: string): boolean {
   const normChild = normalizeFilePath(child);
   const normParent = normalizeFilePath(parent);
-  const parentPrefix = normParent.endsWith("/") ? normParent : `${normParent}/`;
-  return normChild === normParent || normChild.startsWith(parentPrefix);
-}
-
-export function isUnderDirLexical(child: string, parent: string): boolean {
-  const normChild = normalizeFilePathLexical(child);
-  const normParent = normalizeFilePathLexical(parent);
   const parentPrefix = normParent.endsWith("/") ? normParent : `${normParent}/`;
   return normChild === normParent || normChild.startsWith(parentPrefix);
 }

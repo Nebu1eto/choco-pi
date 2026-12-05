@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { PathKeyedMap } from "../../path-keyed-map.ts";
-import { normalizeFilePathLexical } from "../../path-utils.ts";
+import { normalizeFilePath } from "../../path-utils.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { findNearestDirWithMarker } from "../../workspace-topology.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -15,7 +15,7 @@ import {
 } from "./utils/runner-helpers.ts";
 
 const helm = createAvailabilityChecker("helm", ".exe");
-const inFlightByChartRoot = new PathKeyedMap<Promise<RunnerResult>>(normalizeFilePathLexical);
+const inFlightByChartRoot = new PathKeyedMap<Promise<RunnerResult>>(normalizeFilePath);
 const HELM_LINT_TIMEOUT_MS = 30_000;
 
 const SKIPPED: RunnerResult = {

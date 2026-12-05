@@ -1,6 +1,6 @@
 import { isFiniteNumber } from "./runtime-guards.ts";
 import type { ActionableWarningRecord } from "./actionable-warnings.ts";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 
 export type SecretSource = "gitleaks" | "trivy" | "ast-grep";
 
@@ -27,7 +27,7 @@ export function isSecretWarning(warning: ActionableWarningRecord): boolean {
 }
 
 export function secretLocationKey(file: string, line: number): string {
-  return `${normalizeFilePathLexical(file)}:${line}`;
+  return `${normalizeFilePath(file)}:${line}`;
 }
 
 export function fromAstGrepWarnings(warnings: ActionableWarningRecord[]): SecretFinding[] {

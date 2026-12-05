@@ -18,10 +18,10 @@ import {
 } from "@earendil-works/pi-schema";
 import { isBooleanValue } from "./schema-guards.ts";
 import {
-  isUnderDirLexical,
+  isUnderDir,
   normalizeEphemeralMapKey,
-  normalizeFilePathLexical,
-  pathsEqualLexical,
+  normalizeFilePath,
+  pathsEqual,
   uriToDiskPath,
   uriToPathAsync,
 } from "../path-utils.ts";
@@ -589,7 +589,7 @@ type WorkspaceEditOp =
   | DeleteFileOp;
 
 function pathIndexKey(uri: string): string {
-  return normalizeEphemeralMapKey(normalizeFilePathLexical(uriToDiskPath(uri)));
+  return normalizeEphemeralMapKey(normalizeFilePath(uriToDiskPath(uri)));
 }
 
 function textEditOriginKey(origin: TextEditOrigin): string {
@@ -929,7 +929,7 @@ async function createWorkspaceUriConfiner(cwd: string): Promise<(uri: string) =>
     if (!path.isAbsolute(filePath))
       throw new Error(`workspace edit path escapes workspace: ${uri}`);
     const resolved = await resolveExistingAncestor(filePath);
-    if (!isUnderDirLexical(resolved, root))
+    if (!isUnderDir(resolved, root))
       throw new Error(`workspace edit path escapes workspace: ${uri}`);
     return filePath;
   };
@@ -960,18 +960,12 @@ function resolveVirtualPath(vfs: VirtualWorkspace, filePath: string): string | u
   let resolved = filePath;
   for (let index = vfs.moves.length - 1; index >= 0; index--) {
     const move = vfs.moves[index];
-    if (
-      isUnderDirLexical(resolved, move.to) &&
-      (move.directory || pathsEqualLexical(resolved, move.to))
-    ) {
+    if (isUnderDir(resolved, move.to) && (move.directory || pathsEqual(resolved, move.to))) {
       const suffix = path.relative(move.to, resolved);
       resolved = suffix ? path.join(move.from, suffix) : move.from;
       continue;
     }
-    if (
-      isUnderDirLexical(resolved, move.from) &&
-      (move.directory || pathsEqualLexical(resolved, move.from))
-    ) {
+    if (isUnderDir(resolved, move.from) && (move.directory || pathsEqual(resolved, move.from))) {
       return undefined;
     }
   }
@@ -981,18 +975,15 @@ function resolveVirtualPath(vfs: VirtualWorkspace, filePath: string): string | u
 function isTombstoned(vfs: VirtualWorkspace, filePath: string): boolean {
   return vfs.tombstones.some(
     (tombstone) =>
-      pathsEqualLexical(filePath, tombstone.path) ||
-      (tombstone.directory && isUnderDirLexical(filePath, tombstone.path)),
+      pathsEqual(filePath, tombstone.path) ||
+      (tombstone.directory && isUnderDir(filePath, tombstone.path)),
   );
 }
 
 function clearTombstonesUnder(vfs: VirtualWorkspace, filePath: string): void {
   for (let index = vfs.tombstones.length - 1; index >= 0; index--) {
     const tombstone = vfs.tombstones[index];
-    if (
-      pathsEqualLexical(tombstone.path, filePath) ||
-      isUnderDirLexical(tombstone.path, filePath)
-    ) {
+    if (pathsEqual(tombstone.path, filePath) || isUnderDir(tombstone.path, filePath)) {
       vfs.tombstones.splice(index, 1);
     }
   }
@@ -1002,11 +993,9 @@ async function virtualStateFor(vfs: VirtualWorkspace, filePath: string): Promise
   if (isTombstoned(vfs, filePath)) return { exists: false, directory: false };
   const physicalPath = resolveVirtualPath(vfs, filePath);
   if (!physicalPath) {
-    return (
-      vfs.overrides.get(normalizeFilePathLexical(filePath)) ?? { exists: false, directory: false }
-    );
+    return vfs.overrides.get(normalizeFilePath(filePath)) ?? { exists: false, directory: false };
   }
-  const key = normalizeFilePathLexical(physicalPath);
+  const key = normalizeFilePath(physicalPath);
   const known = vfs.files.get(key);
   if (known) return known;
   const stat = await lstatOrMissing(physicalPath);
@@ -1049,7 +1038,7 @@ function assertCurrentDocumentVersion(
   options: ApplyWorkspaceEditOptions,
 ): void {
   if (version === undefined || version === null) return;
-  const current = options.documentVersions?.get(normalizeFilePathLexical(filePath));
+  const current = options.documentVersions?.get(normalizeFilePath(filePath));
   if (current === undefined || current !== version) {
     throw new Error(
       `stale text document version for ${filePath}: expected ${version}, current ${current ?? "unknown"}`,
@@ -1094,8 +1083,8 @@ async function preflightCreateOp(ctx: PreflightContext, op: CreateFileOp): Promi
   state.directory = false;
   state.content = "";
   const physicalPath = resolveVirtualPath(ctx.vfs, filePath);
-  if (physicalPath) ctx.vfs.files.set(normalizeFilePathLexical(physicalPath), state);
-  else ctx.vfs.overrides.set(normalizeFilePathLexical(filePath), state);
+  if (physicalPath) ctx.vfs.files.set(normalizeFilePath(physicalPath), state);
+  else ctx.vfs.overrides.set(normalizeFilePath(filePath), state);
 }
 
 function sameResolvedDiskPath(oldDisk: string, newDisk: string): boolean {
@@ -1129,11 +1118,10 @@ function recordVirtualRename(
     vfs.moves.push(move);
     return;
   }
-  vfs.overrides.delete(normalizeFilePathLexical(move.from));
+  vfs.overrides.delete(normalizeFilePath(move.from));
   const destinationPhysicalPath = resolveVirtualPath(vfs, move.to);
-  if (destinationPhysicalPath)
-    vfs.files.set(normalizeFilePathLexical(destinationPhysicalPath), source);
-  else vfs.overrides.set(normalizeFilePathLexical(move.to), source);
+  if (destinationPhysicalPath) vfs.files.set(normalizeFilePath(destinationPhysicalPath), source);
+  else vfs.overrides.set(normalizeFilePath(move.to), source);
 }
 
 async function preflightRenameOp(ctx: PreflightContext, op: RenameFileOp): Promise<void> {

@@ -51,7 +51,6 @@ export {
   getCheckpointOffloadCountForTests,
   getReviewGraphWorkerFallbackReasonForTests,
   reviewGraphCachePath,
-  flushReviewGraphPersist,
 } from "./builder/persist-flush.ts";
 export type { ReviewGraphPersistFlushResult } from "./builder/persist-flush.ts";
 export {

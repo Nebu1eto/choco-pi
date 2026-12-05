@@ -1,6 +1,6 @@
 import { logBusEvent } from "./bus-events-logger.ts";
 import { isBusPublishEnabled } from "./bus-publish.ts";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 import {
   createLiveBusEmitter,
   recordStaleBusFailure,
@@ -64,14 +64,14 @@ export function publishDisposition(args: PublishDispositionArgs): void {
       logBusEvent({
         event: BUS_DISPOSITION_EVENT,
         outcome: "skipped_disabled",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_DISPOSITION_EVENT,
-    cwd: normalizeFilePathLexical(args.cwd),
+    cwd: normalizeFilePath(args.cwd),
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
@@ -80,7 +80,7 @@ export function publishDisposition(args: PublishDispositionArgs): void {
       logBusEvent({
         event: BUS_DISPOSITION_EVENT,
         outcome: "skipped_unwired",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
@@ -91,8 +91,8 @@ export function publishDisposition(args: PublishDispositionArgs): void {
     const payload: PilensDispositionPayload = {
       v: BUS_DISPOSITION_VERSION,
       source: "choco-pi-lsp",
-      cwd: normalizeFilePathLexical(args.cwd),
-      filePath: normalizeFilePathLexical(args.filePath),
+      cwd: normalizeFilePath(args.cwd),
+      filePath: normalizeFilePath(args.filePath),
       disposition: args.disposition,
       tool: args.tool,
       rule: args.rule,
@@ -111,7 +111,7 @@ export function publishDisposition(args: PublishDispositionArgs): void {
     logBusEvent({
       event: BUS_DISPOSITION_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       error: String(err),
       ctxSource: resolution.ctxSource,
     });

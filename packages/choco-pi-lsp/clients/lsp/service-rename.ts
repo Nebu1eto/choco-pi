@@ -3,7 +3,7 @@ import path from "node:path";
 import { pathToFileURL, URL } from "node:url";
 import { logLatency } from "../latency-logger.ts";
 import { withTimeout } from "../deadline-utils.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import { recordLspMutationAsync, type LspMutationContext } from "../lsp-mutation.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getLanguageId } from "./language.ts";
@@ -44,7 +44,7 @@ export function destinationUriPreservingSpelling(
     const canonicalDestination = () => `${original.protocol}//${authority}${canonical.pathname}`;
     const oldParent = path.resolve(path.dirname(oldFilePath));
     const newParent = path.resolve(path.dirname(newFilePath));
-    if (normalizeFilePathLexical(oldParent) !== normalizeFilePathLexical(newParent)) {
+    if (normalizeFilePath(oldParent) !== normalizeFilePath(newParent)) {
       return canonicalDestination();
     }
     const slash = original.pathname.lastIndexOf("/");

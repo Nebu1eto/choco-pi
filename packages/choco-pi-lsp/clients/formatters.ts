@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { BoundedLruCache } from "./bounded-cache.ts";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 import { TERRAGRUNT_FILENAMES } from "./file-kinds.ts";
 import { detectIndentation, hasDetectableIndentation } from "./dispatch/indent-detect.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -1423,7 +1423,7 @@ export async function getFormattersForFile(
 ): Promise<FormatterInfo[]> {
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath).toLowerCase();
-  const normalizedCwd = normalizeFilePathLexical(cwd);
+  const normalizedCwd = normalizeFilePath(cwd);
   const cacheKey = FILENAME_FORMATTER_BASENAMES.has(base)
     ? `${normalizedCwd}:${ext}:${base}`
     : `${normalizedCwd}:${ext}`;

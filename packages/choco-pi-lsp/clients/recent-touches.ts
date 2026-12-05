@@ -5,7 +5,7 @@ import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { FS_FAN_OUT_LIMIT, filterBounded, mapBounded } from "./bounded-map.ts";
 import { getProjectDataDirAsync } from "./file-utils.ts";
 import { pathExists } from "./path-exists.ts";
-import { normalizeFilePathAsync, normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePathAsync, normalizeFilePath } from "./path-utils.ts";
 import { finite, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export const RECENT_TOUCHES_MAX_ENTRIES = 50;
@@ -177,7 +177,7 @@ export async function readCrossProcessTouchesForTurnStart(
     const now = args.now ?? Date.now();
     const freshnessMs = args.freshnessMs ?? RECENT_TOUCHES_FRESHNESS_MS;
     const file = await readRecentTouchesAsync(args.cwd);
-    const cursorKey = normalizeFilePathLexical(args.cwd);
+    const cursorKey = normalizeFilePath(args.cwd);
     const cursor = _lastConsumedCursor.get(cursorKey) ?? 0;
     const candidates = file.entries.filter(
       (e) => e.ts > cursor && isForeignFreshEntry(e, selfPid, now, freshnessMs),

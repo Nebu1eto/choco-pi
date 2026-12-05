@@ -1,5 +1,5 @@
 import { BoundedLruCache } from "../bounded-cache.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 
 import * as fs from "node:fs";
 
@@ -8,7 +8,7 @@ const RUBY_VERSION_DIR = /^ruby\d/i;
 const rubyDirNamesCache = new BoundedLruCache<string, string[]>(16);
 
 function rubyDriveKey(driveRoot: string): string {
-  return normalizeFilePathLexical(driveRoot);
+  return normalizeFilePath(driveRoot);
 }
 
 function filterRubyDirNames(entries: string[]): string[] {

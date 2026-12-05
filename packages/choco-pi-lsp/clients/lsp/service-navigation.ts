@@ -1,4 +1,4 @@
-import { normalizeFilePathLexical, uriToPathAsync } from "../path-utils.ts";
+import { normalizeFilePath, uriToPathAsync } from "../path-utils.ts";
 import { type LspMutationContext } from "../lsp-mutation.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
@@ -136,7 +136,7 @@ export async function executeReadOnlyCommandOnLiveClient(
   for (const server of getServersForFileWithConfig(filePath)) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const entry = core.state.clients.get(`${server.id}:${normalizeFilePathLexical(root)}`);
+    const entry = core.state.clients.get(`${server.id}:${normalizeFilePath(root)}`);
     if (!entry?.isAlive()) continue;
     if (!entry.executeReadOnlyCommand) continue;
     return entry.executeReadOnlyCommand(command, args);
@@ -185,7 +185,7 @@ async function capabilitySnapshotsForFile(
   for (const server of getServersForFileWithConfig(filePath)) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const client = core.state.clients.get(`${server.id}:${normalizeFilePathLexical(root)}`);
+    const client = core.state.clients.get(`${server.id}:${normalizeFilePath(root)}`);
     if (!client?.isAlive()) continue;
     snapshots.push(capabilitySnapshot(server.id, root, client));
   }

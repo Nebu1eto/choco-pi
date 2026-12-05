@@ -4,7 +4,7 @@ import { isExcludedDirName } from "./file-utils.ts";
 import {
   normalizeEphemeralMapKey,
   normalizeFilePathAsync,
-  normalizeFilePathLexical,
+  normalizeFilePath,
 } from "./path-utils.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 
@@ -24,8 +24,8 @@ export async function parseUntrackedIgnoredOutput(
   stdout: string,
   cwd: string,
 ): Promise<Set<string>> {
-  const ids = await mapBounded(includedRelativePaths(stdout), FS_FAN_OUT_LIMIT, (rel) =>
-    normalizeFilePathAsync(path.join(cwd, rel)),
+  const ids = await mapBounded(includedRelativePaths(stdout), FS_FAN_OUT_LIMIT, async (rel) =>
+    normalizeFilePath(await normalizeFilePathAsync(path.join(cwd, rel))),
   );
   return new Set(ids);
 }
@@ -53,7 +53,7 @@ const CACHE_TTL_MS = 30_000;
 const _cache = new Map<string, CacheEntry>();
 
 export function collectUntrackedIgnoredIds(cwd: string): Promise<ReadonlySet<string> | undefined> {
-  const key = normalizeFilePathLexical(cwd);
+  const key = normalizeFilePath(cwd);
   const now = Date.now();
   const cached = _cache.get(key);
   if (cached && now - cached.fetchedAtMs < CACHE_TTL_MS) return cached.promise;

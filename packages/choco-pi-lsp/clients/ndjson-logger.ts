@@ -2,7 +2,7 @@ import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import { isBoolean, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 import { redactSecrets } from "./redact/secrets.ts";
 
 type QueueItem = { kind: "line"; line: string } | { kind: "truncate" };
@@ -168,7 +168,7 @@ function registerWriter(state: NdjsonWriterState): void {
 }
 
 function normalizeLogPath(file: string): string {
-  return normalizeFilePathLexical(path.resolve(file));
+  return normalizeFilePath(path.resolve(file));
 }
 
 function assertCompatibleWriterOptions(

@@ -3,7 +3,7 @@ import { BoundedLruCache } from "./bounded-cache.ts";
 import { readdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { toPositiveFinite } from "./env-utils.ts";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 
 export const DEFAULT_SLOW_FS_THRESHOLD_US = 500;
 
@@ -85,7 +85,7 @@ export function getSlowFsVerdictAsync(cwd: string): Promise<SlowFsProbeResult> {
   const overridden = overriddenSlowFsVerdict();
   if (overridden) return Promise.resolve(overridden);
 
-  const key = normalizeFilePathLexical(path.resolve(cwd));
+  const key = normalizeFilePath(path.resolve(cwd));
   const cached = slowFsVerdictCache.get(key);
   if (cached) return Promise.resolve(cached);
   const inFlight = inFlightSlowFsProbes.get(key);

@@ -21,7 +21,7 @@ import {
   isFullyQualified,
   isWindowsPath,
   normalizeFilePathAsync,
-  normalizeFilePathLexical,
+  normalizeFilePath,
 } from "../path-utils.ts";
 import { ensureTool, getToolEnvironment, getToolPath } from "../installer/index.ts";
 import { resolveOpengrepConfigAsync } from "../opengrep-config.ts";
@@ -112,7 +112,7 @@ export function enforceLspRootCeiling(root: string, sessionCwd: string, filePath
   }
   if (isSameOrWithin(resolvedCwd, resolvedRoot)) return resolvedRoot;
 
-  const logKey = `${normalizeFilePathLexical(resolvedCwd)}:${normalizeFilePathLexical(resolvedRoot)}`;
+  const logKey = `${normalizeFilePath(resolvedCwd)}:${normalizeFilePath(resolvedRoot)}`;
   if (!loggedRootCeilingClamps.has(logKey)) {
     loggedRootCeilingClamps.add(logKey);
     logSessionStart(
@@ -916,7 +916,7 @@ export function NearestRoot(
 
   return async (file: string): Promise<string | undefined> => {
     const startDir = path.resolve(path.dirname(file));
-    const dirKey = normalizeFilePathLexical(startDir);
+    const dirKey = normalizeFilePath(startDir);
 
     const cached = cache.get(dirKey);
     if (cached !== undefined) return cached;

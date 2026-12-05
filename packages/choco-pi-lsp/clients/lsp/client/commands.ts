@@ -2,7 +2,7 @@ import { withTimeout } from "../../deadline-utils.ts";
 import type { LspMutationContext } from "../../lsp-mutation.ts";
 import { normalizeWorkspaceEditToUtf16 } from "../edits.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
-import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
+import { normalizeFilePath, uriToPathAsync } from "../../path-utils.ts";
 import {
   EXECUTE_COMMAND_TIMEOUT_MS,
   NAV_REQUEST_TIMEOUT_MS,
@@ -112,7 +112,7 @@ async function validateWorkspaceEditVersions(
   }
   const paths = await mapBounded(versioned, FS_FAN_OUT_LIMIT, ({ uri }) => uriToPathAsync(uri));
   for (const [index, { uri, version }] of versioned.entries()) {
-    const current = state.documentVersions.get(normalizeFilePathLexical(paths[index]));
+    const current = state.documentVersions.get(normalizeFilePath(paths[index]));
     if (current === undefined || current !== version) {
       throw new Error(`stale workspace edit document version for ${uri}`);
     }

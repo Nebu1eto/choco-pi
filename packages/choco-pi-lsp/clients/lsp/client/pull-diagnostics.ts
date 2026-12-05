@@ -3,7 +3,7 @@ import { emitBounded } from "../../bounded-telemetry.ts";
 import { withTimeout } from "../../deadline-utils.ts";
 import { raceToCompletion } from "../aggregation.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
-import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
+import { normalizeFilePath, uriToPathAsync } from "../../path-utils.ts";
 import { PULL_MIN_USABLE_BUDGET_MS, PULL_REQUEST_TIMEOUT_MS } from "./constants.ts";
 import {
   bumpDiagnosticsVersion,
@@ -67,7 +67,7 @@ function aggregatePullOutcomes(
 ): PullDiagnosticsOutcome {
   const found = outcomes.filter((o) => o.status === "found");
   if (found.length > 0) {
-    const normalizedPath = normalizeFilePathLexical(filePath);
+    const normalizedPath = normalizeFilePath(filePath);
     const unionCount = state.documentPullDiagnostics.get(normalizedPath)?.length ?? 0;
     return {
       status: "found",
@@ -105,7 +105,7 @@ async function resolveRelatedReports(
     Object.entries(relatedDocuments),
     FS_FAN_OUT_LIMIT,
     async ([relatedUri, related]) => ({
-      normalizedPath: normalizeFilePathLexical(await uriToPathAsync(relatedUri)),
+      normalizedPath: normalizeFilePath(await uriToPathAsync(relatedUri)),
       related,
     }),
   );
@@ -130,7 +130,7 @@ async function pullDiagnosticSource(
   identifier: string | undefined,
 ): Promise<PullSourceOutcome> {
   if (!isClientAlive(state)) return { status: "unavailable" };
-  const normalizedPath = normalizeFilePathLexical(filePath);
+  const normalizedPath = normalizeFilePath(filePath);
   if (budgetMs < PULL_MIN_USABLE_BUDGET_MS) {
     recordPullSkippedForBudget({
       server: state.serverId,

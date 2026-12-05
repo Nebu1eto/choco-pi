@@ -1,6 +1,6 @@
 import { logBusEvent } from "./bus-events-logger.ts";
 import { isBusPublishEnabled } from "./bus-publish.ts";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 import {
   createLiveBusEmitter,
   recordStaleBusFailure,
@@ -92,14 +92,14 @@ export function publishFormatQueued(args: PublishFormatQueuedArgs): void {
       logBusEvent({
         event: BUS_FORMAT_QUEUED_EVENT,
         outcome: "skipped_disabled",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_FORMAT_QUEUED_EVENT,
-    cwd: normalizeFilePathLexical(args.cwd),
+    cwd: normalizeFilePath(args.cwd),
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
@@ -108,7 +108,7 @@ export function publishFormatQueued(args: PublishFormatQueuedArgs): void {
       logBusEvent({
         event: BUS_FORMAT_QUEUED_EVENT,
         outcome: "skipped_unwired",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
@@ -119,8 +119,8 @@ export function publishFormatQueued(args: PublishFormatQueuedArgs): void {
     const payload: FormatQueuedPayload = {
       v: BUS_FORMAT_QUEUED_VERSION,
       source: "choco-pi-lsp",
-      filePath: normalizeFilePathLexical(args.filePath),
-      cwd: normalizeFilePathLexical(args.cwd),
+      filePath: normalizeFilePath(args.filePath),
+      cwd: normalizeFilePath(args.cwd),
       tool: args.tool,
       kinds: args.kinds,
     };
@@ -136,7 +136,7 @@ export function publishFormatQueued(args: PublishFormatQueuedArgs): void {
     logBusEvent({
       event: BUS_FORMAT_QUEUED_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       error: String(err),
       ctxSource: resolution.ctxSource,
     });
@@ -165,14 +165,14 @@ export function publishFormatStart(args: PublishFormatStartArgs): void {
       logBusEvent({
         event: BUS_FORMAT_START_EVENT,
         outcome: "skipped_disabled",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_FORMAT_START_EVENT,
-    cwd: normalizeFilePathLexical(args.cwd),
+    cwd: normalizeFilePath(args.cwd),
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
@@ -181,7 +181,7 @@ export function publishFormatStart(args: PublishFormatStartArgs): void {
       logBusEvent({
         event: BUS_FORMAT_START_EVENT,
         outcome: "skipped_unwired",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
@@ -189,11 +189,11 @@ export function publishFormatStart(args: PublishFormatStartArgs): void {
   const busEmit = resolution.emit;
 
   try {
-    const paths = args.paths.map((p) => normalizeFilePathLexical(p));
+    const paths = args.paths.map((p) => normalizeFilePath(p));
     const payload: FormatStartPayload = {
       v: BUS_FORMAT_START_VERSION,
       source: "choco-pi-lsp",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       paths,
       fileCount: paths.length,
       kinds: args.kinds ?? ["format"],
@@ -210,7 +210,7 @@ export function publishFormatStart(args: PublishFormatStartArgs): void {
     logBusEvent({
       event: BUS_FORMAT_START_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       error: String(err),
       ctxSource: resolution.ctxSource,
     });
@@ -239,14 +239,14 @@ export function publishAutofixStart(args: PublishAutofixStartArgs): void {
       logBusEvent({
         event: BUS_AUTOFIX_START_EVENT,
         outcome: "skipped_disabled",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_AUTOFIX_START_EVENT,
-    cwd: normalizeFilePathLexical(args.cwd),
+    cwd: normalizeFilePath(args.cwd),
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
@@ -255,7 +255,7 @@ export function publishAutofixStart(args: PublishAutofixStartArgs): void {
       logBusEvent({
         event: BUS_AUTOFIX_START_EVENT,
         outcome: "skipped_unwired",
-        cwd: normalizeFilePathLexical(args.cwd),
+        cwd: normalizeFilePath(args.cwd),
       });
     }
     return;
@@ -263,11 +263,11 @@ export function publishAutofixStart(args: PublishAutofixStartArgs): void {
   const busEmit = resolution.emit;
 
   try {
-    const paths = args.paths.map((p) => normalizeFilePathLexical(p));
+    const paths = args.paths.map((p) => normalizeFilePath(p));
     const payload: AutofixStartPayload = {
       v: BUS_AUTOFIX_START_VERSION,
       source: "choco-pi-lsp",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       paths,
       fileCount: paths.length,
       eligibleCount: args.eligibleCount,
@@ -284,7 +284,7 @@ export function publishAutofixStart(args: PublishAutofixStartArgs): void {
     logBusEvent({
       event: BUS_AUTOFIX_START_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePathLexical(args.cwd),
+      cwd: normalizeFilePath(args.cwd),
       error: String(err),
       ctxSource: resolution.ctxSource,
     });

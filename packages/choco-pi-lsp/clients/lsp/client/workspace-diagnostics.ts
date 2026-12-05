@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { withTimeout } from "../../deadline-utils.ts";
 import { incrementDegradationCount } from "../../degradation-ledger.ts";
 import { hashDiagnosticContent } from "../diagnostic-binding.ts";
-import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
+import { normalizeFilePath, uriToPathAsync } from "../../path-utils.ts";
 import { getStrategy } from "../wait-policy/index.ts";
 import {
   PULL_DIAGNOSTICS_RETRY_INTERVAL_MS,
@@ -134,7 +134,7 @@ async function collectWorkspaceItems(
 
 async function workspaceItemTarget(uri: string): Promise<WorkspaceItemTarget> {
   const filePath = await uriToPathAsync(uri);
-  return { uri, filePath, normalizedPath: normalizeFilePathLexical(filePath) };
+  return { uri, filePath, normalizedPath: normalizeFilePath(filePath) };
 }
 
 function replayCachedWorkspaceItem(
@@ -228,7 +228,7 @@ export async function clientWaitForDiagnostics(
   timeoutMs: number,
   options: PullWaitOptions = {},
 ): Promise<void> {
-  const normalizedPath = normalizeFilePathLexical(filePath);
+  const normalizedPath = normalizeFilePath(filePath);
   const { minVersion } = options;
   if (state.workspaceDiagnosticsSupport.mode === "pull") {
     const settled = await settleThroughPull(
@@ -275,7 +275,7 @@ async function settleThroughPull(
   if (settled) {
     logTypeScriptPullSettle(
       state,
-      normalizeFilePathLexical(filePath),
+      normalizeFilePath(filePath),
       Date.now() - startedAt,
       settleSource,
     );
@@ -322,7 +322,7 @@ function waitForPushedDiagnostics(
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const onDiagnostics = (fp: string) => {
-      if (normalizeFilePathLexical(fp) !== normalizedPath) return;
+      if (normalizeFilePath(fp) !== normalizedPath) return;
       if (!hasFreshDiagnostics(state, normalizedPath, minVersion)) return;
       if (isDiagnosticVersionStale(state, normalizedPath)) return;
       if (debounceTimer) clearTimeout(debounceTimer);

@@ -8,7 +8,7 @@ import {
   assertInstallAllowed,
   projectTrustDenialReason,
 } from "../project-trust.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import { createLSPClient, type LSPClientInfo } from "./client.ts";
 import { getServerInitOverride } from "./config.ts";
 import type { LSPServerInfo } from "./server.ts";
@@ -72,7 +72,7 @@ export async function ensureClientForServer(
   const target: SpawnTarget = {
     server,
     root,
-    key: `${server.id}:${normalizeFilePathLexical(root)}`,
+    key: `${server.id}:${normalizeFilePath(root)}`,
     filePath,
     isOptional: OPTIONAL_LSP_SERVER_IDS.has(server.id),
   };
@@ -111,7 +111,7 @@ function isSkippedBeforeSpawn(core: LSPServiceInternals, target: SpawnTarget): b
   if (!core.permanentlyBroken.has(target.key)) return false;
   emitBounded(
     "lsp_client_skipped_broken",
-    `${target.server.id}:${normalizeFilePathLexical(target.filePath)}`,
+    `${target.server.id}:${normalizeFilePath(target.filePath)}`,
     {
       filePath: target.filePath,
       durationMs: 0,
@@ -134,7 +134,7 @@ function isCommandTemporarilyUnavailable({ server, filePath }: SpawnTarget): boo
   if (!command || !isDirectLspCommandTemporarilyUnavailable(command)) return false;
   emitBounded(
     "lsp_client_skipped_unavailable_command",
-    `${command}:${normalizeFilePathLexical(filePath)}`,
+    `${command}:${normalizeFilePath(filePath)}`,
     {
       filePath,
       durationMs: 0,
@@ -292,7 +292,7 @@ function isInBreakerCooldown(core: LSPServiceInternals, target: SpawnTarget): bo
   }
   emitBounded(
     "lsp_client_skipped_broken",
-    `${server.id}:${normalizeFilePathLexical(filePath)}`,
+    `${server.id}:${normalizeFilePath(filePath)}`,
     {
       filePath,
       durationMs: 0,

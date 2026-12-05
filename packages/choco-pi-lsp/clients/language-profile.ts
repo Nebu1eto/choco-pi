@@ -13,7 +13,7 @@ import {
   type FileKind,
 } from "./file-kinds.ts";
 import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
-import { direntsHaveMarkerGlobMatch, normalizeFilePathLexical } from "./path-utils.ts";
+import { direntsHaveMarkerGlobMatch, normalizeFilePath } from "./path-utils.ts";
 import { LANGUAGE_POLICY, type ProjectLanguageProfile } from "./language-policy.ts";
 import { getSourceFiles } from "./scan-utils.ts";
 import { readDirEntriesSafeAsync, shouldRecurseIntoDir } from "./source-walker.ts";
@@ -151,11 +151,11 @@ export async function detectProjectLanguageProfile(
   sourceFiles?: string[],
 ): Promise<ProjectLanguageProfile> {
   if (sourceFiles !== undefined) return computeProjectLanguageProfile(projectRoot, sourceFiles);
-  const cached = languageProfileCache.get(normalizeFilePathLexical(projectRoot));
+  const cached = languageProfileCache.get(normalizeFilePath(projectRoot));
   if (cached) return cached;
   const files = await collectProfileSourceFiles(projectRoot);
   const result = await computeProjectLanguageProfile(projectRoot, files);
-  languageProfileCache.set(normalizeFilePathLexical(projectRoot), result);
+  languageProfileCache.set(normalizeFilePath(projectRoot), result);
   return result;
 }
 
@@ -349,10 +349,10 @@ export async function collectSourceFilesForWarmup(
 export async function detectProjectLanguageProfileAsync(
   projectRoot: string,
 ): Promise<ProjectLanguageProfile> {
-  const cached = languageProfileCache.get(normalizeFilePathLexical(projectRoot));
+  const cached = languageProfileCache.get(normalizeFilePath(projectRoot));
   if (cached) return cached;
   const files = await collectSourceFilesForWarmup(projectRoot);
   const result = await computeProjectLanguageProfile(projectRoot, files);
-  languageProfileCache.set(normalizeFilePathLexical(projectRoot), result);
+  languageProfileCache.set(normalizeFilePath(projectRoot), result);
   return result;
 }

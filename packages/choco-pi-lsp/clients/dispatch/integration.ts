@@ -63,7 +63,7 @@ import { getLSPService } from "../lsp/index.ts";
 import {
   isExternalOrVendorFile,
   normalizeFilePathAsync,
-  normalizeFilePathLexical,
+  normalizeFilePath,
 } from "../path-utils.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { findIgnoredProjectFiles } from "../file-utils.ts";
@@ -767,7 +767,7 @@ async function resolveReverseDeps(
   graphStart: number,
 ): Promise<ReverseDependencyIndex> {
   const { filePath } = target;
-  const workspaceKey = normalizeFilePathLexical(target.cwd);
+  const workspaceKey = normalizeFilePath(target.cwd);
   const cachedReverseDeps = reverseDepsIndexCache.get(workspaceKey);
   if (cachedReverseDeps) touchReverseDepsEntry(workspaceKey, cachedReverseDeps, false);
 
@@ -995,7 +995,7 @@ async function addSymbolReferenceFiles(
     const referencedPaths = refs
       .map((ref) => referencePath(ref.uri))
       .filter((resolved) => resolved !== undefined)
-      .filter((resolved) => normalizeFilePathLexical(resolved) !== target.normalizedFileKey);
+      .filter((resolved) => normalizeFilePath(resolved) !== target.normalizedFileKey);
     const existing = await filterExistingPaths(referencedPaths);
     for (const canonical of await mapBounded(existing, FS_FAN_OUT_LIMIT, normalizeFilePathAsync)) {
       refFiles.add(canonical);
@@ -1075,7 +1075,7 @@ function mergeTransitiveNeighbors(
     ...new Set(
       transitive.hits
         .map((hit) => hit.file)
-        .filter((file) => file && normalizeFilePathLexical(file) !== target.normalizedFileKey),
+        .filter((file) => file && normalizeFilePath(file) !== target.normalizedFileKey),
     ),
   ].filter((file) => !impact.neighborFiles.includes(file));
   if (added.length > 0) {
@@ -1119,7 +1119,7 @@ async function eligibleCascadeNeighbors(
   const ignored = await ignoredCascadeNeighbors(candidates, cwd);
   return candidates
     .filter((n) => !ignored.has(n))
-    .filter((n) => !primaryFilesThisTurn.has(normalizeFilePathLexical(n)))
+    .filter((n) => !primaryFilesThisTurn.has(normalizeFilePath(n)))
     .sort((a, b) => rank(a) - rank(b));
 }
 
@@ -1330,7 +1330,7 @@ function scanNeighborReason(
 function readSnapshotNeighbor(scan: CascadeNeighborScan, neighborPath: string): void {
   const { filePath } = scan.target;
   const neighborStart = Date.now();
-  const entry = scan.allDiags.get(normalizeFilePathLexical(neighborPath));
+  const entry = scan.allDiags.get(normalizeFilePath(neighborPath));
   const snapshotAgeSec = entry ? Math.round((Date.now() - entry.ts) / 1000) : undefined;
   const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
   const bindingRejected = boundToDisk === false;
@@ -1624,7 +1624,7 @@ async function touchNeighbor(
 ): Promise<CascadeNeighbor | undefined> {
   const isColdSnapshot = scan.coldSnapshotPaths.includes(neighborPath);
   const neighborStart = Date.now();
-  const cacheKey = normalizeFilePathLexical(neighborPath);
+  const cacheKey = normalizeFilePath(neighborPath);
 
   const reused =
     recentlyCleanNeighbor(scan, neighborPath, cacheKey, neighborStart) ??
@@ -1653,7 +1653,7 @@ async function touchNeighbor(
 function fallbackNeighbor(scan: CascadeNeighborScan, neighborPath: string, reason: string): void {
   scan.counters.touchFailures++;
   scan.target.dbg?.(`cascade neighbor touch error for ${neighborPath}: ${reason}`);
-  const entry = scan.allDiags.get(normalizeFilePathLexical(neighborPath));
+  const entry = scan.allDiags.get(normalizeFilePath(neighborPath));
   const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
   const bindingRejected = boundToDisk === false;
   if (bindingRejected) scan.fallbackBindingRejected = true;
@@ -1858,7 +1858,7 @@ async function cascadeTargetFor(
     filePath,
     cwd,
     normalizedFile,
-    normalizedFileKey: normalizeFilePathLexical(normalizedFile),
+    normalizedFileKey: normalizeFilePath(normalizedFile),
     dbg,
   };
 }
@@ -1940,7 +1940,7 @@ function applyCascadeDeltaBaselines(
   neighbors: CascadeResult["neighbors"],
 ): CascadeResult["neighbors"] {
   return neighbors.map((neighbor) => {
-    const baselineKey: `session.baseline.${string}` = `session.baseline.cascade.${normalizeFilePathLexical(neighbor.filePath)}`;
+    const baselineKey: `session.baseline.${string}` = `session.baseline.cascade.${normalizeFilePath(neighbor.filePath)}`;
     const previous =
       cascadeDiagnosticBaselines.get(baselineKey) ?? sessionFacts.getSessionFact(baselineKey);
     cascadeDiagnosticBaselines.set(baselineKey, [...neighbor.diagnostics]);
@@ -1964,7 +1964,7 @@ function fallbackIgnoreCandidates(
 ): string[] {
   const candidates: string[] = [];
   for (const diagPath of allDiags.keys()) {
-    const diagKey = normalizeFilePathLexical(diagPath);
+    const diagKey = normalizeFilePath(diagPath);
     if (diagKey === normalizedFileKey) continue;
     if (allowedPaths && !allowedPaths.has(diagKey)) continue;
     if (primaryFilesThisTurn.has(diagKey)) continue;
@@ -1983,7 +1983,7 @@ async function appendFallbackNeighbors(
   allowedPaths?: ReadonlySet<string>,
 ): Promise<boolean> {
   const now = Date.now();
-  const seen = new Set(neighbors.map((n) => normalizeFilePathLexical(n.filePath)));
+  const seen = new Set(neighbors.map((n) => normalizeFilePath(n.filePath)));
   const ignored = await ignoredCascadeNeighbors(
     fallbackIgnoreCandidates(allDiags, normalizedFileKey, cwd, allowedPaths),
     cwd,
@@ -1991,7 +1991,7 @@ async function appendFallbackNeighbors(
   let bindingRejected = false;
   for (const [diagPath, entry] of allDiags) {
     const { diags, ts } = entry;
-    const diagKey = normalizeFilePathLexical(diagPath);
+    const diagKey = normalizeFilePath(diagPath);
     if (diagKey === normalizedFileKey || seen.has(diagKey)) continue;
     if (allowedPaths && !allowedPaths.has(diagKey)) continue;
     if (primaryFilesThisTurn.has(diagKey)) continue;

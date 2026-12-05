@@ -4,7 +4,7 @@ import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
 import { getRegisteredLogFiles } from "./ndjson-logger.ts";
 import { pathExists } from "./path-exists.ts";
-import { pathsEqualLexical } from "./path-utils.ts";
+import { pathsEqual } from "./path-utils.ts";
 
 type CleanupOldLogsResultContract = { deleted: string[]; errors: string[] };
 type RotateLogIfNeededResultContract = { rotated: boolean; newFile?: string };
@@ -52,7 +52,7 @@ function isUnrotatedLogName(entry: string): boolean {
 function registeredLogNames(dir: string): Set<string> {
   const names = new Set<string>();
   for (const absPath of getRegisteredLogFiles()) {
-    if (pathsEqualLexical(path.dirname(absPath), dir)) {
+    if (pathsEqual(path.dirname(absPath), dir)) {
       names.add(path.basename(absPath));
     }
   }

@@ -6,7 +6,7 @@ import { logExtension } from "../../extension-log.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { type LspMutationContext, newLspMutationCorrelationId } from "../../lsp-mutation.ts";
 import { applyWorkspaceEdit } from "../edits.ts";
-import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
+import { normalizeFilePath, uriToPathAsync } from "../../path-utils.ts";
 import { getStrategy } from "../wait-policy/index.ts";
 import {
   clearAllWorkspaceDiagnosticsCachesAsync,
@@ -126,7 +126,7 @@ function enqueuePublishDiagnostics(state: LSPClientState, params: PublishDiagnos
     const filePath = await canonicalPath;
     if (isClientGone(state)) return;
     try {
-      handlePublishDiagnostics(state, params, normalizeFilePathLexical(filePath), receivedAt);
+      handlePublishDiagnostics(state, params, normalizeFilePath(filePath), receivedAt);
     } catch (err) {
       logExtension({
         subsystem: "lsp-pub",

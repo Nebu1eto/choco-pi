@@ -10,7 +10,7 @@ import { getPrimaryDispatchGroup } from "../language-policy.ts";
 import { resolveLanguageRootForFile } from "../language-profile.ts";
 import { logLatency } from "../latency-logger.ts";
 import { isSpawnableCommand } from "../installer/index.ts";
-import { normalizeFilePathAsync, normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePathAsync, normalizeFilePath } from "../path-utils.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../project-lsp-config.ts";
 import { RUNTIME_CONFIG, getRunnerTimeoutFloorMsAsync } from "../runtime-config.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
@@ -479,7 +479,7 @@ function buildCoverageNotice(
   );
   if (anyLinterHasCoverage) return undefined;
 
-  const onceKey = `${ctx.kind}:${normalizeFilePathLexical(ctx.filePath)}`;
+  const onceKey = `${ctx.kind}:${normalizeFilePath(ctx.filePath)}`;
   if (coverageNoticeSeen.has(onceKey)) return undefined;
   coverageNoticeSeen.add(onceKey);
 
@@ -773,8 +773,8 @@ interface SessionBaselineKeys {
 function sessionBaselineKeys(ctx: DispatchContext): SessionBaselineKeys {
   const relativeKey = path.relative(ctx.cwd, ctx.filePath).replace(/\\/g, "/");
   return {
-    absolute: `session.baseline.${normalizeFilePathLexical(ctx.filePath)}`,
-    relative: `session.baseline.${normalizeFilePathLexical(relativeKey)}`,
+    absolute: `session.baseline.${normalizeFilePath(ctx.filePath)}`,
+    relative: `session.baseline.${normalizeFilePath(relativeKey)}`,
   };
 }
 

@@ -12,7 +12,7 @@ import { detectFileKind } from "../file-kinds.ts";
 import { getDiagnosticTracker } from "../diagnostic-tracker.ts";
 import { getLSPService } from "../lsp/index.ts";
 import { PathKeyedMap } from "../path-keyed-map.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import { loadProjectSnapshotAsync } from "../project-snapshot.ts";
 import { buildOrUpdateGraph } from "../review-graph/service.ts";
 import { recordDiagnostics } from "../widget-state.ts";
@@ -42,10 +42,8 @@ interface WarmWordIndexEntry {
   generation: number;
 }
 
-const warmWordIndexes = new PathKeyedMap<WarmWordIndexEntry>(normalizeFilePathLexical);
-const warmWordIndexLoads = new PathKeyedMap<Promise<WordIndex | undefined>>(
-  normalizeFilePathLexical,
-);
+const warmWordIndexes = new PathKeyedMap<WarmWordIndexEntry>(normalizeFilePath);
+const warmWordIndexLoads = new PathKeyedMap<Promise<WordIndex | undefined>>(normalizeFilePath);
 let warmWordIndexEpoch = 0;
 
 function positiveEnv(name: string, fallback: number): number {

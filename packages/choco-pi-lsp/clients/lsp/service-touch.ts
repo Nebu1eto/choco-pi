@@ -2,7 +2,7 @@ import { logLatency, type LatencyEntry } from "../latency-logger.ts";
 import { incrementDegradationCount } from "../degradation-ledger.ts";
 import { shouldPreferPullOnlyDiagnostics } from "../lsp-budget.ts";
 import { withDeadline } from "../deadline-utils.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import {
   auxiliaryCoverageGap,
   bindingStateLabel,
@@ -121,7 +121,7 @@ function logTouchPhase(
 
 function logDestroyedTouch(filePath: string, options: LSPTouchFileOptions): void {
   const diagnosticsMode = touchDiagnosticsMode(options);
-  logTouchPhase(normalizeFilePathLexical(filePath), "lsp_touch_file", 0, {
+  logTouchPhase(normalizeFilePath(filePath), "lsp_touch_file", 0, {
     serverCountAttempted: 0,
     serverCountReady: 0,
     clientScope: touchClientScope(options, diagnosticsMode),
@@ -143,7 +143,7 @@ function createTouchRequest(
     filePath,
     content,
     options,
-    normalizedPath: normalizeFilePathLexical(filePath),
+    normalizedPath: normalizeFilePath(filePath),
     startedAt: Date.now(),
     diagnosticsMode,
     source: options.source ?? "unknown",
@@ -1150,7 +1150,7 @@ async function markServersDemonstratedReady(
 
 function rememberLastKnownDiagnostics(request: TouchRequest, collected: LSPDiagnostic[]): void {
   const { core, filePath, content } = request;
-  const normalizedKey = normalizeFilePathLexical(filePath);
+  const normalizedKey = normalizeFilePath(filePath);
   if (collected.length > 0) {
     core.lastKnownDiagnostics.set(normalizedKey, collected);
     core.lastKnownContentHash.set(normalizedKey, hashContent(content));

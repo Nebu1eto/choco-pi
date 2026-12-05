@@ -1,12 +1,9 @@
 import * as path from "node:path";
-import { normalizeFilePathLexical } from "../../../path-utils.ts";
+import { normalizeFilePath } from "../../../path-utils.ts";
 import type { RunnerResult } from "../../types.ts";
 
 export function isWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(
-    normalizeFilePathLexical(root),
-    normalizeFilePathLexical(candidate),
-  );
+  const relative = path.relative(normalizeFilePath(root), normalizeFilePath(candidate));
   return (
     relative === "" ||
     (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))

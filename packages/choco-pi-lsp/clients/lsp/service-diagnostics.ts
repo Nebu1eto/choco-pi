@@ -1,7 +1,7 @@
 import * as nodeFs from "node:fs";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { logLatency } from "../latency-logger.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import {
   composeBoundToCurrentDisk,
   hashDiagnosticContent,
@@ -46,7 +46,7 @@ export function getDiagnosticsHealth(
   core: LSPServiceInternals,
   filePath: string,
 ): LSPDiagnosticsHealth | undefined {
-  return core.lastDiagnosticsHealth.get(normalizeFilePathLexical(filePath));
+  return core.lastDiagnosticsHealth.get(normalizeFilePath(filePath));
 }
 
 export function getLastKnownDiagnostics(
@@ -54,7 +54,7 @@ export function getLastKnownDiagnostics(
   filePath: string,
   expectedContentHash?: string,
 ): import("./client.ts").LSPDiagnostic[] | undefined {
-  const normalizedKey = normalizeFilePathLexical(filePath);
+  const normalizedKey = normalizeFilePath(filePath);
   if (expectedContentHash !== undefined) {
     const knownHash = core.lastKnownContentHash.get(normalizedKey);
     if (knownHash === undefined || knownHash !== expectedContentHash) {
@@ -250,7 +250,7 @@ export async function getDiagnostics(
   filePath: string,
   diagnosticsMode: LSPDiagnosticsMode = "full",
 ): Promise<LSPDiagnostic[]> {
-  const normalizedPath = normalizeFilePathLexical(filePath);
+  const normalizedPath = normalizeFilePath(filePath);
   if (checkDestroyed(core)) {
     recordDestroyedHealth(core, normalizedPath, filePath);
     return [];

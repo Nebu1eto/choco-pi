@@ -5,7 +5,7 @@ import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { createFileTime, type FileTime } from "./file-time.ts";
 import { hashDiagnosticContent } from "./lsp/diagnostic-binding.ts";
 import { pathExists } from "./path-exists.ts";
-import { normalizeEphemeralMapKey, normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
 import { logReadGuardEvent } from "./read-guard-logger.ts";
 
 type CurrentLinesMatchReadSnapshotResultContract = {
@@ -545,7 +545,7 @@ export class ReadGuard {
   }
 
   private key(filePath: string): string {
-    return normalizeFilePathLexical(filePath);
+    return normalizeFilePath(filePath);
   }
 
   private idleEvictMs(): number {

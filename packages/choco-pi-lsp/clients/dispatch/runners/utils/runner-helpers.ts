@@ -5,7 +5,7 @@ import { logSessionStart } from "../../../sessionstart-logger.ts";
 import { getGlobalPiLensDir } from "../../../file-utils.ts";
 import { createGenerationSource, type GenerationHandle } from "../../../generation-guard.ts";
 import { PathKeyedMap } from "../../../path-keyed-map.ts";
-import { normalizeEphemeralMapKey, normalizeFilePathLexical } from "../../../path-utils.ts";
+import { normalizeEphemeralMapKey, normalizeFilePath } from "../../../path-utils.ts";
 import {
   ensureTool,
   getInstallAttempt,
@@ -295,15 +295,13 @@ type InstallAttemptState = {
   suppressed: boolean;
 };
 
-const installAttemptsByCwd = new PathKeyedMap<Map<string, InstallAttemptState>>(
-  normalizeFilePathLexical,
-);
+const installAttemptsByCwd = new PathKeyedMap<Map<string, InstallAttemptState>>(normalizeFilePath);
 const resolveInstallInFlightByCwd = new PathKeyedMap<Map<string, Promise<string | null>>>(
   normalizeEphemeralMapKey,
 );
-const correctedAvailabilityByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
-const uncorrectedEmissionsByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
-const latchedUnavailableByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
+const correctedAvailabilityByCwd = new PathKeyedMap<Set<string>>(normalizeFilePath);
+const uncorrectedEmissionsByCwd = new PathKeyedMap<Set<string>>(normalizeFilePath);
+const latchedUnavailableByCwd = new PathKeyedMap<Set<string>>(normalizeFilePath);
 const availabilityGeneration = createGenerationSource("dispatch-availability");
 
 function installStateFor(cwd: string, toolId: string): InstallAttemptState {

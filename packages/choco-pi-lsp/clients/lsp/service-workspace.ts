@@ -6,7 +6,7 @@ import { detectFileRole } from "../file-role.ts";
 import { logLatency } from "../latency-logger.ts";
 import { withDeadline } from "../deadline-utils.ts";
 import { acquireWorkspaceSweepHold } from "./workspace-sweep-hold.ts";
-import { normalizeFilePathLexical } from "../path-utils.ts";
+import { normalizeFilePath } from "../path-utils.ts";
 import { touchCoverageGap, type TouchFileResult } from "./diagnostic-binding.ts";
 import { getLanguageId } from "./language.ts";
 import {
@@ -181,7 +181,7 @@ function workspacePerFileMs(): number {
 }
 
 function writeIndexFor(sweep: WorkspaceSweep, filePath: string): number | undefined {
-  return sweep.writeIndexByPath.get(normalizeFilePathLexical(filePath));
+  return sweep.writeIndexByPath.get(normalizeFilePath(filePath));
 }
 
 async function partitionCachedFiles(
@@ -193,7 +193,7 @@ async function partitionCachedFiles(
   const partition: CachePartition = { cachedResults: [], filesToTouch: [] };
   const { cachedResults, filesToTouch } = partition;
   for (const filePath of files) {
-    writeIndexByPath.set(normalizeFilePathLexical(filePath), options.nextWriteIndex?.());
+    writeIndexByPath.set(normalizeFilePath(filePath), options.nextWriteIndex?.());
   }
   const lookups = await mapBounded(files, FS_FAN_OUT_LIMIT, (filePath) =>
     cache.lookup(filePath, WORKSPACE_SWEEP_SCOPE_KEY),
@@ -211,7 +211,7 @@ async function partitionCachedFiles(
       observedAt: cached.scannedAt,
       contentHash: cached.binding.contentHash,
       boundToCurrentDisk: cached.binding.boundToCurrentDisk,
-      writeIndex: writeIndexByPath.get(normalizeFilePathLexical(filePath)),
+      writeIndex: writeIndexByPath.get(normalizeFilePath(filePath)),
     });
   }
   return partition;
@@ -635,10 +635,10 @@ export async function tryWorkspacePull(
       }
     >();
     for (const entry of report) {
-      byPath.set(normalizeFilePathLexical(entry.filePath), entry);
+      byPath.set(normalizeFilePath(entry.filePath), entry);
     }
     return groupFiles.map((filePath) => {
-      const entry = byPath.get(normalizeFilePathLexical(filePath));
+      const entry = byPath.get(normalizeFilePath(filePath));
       const diagnostics = entry?.diagnostics ?? [];
       return {
         filePath,

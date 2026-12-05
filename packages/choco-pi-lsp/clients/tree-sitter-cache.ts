@@ -4,7 +4,7 @@ import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as crypto from "node:crypto";
 import type * as fs from "node:fs";
 import fsp from "node:fs/promises";
-import { normalizeFilePathLexical } from "./path-utils.ts";
+import { normalizeFilePath } from "./path-utils.ts";
 
 const TREE_RETIREMENT_GRACE_MICROTASKS = 4;
 
@@ -186,7 +186,7 @@ export class TreeCache {
   }
 
   private getCacheKey(filePath: string, languageId: string): string {
-    return `${languageId}:${normalizeFilePathLexical(filePath)}`;
+    return `${languageId}:${normalizeFilePath(filePath)}`;
   }
 
   async getAsync(
