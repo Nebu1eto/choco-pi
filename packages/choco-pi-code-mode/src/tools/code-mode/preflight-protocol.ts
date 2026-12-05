@@ -21,10 +21,23 @@ export type CodeModeToolPreflight = (
   call: CodeModeToolPreflightCall,
 ) => CodeModeToolPreflightResult | void | Promise<CodeModeToolPreflightResult | void>;
 
+export interface CodeModeToolObservation {
+  toolName: string;
+  input: unknown;
+  toolCallId: string;
+  cwd: string;
+  extensionContext: ExtensionContext;
+  result: unknown;
+  isError: boolean;
+}
+
+export type CodeModeToolObserver = (observation: CodeModeToolObservation) => void | Promise<void>;
+
 export interface PreflightBroker {
   protocol: typeof PREFLIGHT_PROTOCOL;
   isActive(): boolean;
   register(preflight: CodeModeToolPreflight): () => void;
+  registerObserver?(observer: CodeModeToolObserver): () => void;
 }
 
 export function isProtocolRequest(value: BoundaryValue): boolean {

@@ -61,6 +61,7 @@ interface PublicToolServices {
   readonly tracker: RenderTracker;
   readonly renderResult: ReturnType<typeof createResultRenderer>;
   readonly preflight: NonNullable<ToolExecutionContext["preflight"]>;
+  readonly observe: NonNullable<ToolExecutionContext["observe"]>;
   readonly waitAttempts: Map<string, number>;
   readonly getHasUI: () => boolean;
   readonly updateHasUI: (value: boolean) => void;
@@ -102,12 +103,14 @@ export function registerPublicCodeModeTools(
 ): void {
   const tracker = createCodeModeRenderTracker();
   let latestHasUI = true;
+  const broker = registerCodeModePreflightBroker(pi);
   const services: PublicToolServices = {
     pi,
     runtime,
     tracker,
     renderResult: createResultRenderer(runtime, tracker),
-    preflight: registerCodeModePreflightBroker(pi).run,
+    preflight: broker.run,
+    observe: broker.observe,
     waitAttempts: new Map(),
     getHasUI: () => latestHasUI,
     updateHasUI: (value) => {
@@ -154,7 +157,8 @@ function resolveExecTools(
 }
 
 function createExecTool(services: PublicToolServices): ToolDefinition<typeof EXEC_PARAMETERS> {
-  const { pi, runtime, tracker, renderResult, preflight, getHasUI, updateHasUI } = services;
+  const { pi, runtime, tracker, renderResult, preflight, observe, getHasUI, updateHasUI } =
+    services;
   return {
     name: "exec",
     label: "Exec",
@@ -194,6 +198,7 @@ function createExecTool(services: PublicToolServices): ToolDefinition<typeof EXE
             allTools,
             commitStoreEntries: createStoreCommitter(pi, ctx, owner),
             preflight,
+            observe,
             onUpdate,
             defaultYieldTimeMs: nativeAsync ? 250 : undefined,
           },
@@ -248,7 +253,8 @@ function missingCellText(cellId: string, terminate: boolean | undefined): string
 }
 
 function createWaitTool(services: PublicToolServices): ToolDefinition<typeof WAIT_PARAMETERS> {
-  const { pi, runtime, tracker, renderResult, waitAttempts, preflight, updateHasUI } = services;
+  const { pi, runtime, tracker, renderResult, waitAttempts, preflight, observe, updateHasUI } =
+    services;
   const constrainedSampling = getExperimentalToolSampling("wait");
   const tool: ToolDefinition<typeof WAIT_PARAMETERS> = {
     name: "wait",
@@ -269,6 +275,7 @@ function createWaitTool(services: PublicToolServices): ToolDefinition<typeof WAI
           allTools: readAllTools(pi),
           commitStoreEntries: createStoreCommitter(pi, ctx, owner),
           preflight,
+          observe,
           onUpdate,
         };
         const attempt = waitAttempts.get(params.cell_id) ?? 0;

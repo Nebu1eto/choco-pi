@@ -9,6 +9,8 @@ import {
 import {
   type CodeModeToolPreflight,
   type CodeModeToolPreflightCall,
+  type CodeModeToolObservation,
+  type CodeModeToolObserver,
   isProtocolRequest,
   PREFLIGHT_AVAILABLE_CHANNEL,
   PREFLIGHT_PROTOCOL,
@@ -21,12 +23,26 @@ export type CodeModeToolPreflightRunner = (
   call: CodeModeToolPreflightCall,
 ) => Promise<readonly string[]>;
 
+export type CodeModeToolObserverRunner = (
+  observation: CodeModeToolObservation,
+  signal: AbortSignal,
+) => Promise<readonly string[]>;
+
+export interface CodeModeToolCompletion {
+  readonly toolName: string;
+  readonly input: BoundaryValue;
+  readonly result: BoundaryValue;
+  readonly isError: boolean;
+}
+
 interface BrokerRegistration {
   run: CodeModeToolPreflightRunner;
+  observe: CodeModeToolObserverRunner;
 }
 
 export function registerCodeModePreflightBroker(pi: ExtensionAPI): BrokerRegistration {
   const preflights = new Set<CodeModeToolPreflight>();
+  const observers = new Set<CodeModeToolObserver>();
   let active = true;
   let grants: Promise<string[]> | undefined;
   const scratchWarner = createScratchWarner({ grants: () => (grants ??= loadScratchGrants()) });
@@ -37,6 +53,11 @@ export function registerCodeModePreflightBroker(pi: ExtensionAPI): BrokerRegistr
       if (!active) return () => {};
       preflights.add(preflight);
       return () => preflights.delete(preflight);
+    },
+    registerObserver(observer) {
+      if (!active) return () => {};
+      observers.add(observer);
+      return () => observers.delete(observer);
     },
   };
   const announce = () => {
@@ -52,6 +73,7 @@ export function registerCodeModePreflightBroker(pi: ExtensionAPI): BrokerRegistr
   pi.on("session_shutdown", () => {
     active = false;
     preflights.clear();
+    observers.clear();
   });
   announce();
   return {
@@ -79,7 +101,33 @@ export function registerCodeModePreflightBroker(pi: ExtensionAPI): BrokerRegistr
       }
       return warnings;
     },
+    async observe(observation, signal) {
+      const failures: string[] = [];
+      for (const observer of Array.from(observers)) {
+        if (signal.aborted) break;
+        const failure = await runObserver(observer, observation, signal);
+        if (failure !== undefined) failures.push(failure);
+      }
+      return failures;
+    },
   };
+}
+
+async function runObserver(
+  observer: CodeModeToolObserver,
+  observation: CodeModeToolObservation,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const pending = Promise.resolve().then(() => observer(observationSnapshot(observation)));
+    void pending.catch(() => undefined);
+    await raceAbort(pending, signal);
+    return undefined;
+  } catch (error) {
+    if (signal.aborted) return undefined;
+    const message = error instanceof Error ? error.message : String(error);
+    return `Code Mode nested tool observer failed after ${observation.toolName}: ${message}`;
+  }
 }
 
 async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -123,10 +171,40 @@ export async function runCodeModeToolPreflight(
   return warnings;
 }
 
+export async function runCodeModeToolObservers(
+  completion: CodeModeToolCompletion,
+  context: ToolExecutionContext,
+  signal: AbortSignal,
+): Promise<readonly string[]> {
+  if (!context.observe || !context.toolCallId || !context.extensionContext) return [];
+  try {
+    return await context.observe(
+      {
+        ...completion,
+        toolCallId: context.toolCallId,
+        cwd: context.cwd,
+        extensionContext: context.extensionContext,
+      },
+      signal,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return [`Code Mode nested tool observers failed after ${completion.toolName}: ${message}`];
+  }
+}
+
 function preflightSnapshot(call: CodeModeToolPreflightCall): CodeModeToolPreflightCall {
   return Object.freeze({
     ...call,
     input: freezeInput(structuredClone(call.input)),
+  });
+}
+
+function observationSnapshot(observation: CodeModeToolObservation): CodeModeToolObservation {
+  return Object.freeze({
+    ...observation,
+    input: freezeInput(structuredClone(observation.input)),
+    result: freezeInput(structuredClone(observation.result)),
   });
 }
 

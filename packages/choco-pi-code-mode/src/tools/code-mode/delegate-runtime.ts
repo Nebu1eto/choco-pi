@@ -3,12 +3,17 @@ import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
 import { runCustomTool } from "./custom-tool-runner.ts";
 import { isCustomToolDefinition, type DelegateRequestMessage } from "./host-protocol.ts";
 import { CodeModeModelCalls, MODELS_TOOL_NAME } from "./model-globals.ts";
-import { runCodeModeToolPreflight } from "./nested-tool-preflight.ts";
+import { runCodeModeToolObservers, runCodeModeToolPreflight } from "./nested-tool-preflight.ts";
 import { STORE_BRIDGE_TOOL_NAME } from "./session-store.ts";
 import { authoredToolLabel, codeModeNameForToolIdentity } from "./tool-identity.ts";
 import { CodeModeTraceStore } from "./trace-store.ts";
 import { toolResultFromValue, truncateTraceText } from "./trace-values.ts";
-import type { CodeModeToolDefinition, RuntimeResponse, ToolExecutionContext } from "./types.ts";
+import type {
+  CodeModeToolDefinition,
+  RuntimeResponse,
+  RuntimeToolTrace,
+  ToolExecutionContext,
+} from "./types.ts";
 
 const MAX_TRACE_ERROR_CHARS = 16_384;
 const MAX_NOTIFICATION_CHARS = 16_384;
@@ -20,6 +25,14 @@ interface DelegateController {
 }
 
 type SendMessage = (message: BoundaryValue) => void;
+
+interface ToolCompletion {
+  readonly cellId: string;
+  readonly toolName: string;
+  readonly input: BoundaryValue;
+  readonly context: ToolExecutionContext;
+  readonly trace: RuntimeToolTrace;
+}
 
 export class CodeModeDelegateRuntime {
   private readonly traceRuntimeGeneration = crypto.randomUUID();
@@ -210,6 +223,17 @@ export class CodeModeDelegateRuntime {
     if (tool.name === STORE_BRIDGE_TOOL_NAME && !isCustomToolDefinition(tool)) {
       return tool.invoke(input, { ...context, toolCallId: cellId }, controller.signal);
     }
+    return this.invokeTracedTool(cellId, tool, input, traceId, context, controller);
+  }
+
+  private async invokeTracedTool(
+    cellId: string,
+    tool: CodeModeToolDefinition,
+    input: BoundaryValue,
+    traceId: string,
+    context: ToolExecutionContext,
+    controller: AbortController,
+  ): Promise<BoundaryValue> {
     const trace = this.traces.start(
       cellId,
       `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
@@ -217,7 +241,55 @@ export class CodeModeDelegateRuntime {
       input,
       authoredToolLabel(tool.name, tool.label),
     );
-    const invocationContext: ToolExecutionContext = {
+    const invocationContext = this.tracedContext(cellId, context, trace);
+    try {
+      const warnings = await runCodeModeToolPreflight(
+        tool.name,
+        input,
+        invocationContext,
+        controller.signal,
+      );
+      for (const warning of warnings) this.notifyDirect(cellId, warning);
+      if (isCustomToolDefinition(tool)) this.traces.emitUpdate(cellId, context);
+      controller.signal.throwIfAborted();
+    } catch (error) {
+      this.failTrace(
+        cellId,
+        context,
+        trace,
+        error instanceof Error ? error.message : String(error),
+      );
+      throw error;
+    }
+    const completion = { cellId, toolName: tool.name, input, context: invocationContext, trace };
+    let result: BoundaryValue;
+    try {
+      result = isCustomToolDefinition(tool)
+        ? await runCustomTool(tool, input, invocationContext.cwd, controller.signal)
+        : await tool.invoke(input, invocationContext, controller.signal);
+      trace.result ??= this.traces.captureResult(cellId, trace, toolResultFromValue(result));
+      trace.status = "done";
+      this.traces.emitUpdate(cellId, context);
+    } catch (error) {
+      this.failTrace(
+        cellId,
+        context,
+        trace,
+        error instanceof Error ? error.message : String(error),
+      );
+      await this.observeCompletion(completion, true, controller.signal);
+      throw error;
+    }
+    await this.observeCompletion(completion, false, controller.signal);
+    return result;
+  }
+
+  private tracedContext(
+    cellId: string,
+    context: ToolExecutionContext,
+    trace: RuntimeToolTrace,
+  ): ToolExecutionContext {
+    return {
       ...context,
       toolCallId: trace.id,
       onUpdate: (update) => {
@@ -232,31 +304,36 @@ export class CodeModeDelegateRuntime {
         this.traces.emitUpdate(cellId, context);
       },
     };
-    try {
-      const warnings = await runCodeModeToolPreflight(
-        tool.name,
-        input,
-        invocationContext,
-        controller.signal,
-      );
-      for (const warning of warnings) this.notifyDirect(cellId, warning);
-      if (isCustomToolDefinition(tool)) this.traces.emitUpdate(cellId, context);
-      controller.signal.throwIfAborted();
-      const result = isCustomToolDefinition(tool)
-        ? await runCustomTool(tool, input, invocationContext.cwd, controller.signal)
-        : await tool.invoke(input, invocationContext, controller.signal);
-      trace.result ??= this.traces.captureResult(cellId, trace, toolResultFromValue(result));
-      trace.status = "done";
-      this.traces.emitUpdate(cellId, context);
-      return result;
-    } catch (error) {
-      trace.status = "error";
-      trace.error = truncateTraceText(
-        error instanceof Error ? error.message : String(error),
-        MAX_TRACE_ERROR_CHARS,
-      );
-      this.traces.emitUpdate(cellId, context);
-      throw error;
+  }
+
+  private failTrace(
+    cellId: string,
+    context: ToolExecutionContext,
+    trace: RuntimeToolTrace,
+    message: string,
+  ): void {
+    trace.status = "error";
+    trace.error = truncateTraceText(message, MAX_TRACE_ERROR_CHARS);
+    this.traces.emitUpdate(cellId, context);
+  }
+
+  private async observeCompletion(
+    completion: ToolCompletion,
+    isError: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { cellId, toolName, input, context, trace } = completion;
+    const failures = await runCodeModeToolObservers(
+      { toolName, input, result: trace.result, isError },
+      context,
+      signal,
+    );
+    for (const failure of failures) {
+      try {
+        this.notifyDirect(cellId, failure);
+      } catch {
+        return;
+      }
     }
   }
 

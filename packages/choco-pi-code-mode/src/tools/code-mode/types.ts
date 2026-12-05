@@ -8,7 +8,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ToolSearchNamespace } from "@choco-pi/shared/tool-search-index";
 import type { Component } from "@earendil-works/pi-tui";
-import type { CodeModeToolPreflightRunner } from "./nested-tool-preflight.ts";
+import type {
+  CodeModeToolObserverRunner,
+  CodeModeToolPreflightRunner,
+} from "./nested-tool-preflight.ts";
 import type { ToolCatalogEntry } from "./registered-tool-bridge.ts";
 import type { CodemodeStoreEntryData } from "./session-store.ts";
 
@@ -70,6 +73,7 @@ export interface ToolExecutionContext {
   allTools?: readonly ToolCatalogEntry[] | undefined;
   commitStoreEntries?: ((delta: CodemodeStoreEntryData) => void) | undefined;
   preflight?: CodeModeToolPreflightRunner | undefined;
+  observe?: CodeModeToolObserverRunner | undefined;
   onUpdate?: ((result: AgentToolResult<unknown>) => void) | undefined;
   captureResult?: ((result: RuntimeToolResult) => void) | undefined;
   refreshTrace?: (() => void) | undefined;
