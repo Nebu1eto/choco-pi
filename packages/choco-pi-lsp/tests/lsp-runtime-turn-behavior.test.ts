@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { CacheManager } from "../clients/cache-manager.ts";
 import { readyClient } from "../clients/bootstrap.ts";
 import type { CascadeRun } from "../clients/cascade-types.ts";
@@ -62,10 +63,17 @@ interface TurnHarness {
   testFindings(): string | undefined;
   turnFiles(): string[];
   takeDbg(): string[];
+  waitForDbg(line: string): Promise<void>;
 }
 
 function readFindings(cacheManager: CacheManager, cwd: string) {
   return cacheManager.readCache("turn-end-findings", cwd, isPartialTurnEndFindingsCache)?.data;
+}
+
+async function waitForLine(lines: string[], line: string, deadline: number): Promise<void> {
+  if (lines.includes(line) || Date.now() >= deadline) return;
+  await delay(5);
+  await waitForLine(lines, line, deadline);
 }
 
 async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
@@ -114,6 +122,7 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
       cacheManager.readCache("test-runner-findings", cwd, isTestRunnerFindingsCache)?.data?.content,
     turnFiles: () => Object.keys(cacheManager.readTurnState(cwd).files),
     takeDbg: () => dbg.splice(0),
+    waitForDbg: (line) => waitForLine(dbg, line, Date.now() + 5000),
   };
   try {
     await body(harness);
@@ -188,6 +197,7 @@ test("turn_end persists unresolved blockers, runs tests and suppresses a duplica
       [1],
     );
     await harness.run();
+    await harness.waitForDbg(TEST_RESULT_DBG[1]);
     assertDbgIncludes(harness.takeDbg(), [
       "turn_end: 1 file(s) modified, cycles: 0/3",
       ...TEST_RUN_DBG,
@@ -224,6 +234,7 @@ test("turn_end marks error debt and runs tests without findings", async () => {
     await harness.modify();
     harness.runtime.errorDebtBaseline = { testsPassed: true, buildPassed: true };
     await harness.run();
+    await harness.waitForDbg(TEST_RESULT_DBG[1]);
     assertDbgIncludes(harness.takeDbg(), [
       "turn_end: 1 file(s) modified, cycles: 0/3",
       ...TEST_RUN_DBG,
@@ -321,6 +332,7 @@ test("turn_end records the git guard with blocker and test failure content", asy
     const { runtime } = harness;
     runtime.recordInlineBlockers(filePath, "🔴 type error", runtime.nextWriteIndex(), ["tsc"], [1]);
     await harness.run({ "lens-guard": true });
+    await harness.waitForDbg(TEST_RESULT_DBG[1]);
     const findings = harness.findings();
     assert.equal(findings?.blockerContent, "Unresolved from this turn — a.ts:\n🔴 type error");
     assert.equal(
