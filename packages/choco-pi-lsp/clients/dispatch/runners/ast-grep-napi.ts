@@ -12,9 +12,9 @@ import {
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import { minimatch } from "../../deps/minimatch.ts";
 import { nativeRuleConfig } from "./native-rule-config.ts";
-import { type AstGrepRuleSource, getAstGrepRuleSources } from "../../sgconfig.ts";
+import { type AstGrepRuleSource, getAstGrepRuleSourcesAsync } from "../../sgconfig.ts";
 import { logLatency } from "../../latency-logger.ts";
-import { hasEslintConfig } from "../../tool-policy.ts";
+import { hasEslintConfigAsync } from "../../tool-policy.ts";
 import { enabledAuxiliaryLspServerIds } from "../auxiliary-lsp.ts";
 import { classifyDefect } from "../diagnostic-taxonomy.ts";
 import { recordDegradationOnce } from "../../degradation-ledger.ts";
@@ -524,13 +524,17 @@ export async function evaluateAstGrepRules(
 ): Promise<Diagnostic[]> {
   await loadRuleIdLanguageSuffixes();
   const ignoreRoot = options.projectRoot ?? cwd;
+  const [suppressLinterOverlap, ruleSources] = await Promise.all([
+    kind === "jsts" ? hasEslintConfigAsync(cwd) : false,
+    getAstGrepRuleSourcesAsync(ignoreRoot),
+  ]);
   const context: RuleEvaluationContext = {
     filePath,
     rootNode,
     ignoreRoot,
     fileLang: ruleLanguageForFile(filePath),
     blockingOnly: options.blockingOnly === true,
-    suppressLinterOverlap: kind === "jsts" && hasEslintConfig(cwd),
+    suppressLinterOverlap,
     maxMatchesPerRule: options.maxMatchesPerRule ?? MAX_MATCHES_PER_RULE,
     maxTotalDiagnostics: options.maxTotalDiagnostics ?? MAX_TOTAL_DIAGNOSTICS,
     log: options.log,
@@ -539,7 +543,7 @@ export async function evaluateAstGrepRules(
     diagnostics: [],
     seenRuleIds: new Set(),
   };
-  for (const source of getAstGrepRuleSources(ignoreRoot)) {
+  for (const source of ruleSources) {
     if (await evaluateRuleSource(context, source)) break;
   }
   flushUnsupportedRuleSkips(context);

@@ -2,7 +2,12 @@ import { isFiniteNumber } from "./runtime-guards.ts";
 import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { demotePastEofDiagnostics, type LineCountCache } from "./diagnostic-line-freshness.ts";
+import {
+  demotePastEofDiagnostics,
+  demotePastEofDiagnosticsAsync,
+  type LineCountCache,
+} from "./diagnostic-line-freshness.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { visibleWidth } from "./deps/pi-tui.ts";
 import { normalizeEphemeralMapKey, normalizeMapKey } from "./path-utils.ts";
 import { fitLine } from "./tui-fit.ts";
@@ -340,6 +345,12 @@ function countDiagnostics(diags: WidgetDiagnostic[]): CountDiagnosticsResultCont
   return { blocking, errors, warnings };
 }
 
+function adoptGatedDiagnostics(rec: FileRecord, diagnostics: WidgetDiagnostic[]): void {
+  rec.allDiagnostics = diagnostics;
+  rec.diagnostics = capStoredDiagnostics(diagnostics);
+  rec.diagnosticCounts = countDiagnostics(diagnostics);
+}
+
 function applyPastEofGate(rec: FileRecord, lineCountCache?: LineCountCache): void {
   if (rec.allDiagnostics.length === 0) return;
   const { diagnostics } = demotePastEofDiagnostics({
@@ -349,9 +360,37 @@ function applyPastEofGate(rec: FileRecord, lineCountCache?: LineCountCache): voi
     diagnostics: rec.allDiagnostics,
     lineCountCache,
   });
-  rec.allDiagnostics = diagnostics;
-  rec.diagnostics = capStoredDiagnostics(diagnostics);
-  rec.diagnosticCounts = countDiagnostics(diagnostics);
+  adoptGatedDiagnostics(rec, diagnostics);
+}
+
+async function applyPastEofGateAsync(rec: FileRecord): Promise<boolean> {
+  const before = rec.allDiagnostics;
+  if (before.length === 0) return false;
+  const { diagnostics } = await demotePastEofDiagnosticsAsync({
+    store: "widget-state",
+    cwd: process.cwd(),
+    filePath: rec.filePath,
+    diagnostics: before,
+  });
+  if (rec.allDiagnostics !== before) return false;
+  const changed = diagnostics.some((diagnostic, index) => diagnostic !== before[index]);
+  adoptGatedDiagnostics(rec, diagnostics);
+  return changed;
+}
+
+const pastEofRefreshesInFlight = new WeakSet<FileRecord>();
+
+function schedulePastEofRefresh(rec: FileRecord): void {
+  if (rec.allDiagnostics.length === 0 || pastEofRefreshesInFlight.has(rec)) return;
+  pastEofRefreshesInFlight.add(rec);
+  void applyPastEofGateAsync(rec)
+    .then((changed) => {
+      if (changed) requestRender();
+    })
+    .catch(() => {})
+    .finally(() => {
+      pastEofRefreshesInFlight.delete(rec);
+    });
 }
 
 function freshestObservation(diags: WidgetDiagnostic[], fallback: number): number {
@@ -415,31 +454,29 @@ export function reconcileScanDiagnostics(
 
 export async function reconcileStaleWidgetFiles(): Promise<number> {
   const entries = [...files.entries()];
-  const verdicts = await Promise.all(
-    entries.map(async ([mapKey, rec]) => {
-      let mtimeMs: number;
-      try {
-        mtimeMs = (await stat(rec.filePath)).mtimeMs;
-      } catch {
-        return { mapKey, action: "drop" as const };
-      }
-      if (rec.allDiagnostics.length === 0) {
-        return mtimeMs > rec.touchedAt + MTIME_DRIFT_TOLERANCE_MS
-          ? { mapKey, action: "drop" as const }
-          : { mapKey, action: "keep" as const };
-      }
-      const survivors = rec.allDiagnostics.filter(
-        (d) => !(mtimeMs > (d.observedAt ?? rec.touchedAt) + MTIME_DRIFT_TOLERANCE_MS),
-      );
-      if (survivors.length === rec.allDiagnostics.length) {
-        return { mapKey, action: "keep" as const };
-      }
-      if (survivors.length === 0) {
-        return { mapKey, action: "drop" as const };
-      }
-      return { mapKey, action: "prune" as const, survivors };
-    }),
-  );
+  const verdicts = await mapBounded(entries, FS_FAN_OUT_LIMIT, async ([mapKey, rec]) => {
+    let mtimeMs: number;
+    try {
+      mtimeMs = (await stat(rec.filePath)).mtimeMs;
+    } catch {
+      return { mapKey, action: "drop" as const };
+    }
+    if (rec.allDiagnostics.length === 0) {
+      return mtimeMs > rec.touchedAt + MTIME_DRIFT_TOLERANCE_MS
+        ? { mapKey, action: "drop" as const }
+        : { mapKey, action: "keep" as const };
+    }
+    const survivors = rec.allDiagnostics.filter(
+      (d) => !(mtimeMs > (d.observedAt ?? rec.touchedAt) + MTIME_DRIFT_TOLERANCE_MS),
+    );
+    if (survivors.length === rec.allDiagnostics.length) {
+      return { mapKey, action: "keep" as const };
+    }
+    if (survivors.length === 0) {
+      return { mapKey, action: "drop" as const };
+    }
+    return { mapKey, action: "prune" as const, survivors };
+  });
   let dropped = 0;
   for (const v of verdicts) {
     if (v.action === "keep") continue;
@@ -522,24 +559,43 @@ export interface FileDiagnosticSummary {
   diagnostics: WidgetDiagnostic[];
 }
 
+function diagnosticSummaryOf(rec: FileRecord): FileDiagnosticSummary {
+  return {
+    filePath: rec.filePath,
+    blocking: rec.diagnosticCounts.blocking,
+    errors: rec.diagnosticCounts.errors,
+    warnings: rec.diagnosticCounts.warnings,
+    hasFinalSnapshot: rec.hasFinalDiagnosticsSnapshot,
+    diagnostics: rec.allDiagnostics.map((d) => ({ ...d })),
+  };
+}
+
 export function getFileDiagnosticSummaries(): FileDiagnosticSummary[] {
   return [...files.values()].map((rec) => {
     applyPastEofGate(rec);
-    return {
-      filePath: rec.filePath,
-      blocking: rec.diagnosticCounts.blocking,
-      errors: rec.diagnosticCounts.errors,
-      warnings: rec.diagnosticCounts.warnings,
-      hasFinalSnapshot: rec.hasFinalDiagnosticsSnapshot,
-      diagnostics: rec.allDiagnostics.map((d) => ({ ...d })),
-    };
+    return diagnosticSummaryOf(rec);
   });
+}
+
+export async function getFileDiagnosticSummariesAsync(): Promise<FileDiagnosticSummary[]> {
+  const recs = [...files.values()];
+  await mapBounded(recs, FS_FAN_OUT_LIMIT, applyPastEofGateAsync);
+  return recs.map(diagnosticSummaryOf);
 }
 
 export function getFileDiagnostics(filePath: string): WidgetDiagnostic[] | undefined {
   const rec = files.get(fileMapKey(filePath));
   if (!rec) return undefined;
   applyPastEofGate(rec);
+  return rec.allDiagnostics.map((d) => ({ ...d }));
+}
+
+export async function getFileDiagnosticsAsync(
+  filePath: string,
+): Promise<WidgetDiagnostic[] | undefined> {
+  const rec = files.get(fileMapKey(filePath));
+  if (!rec) return undefined;
+  await applyPastEofGateAsync(rec);
   return rec.allDiagnostics.map((d) => ({ ...d }));
 }
 
@@ -673,7 +729,7 @@ function blockerDetailLines(
 ): string[] {
   const rec = recs.find((r) => r.diagnostics.some(isBlockingOrDemoted));
   if (!rec) return [];
-  applyPastEofGate(rec);
+  schedulePastEofRefresh(rec);
   const lines: string[] = [];
   if (!useHorizontal) {
     lines.push(fitLine(palette.dim("─".repeat(Math.min(width, 60))), width));

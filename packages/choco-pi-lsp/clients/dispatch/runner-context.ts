@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathAsync, normalizeMapKey } from "../path-utils.ts";
 import { findFirstExistingPath } from "./path-probes.ts";
 
 interface RunnerPathCandidates {
@@ -58,11 +58,10 @@ export function resolveRunnerPath(cwd: string, filePath: string): string {
 }
 
 export async function resolveRunnerPathAsync(cwd: string, filePath: string): Promise<string> {
-  return normalizeMapKey(await resolveAgainstAncestorsAsync(cwd, filePath));
+  return normalizeFilePathAsync(await resolveAgainstAncestorsAsync(cwd, filePath));
 }
 
-function runnerDisplayPath(cwd: string, fileKey: string): string {
-  const cwdKey = normalizeMapKey(path.resolve(cwd));
+function runnerDisplayPath(cwdKey: string, fileKey: string): string {
   const relative = path.relative(cwdKey, fileKey).replace(/\\/g, "/");
   if (relative && relative !== "." && !relative.startsWith("../")) {
     return relative;
@@ -71,9 +70,13 @@ function runnerDisplayPath(cwd: string, fileKey: string): string {
 }
 
 export function toRunnerDisplayPath(cwd: string, filePath: string): string {
-  return runnerDisplayPath(cwd, resolveRunnerPath(cwd, filePath));
+  return runnerDisplayPath(normalizeMapKey(path.resolve(cwd)), resolveRunnerPath(cwd, filePath));
 }
 
 export async function toRunnerDisplayPathAsync(cwd: string, filePath: string): Promise<string> {
-  return runnerDisplayPath(cwd, await resolveRunnerPathAsync(cwd, filePath));
+  const [cwdKey, fileKey] = await Promise.all([
+    normalizeFilePathAsync(path.resolve(cwd)),
+    resolveRunnerPathAsync(cwd, filePath),
+  ]);
+  return runnerDisplayPath(cwdKey, fileKey);
 }

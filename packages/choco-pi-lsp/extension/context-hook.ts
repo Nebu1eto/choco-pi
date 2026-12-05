@@ -11,9 +11,9 @@ import { consumeAgentNudge } from "../clients/agent-nudge.ts";
 import type { ContextInjectionRecord } from "../clients/context-injection-history.ts";
 import { finite, isFiniteNumber, isString, readObjectProperty } from "../clients/runtime-guards.ts";
 import {
-  consumeSessionStartGuidance,
-  consumeTestFindings,
-  consumeTurnEndFindings,
+  consumeSessionStartGuidanceAsync,
+  consumeTestFindingsAsync,
+  consumeTurnEndFindingsAsync,
 } from "../clients/runtime-context.ts";
 import { classifyCurrentSessionEmission } from "../clients/session-lifecycle.ts";
 import {
@@ -22,7 +22,7 @@ import {
   observeCachePrefix,
 } from "../clients/cache-observability.ts";
 import type { ExtensionActivation } from "./activation.ts";
-import { dbg, getStableSessionId, settleAsync } from "./shared.ts";
+import { dbg, getStableSessionId, snapshotSessionOwner } from "./shared.ts";
 
 export const SESSION_GUIDANCE_CUSTOM_TYPE = "choco-pi-lsp:guidance";
 export const CONTEXT_ADVISORY_CUSTOM_TYPE = "choco-pi-lsp:context";
@@ -85,7 +85,7 @@ export interface ContextHookActivation {
   readonly cacheManager: ExtensionActivation["cacheManager"];
   readonly activationState: Pick<
     ExtensionActivation["activationState"],
-    "lensEnabled" | "contextInjectionEnabled"
+    "lensEnabled" | "contextInjectionEnabled" | "sessionToken"
   >;
 }
 
@@ -203,25 +203,26 @@ function isContextInjectionEnabled(activation: ContextHookActivation): boolean {
   return activationState.lensEnabled && activationState.contextInjectionEnabled;
 }
 
-function beforeAgentStartMessage(
+function consumeSessionGuidance(
   activation: ContextHookActivation,
-  ctx: ContextHookContext,
-): BeforeAgentStartEventResult | undefined {
-  const { cacheManager, runtime } = activation;
-  const cwd = ctx.cwd ?? process.cwd();
-  const guidanceAlreadyPresent = hasGuidanceInActiveEpoch(ctx);
-  const sessionGuidance = guidanceAlreadyPresent
+  cwd: string,
+  guidanceAlreadyPresent: boolean,
+) {
+  return guidanceAlreadyPresent
     ? undefined
-    : consumeSessionStartGuidance(cacheManager, cwd);
-  const turnEndFindings = consumeTurnEndFindings(cacheManager, cwd, runtime);
-  const testFindings = consumeTestFindings(cacheManager, cwd, runtime);
-  const agentNudge = consumeAgentNudge(dbg);
-  const parts = [
-    ...(sessionGuidance?.messages ?? []),
-    ...(turnEndFindings?.messages ?? []),
-    ...(testFindings?.messages ?? []),
-    ...(agentNudge?.messages ?? []),
-  ]
+    : consumeSessionStartGuidanceAsync(activation.cacheManager, cwd);
+}
+
+type ConsumedInjection =
+  | { readonly messages: ReadonlyArray<{ readonly content: string }> }
+  | undefined;
+
+function beforeAgentStartResult(
+  sessionGuidance: ConsumedInjection,
+  advisories: ConsumedInjection[],
+): BeforeAgentStartEventResult | undefined {
+  const parts = [sessionGuidance, ...advisories]
+    .flatMap((source) => source?.messages ?? [])
     .map((message) => message.content)
     .filter((content) => content.length > 0);
   if (parts.length === 0) return undefined;
@@ -238,6 +239,24 @@ function beforeAgentStartMessage(
   };
 }
 
+async function beforeAgentStartMessage(
+  activation: ContextHookActivation,
+  ctx: ContextHookContext,
+): Promise<BeforeAgentStartEventResult | undefined> {
+  const { cacheManager, runtime } = activation;
+  const isOwner = snapshotSessionOwner(activation.activationState);
+  const cwd = ctx.cwd ?? process.cwd();
+  const guidanceAlreadyPresent = hasGuidanceInActiveEpoch(ctx);
+  const sessionGuidance = await consumeSessionGuidance(activation, cwd, guidanceAlreadyPresent);
+  if (!isOwner()) return undefined;
+  const turnEndFindings = await consumeTurnEndFindingsAsync(cacheManager, cwd, runtime);
+  if (!isOwner()) return undefined;
+  const testFindings = await consumeTestFindingsAsync(cacheManager, cwd, runtime);
+  if (!isOwner()) return undefined;
+  const agentNudge = consumeAgentNudge(dbg);
+  return beforeAgentStartResult(sessionGuidance, [turnEndFindings, testFindings, agentNudge]);
+}
+
 function stampMessages<Message extends object>(
   messages: readonly Message[] | undefined,
   timestamp: number,
@@ -245,15 +264,20 @@ function stampMessages<Message extends object>(
   return (messages ?? []).map((message) => ({ ...message, timestamp }));
 }
 
-function collectContextInjections(activation: ContextHookActivation, ctx: ContextHookContext) {
+async function collectContextInjections(
+  activation: ContextHookActivation,
+  ctx: ContextHookContext,
+  isOwner: () => boolean,
+) {
   const { cacheManager, runtime } = activation;
   const cwd = ctx.cwd ?? process.cwd();
   const guidanceAlreadyPresent = hasGuidanceInActiveEpoch(ctx);
-  const turnEndFindings = consumeTurnEndFindings(cacheManager, cwd, runtime);
-  const sessionGuidance = guidanceAlreadyPresent
-    ? undefined
-    : consumeSessionStartGuidance(cacheManager, cwd);
-  const testFindings = consumeTestFindings(cacheManager, cwd, runtime);
+  const turnEndFindings = await consumeTurnEndFindingsAsync(cacheManager, cwd, runtime);
+  if (!isOwner()) return undefined;
+  const sessionGuidance = await consumeSessionGuidance(activation, cwd, guidanceAlreadyPresent);
+  if (!isOwner()) return undefined;
+  const testFindings = await consumeTestFindingsAsync(cacheManager, cwd, runtime);
+  if (!isOwner()) return undefined;
   const agentNudge = consumeAgentNudge(dbg);
   const now = Date.now();
   return [
@@ -360,14 +384,16 @@ function createContextObserver(
   };
 }
 
-function injectContextAdvisories(
+async function injectContextAdvisories(
   activation: ContextHookActivation,
   ctx: ContextHookContext,
   sessionId: string | undefined,
   incomingMessages: AgentMessage[],
   observer: ContextObserver,
-): AgentMessage[] | undefined {
-  const sourceMessages = collectContextInjections(activation, ctx);
+): Promise<AgentMessage[] | undefined> {
+  const isOwner = snapshotSessionOwner(activation.activationState);
+  const sourceMessages = await collectContextInjections(activation, ctx, isOwner);
+  if (!sourceMessages) return undefined;
   const injectedMessages = sourceMessages.flatMap((source) => source.messages);
   if (injectedMessages.length === 0) {
     observer.logUnchanged();
@@ -389,11 +415,11 @@ function injectContextAdvisories(
   return resultMessages;
 }
 
-function handleContextEvent(
+async function handleContextEvent(
   activation: ContextHookActivation,
   event: { messages?: AgentMessage[] },
   ctx: ContextHookContext,
-): ContextEventResult | undefined {
+): Promise<ContextEventResult | undefined> {
   const incomingMessages = event.messages ?? [];
   const sessionId = getStableSessionId(ctx);
   const enabled = isContextInjectionEnabled(activation);
@@ -412,7 +438,7 @@ function handleContextEvent(
       observer.logUnchanged();
       return undefined;
     }
-    const injected = injectContextAdvisories(
+    const injected = await injectContextAdvisories(
       activation,
       ctx,
       sessionId,
@@ -437,17 +463,15 @@ export function registerContextHook(activation: ContextHookActivation): void {
     contextInjectionHistory.clear(getStableSessionId(ctx));
   });
 
-  pi.on("before_agent_start", (_event, ctx) =>
-    settleAsync(() => {
-      if (!isContextInjectionEnabled(activation)) return undefined;
-      try {
-        return beforeAgentStartMessage(activation, ctx);
-      } catch (err) {
-        dbg(`before_agent_start error: ${String(err)}`);
-        return undefined;
-      }
-    }),
-  );
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (!isContextInjectionEnabled(activation)) return undefined;
+    try {
+      return await beforeAgentStartMessage(activation, ctx);
+    } catch (err) {
+      dbg(`before_agent_start error: ${String(err)}`);
+      return undefined;
+    }
+  });
 
-  pi.on("context", (event, ctx) => settleAsync(() => handleContextEvent(activation, event, ctx)));
+  pi.on("context", (event, ctx) => handleContextEvent(activation, event, ctx));
 }

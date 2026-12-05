@@ -1,6 +1,6 @@
 import { logLatency } from "../latency-logger.ts";
 import { withDeadline } from "../deadline-utils.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { clearTypeScriptIdleTimer } from "./service-clients.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
@@ -50,7 +50,7 @@ export function demoteForNotifyStall(
   logLatency({
     type: "phase",
     phase: "lsp_notify_backpressure_broken",
-    filePath: normalizeMapKey(filePath),
+    filePath: normalizeFilePathLexical(filePath),
     durationMs: 0,
     metadata: {
       serverId: entry.info.id,
@@ -77,7 +77,7 @@ export function retractNotifyWriteBackpressure(
   logLatency({
     type: "phase",
     phase: "lsp_notify_write_late_landed",
-    filePath: normalizeMapKey(filePath),
+    filePath: normalizeFilePathLexical(filePath),
     durationMs: outstandingMs,
     metadata: { serverId, outstandingMs, streakAfter },
   });
@@ -244,7 +244,7 @@ export function logDrainBarrier(
   logLatency({
     type: "phase",
     phase: "lsp_notify_inflight_barrier",
-    filePath: normalizeMapKey(filePath),
+    filePath: normalizeFilePathLexical(filePath),
     durationMs: detail.durationMs,
     metadata: {
       serverId: entry.info.id,

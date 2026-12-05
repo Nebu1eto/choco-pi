@@ -143,6 +143,10 @@ export function uriToDiskPath(uri: string): string {
   }
 }
 
+export function uriToPathAsync(uri: string): Promise<string> {
+  return normalizeFilePathAsync(uriToDiskPath(uri));
+}
+
 export function pathToUri(filePath: string): string {
   return pathToFileURL(filePath).href;
 }
@@ -168,6 +172,10 @@ export function normalizeEphemeralMapKey(filePath: string): string {
 
 export function pathsEqual(a: string, b: string): boolean {
   return normalizeFilePath(a) === normalizeFilePath(b);
+}
+
+export function pathsEqualLexical(a: string, b: string): boolean {
+  return normalizeFilePathLexical(a) === normalizeFilePathLexical(b);
 }
 
 export function* walkUpDirs(startDir: string): Generator<string> {
@@ -272,6 +280,13 @@ export function isUnderDir(child: string, parent: string): boolean {
   return normChild === normParent || normChild.startsWith(parentPrefix);
 }
 
+export function isUnderDirLexical(child: string, parent: string): boolean {
+  const normChild = normalizeFilePathLexical(child);
+  const normParent = normalizeFilePathLexical(parent);
+  const parentPrefix = normParent.endsWith("/") ? normParent : `${normParent}/`;
+  return normChild === normParent || normChild.startsWith(parentPrefix);
+}
+
 const VENDOR_DIR_NAMES = new Set([
   "node_modules",
   "vendor",
@@ -370,19 +385,16 @@ export interface HostPathVariantResolution {
   triedVariants: string[];
 }
 
-export function resolveHostPathVariants(
-  resolvedPath: string,
-  fileExists: (candidate: string) => boolean = existsSync,
-): HostPathVariantResolution {
-  if (fileExists(resolvedPath)) {
-    return { path: resolvedPath, unresolved: false, triedVariants: [] };
-  }
+type HostPathVariant = NonNullable<HostPathVariantResolution["variant"]>;
 
+interface HostPathVariantCandidate {
+  variant: HostPathVariant;
+  candidate: string;
+}
+
+function hostPathVariantCandidates(resolvedPath: string): HostPathVariantCandidate[] {
   const nfd = resolvedPath.normalize("NFD");
-  const candidates: Array<{
-    variant: NonNullable<HostPathVariantResolution["variant"]>;
-    candidate: string;
-  }> = [
+  const candidates: HostPathVariantCandidate[] = [
     {
       variant: "narrow-nbsp",
       candidate: resolvedPath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
@@ -397,12 +409,40 @@ export function resolveHostPathVariants(
       candidate: nfd.replaceAll("'", RIGHT_SINGLE_QUOTE),
     },
   ];
+  return candidates.filter(({ candidate }) => candidate !== resolvedPath);
+}
+
+export function resolveHostPathVariants(
+  resolvedPath: string,
+  fileExists: (candidate: string) => boolean = existsSync,
+): HostPathVariantResolution {
+  if (fileExists(resolvedPath)) {
+    return { path: resolvedPath, unresolved: false, triedVariants: [] };
+  }
 
   const triedVariants: string[] = [];
-  for (const { variant, candidate } of candidates) {
-    if (candidate === resolvedPath) continue;
+  for (const { variant, candidate } of hostPathVariantCandidates(resolvedPath)) {
     triedVariants.push(variant);
     if (fileExists(candidate)) {
+      return { path: candidate, variant, unresolved: false, triedVariants };
+    }
+  }
+
+  return { path: resolvedPath, unresolved: true, triedVariants };
+}
+
+export async function resolveHostPathVariantsAsync(
+  resolvedPath: string,
+  fileExists: (candidate: string) => Promise<boolean> = pathExists,
+): Promise<HostPathVariantResolution> {
+  if (await fileExists(resolvedPath)) {
+    return { path: resolvedPath, unresolved: false, triedVariants: [] };
+  }
+
+  const triedVariants: string[] = [];
+  for (const { variant, candidate } of hostPathVariantCandidates(resolvedPath)) {
+    triedVariants.push(variant);
+    if (await fileExists(candidate)) {
       return { path: candidate, variant, unresolved: false, triedVariants };
     }
   }

@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd, hasStylelintConfig } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync, hasStylelintConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -105,12 +105,13 @@ const stylelintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("stylelint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
     const fileDir = path.dirname(path.resolve(cwd, ctx.filePath));
-    const hasConfig = hasStylelintConfig(fileDir) || hasStylelintConfig(cwd);
+    const hasConfig =
+      (await hasStylelintConfigAsync(fileDir)) || (await hasStylelintConfigAsync(cwd));
     if (!hasConfig) {
       ctx.log("stylelint: no config detected, running with default rules");
     }

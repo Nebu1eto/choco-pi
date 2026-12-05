@@ -1,4 +1,4 @@
-import { normalizeMapKey } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 
 export type BehaviorWarning = {
   type: "blind-write" | "thrashing";
@@ -56,7 +56,7 @@ export class AgentBehaviorClient {
   recordToolCall(toolName: string, filePath?: string): BehaviorWarning[] {
     const warnings: BehaviorWarning[] = [];
     const now = Date.now();
-    const normalizedPath = filePath ? normalizeMapKey(filePath) : null;
+    const normalizedPath = filePath ? normalizeFilePathLexical(filePath) : null;
     this.advanceStreak(toolName, normalizedPath, now);
     if (this.consecutiveCount === THRASH_THRESHOLD) {
       warnings.push(thrashingWarning(toolName, filePath, this.consecutiveCount));
@@ -101,7 +101,7 @@ export class AgentBehaviorClient {
         (WRITE_OPS.has(r.toolName) &&
           r.filePath !== undefined &&
           normalizedPath !== null &&
-          normalizeMapKey(r.filePath) === normalizedPath),
+          normalizeFilePathLexical(r.filePath) === normalizedPath),
     );
     if (hasRecentRead || recentWindow.length === 0) return undefined;
     const writesWithoutRead = recentWindow.filter((r) => WRITE_OPS.has(r.toolName)).length;
@@ -118,7 +118,7 @@ export class AgentBehaviorClient {
   }
 
   private countFileEdit(filePath: string, now: number): void {
-    const key = normalizeMapKey(filePath);
+    const key = normalizeFilePathLexical(filePath);
     this.fileEditCount.set(key, {
       count: (this.fileEditCount.get(key)?.count ?? 0) + 1,
       lastUsedAt: now,
@@ -137,7 +137,7 @@ export class AgentBehaviorClient {
   }
 
   getEditCount(filePath: string): number {
-    return this.fileEditCount.get(normalizeMapKey(filePath))?.count ?? 0;
+    return this.fileEditCount.get(normalizeFilePathLexical(filePath))?.count ?? 0;
   }
 
   reset(): void {

@@ -8,7 +8,7 @@ import { finite, hasErrorCode, isFiniteNumber, type LspBoundaryValue } from "./r
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { logLatency } from "./latency-logger.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
-import { resolveRunnerPath } from "./dispatch/runner-context.ts";
+import { resolveRunnerPathAsync } from "./dispatch/runner-context.ts";
 import { MTIME_DRIFT_TOLERANCE_MS } from "./blocker-freshness.ts";
 
 export type AdvisoryFileRole = "source" | "test" | "affected";
@@ -89,7 +89,7 @@ export function advisoryPathKey(filePath: string, cwd: string): string {
   return normalizeMapKey(path.resolve(cwd, filePath));
 }
 
-export function advisoryFileHash(filePath: string): string {
+function advisoryFileHash(filePath: string): string {
   try {
     return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
   } catch (error) {
@@ -379,18 +379,6 @@ export type FindingPathExistence = "live" | "missing" | "unknown";
 
 export type FindingMissingPolicy = "drop" | "demote";
 
-export function findingPathFreshness(
-  resolvedPath: string,
-  scannedAtMs?: number,
-): FindingPathFreshness {
-  try {
-    const stat = fs.statSync(resolvedPath);
-    return freshnessOf(stat, scannedAtMs);
-  } catch (error) {
-    return unstattableFreshness(error);
-  }
-}
-
 export async function findingPathFreshnessAsync(
   resolvedPath: string,
   scannedAtMs?: number,
@@ -414,11 +402,6 @@ function unstattableFreshness(error: LspBoundaryValue): FindingPathFreshness {
   return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown";
 }
 
-export function findingPathExistence(resolvedPath: string): FindingPathExistence {
-  const freshness = findingPathFreshness(resolvedPath);
-  return freshness === "stale" ? "live" : freshness;
-}
-
 export function parseScannedAtMs(scannedAt: string | number | undefined): number | undefined {
   if (scannedAt === undefined || scannedAt === null || scannedAt === "") {
     return undefined;
@@ -439,8 +422,7 @@ export interface FindingPathPartition<T> {
 
 interface CitedPathProbe {
   readonly limit: number;
-  readonly probe: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
-  readonly scannedAtMs: number | undefined;
+  readonly probed: ReadonlyMap<string, FindingPathFreshness>;
   readonly onMissing: FindingMissingPolicy;
   readonly verdicts: Map<string, FindingPathFreshness>;
   readonly deadPaths: string[];
@@ -448,15 +430,14 @@ interface CitedPathProbe {
   truncated: boolean;
 }
 
-function probeCitedPath(state: CitedPathProbe, cwd: string, cited: string): FindingPathFreshness {
-  const resolved = resolveRunnerPath(cwd, cited);
+function probeCitedPath(state: CitedPathProbe, resolved: string): FindingPathFreshness {
   const known = state.verdicts.get(resolved);
   if (known !== undefined) return known;
   if (state.verdicts.size >= state.limit) {
     state.truncated = true;
     return "live";
   }
-  let verdict = state.probe(resolved, state.scannedAtMs);
+  let verdict = state.probed.get(resolved) ?? "live";
   if (verdict === "missing" && state.onMissing === "demote") verdict = "stale";
   state.verdicts.set(resolved, verdict);
   if (verdict === "missing") state.deadPaths.push(resolved);
@@ -471,20 +452,17 @@ interface PartitionFindingsArgs<T> {
   maxUniquePaths?: number;
   scannedAt?: string | number;
   onMissing?: FindingMissingPolicy;
-  existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
-}
-
-interface PartitionFindingsAsyncArgs<T> extends Omit<PartitionFindingsArgs<T>, "existence"> {
   existence?: (resolvedPath: string, scannedAtMs?: number) => Promise<FindingPathFreshness>;
 }
 
-export function partitionFindingsByCitedPath<T>(
+function classifyFindingsByCitedPath<T>(
   args: PartitionFindingsArgs<T>,
+  resolvedByCited: ReadonlyMap<string, string>,
+  probed: ReadonlyMap<string, FindingPathFreshness>,
 ): FindingPathPartition<T> {
   const state: CitedPathProbe = {
     limit: args.maxUniquePaths ?? MAX_FINDING_PATH_STATS,
-    probe: args.existence ?? findingPathFreshness,
-    scannedAtMs: parseScannedAtMs(args.scannedAt),
+    probed,
     onMissing: args.onMissing ?? "drop",
     verdicts: new Map(),
     deadPaths: [],
@@ -503,7 +481,7 @@ export function partitionFindingsByCitedPath<T>(
     }
     let verdict = rawVerdicts.get(cited);
     if (verdict === undefined) {
-      verdict = probeCitedPath(state, args.cwd, cited);
+      verdict = probeCitedPath(state, resolvedByCited.get(cited) ?? cited);
       rawVerdicts.set(cited, verdict);
     }
     if (verdict === "missing") dropped.push(finding);
@@ -521,12 +499,28 @@ export function partitionFindingsByCitedPath<T>(
   };
 }
 
-function pathsToProbe<T>(args: PartitionFindingsAsyncArgs<T>, limit: number): string[] {
-  const ordered = new Set<string>();
+function uniqueCitedPaths<T>(args: PartitionFindingsArgs<T>): string[] {
+  const cited = new Set<string>();
   for (const finding of args.findings) {
-    const cited = args.citedPath(finding);
-    if (!cited) continue;
-    const resolved = resolveRunnerPath(args.cwd, cited);
+    const citedPath = args.citedPath(finding);
+    if (citedPath) cited.add(citedPath);
+  }
+  return [...cited];
+}
+
+async function resolveCitedPathsAsync<T>(
+  args: PartitionFindingsArgs<T>,
+): Promise<Map<string, string>> {
+  const cited = uniqueCitedPaths(args);
+  const resolved = await mapBounded(cited, FS_FAN_OUT_LIMIT, (citedPath) =>
+    resolveRunnerPathAsync(args.cwd, citedPath),
+  );
+  return new Map(cited.map((citedPath, i) => [citedPath, resolved[i]] as const));
+}
+
+function pathsToProbe(resolvedByCited: ReadonlyMap<string, string>, limit: number): string[] {
+  const ordered = new Set<string>();
+  for (const resolved of resolvedByCited.values()) {
     if (ordered.has(resolved) || ordered.size >= limit) continue;
     ordered.add(resolved);
   }
@@ -534,34 +528,18 @@ function pathsToProbe<T>(args: PartitionFindingsAsyncArgs<T>, limit: number): st
 }
 
 export async function partitionFindingsByCitedPathAsync<T>(
-  args: PartitionFindingsAsyncArgs<T>,
+  args: PartitionFindingsArgs<T>,
 ): Promise<FindingPathPartition<T>> {
   const limit = args.maxUniquePaths ?? MAX_FINDING_PATH_STATS;
   const scannedAtMs = parseScannedAtMs(args.scannedAt);
   const probe = args.existence ?? findingPathFreshnessAsync;
-  const resolvedPaths = pathsToProbe(args, limit);
+  const resolvedByCited = await resolveCitedPathsAsync(args);
+  const resolvedPaths = pathsToProbe(resolvedByCited, limit);
   const verdicts = await mapBounded(resolvedPaths, FS_FAN_OUT_LIMIT, (resolved) =>
     probe(resolved, scannedAtMs),
   );
   const probed = new Map(resolvedPaths.map((resolved, i) => [resolved, verdicts[i]] as const));
-  return partitionFindingsByCitedPath({
-    ...args,
-    maxUniquePaths: limit,
-    existence: (resolved) => probed.get(resolved) ?? "live",
-  });
-}
-
-export function dropFindingsForMissingPaths<T>(args: {
-  store: string;
-  findings: readonly T[];
-  cwd: string;
-  citedPath: (finding: T) => string | undefined;
-  maxUniquePaths?: number;
-  existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
-}): T[] {
-  const partition = partitionFindingsByCitedPath(args);
-  emitDeadPathDropRecord(args.store, args.cwd, partition);
-  return partition.live;
+  return classifyFindingsByCitedPath({ ...args, maxUniquePaths: limit }, resolvedByCited, probed);
 }
 
 export interface FindingFreshnessGate<T> {
@@ -569,24 +547,8 @@ export interface FindingFreshnessGate<T> {
   stale: T[];
 }
 
-export function gateFindingsByPathFreshness<T>(args: {
-  store: string;
-  findings: readonly T[];
-  cwd: string;
-  scannedAt?: string | number;
-  citedPath: (finding: T) => string | undefined;
-  maxUniquePaths?: number;
-  onMissing?: FindingMissingPolicy;
-  existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
-}): FindingFreshnessGate<T> {
-  const partition = partitionFindingsByCitedPath(args);
-  emitDeadPathDropRecord(args.store, args.cwd, partition);
-  emitStaleLineDemoteRecord(args.store, args.cwd, args.scannedAt, partition);
-  return { live: partition.live, stale: partition.stale };
-}
-
 export async function gateFindingsByPathFreshnessAsync<T>(
-  args: PartitionFindingsAsyncArgs<T> & { store: string },
+  args: PartitionFindingsArgs<T> & { store: string },
 ): Promise<FindingFreshnessGate<T>> {
   const partition = await partitionFindingsByCitedPathAsync(args);
   emitDeadPathDropRecord(args.store, args.cwd, partition);

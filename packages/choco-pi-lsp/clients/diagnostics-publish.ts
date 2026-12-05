@@ -1,5 +1,5 @@
 import { logBusEvent } from "./bus-events-logger.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import {
   createLiveBusEmitter,
   recordStaleBusFailure,
@@ -100,7 +100,7 @@ function noteDiagnosticsBusDisabled(cwd: string): void {
   logBusEvent({
     event: BUS_DIAGNOSTICS_EVENT,
     outcome: "skipped_disabled",
-    cwd: normalizeFilePath(cwd),
+    cwd: normalizeFilePathLexical(cwd),
   });
 }
 
@@ -110,12 +110,12 @@ function noteDiagnosticsBusUnwired(cwd: string): void {
   logBusEvent({
     event: BUS_DIAGNOSTICS_EVENT,
     outcome: "skipped_unwired",
-    cwd: normalizeFilePath(cwd),
+    cwd: normalizeFilePathLexical(cwd),
   });
 }
 
 function diagnosticsFileEntry(file: PublishDiagnosticsFileInput): PilensDiagnosticsFileEntry {
-  const normPath = normalizeFilePath(file.path);
+  const normPath = normalizeFilePathLexical(file.path);
   const { capped, truncated } = capDiagnostics(file.diagnostics);
   if (capped.length > 0) {
     reportedDirtyPaths.add(normPath);
@@ -136,7 +136,7 @@ function emitDiagnosticsPayload(args: PublishDiagnosticsArgs, busEmit: BusEmitFn
   const payload: PilensDiagnosticsPayload = {
     v: BUS_DIAGNOSTICS_VERSION,
     source: "choco-pi-lsp",
-    cwd: normalizeFilePath(args.cwd),
+    cwd: normalizeFilePathLexical(args.cwd),
     seq: seqCounter,
     ts: Date.now(),
     files: fileEntries,
@@ -161,7 +161,7 @@ export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_DIAGNOSTICS_EVENT,
-    cwd: normalizeFilePath(args.cwd),
+    cwd: normalizeFilePathLexical(args.cwd),
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
@@ -174,7 +174,7 @@ export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
     logBusEvent({
       event: BUS_DIAGNOSTICS_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePath(args.cwd),
+      cwd: normalizeFilePathLexical(args.cwd),
       error: String(err),
       ctxSource: resolution.ctxSource,
     });
@@ -189,5 +189,5 @@ export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
 }
 
 export function wasPreviouslyReportedDirty(path: string): boolean {
-  return reportedDirtyPaths.has(normalizeFilePath(path));
+  return reportedDirtyPaths.has(normalizeFilePathLexical(path));
 }

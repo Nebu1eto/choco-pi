@@ -62,6 +62,11 @@ export function errorStack(err: HostValue): string | undefined {
 
 export { settleAsync } from "../tools/shared.ts";
 
+export function snapshotSessionOwner(state: { readonly sessionToken: number }): () => boolean {
+  const sessionToken = state.sessionToken;
+  return () => state.sessionToken === sessionToken;
+}
+
 export function isStaleExtensionCtxError(err: HostValue): boolean {
   return err instanceof Error && err.message.includes("stale after session replacement or reload");
 }

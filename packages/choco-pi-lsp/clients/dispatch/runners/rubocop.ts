@@ -3,8 +3,8 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import {
   getAutofixCapability,
-  getLinterPolicyForCwd,
-  getRubocopCommand,
+  getLinterPolicyForCwdAsync,
+  getRubocopCommandAsync,
 } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
@@ -90,12 +90,12 @@ const rubocopRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("rubocop")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
     const resolved = await resolveCommandArgsWithInstallFallback(
-      getRubocopCommand(cwd),
+      await getRubocopCommandAsync(cwd),
       "rubocop",
       cwd,
       ["--version"],

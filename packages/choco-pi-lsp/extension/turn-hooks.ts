@@ -10,7 +10,7 @@ import { resetLSPService } from "../clients/lsp/index.ts";
 import { buildMemorySample, shouldEmitMemorySample } from "../clients/memory-sampler.ts";
 import {
   checkSmellsAndNoteOnce,
-  countRecentSmells,
+  countRecentSmellsAsync,
   shouldCheckSmellsThisTurn,
 } from "../clients/smells-rollup.ts";
 import {
@@ -39,7 +39,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
-import { dbg, errorStack, notifyUi } from "./shared.ts";
+import { dbg, errorStack, notifyUi, snapshotSessionOwner } from "./shared.ts";
 
 const LOOP_BLOCK_IDENTITY = "<choco-pi-lsp>";
 
@@ -123,12 +123,16 @@ function emitMemorySampleIfDue(runtime: ExtensionActivation["runtime"]): void {
   } catch {}
 }
 
-function noteSmellsIfDue(runtime: ExtensionActivation["runtime"], ctx: ExtensionContext): void {
+async function noteSmellsIfDue(
+  runtime: ExtensionActivation["runtime"],
+  ctx: ExtensionContext,
+  isOwner: () => boolean,
+): Promise<void> {
   if (!shouldCheckSmellsThisTurn(runtime.turnIndex)) return;
   try {
-    for (const note of checkSmellsAndNoteOnce(
-      countRecentSmells(undefined, runtime.sessionStartedAt),
-    )) {
+    const counts = await countRecentSmellsAsync(undefined, runtime.sessionStartedAt);
+    if (!isOwner()) return;
+    for (const note of checkSmellsAndNoteOnce(counts)) {
       notifyUi(ctx, note, "warning");
     }
   } catch {}
@@ -163,11 +167,13 @@ function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void
 
 async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext): Promise<void> {
   const { runtime } = activation;
+  const isOwner = snapshotSessionOwner(activation.activationState);
   const repaintLspStatus = activation.captureLspStatusRepaint(ctx);
   logEventLoopBlock(runtime.turnIndex);
   resetEventLoopMonitor();
   emitMemorySampleIfDue(runtime);
-  noteSmellsIfDue(runtime, ctx);
+  await noteSmellsIfDue(runtime, ctx, isOwner);
+  if (!isOwner()) return;
 
   await flushDebouncedToolResults();
   const { testRunnerClient } = await loadBootstrapClients();

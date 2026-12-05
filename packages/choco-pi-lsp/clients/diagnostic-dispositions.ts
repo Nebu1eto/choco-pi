@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
-import { commitBoundedDurableStoreAsync, commitDurableStore } from "./durable-store.ts";
+import { commitBoundedDurableStoreAsync } from "./durable-store.ts";
 import { logDispositionEvent } from "./disposition-logger.ts";
 import { publishDisposition } from "./disposition-publish.ts";
 import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
@@ -291,45 +291,6 @@ function deserializeState(contents: string | undefined): DispositionStateFile {
   }
 }
 
-function refreshStateCache(p: string, state: DispositionStateFile): void {
-  const stat = fs.statSync(p);
-  stateCache = {
-    path: p,
-    missing: false,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
-    state,
-  };
-}
-
-function commitDisposition(cwd: string, anchor: string, entry: DispositionEntry): void {
-  const p = statePath(cwd);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const hook = beforeDispositionCommitForTests;
-  beforeDispositionCommitForTests = null;
-  hook?.();
-  commitDurableStore({
-    path: p,
-    deserialize: deserializeState,
-    merge: (state) => {
-      state.dispositions ??= {};
-      state.dispositions[anchor] = entry;
-      return state;
-    },
-    serialize: (state) => JSON.stringify(state, null, 2),
-    waitMs: DISPOSITION_LOCK_WAIT_MS,
-    retryMs: DISPOSITION_LOCK_RETRY_MS,
-    timeoutMessage: "timed out acquiring diagnostic disposition store lock",
-    onContention: "throw",
-    afterWriteLocked: (state) => {
-      const cacheHook = beforeDispositionCacheRefreshForTests;
-      beforeDispositionCacheRefreshForTests = null;
-      cacheHook?.();
-      refreshStateCache(p, state);
-    },
-  });
-}
-
 async function commitDispositionAsync(
   cwd: string,
   anchor: string,
@@ -434,26 +395,6 @@ function nextDispositionEntry(
   };
 }
 
-export function markDisposition(
-  cwd: string,
-  target: DispositionMarkTarget,
-  disposition: Disposition,
-  reason?: string,
-  identity?: { model?: string; provider?: string },
-): string {
-  const anchor = markAnchor(target, disposition);
-  const existing = readState(cwd).dispositions?.[anchor];
-  if (disposition === "defer") {
-    deferredThisSession.add(deferredKey(cwd, anchor));
-    emitMarkTelemetry(cwd, target, disposition, anchor, reason, existing, identity);
-    return anchor;
-  }
-
-  commitDisposition(cwd, anchor, nextDispositionEntry(target, disposition, reason, existing));
-  emitMarkTelemetry(cwd, target, disposition, anchor, reason, existing, identity);
-  return anchor;
-}
-
 export async function markDispositionAsync(
   cwd: string,
   target: DispositionMarkTarget,
@@ -479,10 +420,6 @@ export async function markDispositionAsync(
 
 function markAnchor(target: DispositionMarkTarget, disposition: Disposition): string {
   return disposition === "false-positive" ? computeStrictAnchor(target) : computeWeakAnchor(target);
-}
-
-export function getDisposition(cwd: string, anchor: string): DispositionEntry | undefined {
-  return readState(cwd).dispositions?.[anchor];
 }
 
 export async function getDispositionAsync(
@@ -541,15 +478,6 @@ function filterByDispositions<T extends DispositionCandidate>(
     }
     return true;
   });
-}
-
-export function applyWeakDispositions<T extends DispositionCandidate>(
-  diagnostics: T[],
-  cwd: string,
-  filePath: string,
-): T[] {
-  if (!diagnostics.length) return diagnostics;
-  return filterByWeakDispositions(diagnostics, cwd, filePath, readState(cwd).dispositions);
 }
 
 export async function applyWeakDispositionsAsync<T extends DispositionCandidate>(

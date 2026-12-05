@@ -1,10 +1,18 @@
 import type { CascadeNeighborResult, CascadeRun } from "./cascade-types.ts";
 import type { LSPDiagnostic } from "./lsp/client.ts";
 import { convertLspDiagnostics } from "./dispatch/utils/lsp-diagnostics.ts";
-import { toRunnerDisplayPath } from "./dispatch/runner-context.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
+import { toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
+
+type DisplayPathOf = (filePath: string) => string;
+
+interface CascadeFormatOptions {
+  noun?: string;
+  includeReason?: boolean;
+}
 
 function cascadeErrorSection(
-  cwd: string,
+  displayPathOf: DisplayPathOf,
   withErrors: CascadeNeighborResult[],
   noun: string,
   includeReason: boolean | undefined,
@@ -12,7 +20,7 @@ function cascadeErrorSection(
   if (withErrors.length === 0) return "";
   let out = `📐 Cascade errors in ${withErrors.length} ${noun} file(s) — fix before finishing turn:`;
   for (const neighbor of withErrors) {
-    const display = toRunnerDisplayPath(cwd, neighbor.filePath);
+    const display = displayPathOf(neighbor.filePath);
     const reason = includeReason ? ` reason="${neighbor.reason}"` : "";
     out += `\n<diagnostics file="${display}"${reason}>`;
     for (const d of neighbor.diagnostics) {
@@ -25,34 +33,32 @@ function cascadeErrorSection(
 }
 
 function cascadeInconclusiveSection(
-  cwd: string,
+  displayPathOf: DisplayPathOf,
   inconclusive: CascadeNeighborResult[],
   noun: string,
 ): string {
   if (inconclusive.length === 0) return "";
-  const files = inconclusive.map(
-    (neighbor) => `\n  ${toRunnerDisplayPath(cwd, neighbor.filePath)}`,
-  );
+  const files = inconclusive.map((neighbor) => `\n  ${displayPathOf(neighbor.filePath)}`);
   return `⚠️ Cascade diagnostics inconclusive for ${inconclusive.length} ${noun} file(s) — no clean result was confirmed:${files.join("")}`;
 }
 
 function cascadeUncoveredSection(
-  cwd: string,
+  displayPathOf: DisplayPathOf,
   uncovered: CascadeNeighborResult[],
   noun: string,
 ): string {
   if (uncovered.length === 0) return "";
   const files = uncovered.map((neighbor) => {
     const servers = (neighbor.unconfirmedServerIds ?? []).join(", ");
-    return `\n  ${toRunnerDisplayPath(cwd, neighbor.filePath)} (not scanned by ${servers})`;
+    return `\n  ${displayPathOf(neighbor.filePath)} (not scanned by ${servers})`;
   });
   return `⚠️ Cascade scanners did not cover ${uncovered.length} ${noun} file(s) — no findings does NOT mean clean here:${files.join("")}`;
 }
 
-export function formatCascadeNeighborDiagnostics(
-  cwd: string,
+function formatNeighborSections(
+  displayPathOf: DisplayPathOf,
   neighbors: CascadeNeighborResult[],
-  options: { noun?: string; includeReason?: boolean } = {},
+  options: CascadeFormatOptions,
 ): string {
   const withErrors = neighbors.filter((n) => n.diagnostics.length > 0);
   const inconclusive = neighbors.filter(
@@ -70,31 +76,54 @@ export function formatCascadeNeighborDiagnostics(
 
   const noun = options.noun ?? "neighbor";
   return [
-    cascadeErrorSection(cwd, withErrors, noun, options.includeReason),
-    cascadeInconclusiveSection(cwd, inconclusive, noun),
-    cascadeUncoveredSection(cwd, uncovered, noun),
+    cascadeErrorSection(displayPathOf, withErrors, noun, options.includeReason),
+    cascadeInconclusiveSection(displayPathOf, inconclusive, noun),
+    cascadeUncoveredSection(displayPathOf, uncovered, noun),
   ]
     .filter((section) => section.length > 0)
     .join("\n");
 }
 
-export function buildResolvedFoundCascadeRun(
+export async function formatCascadeNeighborDiagnosticsAsync(
   cwd: string,
-  neighbor: { filePath: string; diagnostics: LSPDiagnostic[] },
-): CascadeRun | undefined {
+  neighbors: CascadeNeighborResult[],
+  options: CascadeFormatOptions = {},
+): Promise<string> {
+  const filePaths = [...new Set(neighbors.map((neighbor) => neighbor.filePath))];
+  const displayPaths = await mapBounded(filePaths, FS_FAN_OUT_LIMIT, (filePath) =>
+    toRunnerDisplayPathAsync(cwd, filePath),
+  );
+  const displayByPath = new Map(
+    filePaths.map((filePath, index) => [filePath, displayPaths[index]]),
+  );
+  return formatNeighborSections(
+    (filePath) => displayByPath.get(filePath) ?? filePath,
+    neighbors,
+    options,
+  );
+}
+
+interface ResolvedFoundNeighbor {
+  filePath: string;
+  diagnostics: LSPDiagnostic[];
+}
+
+function resolvedFoundNeighbors(neighbor: ResolvedFoundNeighbor): CascadeNeighborResult[] {
   const { filePath } = neighbor;
   const diagnostics = convertLspDiagnostics(
     neighbor.diagnostics.filter((d) => d.severity === 1),
     filePath,
     { tool: "lsp" },
   );
-  if (diagnostics.length === 0) return undefined;
-  const neighbors: CascadeNeighborResult[] = [
-    { filePath, reason: "references", diagnostics, lspTouched: true },
-  ];
-  const formatted = formatCascadeNeighborDiagnostics(cwd, neighbors, {
-    noun: "cold neighbor",
-  });
+  if (diagnostics.length === 0) return [];
+  return [{ filePath, reason: "references", diagnostics, lspTouched: true }];
+}
+
+function resolvedFoundCascadeRun(
+  filePath: string,
+  neighbors: CascadeNeighborResult[],
+  formatted: string,
+): CascadeRun | undefined {
   if (!formatted) return undefined;
   return {
     filePath,
@@ -112,6 +141,18 @@ export function buildResolvedFoundCascadeRun(
       formatted,
     },
     neighborCount: 1,
-    diagnosticCount: diagnostics.length,
+    diagnosticCount: neighbors[0]?.diagnostics.length ?? 0,
   };
+}
+
+export async function buildResolvedFoundCascadeRunAsync(
+  cwd: string,
+  neighbor: ResolvedFoundNeighbor,
+): Promise<CascadeRun | undefined> {
+  const neighbors = resolvedFoundNeighbors(neighbor);
+  if (neighbors.length === 0) return undefined;
+  const formatted = await formatCascadeNeighborDiagnosticsAsync(cwd, neighbors, {
+    noun: "cold neighbor",
+  });
+  return resolvedFoundCascadeRun(neighbor.filePath, neighbors, formatted);
 }

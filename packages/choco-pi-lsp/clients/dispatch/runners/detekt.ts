@@ -1,8 +1,7 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
@@ -78,14 +77,6 @@ const DETEKT_FIXABLE_RULES = new Set<string>([
   "RedundantVisibilityModifierRule",
 ]);
 
-export function findDetektConfig(cwd: string): string | undefined {
-  for (const candidate of DETEKT_CONFIG_CANDIDATES) {
-    const full = path.join(cwd, candidate);
-    if (fs.existsSync(full)) return full;
-  }
-  return undefined;
-}
-
 export function findDetektConfigAsync(cwd: string): Promise<string | undefined> {
   return findFirstExistingPath(
     DETEKT_CONFIG_CANDIDATES.map((candidate) => path.join(cwd, candidate)),
@@ -138,7 +129,7 @@ const detektRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("detekt")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }

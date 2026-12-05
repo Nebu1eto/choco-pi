@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
 import type { StoredDiagnosticBinding } from "../diagnostic-binding.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
+import { normalizeFilePathLexical } from "../../path-utils.ts";
 import {
   normalizeClientWorkspaceEdit,
   resolveCodeActionBestEffort,
@@ -175,18 +175,20 @@ function documentApi(state: LSPClientState): DocumentApi {
         handleNotifyExternalChange(state, filePath, type);
       },
     },
-    isDocumentOpen: (filePath) => state.openDocuments.has(normalizeMapKey(filePath)),
-    getDocumentUri: (filePath) => state.openDocumentUris?.get(normalizeMapKey(filePath)),
+    isDocumentOpen: (filePath) => state.openDocuments.has(normalizeFilePathLexical(filePath)),
+    getDocumentUri: (filePath) => state.openDocumentUris?.get(normalizeFilePathLexical(filePath)),
     closeDocument: (filePath) => closeDocument(state, filePath),
   };
 }
 
 function diagnosticsApi(state: LSPClientState): DiagnosticsApi {
   return {
-    getDiagnostics: (filePath) => attributedDiagnosticsForPath(state, normalizeMapKey(filePath)),
-    getDiagnosticBinding: (filePath) => state.diagnosticBindings.get(normalizeMapKey(filePath)),
+    getDiagnostics: (filePath) =>
+      attributedDiagnosticsForPath(state, normalizeFilePathLexical(filePath)),
+    getDiagnosticBinding: (filePath) =>
+      state.diagnosticBindings.get(normalizeFilePathLexical(filePath)),
     getDiagnosticsVersionForPath: (filePath) =>
-      diagnosticsVersionForPath(state, normalizeMapKey(filePath)),
+      diagnosticsVersionForPath(state, normalizeFilePathLexical(filePath)),
     getAllDiagnostics: () => snapshotAllDiagnostics(state),
     getTrackedDiagnosticPaths: () =>
       [...trackedDiagnosticKeys(state)].map((filePath) =>
@@ -377,7 +379,7 @@ async function requestCodeActions(
         end: await toWirePosition(state, filePath, end.line, end.character),
       },
       context: {
-        diagnostics: getMergedDiagnosticsForPath(state, normalizeMapKey(filePath)),
+        diagnostics: getMergedDiagnosticsForPath(state, normalizeFilePathLexical(filePath)),
       },
     },
     filePath,

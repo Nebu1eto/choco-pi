@@ -2,7 +2,7 @@ import { bool, obj, opt, str, unknown, compile } from "@earendil-works/pi-schema
 import { finiteNum } from "./schema-guards.ts";
 import type { LSPDiagnostic } from "./client.ts";
 import { logLatency } from "../latency-logger.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import { isRuntimeArray, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
@@ -125,7 +125,7 @@ export function classifyProjectInfo(body: RuntimeValue): TsserverProjectIdentity
 export async function probeTsserverProjectIdentity(
   options: TsserverProjectIdentityProbeOptions,
 ): Promise<void> {
-  const normalizedFile = options.normalizedFile ?? normalizeMapKey(options.file);
+  const normalizedFile = options.normalizedFile ?? normalizeFilePathLexical(options.file);
   const startedAt = Date.now();
   const logOutcome = (
     outcome: "ok" | "not-executed" | "no-response" | "unsuccessful" | "threw",

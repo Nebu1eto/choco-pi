@@ -212,7 +212,7 @@ function createRegistrationAdapter(pi: ExtensionAPI, captured: CapturedRuntime):
 async function captureRuntime(pi: ExtensionAPI): Promise<CapturedRuntime> {
   const captured: CapturedRuntime = { tools: new Map(), commands: new Map(), events: new Map() };
   const runtimeExtension = await import("./runtime-extension.ts");
-  runtimeExtension.default(createRegistrationAdapter(pi, captured));
+  await runtimeExtension.default(createRegistrationAdapter(pi, captured));
   return captured;
 }
 

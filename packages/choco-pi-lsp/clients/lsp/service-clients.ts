@@ -2,7 +2,7 @@ import path from "node:path";
 import { logLatency } from "../latency-logger.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { recordDegradation } from "../degradation-ledger.ts";
-import { isWindowsPath, normalizeMapKey } from "../path-utils.ts";
+import { isWindowsPath, normalizeFilePathLexical } from "../path-utils.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import type { LSPServerInfo } from "./server.ts";
@@ -54,9 +54,9 @@ export async function resolveServerRoot(
   const candidate = await server.root(filePath);
   if (!candidate) return undefined;
   const root = enforceLspRootCeiling(candidate, process.cwd(), filePath);
-  if (normalizeMapKey(root) === normalizeMapKey(process.cwd())) return root;
+  if (normalizeFilePathLexical(root) === normalizeFilePathLexical(process.cwd())) return root;
 
-  const rootKey = normalizeMapKey(root);
+  const rootKey = normalizeFilePathLexical(root);
   const nearestAncestor = nearestClientAncestorKey(core, server.id, rootKey);
   if (!nearestAncestor) return root;
   if (await cachedProjectBoundary(core, root, rootKey)) return root;
@@ -90,7 +90,7 @@ export async function clientKeyFor(
   filePath: string,
 ): Promise<string | undefined> {
   const root = await resolveServerRoot(core, entry.info, filePath);
-  return root ? `${entry.info.id}:${normalizeMapKey(root)}` : undefined;
+  return root ? `${entry.info.id}:${normalizeFilePathLexical(root)}` : undefined;
 }
 
 export async function acquireClientLease(
@@ -272,7 +272,7 @@ export async function demonstratedReadyKeyFor(
 ): Promise<string | undefined> {
   const root = await resolveServerRoot(core, server, filePath);
   if (!root) return undefined;
-  return `${server.id}:${normalizeMapKey(root)}`;
+  return `${server.id}:${normalizeFilePathLexical(root)}`;
 }
 
 export function markDemonstratedReadyKey(core: LSPServiceInternals, key: string): void {
@@ -315,14 +315,14 @@ export function activeClientsForCwd(
   cwd: string,
   priorityServerIds: string[] = [],
 ): Array<{ serverId: string; client: LSPClientInfo }> {
-  const normalizedCwd = normalizeMapKey(cwd);
+  const normalizedCwd = normalizeFilePathLexical(cwd);
   const priority = new Map(priorityServerIds.map((serverId, index) => [serverId, index]));
   const entries: Array<{ serverId: string; client: LSPClientInfo }> = [];
   for (const [key, client] of core.state.clients) {
     if (!client.isAlive()) continue;
     const separator = key.indexOf(":");
     const serverId = separator >= 0 ? key.slice(0, separator) : key;
-    const root = normalizeMapKey(client.root);
+    const root = normalizeFilePathLexical(client.root);
     const sameOrNested =
       root === normalizedCwd ||
       root.startsWith(`${normalizedCwd}/`) ||
@@ -362,7 +362,7 @@ async function logUnavailableServers(
         const root = await server.root(filePath);
         return {
           server,
-          key: `${server.id}:${root ? normalizeMapKey(root) : "<unresolved>"}`,
+          key: `${server.id}:${root ? normalizeFilePathLexical(root) : "<unresolved>"}`,
         };
       }),
     )
@@ -509,7 +509,7 @@ export async function getWarmClientForFile(
   for (const server of servers) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const key = `${server.id}:${normalizeMapKey(root)}`;
+    const key = `${server.id}:${normalizeFilePathLexical(root)}`;
     const existing = core.state.clients.get(key);
     if (existing?.isAlive()) {
       return { client: existing, info: server };
@@ -528,7 +528,7 @@ export async function isServerAliveForFile(
     if (server.id !== serverId) continue;
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const key = `${server.id}:${normalizeMapKey(root)}`;
+    const key = `${server.id}:${normalizeFilePathLexical(root)}`;
     if (core.state.clients.get(key)?.isAlive()) return true;
   }
   return false;

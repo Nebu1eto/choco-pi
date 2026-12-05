@@ -5,18 +5,19 @@ import { loadDispatchIntegration } from "../clients/dispatch/lazy.ts";
 import { getAllToolStatuses } from "../clients/installer/index.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
 import { buildMemorySample, formatMemoryHealthLine } from "../clients/memory-sampler.ts";
-import { isDebugHeapEnabled, writeHeapSnapshotNow } from "../clients/debug-heap.ts";
-import { countRecentSmells, formatSmellsHealthLine } from "../clients/smells-rollup.ts";
+import { isDebugHeapEnabled, writeHeapSnapshotNowAsync } from "../clients/debug-heap.ts";
+import { countRecentSmellsAsync, formatSmellsHealthLine } from "../clients/smells-rollup.ts";
 import { t } from "../i18n.ts";
 import { getEventLoopStats } from "../clients/event-loop-monitor.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
-import { notifyUi } from "./shared.ts";
+import { notifyUi, snapshotSessionOwner } from "./shared.ts";
 
 type ReportCtx = Parameters<
   Parameters<ExtensionActivation["pi"]["registerCommand"]>[1]["handler"]
 >[1];
 type Runtime = ExtensionActivation["runtime"];
+type IsSessionOwner = () => boolean;
 type DispatchIntegration = Awaited<ReturnType<typeof loadDispatchIntegration>>;
 type DiagnosticStats = ReturnType<ReturnType<typeof getDiagnosticTracker>["getStats"]>;
 type ToolStatus = Awaited<ReturnType<typeof getAllToolStatuses>>[number];
@@ -27,9 +28,10 @@ function debtSummary(score: number): string {
   return "🔴 High debt - run diagnostics_report mode=full for details";
 }
 
-async function showTechnicalDebtIndex(ctx: ReportCtx): Promise<void> {
-  const { loadHistory, computeTDI } = await import("../clients/metrics-history.ts");
-  const history = loadHistory();
+async function showTechnicalDebtIndex(ctx: ReportCtx, isOwner: IsSessionOwner): Promise<void> {
+  const { loadHistoryAsync, computeTDI } = await import("../clients/metrics-history.ts");
+  const history = await loadHistoryAsync();
+  if (!isOwner()) return;
   const tdi = computeTDI(history);
   const lines = [
     `📊 TECHNICAL DEBT INDEX: ${tdi.score}/100 (${tdi.grade})`,
@@ -167,10 +169,10 @@ function eventLoopLines(): string[] {
   return lines;
 }
 
-function heapSnapshotLines(): string[] {
+async function heapSnapshotLines(): Promise<string[]> {
   if (!isDebugHeapEnabled()) return [];
   try {
-    const snap = writeHeapSnapshotNow("lsp_health");
+    const snap = await writeHeapSnapshotNowAsync("lsp_health");
     if (!snap) return [];
     return [
       `Heap snapshot written: ${snap.path} (RSS ${Math.round(snap.rssBytes / (1024 * 1024))}MB, ${snap.durationMs}ms) — open in Chrome DevTools › Memory`,
@@ -180,14 +182,14 @@ function heapSnapshotLines(): string[] {
   }
 }
 
-function processResourceLines(runtime: Runtime): string[] {
+async function processResourceLines(runtime: Runtime): Promise<string[]> {
   const lines: string[] = [];
   try {
     lines.push("", formatMemoryHealthLine(buildMemorySample(runtime.wordIndex)));
   } catch {}
-  lines.push(...heapSnapshotLines());
+  lines.push(...(await heapSnapshotLines()));
   try {
-    lines.push(formatSmellsHealthLine(countRecentSmells()));
+    lines.push(formatSmellsHealthLine(await countRecentSmellsAsync()));
   } catch {}
   return lines;
 }
@@ -242,7 +244,11 @@ function cascadeLines(dispatchIntegration: DispatchIntegration): string[] {
   return lines;
 }
 
-async function showRuntimeHealth(runtime: Runtime, ctx: ReportCtx): Promise<void> {
+async function showRuntimeHealth(
+  runtime: Runtime,
+  ctx: ReportCtx,
+  isOwner: IsSessionOwner,
+): Promise<void> {
   const crashEntries = runtime.getCrashEntries().sort((a, b) => b[1] - a[1]);
   const dispatchIntegration =
     processState.loadedDispatchIntegration ?? (await loadDispatchIntegration());
@@ -250,12 +256,14 @@ async function showRuntimeHealth(runtime: Runtime, ctx: ReportCtx): Promise<void
   const diagStats = getDiagnosticTracker().getStats();
   const headerLines = healthHeaderLines(runtime, crashEntries);
   const slopScoreLine = dispatchIntegration.getDispatchSlopScoreLine();
+  const resourceLines = await processResourceLines(runtime);
+  if (!isOwner()) return;
   const lines = [
     ...headerLines,
     ...lastDispatchLines(dispatchIntegration),
     ...diagnosticCounterLines(diagStats),
     ...eventLoopLines(),
-    ...processResourceLines(runtime),
+    ...resourceLines,
     ...noisyRuleLines(runtime, diagStats),
     ...lspServerLines(runtime),
     ...cascadeLines(dispatchIntegration),
@@ -355,10 +363,11 @@ async function showToolStatus(ctx: ReportCtx): Promise<void> {
 }
 
 export function registerReportCommands(activation: ExtensionActivation): void {
-  const { pi, runtime } = activation;
+  const { pi, runtime, activationState } = activation;
   pi.registerCommand("lens-tdi", {
     description: "Show Technical Debt Index (TDI) and project health trend. Usage: /lens-tdi",
-    handler: async (_args, ctx) => showTechnicalDebtIndex(ctx),
+    handler: async (_args, ctx) =>
+      showTechnicalDebtIndex(ctx, snapshotSessionOwner(activationState)),
   });
 
   pi.registerCommand("lens-map", {
@@ -370,7 +379,8 @@ export function registerReportCommands(activation: ExtensionActivation): void {
   pi.registerCommand("lens-health", {
     description:
       "Show choco-pi-lsp runtime health: pipeline crashes, slow runners, and last dispatch latency. Usage: /lens-health",
-    handler: async (_args, ctx) => showRuntimeHealth(runtime, ctx),
+    handler: async (_args, ctx) =>
+      showRuntimeHealth(runtime, ctx, snapshotSessionOwner(activationState)),
   });
 
   pi.registerCommand("lens-perf", {

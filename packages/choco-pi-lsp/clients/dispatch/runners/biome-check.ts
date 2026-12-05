@@ -3,9 +3,9 @@ import { arr, compile, nullable, obj, opt, str } from "@earendil-works/pi-schema
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import {
-  biomeConfigArgs,
+  biomeConfigArgsAsync,
   getAutofixCapability,
-  getJstsLintPolicyForCwd,
+  getJstsLintPolicyForCwdAsync,
 } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
@@ -126,7 +126,7 @@ const biomeCheckJsonRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || path.dirname(ctx.filePath);
-    const policy = getJstsLintPolicyForCwd(cwd);
+    const policy = await getJstsLintPolicyForCwdAsync(cwd);
 
     if (!policy.hasBiomeConfig && policy.hasExplicitNonBiomeLinter) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
@@ -137,7 +137,7 @@ const biomeCheckJsonRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const configArg = biomeConfigArgs(cwd);
+    const configArg = await biomeConfigArgsAsync(cwd);
 
     const checkResult = await safeSpawnAsync(
       cmd,

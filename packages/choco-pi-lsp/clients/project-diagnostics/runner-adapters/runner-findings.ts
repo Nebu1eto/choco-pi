@@ -1,14 +1,13 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
 import type { TestFailure, TestResult } from "../../test-runner-client.ts";
 import type { ProjectDiagnostic } from "../types.ts";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathExists } from "../../path-exists.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import type { RuntimeCoordinator } from "../../runtime-coordinator.ts";
 import {
   advisoryPathKey,
-  validateAdvisoryProvenance,
+  validateAdvisoryProvenanceAsync,
   type AdvisoryProvenance,
 } from "../../advisory-provenance.ts";
 
@@ -84,14 +83,14 @@ interface FindingsProjection {
   readonly provenancePaths: readonly string[];
 }
 
-function findingsProjection(
+async function findingsProjection(
   cache: TestRunnerFindingsCache,
   cwd: string | undefined,
   runtime: RuntimeCoordinator | undefined,
-): FindingsProjection | undefined {
+): Promise<FindingsProjection | undefined> {
   if (!cache.results || cache.results.length === 0) return undefined;
   const validation = cwd
-    ? validateAdvisoryProvenance(cache, cwd, runtime)
+    ? await validateAdvisoryProvenanceAsync(cache, cwd, runtime)
     : { status: "unknown" as const, reasons: ["validation-context-missing"] };
   return {
     results: cache.results,
@@ -129,25 +128,12 @@ function projectFindings(
     );
 }
 
-export function testRunnerFindingsToProjectDiagnostics(
-  cache: TestRunnerFindingsCache,
-  cwd?: string,
-  runtime?: RuntimeCoordinator,
-): ProjectDiagnostic[] {
-  const projection = findingsProjection(cache, cwd, runtime);
-  if (!projection) return [];
-  const provenancePresent = projection.provenancePaths.map((filePath) =>
-    fs.existsSync(path.resolve(projection.root, filePath)),
-  );
-  return projectFindings(projection, provenancePresent);
-}
-
 export async function testRunnerFindingsToProjectDiagnosticsAsync(
   cache: TestRunnerFindingsCache,
   cwd?: string,
   runtime?: RuntimeCoordinator,
 ): Promise<ProjectDiagnostic[]> {
-  const projection = findingsProjection(cache, cwd, runtime);
+  const projection = await findingsProjection(cache, cwd, runtime);
   if (!projection) return [];
   const provenancePresent = await mapBounded(
     projection.provenancePaths,

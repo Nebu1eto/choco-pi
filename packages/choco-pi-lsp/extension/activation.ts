@@ -14,9 +14,10 @@ import { registerReadBridge } from "../clients/read-bridge.ts";
 import { isExternalOrVendorFile } from "../clients/path-utils.ts";
 import { isPathIgnoredByLoadedProject } from "../clients/file-utils.ts";
 import {
-  loadPiLensGlobalConfig,
+  readPiLensGlobalConfigAsync,
   resolvePiLensFlag,
   resolvePiLensFlagWithSource,
+  type PiLensGlobalConfig,
 } from "../clients/lsp-config.ts";
 import { LENS_FLAGS } from "../clients/lsp-flag-registry.ts";
 import { loadPiLensProjectConfig } from "../clients/project-lsp-config.ts";
@@ -123,8 +124,11 @@ function registerLensFlags(pi: ExtensionAPI): void {
   }
 }
 
-function createLensFlagResolvers(pi: ExtensionAPI, runtime: RuntimeCoordinator) {
-  const globalConfig = loadPiLensGlobalConfig();
+function createLensFlagResolvers(
+  pi: ExtensionAPI,
+  runtime: RuntimeCoordinator,
+  globalConfig: PiLensGlobalConfig | undefined,
+) {
   const resolveWithSource = (name: string, editedFilePath?: string) =>
     resolvePiLensFlagWithSource(
       name,
@@ -173,10 +177,10 @@ function registerReadBridgeOnce(
   });
 }
 
-export function createActivation(
+export async function createActivation(
   hostPi: ExtensionAPI,
   runtime: RuntimeCoordinator,
-): ExtensionActivation {
+): Promise<ExtensionActivation> {
   const pi = withConsoleCaptureWindows(hostPi);
   const contextInjectionHistory = new ContextInjectionHistory<{ role: string; content: unknown }>();
   const activationState = initialActivationState();
@@ -209,7 +213,11 @@ export function createActivation(
   });
 
   registerLensFlags(pi);
-  const { globalConfig, getLensFlag, getLensFlagSource } = createLensFlagResolvers(pi, runtime);
+  const { globalConfig, getLensFlag, getLensFlagSource } = createLensFlagResolvers(
+    pi,
+    runtime,
+    await readPiLensGlobalConfigAsync(),
+  );
   const { updateLspStatus, captureLspStatusRepaint } = createLspStatusUpdaters(getLensFlag);
 
   activationState.lensEnabled = !getLensFlag("no-lens");

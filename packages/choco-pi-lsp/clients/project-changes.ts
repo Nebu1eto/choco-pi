@@ -95,15 +95,6 @@ function parseChangeLine(line: string): ProjectChangeEntry | undefined {
   };
 }
 
-export function readProjectChanges(cwd: string): ProjectChangeEntry[] {
-  const logPath = getProjectChangeLogPath(cwd);
-  try {
-    return parseChangeLog(fs.readFileSync(logPath, "utf-8"));
-  } catch {
-    return [];
-  }
-}
-
 export async function readProjectChangesAsync(cwd: string): Promise<ProjectChangeEntry[]> {
   try {
     const logPath = await getProjectChangeLogPathAsync(cwd);
@@ -187,18 +178,6 @@ function partialReplay(
     foldEntry(entry, fileSeqByPath);
   }
   return { projectSeq, fileSeqByPath };
-}
-
-export function readLatestProjectSequence(
-  cwd: string,
-  base?: ProjectSequenceBase,
-): ProjectSequenceIndex {
-  const entries = readProjectChanges(cwd);
-  if (base) {
-    const partial = partialReplay(entries, base);
-    if (partial) return partial;
-  }
-  return fullReplay(entries);
 }
 
 export async function readLatestProjectSequenceAsync(

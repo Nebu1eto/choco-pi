@@ -2,9 +2,9 @@ import type { LSPDiagnostic } from "../lsp/client.ts";
 import { shouldDegradeAuxiliaryLsp } from "../lsp-budget.ts";
 import { isSubagentSession } from "../subagent-mode.ts";
 import type { FileRole } from "../file-role.ts";
-import { findLocalOpengrepConfig } from "../opengrep-config.ts";
-import { findLocalTyposConfig } from "../typos-config.ts";
-import { findLocalZizmorConfig } from "../zizmor-config.ts";
+import { findLocalOpengrepConfig, findLocalOpengrepConfigAsync } from "../opengrep-config.ts";
+import { findLocalTyposConfig, findLocalTyposConfigAsync } from "../typos-config.ts";
+import { findLocalZizmorConfig, findLocalZizmorConfigAsync } from "../zizmor-config.ts";
 import { classifyDefect } from "./diagnostic-taxonomy.ts";
 import type { DefectClass, Diagnostic, OutputSemantic } from "./types.ts";
 
@@ -15,6 +15,7 @@ export interface AuxiliaryLspProfile {
   killSwitchFlag?: string;
   enabledByDefault: boolean;
   allowBlocking?: (cwd: string) => boolean;
+  allowBlockingAsync?: (cwd: string) => Promise<boolean>;
   semantic: (d: LSPDiagnostic, ctx: { blockingAllowed: boolean }) => OutputSemantic;
   defectClass?: (d: LSPDiagnostic) => DefectClass | undefined;
   isSuppressed?: (d: LSPDiagnostic, content: string) => boolean;
@@ -70,6 +71,7 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     killSwitchFlag: "no-opengrep",
     enabledByDefault: true,
     allowBlocking: (cwd) => Boolean(findLocalOpengrepConfig(cwd)),
+    allowBlockingAsync: async (cwd) => Boolean(await findLocalOpengrepConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "opengrep", d.message ?? ""),
     isSuppressed: isNosemgrepSuppressed,
@@ -82,6 +84,7 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     enabledByDefault: true,
     skipTestFiles: true,
     allowBlocking: () => true,
+    allowBlockingAsync: () => Promise.resolve(true),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "ast-grep", d.message ?? ""),
   },
@@ -92,6 +95,7 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     killSwitchFlag: "no-zizmor",
     enabledByDefault: true,
     allowBlocking: (cwd) => Boolean(findLocalZizmorConfig(cwd)),
+    allowBlockingAsync: async (cwd) => Boolean(await findLocalZizmorConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: (d) => classifyDefect(String(d.code ?? ""), "zizmor", d.message ?? ""),
     isSuppressed: isZizmorIgnoreSuppressed,
@@ -103,6 +107,7 @@ export const AUXILIARY_LSP_PROFILES: readonly AuxiliaryLspProfile[] = [
     killSwitchFlag: "no-typos",
     enabledByDefault: true,
     allowBlocking: (cwd) => Boolean(findLocalTyposConfig(cwd)),
+    allowBlockingAsync: async (cwd) => Boolean(await findLocalTyposConfigAsync(cwd)),
     semantic: blockOnErrorWhenAllowed,
     defectClass: () => "style",
   },
@@ -152,13 +157,20 @@ export function applyAuxiliarySuppressions(
   });
 }
 
-export function retagAuxiliaryDiagnostics(
+interface RetagContext {
+  cwd: string;
+  fileRole: FileRole;
+}
+
+type BlockingAllowedFor = (profile: AuxiliaryLspProfile) => boolean;
+
+function retagWithBlockingPolicy(
   diagnostics: Diagnostic[],
   rawLspDiags: readonly LSPDiagnostic[],
   content: string,
-  ctx: { cwd: string; fileRole: FileRole },
+  ctx: RetagContext,
+  blockingAllowedFor: BlockingAllowedFor,
 ): Diagnostic[] {
-  const blockingAllowedByProfile = new Map<AuxiliaryLspProfile, boolean>();
   const suppressedIndices = new Set<number>();
   for (let i = 0; i < diagnostics.length; i++) {
     const profile = findAuxiliaryProfileForSource(rawLspDiags[i]?.source);
@@ -171,14 +183,9 @@ export function retagAuxiliaryDiagnostics(
       suppressedIndices.add(i);
       continue;
     }
-    let blockingAllowed = blockingAllowedByProfile.get(profile);
-    if (blockingAllowed === undefined) {
-      blockingAllowed = profile.allowBlocking?.(ctx.cwd) ?? false;
-      blockingAllowedByProfile.set(profile, blockingAllowed);
-    }
     const d = diagnostics[i];
     d.tool = profile.tool;
-    d.semantic = profile.semantic(rawLspDiags[i], { blockingAllowed });
+    d.semantic = profile.semantic(rawLspDiags[i], { blockingAllowed: blockingAllowedFor(profile) });
     if (d.semantic !== "blocking" && d.severity === "error") {
       d.severity = "warning";
     }
@@ -188,4 +195,54 @@ export function retagAuxiliaryDiagnostics(
   return suppressedIndices.size
     ? diagnostics.filter((_, i) => !suppressedIndices.has(i))
     : diagnostics;
+}
+
+export function retagAuxiliaryDiagnostics(
+  diagnostics: Diagnostic[],
+  rawLspDiags: readonly LSPDiagnostic[],
+  content: string,
+  ctx: RetagContext,
+): Diagnostic[] {
+  const blockingAllowedByProfile = new Map<AuxiliaryLspProfile, boolean>();
+  return retagWithBlockingPolicy(diagnostics, rawLspDiags, content, ctx, (profile) => {
+    const cached = blockingAllowedByProfile.get(profile);
+    if (cached !== undefined) return cached;
+    const allowed = profile.allowBlocking?.(ctx.cwd) ?? false;
+    blockingAllowedByProfile.set(profile, allowed);
+    return allowed;
+  });
+}
+
+function retaggedProfiles(
+  diagnostics: readonly Diagnostic[],
+  rawLspDiags: readonly LSPDiagnostic[],
+): AuxiliaryLspProfile[] {
+  const profiles = new Set<AuxiliaryLspProfile>();
+  for (let i = 0; i < diagnostics.length; i++) {
+    const profile = findAuxiliaryProfileForSource(rawLspDiags[i]?.source);
+    if (profile) profiles.add(profile);
+  }
+  return [...profiles];
+}
+
+export async function retagAuxiliaryDiagnosticsAsync(
+  diagnostics: Diagnostic[],
+  rawLspDiags: readonly LSPDiagnostic[],
+  content: string,
+  ctx: RetagContext,
+): Promise<Diagnostic[]> {
+  const profiles = retaggedProfiles(diagnostics, rawLspDiags);
+  const verdicts = await Promise.all(
+    profiles.map((profile) => profile.allowBlockingAsync?.(ctx.cwd) ?? Promise.resolve(false)),
+  );
+  const blockingAllowedByProfile = new Map(
+    profiles.map((profile, index) => [profile, verdicts[index]]),
+  );
+  return retagWithBlockingPolicy(
+    diagnostics,
+    rawLspDiags,
+    content,
+    ctx,
+    (profile) => blockingAllowedByProfile.get(profile) ?? false,
+  );
 }

@@ -1,4 +1,4 @@
-import { retireInlineBlockerAndResyncGuard } from "../clients/git-guard.ts";
+import { retireInlineBlockerAndResyncGuardAsync } from "../clients/git-guard.ts";
 import { wrapToolsForCompactLine } from "../clients/tool-render.ts";
 import { flushDebouncedToolResults } from "../clients/runtime-tool-result.ts";
 import { createAstGrepDumpTool } from "../tools/ast-dump.ts";
@@ -29,14 +29,13 @@ export interface LazyToolRegistration {
 
 function createAlwaysActiveTools(activation: ExtensionActivation) {
   const { runtime, cacheManager, getLensFlag, captureLspStatusRepaint } = activation;
-  const recordSymbolRead: Parameters<typeof createReadSymbolTool>[1] = (filePath, symbol) => {
-    runtime.readGuard.recordSymbolRead(
+  const recordSymbolRead: Parameters<typeof createReadSymbolTool>[1] = (filePath, symbol) =>
+    runtime.readGuard.recordSymbolReadAsync(
       filePath,
       symbol,
       runtime.turnIndex,
       runtime.peekWriteIndex(),
     );
-  };
   return [
     createLensDiagnosticsTool(
       cacheManager,
@@ -50,7 +49,7 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
     createLspDiagnosticsTool(
       () => runtime.nextWriteIndex(),
       ({ filePath, writeIndex, coveredSources, cwd }) => {
-        const retired = retireInlineBlockerAndResyncGuard({
+        void retireInlineBlockerAndResyncGuardAsync({
           runtime,
           cacheManager,
           cwd,
@@ -58,12 +57,16 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
           writeIndex,
           coveredSources,
           lensGuardEnabled: getLensFlag("lens-guard") === true,
-        });
-        if (retired) {
-          dbg(
-            `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
-          );
-        }
+        })
+          .then((retired) => {
+            if (!retired) return;
+            dbg(
+              `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
+            );
+          })
+          .catch((cause: unknown) => {
+            dbg(`inline_blocker: retire failed for ${filePath}: ${String(cause)}`);
+          });
       },
       (name: string) => getLensFlag(name),
     ),

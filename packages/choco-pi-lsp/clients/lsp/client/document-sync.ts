@@ -2,7 +2,7 @@ import { access } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { logLatency } from "../../latency-logger.ts";
 import { hashDiagnosticContent } from "../diagnostic-binding.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
+import { normalizeFilePathLexical } from "../../path-utils.ts";
 import { convertCharacterOffset } from "../position-encoding.ts";
 import { TEXT_DOCUMENT_SYNC_KIND_INCREMENTAL } from "../sync-kind.ts";
 import { probeTsserverProjectIdentity } from "../tsserver-sync.ts";
@@ -88,7 +88,7 @@ export function handleNotifyExternalChange(
   type: number,
 ): void {
   if (!isClientAlive(state)) return;
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   const uri = state.openDocumentUris?.get(normalizedPath) ?? pathToFileURL(filePath).href;
   state.watchQueue.enqueue(uri, type);
 }
@@ -105,7 +105,7 @@ function snapshotDocument(
   filePath: string,
   content: string,
 ): DocumentSnapshot {
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   const uri = state.openDocumentUris?.get(normalizedPath) ?? pathToFileURL(filePath).href;
   return { filePath, normalizedPath, uri, content };
 }
@@ -289,7 +289,7 @@ async function openAsPlaintext(state: LSPClientState, document: DocumentSnapshot
 
 export async function closeDocument(state: LSPClientState, filePath: string): Promise<void> {
   if (!isClientAlive(state)) return;
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   if (!state.openDocuments.has(normalizedPath)) return;
   await safeSendNotification(state.connection, "textDocument/didClose", {
     textDocument: {

@@ -18,15 +18,15 @@ import {
 } from "@earendil-works/pi-schema";
 import { isBooleanValue } from "./schema-guards.ts";
 import {
-  isUnderDir,
+  isUnderDirLexical,
   normalizeEphemeralMapKey,
-  normalizeMapKey,
-  pathsEqual,
+  normalizeFilePathLexical,
+  pathsEqualLexical,
   uriToDiskPath,
-  uriToPath,
+  uriToPathAsync,
 } from "../path-utils.ts";
 import { convertCharacterOffset, lineTextAt, type PositionEncoding } from "./position-encoding.ts";
-import { recordLspMutation, type LspMutationContext } from "../lsp-mutation.ts";
+import { recordLspMutationAsync, type LspMutationContext } from "../lsp-mutation.ts";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../host-edit-normalize.ts";
 
 export interface LSPPosition {
@@ -589,7 +589,7 @@ type WorkspaceEditOp =
   | DeleteFileOp;
 
 function pathIndexKey(uri: string): string {
-  return normalizeEphemeralMapKey(uriToPath(uri));
+  return normalizeEphemeralMapKey(normalizeFilePathLexical(uriToDiskPath(uri)));
 }
 
 function textEditOriginKey(origin: TextEditOrigin): string {
@@ -825,21 +825,21 @@ export function summarizeWorkspaceEdit(
 ): string[] {
   const lines: string[] = [];
   for (const [uri, edits] of flattenWorkspaceTextEdits(edit))
-    lines.push(`Apply ${edits.length} edit(s) to ${relativeToCwd(uriToPath(uri), cwd)}`);
+    lines.push(`Apply ${edits.length} edit(s) to ${relativeToCwd(uriToDiskPath(uri), cwd)}`);
   for (const change of edit.documentChanges ?? []) {
     if (!isResourceOperation(change)) continue;
     if (change.kind === "create" && change.uri !== undefined) {
-      lines.push(`Create ${relativeToCwd(uriToPath(change.uri), cwd)}`);
+      lines.push(`Create ${relativeToCwd(uriToDiskPath(change.uri), cwd)}`);
     } else if (
       change.kind === "rename" &&
       change.oldUri !== undefined &&
       change.newUri !== undefined
     ) {
       lines.push(
-        `Rename ${relativeToCwd(uriToPath(change.oldUri), cwd)} → ${relativeToCwd(uriToPath(change.newUri), cwd)}`,
+        `Rename ${relativeToCwd(uriToDiskPath(change.oldUri), cwd)} → ${relativeToCwd(uriToDiskPath(change.newUri), cwd)}`,
       );
     } else if (change.kind === "delete" && change.uri !== undefined) {
-      lines.push(`Delete ${relativeToCwd(uriToPath(change.uri), cwd)}`);
+      lines.push(`Delete ${relativeToCwd(uriToDiskPath(change.uri), cwd)}`);
     }
   }
   return lines;
@@ -920,7 +920,7 @@ async function createWorkspaceUriConfiner(cwd: string): Promise<(uri: string) =>
       const parsed = new URL(uri);
       if (parsed.protocol !== "file:" || (parsed.host !== "" && parsed.hostname !== "localhost"))
         throw new Error("URI must be a local file URI");
-      filePath = uriToPath(uri);
+      filePath = await uriToPathAsync(uri);
     } catch (err) {
       throw new Error(
         `invalid workspace edit URI ${uri}: ${err instanceof Error ? err.message : String(err)}`,
@@ -929,7 +929,7 @@ async function createWorkspaceUriConfiner(cwd: string): Promise<(uri: string) =>
     if (!path.isAbsolute(filePath))
       throw new Error(`workspace edit path escapes workspace: ${uri}`);
     const resolved = await resolveExistingAncestor(filePath);
-    if (!isUnderDir(resolved, root))
+    if (!isUnderDirLexical(resolved, root))
       throw new Error(`workspace edit path escapes workspace: ${uri}`);
     return filePath;
   };
@@ -960,12 +960,18 @@ function resolveVirtualPath(vfs: VirtualWorkspace, filePath: string): string | u
   let resolved = filePath;
   for (let index = vfs.moves.length - 1; index >= 0; index--) {
     const move = vfs.moves[index];
-    if (isUnderDir(resolved, move.to) && (move.directory || pathsEqual(resolved, move.to))) {
+    if (
+      isUnderDirLexical(resolved, move.to) &&
+      (move.directory || pathsEqualLexical(resolved, move.to))
+    ) {
       const suffix = path.relative(move.to, resolved);
       resolved = suffix ? path.join(move.from, suffix) : move.from;
       continue;
     }
-    if (isUnderDir(resolved, move.from) && (move.directory || pathsEqual(resolved, move.from))) {
+    if (
+      isUnderDirLexical(resolved, move.from) &&
+      (move.directory || pathsEqualLexical(resolved, move.from))
+    ) {
       return undefined;
     }
   }
@@ -975,15 +981,18 @@ function resolveVirtualPath(vfs: VirtualWorkspace, filePath: string): string | u
 function isTombstoned(vfs: VirtualWorkspace, filePath: string): boolean {
   return vfs.tombstones.some(
     (tombstone) =>
-      pathsEqual(filePath, tombstone.path) ||
-      (tombstone.directory && isUnderDir(filePath, tombstone.path)),
+      pathsEqualLexical(filePath, tombstone.path) ||
+      (tombstone.directory && isUnderDirLexical(filePath, tombstone.path)),
   );
 }
 
 function clearTombstonesUnder(vfs: VirtualWorkspace, filePath: string): void {
   for (let index = vfs.tombstones.length - 1; index >= 0; index--) {
     const tombstone = vfs.tombstones[index];
-    if (pathsEqual(tombstone.path, filePath) || isUnderDir(tombstone.path, filePath)) {
+    if (
+      pathsEqualLexical(tombstone.path, filePath) ||
+      isUnderDirLexical(tombstone.path, filePath)
+    ) {
       vfs.tombstones.splice(index, 1);
     }
   }
@@ -993,9 +1002,11 @@ async function virtualStateFor(vfs: VirtualWorkspace, filePath: string): Promise
   if (isTombstoned(vfs, filePath)) return { exists: false, directory: false };
   const physicalPath = resolveVirtualPath(vfs, filePath);
   if (!physicalPath) {
-    return vfs.overrides.get(normalizeMapKey(filePath)) ?? { exists: false, directory: false };
+    return (
+      vfs.overrides.get(normalizeFilePathLexical(filePath)) ?? { exists: false, directory: false }
+    );
   }
-  const key = normalizeMapKey(physicalPath);
+  const key = normalizeFilePathLexical(physicalPath);
   const known = vfs.files.get(key);
   if (known) return known;
   const stat = await lstatOrMissing(physicalPath);
@@ -1038,7 +1049,7 @@ function assertCurrentDocumentVersion(
   options: ApplyWorkspaceEditOptions,
 ): void {
   if (version === undefined || version === null) return;
-  const current = options.documentVersions?.get(normalizeMapKey(filePath));
+  const current = options.documentVersions?.get(normalizeFilePathLexical(filePath));
   if (current === undefined || current !== version) {
     throw new Error(
       `stale text document version for ${filePath}: expected ${version}, current ${current ?? "unknown"}`,
@@ -1083,8 +1094,8 @@ async function preflightCreateOp(ctx: PreflightContext, op: CreateFileOp): Promi
   state.directory = false;
   state.content = "";
   const physicalPath = resolveVirtualPath(ctx.vfs, filePath);
-  if (physicalPath) ctx.vfs.files.set(normalizeMapKey(physicalPath), state);
-  else ctx.vfs.overrides.set(normalizeMapKey(filePath), state);
+  if (physicalPath) ctx.vfs.files.set(normalizeFilePathLexical(physicalPath), state);
+  else ctx.vfs.overrides.set(normalizeFilePathLexical(filePath), state);
 }
 
 function sameResolvedDiskPath(oldDisk: string, newDisk: string): boolean {
@@ -1118,10 +1129,11 @@ function recordVirtualRename(
     vfs.moves.push(move);
     return;
   }
-  vfs.overrides.delete(normalizeMapKey(move.from));
+  vfs.overrides.delete(normalizeFilePathLexical(move.from));
   const destinationPhysicalPath = resolveVirtualPath(vfs, move.to);
-  if (destinationPhysicalPath) vfs.files.set(normalizeMapKey(destinationPhysicalPath), source);
-  else vfs.overrides.set(normalizeMapKey(move.to), source);
+  if (destinationPhysicalPath)
+    vfs.files.set(normalizeFilePathLexical(destinationPhysicalPath), source);
+  else vfs.overrides.set(normalizeFilePathLexical(move.to), source);
 }
 
 async function preflightRenameOp(ctx: PreflightContext, op: RenameFileOp): Promise<void> {
@@ -1241,7 +1253,7 @@ function countPlannedOperations(progress: ApplyProgress, planned: WorkspaceEditO
 }
 
 async function applyTextOp(progress: ApplyProgress, op: TextEditOp): Promise<void> {
-  const filePath = uriToPath(op.uri);
+  const filePath = await uriToPathAsync(op.uri);
   const diskPath = uriToDiskPath(op.uri);
   const edits = progress.prepared?.text.get(op) ?? [];
   if (edits.length === 0) {
@@ -1266,7 +1278,7 @@ async function applyTextOp(progress: ApplyProgress, op: TextEditOp): Promise<voi
 }
 
 async function applyCreateOp(progress: ApplyProgress, op: CreateFileOp): Promise<void> {
-  const filePath = uriToPath(op.uri);
+  const filePath = await uriToPathAsync(op.uri);
   const diskPath = uriToDiskPath(op.uri);
   await fs.mkdir(path.dirname(diskPath), { recursive: true });
   if (op.options?.overwrite) await fs.writeFile(diskPath, "", "utf-8");
@@ -1278,8 +1290,10 @@ async function applyCreateOp(progress: ApplyProgress, op: CreateFileOp): Promise
 }
 
 async function applyRenameOp(progress: ApplyProgress, op: RenameFileOp): Promise<void> {
-  const oldPath = uriToPath(op.oldUri);
-  const newPath = uriToPath(op.newUri);
+  const [oldPath, newPath] = await Promise.all([
+    uriToPathAsync(op.oldUri),
+    uriToPathAsync(op.newUri),
+  ]);
   const newDisk = uriToDiskPath(op.newUri);
   await fs.mkdir(path.dirname(newDisk), { recursive: true });
   if (op.options?.overwrite) await fs.rm(newDisk, { recursive: true, force: true });
@@ -1298,7 +1312,7 @@ async function applyRenameOp(progress: ApplyProgress, op: RenameFileOp): Promise
 }
 
 async function applyDeleteOp(progress: ApplyProgress, op: DeleteFileOp): Promise<void> {
-  const filePath = uriToPath(op.uri);
+  const filePath = await uriToPathAsync(op.uri);
   await fs.rm(uriToDiskPath(op.uri), { recursive: op.options?.recursive === true, force: false });
   progress.touchedFiles.add(filePath);
   progress.fileDetails.push({ filePath, range: { start: 1, end: 1 }, importsChanged: true });
@@ -1313,13 +1327,13 @@ function applyPlannedOperation(progress: ApplyProgress, op: WorkspaceEditOp): Pr
   return applyDeleteOp(progress, op);
 }
 
-function recordObservedMutation(
+async function recordObservedMutation(
   options: ApplyWorkspaceEditOptions,
   result: AppliedWorkspaceEdit,
   status: "failed" | "success" | "skipped",
-): void {
+): Promise<void> {
   if (options.mutationContext && options.observe !== false) {
-    recordLspMutation(options.mutationContext, { results: [result], status });
+    await recordLspMutationAsync(options.mutationContext, { results: [result], status });
   }
 }
 
@@ -1365,14 +1379,14 @@ export async function applyWorkspaceEdit(
     }
   } catch (err) {
     const partial = progressResult(progress);
-    recordObservedMutation(options, partial, "failed");
+    await recordObservedMutation(options, partial, "failed");
     if (partial.files.length > 0) {
       throw midApplicationFailure(err instanceof Error ? err.message : String(err), partial, cwd);
     }
     throw err;
   }
   const applied = progressResult(progress);
-  recordObservedMutation(
+  await recordObservedMutation(
     options,
     applied,
     progress.appliedOperationTotal > 0 ? "success" : "skipped",

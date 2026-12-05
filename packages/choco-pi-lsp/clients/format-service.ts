@@ -46,7 +46,7 @@ export class FormatService {
       };
     }
 
-    if (this.fileTime.hasChanged(absolutePath)) {
+    if (await this.fileTime.hasChangedAsync(absolutePath)) {
       logExtension({
         subsystem: "format",
         level: "warn",
@@ -76,7 +76,7 @@ export class FormatService {
 
     const results = await this.runFormattersWithConcurrency(absolutePath, formatters);
 
-    this.fileTime.read(absolutePath);
+    await this.fileTime.readAsync(absolutePath);
 
     for (const [index, result] of results.entries()) {
       recordFormatter(
@@ -147,16 +147,20 @@ export class FormatService {
     });
   }
 
-  assertUnchanged(filePath: string): void {
-    this.fileTime.assert(filePath);
+  assertUnchanged(filePath: string): Promise<void> {
+    return this.fileTime.assertAsync(filePath);
   }
 
-  hasChanged(filePath: string): boolean {
-    return this.fileTime.hasChanged(filePath);
+  hasChanged(filePath: string): Promise<boolean> {
+    return this.fileTime.hasChangedAsync(filePath);
   }
 
   recordRead(filePath: string): void {
     this.fileTime.read(filePath);
+  }
+
+  async recordReadAsync(filePath: string): Promise<void> {
+    await this.fileTime.readAsync(filePath);
   }
 
   clearCache(): void {

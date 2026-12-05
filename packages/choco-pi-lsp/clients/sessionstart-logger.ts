@@ -15,7 +15,3 @@ export function logSessionStart(message: string): void {
 export function flushSessionStartLog(): Promise<void> {
   return writer.flush();
 }
-
-export function flushSessionStartLogSync(): void {
-  writer.flushSync();
-}

@@ -23,11 +23,12 @@ import {
   WARM_DIAGNOSTICS_SCHEMA_VERSION,
 } from "./mcp/ipc.ts";
 import { diagnosticsIpcEndpoint, preparePrivateSocketDirectory } from "./mcp/warm-socket-path.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathAsync } from "./path-utils.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 interface AttachState {
   cwd?: string;
+  projectRoot?: string;
   generation: number;
   incumbentPid?: number;
   local: boolean;
@@ -55,16 +56,15 @@ function record(
 
 export function selectWarmAttachIncumbent(
   entries: readonly InstanceEntry[],
-  cwd: string,
+  projectRoot: string,
   now = Date.now(),
   isPidAlive: (pid: number) => boolean = realIsPidAlive,
 ): InstanceEntry | undefined {
-  const root = normalizeFilePath(cwd);
   return entries
     .filter(
       (entry) =>
         entry.pid !== process.pid &&
-        entry.projectRoot === root &&
+        entry.projectRoot === projectRoot &&
         isPidAlive(entry.pid) &&
         Number.isFinite(Date.parse(entry.heartbeatAt)) &&
         now - Date.parse(entry.heartbeatAt) <= STALE_HEARTBEAT_MS,
@@ -81,12 +81,13 @@ interface WarmServeOutcome {
   error?: string;
 }
 
-function isStaleCodeActionRequest(req: WarmCodeActionsRequest): boolean {
+async function isStaleCodeActionRequest(req: WarmCodeActionsRequest): Promise<boolean> {
+  const fileKey = await normalizeFilePathAsync(req.file);
   return (
     req.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION ||
     req.ranges.length > WARM_CODE_ACTION_LOOKUP_LIMIT ||
     Date.now() > req.deadlineAt ||
-    state.servedDiagnosticHashes.get(normalizeFilePath(req.file)) !== req.contentHash
+    state.servedDiagnosticHashes.get(fileKey) !== req.contentHash
   );
 }
 
@@ -106,7 +107,7 @@ async function codeActionsForRange(req: WarmCodeActionsRequest, range: WarmCodeA
 }
 
 async function serveCodeActions(req: WarmCodeActionsRequest): Promise<WarmServeOutcome> {
-  if (isStaleCodeActionRequest(req)) return { error: "stale request" };
+  if (await isStaleCodeActionRequest(req)) return { error: "stale request" };
   try {
     const actions = await Promise.all(req.ranges.map((range) => codeActionsForRange(req, range)));
     const servedAt = Date.now();
@@ -153,6 +154,7 @@ async function serveDiagnostics(req: WarmDiagnosticsRequest): Promise<WarmServeO
   if (Date.now() > req.deadlineAt || contentHash(req.content) !== req.contentHash) {
     return { error: "stale request" };
   }
+  const fileKey = await normalizeFilePathAsync(req.file);
   const touched = await (await loadLspService()).getLSPService().touchFile(req.file, req.content, {
     diagnostics: "document",
     collectDiagnostics: true,
@@ -163,7 +165,7 @@ async function serveDiagnostics(req: WarmDiagnosticsRequest): Promise<WarmServeO
   });
   const servedAt = Date.now();
   if (servedAt <= req.deadlineAt && touched !== undefined && !touched.inconclusive) {
-    state.servedDiagnosticHashes.set(normalizeFilePath(req.file), req.contentHash);
+    state.servedDiagnosticHashes.set(fileKey, req.contentHash);
   }
   return { result: diagnosticsResult(req, touched, servedAt) };
 }
@@ -231,6 +233,7 @@ export async function configureWarmAttach(cwd: string): Promise<void> {
   const generation = state.generation;
   const resolvedCwd = path.resolve(cwd);
   state.cwd = resolvedCwd;
+  state.projectRoot = undefined;
   state.incumbentPid = undefined;
   state.local = true;
   if (process.env.CHOCO_PI_LSP_WARM_ATTACH !== "1") {
@@ -239,9 +242,13 @@ export async function configureWarmAttach(cwd: string): Promise<void> {
   }
   await listenForWarmRequests(resolvedCwd, generation);
   if (generation !== state.generation) return;
-  const registry = await readInstanceRegistry();
+  const [registry, projectRoot] = await Promise.all([
+    readInstanceRegistry(),
+    normalizeFilePathAsync(resolvedCwd),
+  ]);
   if (generation !== state.generation) return;
-  const incumbent = selectWarmAttachIncumbent(registry, resolvedCwd);
+  state.projectRoot = projectRoot;
+  const incumbent = selectWarmAttachIncumbent(registry, projectRoot);
   if (!incumbent) {
     record("local", resolvedCwd, "no-live-incumbent");
     return;
@@ -257,9 +264,11 @@ export async function tryWarmAttachedDiagnostics(
   timeoutMs: number,
   source: "per-edit" | "sweep" = "per-edit",
 ): Promise<WarmDiagnosticsResult | undefined> {
-  if (state.local || !state.cwd || !state.incumbentPid) return undefined;
+  if (state.local || !state.cwd || !state.projectRoot || !state.incumbentPid) return undefined;
+  const { projectRoot, generation } = state;
   const entries = await readInstanceRegistry();
-  const incumbent = selectWarmAttachIncumbent(entries, state.cwd);
+  if (generation !== state.generation) return undefined;
+  const incumbent = selectWarmAttachIncumbent(entries, projectRoot);
   if (incumbent?.pid !== state.incumbentPid) {
     promoteToLocal("incumbent-stale-or-exited");
     return undefined;

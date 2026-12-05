@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { withTimeout } from "../../deadline-utils.ts";
 import { incrementDegradationCount } from "../../degradation-ledger.ts";
 import { hashDiagnosticContent } from "../diagnostic-binding.ts";
-import { normalizeMapKey, uriToPath } from "../../path-utils.ts";
+import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
 import { getStrategy } from "../wait-policy/index.ts";
 import {
   PULL_DIAGNOSTICS_RETRY_INTERVAL_MS,
@@ -119,7 +119,7 @@ async function collectWorkspaceItems(
   const entries: WorkspaceDiagnosticEntry[] = [];
   for (const item of items) {
     if (!item?.uri) continue;
-    const target = workspaceItemTarget(item.uri);
+    const target = await workspaceItemTarget(item.uri);
     if (item.kind !== "unchanged") {
       entries.push(await storeFullWorkspaceItem(state, item, target));
       continue;
@@ -132,9 +132,9 @@ async function collectWorkspaceItems(
   return entries;
 }
 
-function workspaceItemTarget(uri: string): WorkspaceItemTarget {
-  const filePath = uriToPath(uri);
-  return { uri, filePath, normalizedPath: normalizeMapKey(filePath) };
+async function workspaceItemTarget(uri: string): Promise<WorkspaceItemTarget> {
+  const filePath = await uriToPathAsync(uri);
+  return { uri, filePath, normalizedPath: normalizeFilePathLexical(filePath) };
 }
 
 function replayCachedWorkspaceItem(
@@ -228,7 +228,7 @@ export async function clientWaitForDiagnostics(
   timeoutMs: number,
   options: PullWaitOptions = {},
 ): Promise<void> {
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   const { minVersion } = options;
   if (state.workspaceDiagnosticsSupport.mode === "pull") {
     const settled = await settleThroughPull(
@@ -273,7 +273,12 @@ async function settleThroughPull(
   const startedAt = Date.now();
   const settled = await pullUntilSettled(state, filePath, timeoutMs);
   if (settled) {
-    logTypeScriptPullSettle(state, normalizeMapKey(filePath), Date.now() - startedAt, settleSource);
+    logTypeScriptPullSettle(
+      state,
+      normalizeFilePathLexical(filePath),
+      Date.now() - startedAt,
+      settleSource,
+    );
   }
   return settled;
 }
@@ -317,7 +322,7 @@ function waitForPushedDiagnostics(
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const onDiagnostics = (fp: string) => {
-      if (normalizeMapKey(fp) !== normalizedPath) return;
+      if (normalizeFilePathLexical(fp) !== normalizedPath) return;
       if (!hasFreshDiagnostics(state, normalizedPath, minVersion)) return;
       if (isDiagnosticVersionStale(state, normalizedPath)) return;
       if (debounceTimer) clearTimeout(debounceTimer);

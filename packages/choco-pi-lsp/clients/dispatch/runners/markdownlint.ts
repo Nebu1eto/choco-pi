@@ -1,5 +1,5 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd, markdownlintConfigArgs } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync, markdownlintConfigArgsAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -81,7 +81,7 @@ const markdownlintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("markdownlint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
@@ -94,7 +94,7 @@ const markdownlintRunner: RunnerDefinition = {
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
-    const configArgs = markdownlintConfigArgs(cwd);
+    const configArgs = await markdownlintConfigArgsAsync(cwd);
     const result = await safeSpawnAsync(cmd, [...configArgs, ctx.filePath], {
       timeout: 15000,
       cwd,

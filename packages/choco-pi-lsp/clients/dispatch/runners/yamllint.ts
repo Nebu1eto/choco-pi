@@ -1,5 +1,5 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd, hasYamllintConfig } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync, hasYamllintConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -8,8 +8,6 @@ import {
 } from "./utils/runner-helpers.ts";
 
 const yamllint = createAvailabilityChecker("yamllint", ".exe");
-
-export { hasYamllintConfig };
 
 function parseYamllintParsable(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
@@ -43,11 +41,11 @@ const yamllintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("yamllint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
-    const hasConfig = hasYamllintConfig(cwd);
+    const hasConfig = await hasYamllintConfigAsync(cwd);
     if (!hasConfig) {
       ctx.log("yamllint: no config detected, running with default rules");
     }

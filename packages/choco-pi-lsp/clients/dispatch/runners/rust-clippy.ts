@@ -10,7 +10,7 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
-import { findNearestContaining } from "../../path-utils.ts";
+import { findNearestContainingAsync } from "../../path-utils.ts";
 import { RustClient } from "../../rust-client.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { stripAnsi } from "../../sanitize.ts";
@@ -83,7 +83,7 @@ const rustClippyRunner: RunnerDefinition = {
       }
     }
 
-    const cargoToml = findCargoToml(ctx.filePath);
+    const cargoToml = await findCargoToml(ctx.filePath);
     if (!cargoToml) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
@@ -123,8 +123,8 @@ const rustClippyRunner: RunnerDefinition = {
   },
 };
 
-function findCargoToml(filePath: string): string | undefined {
-  const dir = findNearestContaining(dirname(filePath), ["Cargo.toml"]);
+async function findCargoToml(filePath: string): Promise<string | undefined> {
+  const dir = await findNearestContainingAsync(dirname(filePath), ["Cargo.toml"]);
   return dir ? join(dir, "Cargo.toml") : undefined;
 }
 

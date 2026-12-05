@@ -12,9 +12,9 @@ import {
 } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { isFiniteNumber, type LspBoundaryValue } from "./runtime-guards.ts";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import type { CacheManager, ModifiedRange } from "./cache-manager.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "./lsp/client.ts";
@@ -28,9 +28,9 @@ import { getLSPService } from "./lsp/index.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { pathExists } from "./path-exists.ts";
 import { recordLspMutationBatch, type LspMutationContext } from "./lsp-mutation.ts";
-import { toRunnerDisplayPath } from "./dispatch/runner-context.ts";
+import { toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
 import { logActionableWarningsEvent } from "./actionable-warnings-logger.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { commitBoundedDurableStoreAsync } from "./durable-store.ts";
 
 export interface ActionableWarningAction {
@@ -202,15 +202,6 @@ function warningStatePathIn(dataDir: string): string {
   return path.join(dataDir, "cache", "actionable-warning-state.json");
 }
 
-function readSuppressionState(cwd: string): WarningStateFile {
-  const statePath = warningStatePathIn(getProjectDataDir(cwd));
-  try {
-    return deserializeSuppressionState(fs.readFileSync(statePath, "utf8"));
-  } catch {
-    return {};
-  }
-}
-
 async function readSuppressionStateAsync(cwd: string): Promise<WarningStateFile> {
   try {
     const statePath = warningStatePathIn(await getProjectDataDirAsync(cwd));
@@ -291,16 +282,6 @@ function dispatchWarningIdentity(
   return { id, filePath };
 }
 
-export function recordFromDispatchDiagnostic(
-  diagnostic: Diagnostic,
-  cwd: string,
-): ActionableWarningRecord | undefined {
-  const identity = dispatchWarningIdentity(diagnostic, cwd);
-  if (!identity) return undefined;
-  const suppression = suppressionIn(readSuppressionState(cwd), identity.id);
-  return dispatchWarningRecord(diagnostic, cwd, identity, suppression);
-}
-
 export async function recordFromDispatchDiagnosticAsync(
   diagnostic: Diagnostic,
   cwd: string,
@@ -308,19 +289,20 @@ export async function recordFromDispatchDiagnosticAsync(
   const identity = dispatchWarningIdentity(diagnostic, cwd);
   if (!identity) return undefined;
   const suppression = suppressionIn(await readSuppressionStateAsync(cwd), identity.id);
-  return dispatchWarningRecord(diagnostic, cwd, identity, suppression);
+  const displayPath = await toRunnerDisplayPathAsync(cwd, identity.filePath);
+  return dispatchWarningRecord(diagnostic, identity, suppression, displayPath);
 }
 
 function dispatchWarningRecord(
   diagnostic: Diagnostic,
-  cwd: string,
   { id, filePath }: { id: string; filePath: string },
   suppression: WarningSuppression,
+  displayPath: string,
 ): ActionableWarningRecord {
   return {
     id,
     filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
+    displayPath,
     line: diagnostic.line,
     column: diagnostic.column,
     severity: diagnostic.severity,
@@ -363,10 +345,11 @@ async function recordFromLspDiagnostic(
     line,
   });
   const suppression = suppressionIn(await readSuppressionStateAsync(cwd), id);
+  const displayPath = await toRunnerDisplayPathAsync(cwd, filePath);
   return {
     id,
     filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
+    displayPath,
     line,
     column,
     severity: "warning",
@@ -541,16 +524,16 @@ function warningsByFile(
   cwd: string,
   merged: ActionableWarningRecord[],
   fileSeqByPath: Map<string, number> | undefined,
-): ActionableWarningsReport["files"] {
+): Promise<ActionableWarningsReport["files"]> {
   const byFile = new Map<string, ActionableWarningRecord[]>();
   for (const warning of merged) {
     const arr = byFile.get(warning.filePath) ?? [];
     arr.push(warning);
     byFile.set(warning.filePath, arr);
   }
-  return [...byFile.entries()].map(([filePath, warnings]) => ({
+  return mapBounded([...byFile.entries()], FS_FAN_OUT_LIMIT, async ([filePath, warnings]) => ({
     filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
+    displayPath: await toRunnerDisplayPathAsync(cwd, filePath),
     fileSeq: fileSeqByPath?.get(normalizeMapKey(filePath)),
     warnings,
   }));
@@ -609,7 +592,7 @@ export async function buildActionableWarningsReport(
 
   const merged = mergeWarnings(collection.records);
   await updateWarningState(cwd, merged);
-  const files = warningsByFile(cwd, merged, args.fileSeqByPath);
+  const files = await warningsByFile(cwd, merged, args.fileSeqByPath);
   const summary = summarizeWarnings(merged, files.length);
 
   logActionableWarningsEvent({
@@ -630,14 +613,6 @@ export async function buildActionableWarningsReport(
     files,
     summary,
   };
-}
-
-export function writeActionableWarningsReport(
-  cacheManager: CacheManager,
-  cwd: string,
-  report: ActionableWarningsReport,
-): void {
-  cacheManager.writeCache("actionable-warnings", report, cwd);
 }
 
 export function writeActionableWarningsReportAsync(
@@ -676,10 +651,6 @@ export interface ActionableWarningsHistoryEntry {
 
 const ACTIONABLE_HISTORY_FILE = "actionable-warnings.jsonl";
 
-export function getActionableWarningsHistoryPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), ACTIONABLE_HISTORY_FILE);
-}
-
 function actionableHistoryLines(report: ActionableWarningsReport): string | undefined {
   const entries: ActionableWarningsHistoryEntry[] = [];
   for (const file of report.files) {
@@ -714,19 +685,6 @@ function actionableHistoryLines(report: ActionableWarningsReport): string | unde
   }
   if (entries.length === 0) return undefined;
   return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
-}
-
-export function appendActionableWarningsHistory(
-  cwd: string,
-  report: ActionableWarningsReport,
-): void {
-  const lines = actionableHistoryLines(report);
-  if (lines === undefined) return;
-  const historyPath = getActionableWarningsHistoryPath(cwd);
-  try {
-    fs.mkdirSync(path.dirname(historyPath), { recursive: true });
-    fs.appendFileSync(historyPath, lines, "utf8");
-  } catch {}
 }
 
 export async function appendActionableWarningsHistoryAsync(

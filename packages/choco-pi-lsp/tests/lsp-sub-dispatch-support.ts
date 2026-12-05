@@ -32,7 +32,6 @@ export async function dispatchContextFor(
   facts: FactStore = new FactStore(),
 ): Promise<DispatchContext> {
   return createDispatchContext(
-    workspace.dir,
     { getFlag: (flag: string) => flags[flag] },
     facts,
     await loadDispatchFileInputs(workspace.filePath, workspace.dir),

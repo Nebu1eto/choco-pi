@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd, hasGolangciConfig } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync, hasGolangciConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
@@ -119,12 +119,12 @@ const golangciRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("golangci-lint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    if (!hasGolangciConfig(cwd)) {
+    if (!(await hasGolangciConfigAsync(cwd))) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

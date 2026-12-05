@@ -5,7 +5,7 @@ import { finiteNum, isFiniteNumber } from "../../lsp/schema-guards.ts";
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { pathsEqual } from "../../path-utils.ts";
-import { getLinterPolicyForCwd } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
@@ -134,7 +134,7 @@ const terragruntRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("terragrunt")) return SKIPPED;
 
     let cmd: string | null = null;

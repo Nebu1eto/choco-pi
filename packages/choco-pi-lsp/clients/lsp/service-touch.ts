@@ -2,7 +2,7 @@ import { logLatency, type LatencyEntry } from "../latency-logger.ts";
 import { incrementDegradationCount } from "../degradation-ledger.ts";
 import { shouldPreferPullOnlyDiagnostics } from "../lsp-budget.ts";
 import { withDeadline } from "../deadline-utils.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import {
   auxiliaryCoverageGap,
   bindingStateLabel,
@@ -121,7 +121,7 @@ function logTouchPhase(
 
 function logDestroyedTouch(filePath: string, options: LSPTouchFileOptions): void {
   const diagnosticsMode = touchDiagnosticsMode(options);
-  logTouchPhase(normalizeMapKey(filePath), "lsp_touch_file", 0, {
+  logTouchPhase(normalizeFilePathLexical(filePath), "lsp_touch_file", 0, {
     serverCountAttempted: 0,
     serverCountReady: 0,
     clientScope: touchClientScope(options, diagnosticsMode),
@@ -143,7 +143,7 @@ function createTouchRequest(
     filePath,
     content,
     options,
-    normalizedPath: normalizeMapKey(filePath),
+    normalizedPath: normalizeFilePathLexical(filePath),
     startedAt: Date.now(),
     diagnosticsMode,
     source: options.source ?? "unknown",
@@ -1150,7 +1150,7 @@ async function markServersDemonstratedReady(
 
 function rememberLastKnownDiagnostics(request: TouchRequest, collected: LSPDiagnostic[]): void {
   const { core, filePath, content } = request;
-  const normalizedKey = normalizeMapKey(filePath);
+  const normalizedKey = normalizeFilePathLexical(filePath);
   if (collected.length > 0) {
     core.lastKnownDiagnostics.set(normalizedKey, collected);
     core.lastKnownContentHash.set(normalizedKey, hashContent(content));
@@ -1181,12 +1181,12 @@ function applyConfirmation(
   result.confirmation = "confirmed";
 }
 
-function touchBinding(
+async function touchBinding(
   request: TouchRequest,
   state: TouchState,
   coverage: MergeCoverage,
   syncConfirmed: boolean,
-): DiagnosticBinding {
+): Promise<DiagnosticBinding> {
   if (syncConfirmed) return { boundToCurrentDisk: "unknown" };
   return mergeBinding(request.core, request.filePath, [
     ...state.spawned
@@ -1287,7 +1287,7 @@ async function finalizeTouch(request: TouchRequest, state: TouchState): Promise<
   const result: TouchFileResult = { diags: collected ?? [] };
   if (collected !== undefined) {
     applyConfirmation(result, verdict, coverageVerdict.unconfirmedServerIds);
-    result.binding = touchBinding(request, state, coverage, diagnostics.syncConfirmed);
+    result.binding = await touchBinding(request, state, coverage, diagnostics.syncConfirmed);
   }
   logTouchSuccess(request, state, verdict, result, coverage, coverageVerdict, collected);
   return result;

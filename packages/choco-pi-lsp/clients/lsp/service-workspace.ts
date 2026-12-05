@@ -6,12 +6,13 @@ import { detectFileRole } from "../file-role.ts";
 import { logLatency } from "../latency-logger.ts";
 import { withDeadline } from "../deadline-utils.ts";
 import { acquireWorkspaceSweepHold } from "./workspace-sweep-hold.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import { touchCoverageGap, type TouchFileResult } from "./diagnostic-binding.ts";
 import { getLanguageId } from "./language.ts";
 import {
   buildScopeKey,
-  createWorkspaceDiagnosticsCacheContext,
+  createWorkspaceDiagnosticsCacheContextAsync,
+  type WorkspaceDiagnosticsCacheContextAsync,
 } from "./workspace-diagnostics-cache.ts";
 import { isWarmAttached, tryWarmAttachedDiagnostics } from "../warm-attach.ts";
 import { checkDestroyed, demonstratedReadyKeyFor } from "./service-clients.ts";
@@ -48,7 +49,6 @@ export interface WorkspaceSweepOptions {
 
 type SweepGroup = ReturnType<typeof groupFilesByPrimaryServer>[number];
 type SweepWarmup = Awaited<ReturnType<LSPServiceInternals["service"]["ensureWarmForSweep"]>>;
-type WorkspaceDiagnosticsCacheContext = ReturnType<typeof createWorkspaceDiagnosticsCacheContext>;
 
 interface WorkspaceSweep {
   readonly core: LSPServiceInternals;
@@ -118,9 +118,9 @@ export async function runWorkspaceDiagnosticsSwept(
     : await collectWorkspaceDiagnosticFiles(root, maxFiles, options.signal);
   const perFileMs = workspacePerFileMs();
   const lastHeartbeat = Date.now();
-  const cache = createWorkspaceDiagnosticsCacheContext(root);
+  const cache = await createWorkspaceDiagnosticsCacheContextAsync(root);
   const writeIndexByPath = new Map<string, number | undefined>();
-  const { cachedResults, filesToTouch } = partitionCachedFiles(
+  const { cachedResults, filesToTouch } = await partitionCachedFiles(
     files,
     cache,
     writeIndexByPath,
@@ -164,7 +164,7 @@ export async function runWorkspaceDiagnosticsSwept(
     concurrency: groupWorkers,
     maxFiles,
   });
-  recordSweptResults(sweep, cache);
+  await recordSweptResults(sweep, cache);
   return [...cachedResults, ...sweep.results].filter(Boolean);
 }
 
@@ -181,20 +181,25 @@ function workspacePerFileMs(): number {
 }
 
 function writeIndexFor(sweep: WorkspaceSweep, filePath: string): number | undefined {
-  return sweep.writeIndexByPath.get(normalizeMapKey(filePath));
+  return sweep.writeIndexByPath.get(normalizeFilePathLexical(filePath));
 }
 
-function partitionCachedFiles(
+async function partitionCachedFiles(
   files: readonly string[],
-  cache: WorkspaceDiagnosticsCacheContext,
+  cache: WorkspaceDiagnosticsCacheContextAsync,
   writeIndexByPath: Map<string, number | undefined>,
   options: WorkspaceSweepOptions,
-): CachePartition {
+): Promise<CachePartition> {
   const partition: CachePartition = { cachedResults: [], filesToTouch: [] };
   const { cachedResults, filesToTouch } = partition;
   for (const filePath of files) {
-    writeIndexByPath.set(normalizeMapKey(filePath), options.nextWriteIndex?.());
-    const cached = cache.lookup(filePath, WORKSPACE_SWEEP_SCOPE_KEY);
+    writeIndexByPath.set(normalizeFilePathLexical(filePath), options.nextWriteIndex?.());
+  }
+  const lookups = await mapBounded(files, FS_FAN_OUT_LIMIT, (filePath) =>
+    cache.lookup(filePath, WORKSPACE_SWEEP_SCOPE_KEY),
+  );
+  for (const [index, filePath] of files.entries()) {
+    const cached = lookups[index];
     if (!cached || cached.binding.boundToCurrentDisk === false) {
       filesToTouch.push(filePath);
       continue;
@@ -206,7 +211,7 @@ function partitionCachedFiles(
       observedAt: cached.scannedAt,
       contentHash: cached.binding.contentHash,
       boundToCurrentDisk: cached.binding.boundToCurrentDisk,
-      writeIndex: writeIndexByPath.get(normalizeMapKey(filePath)),
+      writeIndex: writeIndexByPath.get(normalizeFilePathLexical(filePath)),
     });
   }
   return partition;
@@ -587,7 +592,10 @@ function logSweepSummary(sweep: WorkspaceSweep, summary: SweepSummary): void {
   });
 }
 
-function recordSweptResults(sweep: WorkspaceSweep, cache: WorkspaceDiagnosticsCacheContext): void {
+async function recordSweptResults(
+  sweep: WorkspaceSweep,
+  cache: WorkspaceDiagnosticsCacheContextAsync,
+): Promise<void> {
   for (const result of sweep.results) {
     const scannedAt = sweep.scannedMtimeByFile.get(result.filePath);
     if (result.error || result.timedOut || scannedAt === undefined) continue;
@@ -599,7 +607,7 @@ function recordSweptResults(sweep: WorkspaceSweep, cache: WorkspaceDiagnosticsCa
       result.contentHash,
     );
   }
-  cache.persist();
+  await cache.persist();
 }
 
 export async function tryWorkspacePull(
@@ -627,10 +635,10 @@ export async function tryWorkspacePull(
       }
     >();
     for (const entry of report) {
-      byPath.set(normalizeMapKey(entry.filePath), entry);
+      byPath.set(normalizeFilePathLexical(entry.filePath), entry);
     }
     return groupFiles.map((filePath) => {
-      const entry = byPath.get(normalizeMapKey(filePath));
+      const entry = byPath.get(normalizeFilePathLexical(filePath));
       const diagnostics = entry?.diagnostics ?? [];
       return {
         filePath,

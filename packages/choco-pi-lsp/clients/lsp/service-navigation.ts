@@ -1,4 +1,4 @@
-import { normalizeMapKey, uriToPath } from "../path-utils.ts";
+import { normalizeFilePathLexical, uriToPathAsync } from "../path-utils.ts";
 import { type LspMutationContext } from "../lsp-mutation.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
@@ -136,7 +136,7 @@ export async function executeReadOnlyCommandOnLiveClient(
   for (const server of getServersForFileWithConfig(filePath)) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const entry = core.state.clients.get(`${server.id}:${normalizeMapKey(root)}`);
+    const entry = core.state.clients.get(`${server.id}:${normalizeFilePathLexical(root)}`);
     if (!entry?.isAlive()) continue;
     if (!entry.executeReadOnlyCommand) continue;
     return entry.executeReadOnlyCommand(command, args);
@@ -185,7 +185,7 @@ async function capabilitySnapshotsForFile(
   for (const server of getServersForFileWithConfig(filePath)) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const client = core.state.clients.get(`${server.id}:${normalizeMapKey(root)}`);
+    const client = core.state.clients.get(`${server.id}:${normalizeFilePathLexical(root)}`);
     if (!client?.isAlive()) continue;
     snapshots.push(capabilitySnapshot(server.id, root, client));
   }
@@ -265,7 +265,7 @@ export async function incomingCalls(
   item: import("./client.ts").LSPCallHierarchyItem,
 ) {
   const spawned = await core.service.getClientForFile(
-    uriToPath(item.uri),
+    await uriToPathAsync(item.uri),
     NAV_CLIENT_WAIT_TIMEOUT_MS,
   );
   if (!spawned) return [];
@@ -277,7 +277,7 @@ export async function outgoingCalls(
   item: import("./client.ts").LSPCallHierarchyItem,
 ) {
   const spawned = await core.service.getClientForFile(
-    uriToPath(item.uri),
+    await uriToPathAsync(item.uri),
     NAV_CLIENT_WAIT_TIMEOUT_MS,
   );
   if (!spawned) return [];

@@ -1,4 +1,3 @@
-import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -75,34 +74,6 @@ const MetricsHistorySchema = obj(
   { open: true },
 );
 const isMetricsHistory = compile(MetricsHistorySchema).check;
-
-function isInsideGitRepo(startDir: string): boolean {
-  let dir = path.resolve(startDir);
-  while (true) {
-    if (fs.existsSync(path.join(dir, ".git"))) {
-      return true;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return false;
-}
-
-function getCurrentCommit(): string {
-  if (!isInsideGitRepo(process.cwd())) {
-    return "unknown";
-  }
-
-  try {
-    return execSync("git rev-parse --short HEAD", {
-      encoding: "utf-8",
-      timeout: 5000,
-    }).trim();
-  } catch {
-    return "unknown";
-  }
-}
 
 async function isInsideGitRepoAsync(startDir: string): Promise<boolean> {
   let dir = path.resolve(startDir);
@@ -226,13 +197,6 @@ function scheduleHistorySave(): void {
     if (history) void saveHistoryAsync(history).catch(() => {});
   }, SAVE_DEBOUNCE_MS);
   saveTimer.unref?.();
-}
-
-export function captureSnapshot(filePath: string, metrics: SnapshotMetrics): void {
-  pendingHistory ??= loadHistory();
-  const relativePath = path.relative(process.cwd(), filePath);
-  const snapshot = snapshotOf(getCurrentCommit(), metrics);
-  if (recordPendingSnapshot(pendingHistory, relativePath, snapshot)) scheduleHistorySave();
 }
 
 async function loadPendingHistoryAsync(): Promise<MetricsHistory> {

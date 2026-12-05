@@ -1,7 +1,8 @@
 import { withTimeout } from "../../deadline-utils.ts";
 import type { LspMutationContext } from "../../lsp-mutation.ts";
 import { normalizeWorkspaceEditToUtf16 } from "../edits.ts";
-import { normalizeMapKey, uriToPath } from "../../path-utils.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
+import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
 import {
   EXECUTE_COMMAND_TIMEOUT_MS,
   NAV_REQUEST_TIMEOUT_MS,
@@ -98,17 +99,22 @@ export async function runReadOnlyServerCommand(
   }
 }
 
-function validateWorkspaceEditVersions(
+async function validateWorkspaceEditVersions(
   state: LSPClientState,
   edit: { documentChanges?: unknown[] },
-): void {
+): Promise<void> {
+  const versioned: Array<{ uri: string; version: number }> = [];
   for (const change of edit.documentChanges ?? []) {
     if (!isVersionedTextDocumentChange(change)) continue;
     const textDocument = change.textDocument;
     if (textDocument.uri === undefined || textDocument.version == null) continue;
-    const current = state.documentVersions.get(normalizeMapKey(uriToPath(textDocument.uri)));
-    if (current === undefined || current !== textDocument.version) {
-      throw new Error(`stale workspace edit document version for ${textDocument.uri}`);
+    versioned.push({ uri: textDocument.uri, version: textDocument.version });
+  }
+  const paths = await mapBounded(versioned, FS_FAN_OUT_LIMIT, ({ uri }) => uriToPathAsync(uri));
+  for (const [index, { uri, version }] of versioned.entries()) {
+    const current = state.documentVersions.get(normalizeFilePathLexical(paths[index]));
+    if (current === undefined || current !== version) {
+      throw new Error(`stale workspace edit document version for ${uri}`);
     }
   }
 }
@@ -136,7 +142,7 @@ export async function normalizeClientWorkspaceEdit(
   state: LSPClientState,
   edit: LSPWorkspaceEdit,
 ): Promise<LSPWorkspaceEdit> {
-  validateWorkspaceEditVersions(state, edit);
+  await validateWorkspaceEditVersions(state, edit);
   const normalized = await normalizeWorkspaceEditToUtf16(edit, state.positionEncoding, state.root);
   return stripDocumentVersions(normalized);
 }

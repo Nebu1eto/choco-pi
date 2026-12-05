@@ -5,7 +5,7 @@ import { logSessionStart } from "../../../sessionstart-logger.ts";
 import { getGlobalPiLensDir } from "../../../file-utils.ts";
 import { createGenerationSource, type GenerationHandle } from "../../../generation-guard.ts";
 import { PathKeyedMap } from "../../../path-keyed-map.ts";
-import { normalizeEphemeralMapKey, normalizeMapKey } from "../../../path-utils.ts";
+import { normalizeEphemeralMapKey, normalizeFilePathLexical } from "../../../path-utils.ts";
 import {
   ensureTool,
   getInstallAttempt,
@@ -295,13 +295,15 @@ type InstallAttemptState = {
   suppressed: boolean;
 };
 
-const installAttemptsByCwd = new PathKeyedMap<Map<string, InstallAttemptState>>(normalizeMapKey);
+const installAttemptsByCwd = new PathKeyedMap<Map<string, InstallAttemptState>>(
+  normalizeFilePathLexical,
+);
 const resolveInstallInFlightByCwd = new PathKeyedMap<Map<string, Promise<string | null>>>(
   normalizeEphemeralMapKey,
 );
-const correctedAvailabilityByCwd = new PathKeyedMap<Set<string>>(normalizeMapKey);
-const uncorrectedEmissionsByCwd = new PathKeyedMap<Set<string>>(normalizeMapKey);
-const latchedUnavailableByCwd = new PathKeyedMap<Set<string>>(normalizeMapKey);
+const correctedAvailabilityByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
+const uncorrectedEmissionsByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
+const latchedUnavailableByCwd = new PathKeyedMap<Set<string>>(normalizeFilePathLexical);
 const availabilityGeneration = createGenerationSource("dispatch-availability");
 
 function installStateFor(cwd: string, toolId: string): InstallAttemptState {
@@ -978,12 +980,6 @@ export function createCwdCachedProbe(
   return Object.assign(run, { getVerdict, reset });
 }
 
-export function resolveNodeToolCommand(cwd: string, toolName: string, windowsExt = ".cmd"): string {
-  const local = localNodeToolPath(cwd, toolName, windowsExt);
-  if (fs.existsSync(local)) return local;
-  return toolName;
-}
-
 function localNodeToolPath(cwd: string, toolName: string, windowsExt: string): string {
   const binName = process.platform === "win32" ? `${toolName}${windowsExt}` : toolName;
   return path.join(cwd, "node_modules", ".bin", binName);
@@ -996,12 +992,6 @@ export async function resolveNodeToolCommandAsync(
 ): Promise<string> {
   const local = localNodeToolPath(cwd, toolName, windowsExt);
   return (await pathExists(local)) ? local : toolName;
-}
-
-export function resolveToolCommand(cwd: string, toolId: string): string | null {
-  const spec = getToolCommandSpec(toolId);
-  if (!spec) return null;
-  return resolveNodeToolCommand(cwd, spec.command, spec.windowsExt ?? ".cmd");
 }
 
 export async function resolveToolCommandAsync(cwd: string, toolId: string): Promise<string | null> {

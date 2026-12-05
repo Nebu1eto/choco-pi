@@ -10,9 +10,9 @@ import { getPrimaryDispatchGroup } from "../language-policy.ts";
 import { resolveLanguageRootForFile } from "../language-profile.ts";
 import { logLatency } from "../latency-logger.ts";
 import { isSpawnableCommand } from "../installer/index.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathAsync, normalizeFilePathLexical } from "../path-utils.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../project-lsp-config.ts";
-import { RUNTIME_CONFIG, getRunnerTimeoutFloorMs } from "../runtime-config.ts";
+import { RUNTIME_CONFIG, getRunnerTimeoutFloorMsAsync } from "../runtime-config.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import { classifyDiagnostic } from "./diagnostic-taxonomy.ts";
 import {
@@ -22,7 +22,7 @@ import {
   transientRetryDelayMs,
 } from "./runners/utils/availability-policy.ts";
 import type { FactStore } from "./fact-store.ts";
-import { applyDispositions } from "../diagnostic-dispositions.ts";
+import { applyDispositionsAsync } from "../diagnostic-dispositions.ts";
 import { applyInlineSuppressions } from "./inline-suppressions.ts";
 import { getToolPlan } from "./plan.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
@@ -194,13 +194,13 @@ async function readFilePrefix(filePath: string, maxBytes = 4096): Promise<string
 export interface DispatchFileInputs {
   resolvedFilePath: string;
   languageRoot: string;
+  projectRoot: string;
   filePrefix: string | undefined;
 }
 
 export interface DispatchContextOptions extends DispatchFileInputs {
   blockingOnly?: boolean;
   modifiedRanges?: import("./types.ts").ModifiedRange[];
-  projectRoot?: string;
   writeIndex?: number;
   telemetryModel?: string;
   telemetryProvider?: string;
@@ -209,33 +209,33 @@ export interface DispatchContextOptions extends DispatchFileInputs {
 export async function loadDispatchFileInputs(
   filePath: string,
   cwd: string,
+  projectRoot?: string,
 ): Promise<DispatchFileInputs> {
   const resolvedFilePath = await resolveRunnerPathAsync(cwd, filePath);
-  const [languageRoot, filePrefix] = await Promise.all([
-    resolveLanguageRootForFile(resolvedFilePath, cwd),
-    readFilePrefix(normalizeMapKey(resolvedFilePath)),
+  const [languageRoot, canonicalProjectRoot, filePrefix] = await Promise.all([
+    resolveLanguageRootForFile(resolvedFilePath, cwd).then(normalizeFilePathAsync),
+    normalizeFilePathAsync(path.resolve(projectRoot ?? cwd)),
+    readFilePrefix(resolvedFilePath),
   ]);
-  return { resolvedFilePath, languageRoot, filePrefix };
+  return { resolvedFilePath, languageRoot, projectRoot: canonicalProjectRoot, filePrefix };
 }
 
 export function createDispatchContext(
-  cwd: string,
   pi: PiAgentAPI,
   facts: FactStore,
   options: DispatchContextOptions,
 ): DispatchContext {
   const { blockingOnly, modifiedRanges, projectRoot, writeIndex } = options;
   const { telemetryModel, telemetryProvider } = options;
-  const normalizedProjectRoot = normalizeMapKey(path.resolve(projectRoot ?? cwd));
-  const normalizedCwd = normalizeMapKey(options.languageRoot);
-  const normalizedFilePath = normalizeMapKey(options.resolvedFilePath);
+  const normalizedCwd = options.languageRoot;
+  const normalizedFilePath = options.resolvedFilePath;
   const kind = detectFileKind(normalizedFilePath);
   const fileRole = detectFileRole(normalizedFilePath, options.filePrefix);
   const projectConfig = loadPiLensProjectConfig(normalizedCwd);
 
   return {
     filePath: normalizedFilePath,
-    projectRoot: normalizedProjectRoot,
+    projectRoot,
     cwd: normalizedCwd,
     kind,
     fileRole,
@@ -479,7 +479,7 @@ function buildCoverageNotice(
   );
   if (anyLinterHasCoverage) return undefined;
 
-  const onceKey = `${ctx.kind}:${normalizeMapKey(ctx.filePath)}`;
+  const onceKey = `${ctx.kind}:${normalizeFilePathLexical(ctx.filePath)}`;
   if (coverageNoticeSeen.has(onceKey)) return undefined;
   coverageNoticeSeen.add(onceKey);
 
@@ -773,8 +773,8 @@ interface SessionBaselineKeys {
 function sessionBaselineKeys(ctx: DispatchContext): SessionBaselineKeys {
   const relativeKey = path.relative(ctx.cwd, ctx.filePath).replace(/\\/g, "/");
   return {
-    absolute: `session.baseline.${normalizeMapKey(ctx.filePath)}`,
-    relative: `session.baseline.${normalizeMapKey(relativeKey)}`,
+    absolute: `session.baseline.${normalizeFilePathLexical(ctx.filePath)}`,
+    relative: `session.baseline.${normalizeFilePathLexical(relativeKey)}`,
   };
 }
 
@@ -782,16 +782,16 @@ function isWarningLike(d: Diagnostic): boolean {
   return d.semantic === "warning" || d.semantic === "none";
 }
 
-function createOutputFilter(ctx: DispatchContext): (diags: Diagnostic[]) => Diagnostic[] {
+function createOutputFilter(ctx: DispatchContext): (diags: Diagnostic[]) => Promise<Diagnostic[]> {
   const fileContent = ctx.facts.getFileFact(ctx.filePath, "file.content") ?? "";
   const rulePolicy = rulePolicyMapFromConfig(
     loadPiLensProjectConfig(ctx.projectRoot ?? ctx.cwd).rules,
   );
-  return (diags) => {
+  return async (diags) => {
     const dockerOverlap = suppressTrivyConfigDockerOverlap(diags);
     const overlap = suppressLintOverlapsWithLsp(dockerOverlap);
     const inline = applyInlineSuppressions(overlap, fileContent);
-    const disposition = applyDispositions(
+    const disposition = await applyDispositionsAsync(
       inline,
       ctx.projectRoot ?? ctx.cwd,
       ctx.filePath,
@@ -801,12 +801,24 @@ function createOutputFilter(ctx: DispatchContext): (diags: Diagnostic[]) => Diag
   };
 }
 
-function queueWorklogAppend(ctx: DispatchContext, diagnostics: Diagnostic[], fixed: boolean): void {
-  if (diagnostics.length === 0) return;
+interface WorklogBatch {
+  diagnostics: Diagnostic[];
+  fixed: boolean;
+}
+
+let worklogAppendChain: Promise<void> = Promise.resolve();
+
+function queueWorklogAppends(ctx: DispatchContext, batches: WorklogBatch[]): void {
+  const pending = batches.filter((batch) => batch.diagnostics.length > 0);
+  if (pending.length === 0) return;
   const worklogIdentity = { model: ctx.telemetryModel, provider: ctx.telemetryProvider };
-  import("../fix-worklog.ts")
-    .then(({ appendToWorklog }) => {
-      appendToWorklog(ctx.cwd, diagnostics, fixed, worklogIdentity);
+  const cwd = ctx.cwd;
+  worklogAppendChain = worklogAppendChain
+    .then(async () => {
+      const { appendToWorklogAsync } = await import("../fix-worklog.ts");
+      for (const batch of pending) {
+        await appendToWorklogAsync(cwd, batch.diagnostics, batch.fixed, worklogIdentity);
+      }
     })
     .catch(() => {});
 }
@@ -864,30 +876,32 @@ interface VisibleDiagnostics {
   baselineWarningCount: number;
 }
 
-function applySessionBaseline(
+async function applySessionBaseline(
   ctx: DispatchContext,
   dedupedDiagnostics: Diagnostic[],
-): VisibleDiagnostics {
+): Promise<VisibleDiagnostics> {
   const keys = sessionBaselineKeys(ctx);
   const previousBaseline = ctx.deltaMode
     ? (ctx.facts.getSessionFact(keys.absolute) ?? ctx.facts.getSessionFact(keys.relative))
     : undefined;
   const baselineWarningCount = previousBaseline?.filter(isWarningLike).length ?? 0;
-
-  const applyOutputFilters = createOutputFilter(ctx);
-  let diagnostics = applyOutputFilters(dedupedDiagnostics);
-  let resolvedCount = 0;
-  if (ctx.deltaMode && previousBaseline) {
-    const filtered = filterDelta(diagnostics, applyOutputFilters(previousBaseline), (d) => d.id);
-    diagnostics = promoteDeltaUnusedToBlockers(filtered.new);
-    resolvedCount = filtered.fixed.length;
-  }
-
   if (ctx.deltaMode) {
     ctx.facts.setSessionFact(keys.absolute, [...dedupedDiagnostics]);
     ctx.facts.setSessionFact(keys.relative, [...dedupedDiagnostics]);
   }
-  return { diagnostics, resolvedCount, baselineWarningCount };
+
+  const applyOutputFilters = createOutputFilter(ctx);
+  const [diagnostics, filteredBaseline] = await Promise.all([
+    applyOutputFilters(dedupedDiagnostics),
+    ctx.deltaMode && previousBaseline ? applyOutputFilters(previousBaseline) : undefined,
+  ]);
+  if (!filteredBaseline) return { diagnostics, resolvedCount: 0, baselineWarningCount };
+  const filtered = filterDelta(diagnostics, filteredBaseline, (d) => d.id);
+  return {
+    diagnostics: promoteDeltaUnusedToBlockers(filtered.new),
+    resolvedCount: filtered.fixed.length,
+    baselineWarningCount,
+  };
 }
 
 export async function dispatchForFile(
@@ -916,17 +930,15 @@ export async function dispatchForFile(
     loadRuleIdLanguageSuffixes(),
   ]);
   const merged = mergeGroupResults(groupResults);
-  const visible = applySessionBaseline(ctx, dedupeOverlappingDiagnostics(merged.diagnostics));
+  const visible = await applySessionBaseline(ctx, dedupeOverlappingDiagnostics(merged.diagnostics));
 
   const blockers = visible.diagnostics.filter((d) => d.semantic === "blocking");
   const warnings = visible.diagnostics.filter(isWarningLike);
   const fixedItems = visible.diagnostics.filter((d) => d.semantic === "fixed");
-  queueWorklogAppend(ctx, fixedItems, true);
-  queueWorklogAppend(
-    ctx,
-    warnings.filter((d) => d.fixable),
-    false,
-  );
+  queueWorklogAppends(ctx, [
+    { diagnostics: fixedItems, fixed: true },
+    { diagnostics: warnings.filter((d) => d.fixable), fixed: false },
+  ]);
 
   const coverageNotice = buildCoverageNotice(ctx, merged.latencies);
   const blockerOutput = formatDiagnostics(blockers, "blocking");
@@ -1000,7 +1012,10 @@ async function runRunner(
   runner: RunnerDefinition,
   defaultSemantic: OutputSemantic,
 ): Promise<RunnerResult> {
-  const timeoutMs = Math.max(runner.timeoutMs ?? RUNNER_TIMEOUT_MS, getRunnerTimeoutFloorMs());
+  const timeoutMs = Math.max(
+    runner.timeoutMs ?? RUNNER_TIMEOUT_MS,
+    await getRunnerTimeoutFloorMsAsync(),
+  );
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
@@ -1044,7 +1059,7 @@ export async function dispatchLint(
 ): Promise<string> {
   await loadDispatchProjectConfig(filePath, cwd);
   const inputs = await loadDispatchFileInputs(filePath, cwd);
-  const ctx = createDispatchContext(cwd, pi, facts, { ...inputs, blockingOnly: true });
+  const ctx = createDispatchContext(pi, facts, { ...inputs, blockingOnly: true });
 
   if (!ctx.kind) return "";
   const runners = registry.getForKind(ctx.kind, ctx.filePath);

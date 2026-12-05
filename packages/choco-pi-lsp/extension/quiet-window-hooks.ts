@@ -5,7 +5,7 @@ import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { reconcileCascadeNeighborLspErrors } from "../clients/widget-state.ts";
 import { getFormatService } from "../clients/format-service.ts";
 import { registerCascadeTierReconcileTask } from "../clients/lsp/cascade-tier.ts";
-import { buildResolvedFoundCascadeRun } from "../clients/cascade-format.ts";
+import { buildResolvedFoundCascadeRunAsync } from "../clients/cascade-format.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
 import { dumpActiveHandles } from "../clients/debug-handles.ts";
 import { handleAgentEnd } from "../clients/runtime-agent-end.ts";
@@ -17,7 +17,8 @@ import {
 } from "../clients/quiet-window.ts";
 import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
-import { toRunnerDisplayPath } from "../clients/dispatch/runner-context.ts";
+import { toRunnerDisplayPathAsync } from "../clients/dispatch/runner-context.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../clients/bounded-map.ts";
 import { formatTurnSummaryLine, TURN_SUMMARY_CUSTOM_TYPE } from "../clients/turn-summary.ts";
 import { renderTurnSummaryMessage } from "../clients/turn-summary-render.ts";
 import type { ExtensionActivation } from "./activation.ts";
@@ -93,11 +94,14 @@ async function runDeferredMutationDrain(
 function registerCascadeReconcile(runtime: Runtime): void {
   registerCascadeTierReconcileTask(() => getLSPService(), {
     onResolvedFound: ({ filePath, diagnostics }) => {
-      const run = buildResolvedFoundCascadeRun(runtime.projectRoot, {
-        filePath,
-        diagnostics,
-      });
-      if (run) runtime.appendCascadeRun(run);
+      const generation = runtime.sessionGeneration;
+      void buildResolvedFoundCascadeRunAsync(runtime.projectRoot, { filePath, diagnostics })
+        .then((run) => {
+          if (run && runtime.isCurrentSession(generation)) runtime.appendCascadeRun(run);
+        })
+        .catch((cause: unknown) => {
+          dbg(`cascade reconcile: resolved-found run failed for ${filePath}: ${String(cause)}`);
+        });
     },
     onResolvedClean: ({ filePath, publishedAt }) => {
       reconcileCascadeNeighborLspErrors(filePath, [], undefined, publishedAt);
@@ -153,15 +157,46 @@ function sendTurnSummary(
   return "delivered";
 }
 
-function emitTurnSummary(runtime: Runtime): void {
+function unresolvedTurnSummaryPaths(runtime: Runtime, resolved: Map<string, string>): string[] {
+  return runtime.turnSummary
+    .peek()
+    .map((entry) => entry.filePath)
+    .filter((filePath) => !resolved.has(filePath));
+}
+
+async function resolveTurnSummaryDisplayPaths(
+  runtime: Runtime,
+  cwd: string,
+  isCurrent: () => boolean,
+): Promise<Map<string, string> | undefined> {
+  const resolved = new Map<string, string>();
+  let pending = unresolvedTurnSummaryPaths(runtime, resolved);
+  while (pending.length > 0) {
+    const displayPaths = await mapBounded(pending, FS_FAN_OUT_LIMIT, (filePath) =>
+      toRunnerDisplayPathAsync(cwd, filePath),
+    );
+    if (!isCurrent()) return undefined;
+    pending.forEach((filePath, index) => resolved.set(filePath, displayPaths[index]));
+    pending = unresolvedTurnSummaryPaths(runtime, resolved);
+  }
+  return resolved;
+}
+
+async function emitTurnSummary(runtime: Runtime): Promise<void> {
   const emitCtx = processState.turnSummaryEmitCtx;
   if (!emitCtx || !emitCtx.isLensEnabled()) return;
   if (!isTurnSummaryEnabled(emitCtx)) return;
   if (runtime.turnSummary.isEmpty()) return;
   const summaryStart = Date.now();
   const cwd = runtime.projectRoot || process.cwd();
-  const details = runtime.turnSummary.consume(runtime.turnIndex, (fp) =>
-    toRunnerDisplayPath(cwd, fp),
+  const generation = runtime.sessionGeneration;
+  const isCurrent = () =>
+    processState.turnSummaryEmitCtx === emitCtx && runtime.isCurrentSession(generation);
+  const displayPaths = await resolveTurnSummaryDisplayPaths(runtime, cwd, isCurrent);
+  if (!displayPaths || runtime.turnSummary.isEmpty()) return;
+  const details = runtime.turnSummary.consume(
+    runtime.turnIndex,
+    (filePath) => displayPaths.get(filePath) ?? filePath,
   );
   if (sendTurnSummary(emitCtx, formatTurnSummaryLine(details), details) === "stale") return;
   logLatency({
@@ -190,9 +225,7 @@ export function registerQuietWindowHooks(activation: ExtensionActivation): void 
   };
   if (!processState.turnSummaryEmitRegistered) {
     processState.turnSummaryEmitRegistered = true;
-    registerQuietWindowTask("turn_summary_emit", () => {
-      emitTurnSummary(runtime);
-    });
+    registerQuietWindowTask("turn_summary_emit", () => emitTurnSummary(runtime));
   }
   try {
     pi.on("agent_settled", async (_event: RuntimeValue, ctx: DeferredDrainCtx) => {

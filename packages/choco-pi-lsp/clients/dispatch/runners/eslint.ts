@@ -1,7 +1,7 @@
 import { arr, compile, nullable, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getAutofixCapability, hasEslintConfig } from "../../tool-policy.ts";
+import { getAutofixCapability, hasEslintConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createCwdCachedProbe, resolveToolCommandAsync } from "./utils/runner-helpers.ts";
@@ -100,7 +100,7 @@ const eslintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const userHasConfig = hasEslintConfig(cwd);
+    const userHasConfig = await hasEslintConfigAsync(cwd);
 
     if (!userHasConfig) {
       return { status: "skipped", diagnostics: [], semantic: "none" };

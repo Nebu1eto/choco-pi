@@ -26,7 +26,7 @@ import type {
 } from "./project-snapshot-persist-worker.ts";
 import type { ProjectLanguageProfile } from "./language-policy.ts";
 import { parseProjectSnapshotPayload } from "./project-snapshot-payload.ts";
-import { detectProjectConventions, type ProjectConventions } from "./project-conventions.ts";
+import { detectProjectConventionsAsync, type ProjectConventions } from "./project-conventions.ts";
 import type { RuleScanResult } from "./rules-scanner.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import type { StartupScanContext } from "./startup-scan.ts";
@@ -119,18 +119,6 @@ function snapshotPathsIn(dataDir: string): ProjectSnapshotPaths {
   };
 }
 
-export function getProjectSnapshotPath(cwd: string): string {
-  return snapshotPathsIn(getProjectDataDir(cwd)).gzPath;
-}
-
-export function getProjectSnapshotLegacyPath(cwd: string): string {
-  return snapshotPathsIn(getProjectDataDir(cwd)).legacyPath;
-}
-
-export function getProjectSnapshotMetaPath(cwd: string): string {
-  return snapshotPathsIn(getProjectDataDir(cwd)).metaPath;
-}
-
 export async function getProjectSnapshotPathsAsync(cwd: string): Promise<ProjectSnapshotPaths> {
   return snapshotPathsIn(await getProjectDataDirAsync(cwd));
 }
@@ -191,14 +179,6 @@ function parseSnapshotMeta(value: LspBoundaryValue): ProjectSnapshotMeta | null 
     seq,
     sequenceIndex: parseSequenceIndex(value.sequenceIndex),
   };
-}
-
-export function readProjectSnapshotMeta(cwd: string): ProjectSnapshotMeta | null {
-  const meta = readJsonCache<ProjectSnapshotMeta>(
-    getProjectSnapshotMetaPath(cwd),
-    (parsed) => parseSnapshotMeta(parsed) ?? undefined,
-  );
-  return meta ?? null;
 }
 
 export async function readProjectSnapshotMetaAsync(
@@ -572,13 +552,13 @@ function snapshotWorkerEnabled(): boolean {
   return !(raw === "1" || raw === "true");
 }
 
-function recordSnapshotPersistFailure(cwd: string, error: string): void {
+function recordSnapshotPersistFailure(pending: PendingSnapshotBody, error: string): void {
   _lastSnapshotPersistErrorForTests = error;
-  deleteAuthoritativeSnapshot(normalizeMapKey(cwd));
+  deleteAuthoritativeSnapshot(pending.key);
   logLatency({
     type: "phase",
     phase: "project_snapshot_persist_failed",
-    filePath: getProjectSnapshotPath(cwd),
+    filePath: pending.gzPath,
     durationMs: 0,
     metadata: { error },
   });
@@ -719,7 +699,7 @@ function writeSnapshotBodyOnMainThread(pending: PendingSnapshotBody, reason?: st
     });
     if (reason) _lastSnapshotPersistErrorForTests = reason;
   } catch (err) {
-    recordSnapshotPersistFailure(pending.cwd, err instanceof Error ? err.message : String(err));
+    recordSnapshotPersistFailure(pending, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -748,7 +728,7 @@ async function writeSnapshotBodyOnMainThreadAsync(
     });
     if (reason) _lastSnapshotPersistErrorForTests = reason;
   } catch (err) {
-    recordSnapshotPersistFailure(pending.cwd, err instanceof Error ? err.message : String(err));
+    recordSnapshotPersistFailure(pending, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -1217,20 +1197,6 @@ export function hydrateRuntimeFromProjectSnapshot(
   runtime.wordIndex = deserializeWordIndex(snapshot.wordIndex);
 }
 
-function resolveSnapshotConventions(
-  cwd: string,
-  conventions: ProjectConventions | undefined,
-  dbg: ((msg: string) => void) | undefined,
-): ProjectConventions | undefined {
-  if (conventions) return conventions;
-  try {
-    return detectProjectConventions(cwd);
-  } catch (err) {
-    dbg?.(`project_snapshot: convention detection failed: ${String(err)}`);
-    return undefined;
-  }
-}
-
 function carryForwardSnapshotState(snapshot: ProjectSnapshot, existing: ProjectSnapshot): void {
   snapshot.files = existing.files ?? {};
   snapshot.symbols = existing.symbols ?? {};
@@ -1247,17 +1213,33 @@ interface SaveRuntimeProjectSnapshotArgs {
   languageProfile?: ProjectLanguageProfile;
   conventions?: ProjectConventions;
   dbg?: (msg: string) => void;
+  isCurrent?: () => boolean;
+}
+
+function isCurrentSave(args: SaveRuntimeProjectSnapshotArgs): boolean {
+  return !args.isCurrent || args.isCurrent();
+}
+
+async function resolveSnapshotConventionsAsync(
+  args: SaveRuntimeProjectSnapshotArgs,
+  known: ProjectConventions | undefined,
+): Promise<ProjectConventions | undefined> {
+  if (known) return known;
+  try {
+    return await detectProjectConventionsAsync(args.cwd);
+  } catch (err) {
+    if (isCurrentSave(args)) {
+      args.dbg?.(`project_snapshot: convention detection failed: ${String(err)}`);
+    }
+    return undefined;
+  }
 }
 
 function runtimeSnapshotToSave(
   args: SaveRuntimeProjectSnapshotArgs,
   existing: ProjectSnapshot | null,
+  conventions: ProjectConventions | undefined,
 ): ProjectSnapshot {
-  const conventions = resolveSnapshotConventions(
-    args.cwd,
-    args.conventions ?? existing?.conventions,
-    args.dbg,
-  );
   const snapshot = buildProjectSnapshotFromRuntime({
     ...args,
     startupScan: args.startupScan ?? existing?.startupScan,
@@ -1268,36 +1250,28 @@ function runtimeSnapshotToSave(
   return snapshot;
 }
 
-export function saveRuntimeProjectSnapshot(args: SaveRuntimeProjectSnapshotArgs): void {
-  try {
-    if (!isFiniteNumber(args.runtime.projectSeq)) return;
-    const snapshot = runtimeSnapshotToSave(args, loadProjectSnapshot(args.cwd));
-    saveProjectSnapshot(args.cwd, snapshot);
-    args.dbg?.(
-      `project_snapshot: saved seq=${snapshot.seq} exports=${snapshot.cachedExports.length}`,
-    );
-  } catch (err) {
-    args.dbg?.(`project_snapshot: save failed: ${String(err)}`);
-  }
-}
-
 export async function saveRuntimeProjectSnapshotAsync(
-  args: SaveRuntimeProjectSnapshotArgs & { isCurrent?: () => boolean },
+  args: SaveRuntimeProjectSnapshotArgs,
 ): Promise<void> {
   try {
     if (!isFiniteNumber(args.runtime.projectSeq)) return;
-    const snapshot = await updateProjectSnapshotAsync(args.cwd, (existing) => {
-      if (args.isCurrent && !args.isCurrent()) return null;
+    const snapshot = await updateProjectSnapshotAsync(args.cwd, async (existing) => {
+      if (!isCurrentSave(args)) return null;
+      const conventions = await resolveSnapshotConventionsAsync(
+        args,
+        args.conventions ?? existing?.conventions,
+      );
+      if (!isCurrentSave(args)) return null;
       if (!isFiniteNumber(args.runtime.projectSeq)) return null;
-      return runtimeSnapshotToSave(args, existing);
+      return runtimeSnapshotToSave(args, existing, conventions);
     });
     if (!snapshot) return;
-    if (args.isCurrent && !args.isCurrent()) return;
+    if (!isCurrentSave(args)) return;
     args.dbg?.(
       `project_snapshot: saved seq=${snapshot.seq} exports=${snapshot.cachedExports.length}`,
     );
   } catch (err) {
-    if (args.isCurrent && !args.isCurrent()) return;
+    if (!isCurrentSave(args)) return;
     args.dbg?.(`project_snapshot: save failed: ${String(err)}`);
   }
 }

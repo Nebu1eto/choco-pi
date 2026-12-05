@@ -376,15 +376,14 @@ export async function createWorkspaceDiagnosticsCacheContextAsync(
       if (!entry || entry.scopeKey !== scopeKey) return undefined;
       if (!(await isEntryFreshAsync(filePath, entry, getImports))) return undefined;
       if (!epoch.isCurrent()) return undefined;
+      const boundToCurrentDisk = await diskBindingCache.boundToCurrentDiskAsync(filePath, {
+        contentHash: entry.contentHash,
+      });
+      if (!epoch.isCurrent()) return undefined;
       return {
         diagnostics: entry.diagnostics,
         count: entry.count,
-        binding: {
-          contentHash: entry.contentHash,
-          boundToCurrentDisk: diskBindingCache.boundToCurrentDisk(filePath, {
-            contentHash: entry.contentHash,
-          }),
-        },
+        binding: { contentHash: entry.contentHash, boundToCurrentDisk },
         scannedAt: entry.scannedAt,
       };
     },

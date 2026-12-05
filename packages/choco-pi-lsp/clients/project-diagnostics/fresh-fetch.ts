@@ -5,11 +5,11 @@ import { includePropertiesWhen } from "../optional-properties.ts";
 import { callClient, type BootstrapClients } from "../bootstrap.ts";
 import type { CacheManager } from "../cache-manager.ts";
 import type { RuntimeCoordinator } from "../runtime-coordinator.ts";
-import { applyDispositionsMultiFile } from "../diagnostic-dispositions.ts";
+import { applyDispositionsMultiFileAsync } from "../diagnostic-dispositions.ts";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
 import { reasonFromAvailabilityVerdict } from "./extractors.ts";
 import { opengrepResultToProjectDiagnostics } from "./runner-adapters/opengrep.ts";
-import { testRunnerFindingsToProjectDiagnostics } from "./runner-adapters/runner-findings.ts";
+import { testRunnerFindingsToProjectDiagnosticsAsync } from "./runner-adapters/runner-findings.ts";
 import type { ProjectDiagnostic } from "./types.ts";
 import type { FailedProjectAnalyzer } from "./extractors.ts";
 import { isTestRunnerFindingsCache } from "../cache-record-schemas.ts";
@@ -81,14 +81,14 @@ function markCold(run: FreshFetchRun, id: string, reason: string): void {
   run.coldReasons[id] = reason;
 }
 
-function recordAnalyzerDiagnostics(
+async function recordAnalyzerDiagnostics(
   run: FreshFetchRun,
   id: string,
   adapted: ProjectDiagnostic[],
   elapsedMs: number,
-): void {
+): Promise<void> {
   run.timings[id] = (run.timings[id] ?? 0) + elapsedMs;
-  const kept = applyDispositionsMultiFile(adapted, run.analysisRoot, (d) => d.filePath);
+  const kept = await applyDispositionsMultiFileAsync(adapted, run.analysisRoot, (d) => d.filePath);
   const suppressedHere = adapted.length - kept.length;
   run.dispositionSuppressed += suppressedHere;
   if (suppressedHere > 0) {
@@ -96,7 +96,7 @@ function recordAnalyzerDiagnostics(
       (run.dispositionSuppressedByLane[id] ?? 0) + suppressedHere;
   }
   if (kept.length > 0) {
-    run.diagnostics.push(...kept);
+    for (const diagnostic of kept) run.diagnostics.push(diagnostic);
     pushUnique(run.runners, id);
   }
 }
@@ -115,9 +115,9 @@ function settleTask(run: FreshFetchRun, id: string, task: () => Promise<void>): 
   return task().finally(() => run.settledIds.add(id));
 }
 
-function recordTestRunnerFindings(run: FreshFetchRun): void {
+async function recordTestRunnerFindings(run: FreshFetchRun): Promise<void> {
   const startMs = Date.now();
-  const cached = run.cacheManager.readCache(
+  const cached = await run.cacheManager.readCacheAsync(
     "test-runner-findings",
     run.analysisRoot,
     isTestRunnerFindingsCache,
@@ -127,12 +127,12 @@ function recordTestRunnerFindings(run: FreshFetchRun): void {
     return;
   }
   run.cachedAgeMs["test-runner"] = Date.now() - new Date(cached.meta.timestamp).getTime();
-  recordAnalyzerDiagnostics(
-    run,
-    "test-runner",
-    testRunnerFindingsToProjectDiagnostics(cached.data, run.analysisRoot, run.runtime),
-    Date.now() - startMs,
+  const adapted = await testRunnerFindingsToProjectDiagnosticsAsync(
+    cached.data,
+    run.analysisRoot,
+    run.runtime,
   );
+  await recordAnalyzerDiagnostics(run, "test-runner", adapted, Date.now() - startMs);
 }
 
 async function runOpengrep(run: FreshFetchRun): Promise<void> {
@@ -149,10 +149,10 @@ async function runOpengrep(run: FreshFetchRun): Promise<void> {
     recordFailed(run, "opengrep", result);
     return;
   }
-  run.cacheManager.writeCache("opengrep", result, run.analysisRoot, {
+  await run.cacheManager.writeCacheAsync("opengrep", result, run.analysisRoot, {
     scanDurationMs: Date.now() - startMs,
   });
-  recordAnalyzerDiagnostics(
+  await recordAnalyzerDiagnostics(
     run,
     "opengrep",
     opengrepResultToProjectDiagnostics(run.analysisRoot, result),
@@ -229,17 +229,11 @@ export async function fetchFreshProjectDiagnostics(
     dispositionSuppressed: 0,
     dispositionSuppressedByLane: {},
   };
+  const testRunnerTask = settleTask(run, "test-runner", () => recordTestRunnerFindings(run));
+  await testRunnerTask.catch(() => {});
   const tasks: Promise<void>[] = [
+    testRunnerTask,
     settleTask(run, "opengrep", () => runOpengrep(run)),
-    settleTask(
-      run,
-      "test-runner",
-      () =>
-        new Promise<void>((resolve) => {
-          recordTestRunnerFindings(run);
-          resolve();
-        }),
-    ),
   ];
 
   const outcome = await settleAnalyzers(tasks, signal);

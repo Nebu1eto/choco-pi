@@ -197,12 +197,6 @@ export class CacheManager {
     return rel;
   }
 
-  getTurnFileState(filePath: string, cwd: string): TurnFileState | undefined {
-    const state = this.readTurnState(cwd);
-    const key = this.toTurnStateKey(filePath, cwd);
-    return state.files[key];
-  }
-
   async getTurnFileStateAsync(filePath: string, cwd: string): Promise<TurnFileState | undefined> {
     const state = await this.readTurnStateAsync(cwd);
     return state.files[this.toTurnStateKey(filePath, cwd)];
@@ -387,22 +381,6 @@ export class CacheManager {
     return data === undefined ? "malformed" : "fresh";
   }
 
-  isCacheFresh(scanner: string, cwd: string, maxAgeMs = DEFAULT_MAX_AGE_MS): boolean {
-    const metaPath = path.join(getCacheDir(cwd), `${scanner}.meta.json`);
-    if (!fs.existsSync(metaPath)) return false;
-
-    try {
-      const meta = readJsonCache<CacheMeta>(metaPath, (parsed) =>
-        isCacheMeta(parsed) ? parsed : undefined,
-      );
-      if (meta === undefined) return false;
-      const age = Date.now() - new Date(meta.timestamp).getTime();
-      return age <= maxAgeMs;
-    } catch {
-      return false;
-    }
-  }
-
   async isCacheFreshAsync(
     scanner: string,
     cwd: string,
@@ -577,19 +555,6 @@ export class CacheManager {
     }
   }
 
-  clearTurnState(cwd: string, owner: Pick<TurnStateOwner, "kind" | "id">): boolean {
-    const currentState = this.readTurnState(cwd);
-    const isCurrentOwner = this.getTurnStateAccess(cwd, owner) !== "foreign-live";
-    if (!isCurrentOwner && process.pid !== currentState.owner?.pid) return false;
-    const state: TurnState = {
-      ...DEFAULT_TURN_STATE,
-      files: {},
-      lastUpdated: new Date().toISOString(),
-    };
-    this.writeTurnState(state, cwd);
-    return true;
-  }
-
   clearTurnStateAsync(cwd: string, owner: Pick<TurnStateOwner, "kind" | "id">): Promise<boolean> {
     return runTurnStateExclusive(cwd, async () => {
       const currentState = await this.readTurnStateAsync(cwd);
@@ -623,26 +588,13 @@ export class CacheManager {
     });
   }
 
-  isMaxCyclesExceeded(cwd: string): boolean {
-    const state = this.readTurnState(cwd);
-    return state.turnCycles >= state.maxCycles;
-  }
-
   async isMaxCyclesExceededAsync(cwd: string): Promise<boolean> {
     const state = await this.readTurnStateAsync(cwd);
     return state.turnCycles >= state.maxCycles;
   }
 
-  getFilesForJscpd(cwd: string): string[] {
-    return jscpdFilesOf(this.readTurnState(cwd));
-  }
-
   async getFilesForJscpdAsync(cwd: string): Promise<string[]> {
     return jscpdFilesOf(await this.readTurnStateAsync(cwd));
-  }
-
-  getFilesForMadge(cwd: string): string[] {
-    return madgeFilesOf(this.readTurnState(cwd));
   }
 
   async getFilesForMadgeAsync(cwd: string): Promise<string[]> {

@@ -2,7 +2,8 @@ import { pathToFileURL } from "node:url";
 import { emitBounded } from "../../bounded-telemetry.ts";
 import { withTimeout } from "../../deadline-utils.ts";
 import { raceToCompletion } from "../aggregation.ts";
-import { normalizeMapKey, uriToPath } from "../../path-utils.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
+import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
 import { PULL_MIN_USABLE_BUDGET_MS, PULL_REQUEST_TIMEOUT_MS } from "./constants.ts";
 import {
   bumpDiagnosticsVersion,
@@ -66,7 +67,7 @@ function aggregatePullOutcomes(
 ): PullDiagnosticsOutcome {
   const found = outcomes.filter((o) => o.status === "found");
   if (found.length > 0) {
-    const normalizedPath = normalizeMapKey(filePath);
+    const normalizedPath = normalizeFilePathLexical(filePath);
     const unionCount = state.documentPullDiagnostics.get(normalizedPath)?.length ?? 0;
     return {
       status: "found",
@@ -91,6 +92,25 @@ interface DocumentDiagnosticReport extends RelatedDocumentReport {
   relatedDocuments?: Record<string, RelatedDocumentReport>;
 }
 
+interface ResolvedRelatedReport {
+  normalizedPath: string;
+  related: RelatedDocumentReport;
+}
+
+async function resolveRelatedReports(
+  relatedDocuments: Record<string, RelatedDocumentReport> | undefined,
+): Promise<ResolvedRelatedReport[]> {
+  if (!relatedDocuments) return [];
+  return mapBounded(
+    Object.entries(relatedDocuments),
+    FS_FAN_OUT_LIMIT,
+    async ([relatedUri, related]) => ({
+      normalizedPath: normalizeFilePathLexical(await uriToPathAsync(relatedUri)),
+      related,
+    }),
+  );
+}
+
 interface PullRequest {
   normalizedPath: string;
   identifier: string | undefined;
@@ -110,7 +130,7 @@ async function pullDiagnosticSource(
   identifier: string | undefined,
 ): Promise<PullSourceOutcome> {
   if (!isClientAlive(state)) return { status: "unavailable" };
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   if (budgetMs < PULL_MIN_USABLE_BUDGET_MS) {
     recordPullSkippedForBudget({
       server: state.serverId,
@@ -125,7 +145,8 @@ async function pullDiagnosticSource(
   const request = sendPullRequest(state, filePath, normalizedPath, identifier, budgetMs);
   try {
     const report = await withTimeout(request.promise, request.timeoutMs);
-    return applyPullReport(state, request, report);
+    const relatedReports = await resolveRelatedReports(report?.relatedDocuments);
+    return applyPullReport(state, request, report, relatedReports);
   } catch (err) {
     if (isPullTimeoutError(err, request.timeoutMs)) {
       recordPullTimeout({
@@ -184,6 +205,7 @@ function applyPullReport(
   state: LSPClientState,
   request: PullRequest,
   report: DocumentDiagnosticReport | undefined,
+  relatedReports: readonly ResolvedRelatedReport[],
 ): PullSourceOutcome {
   if (!report) {
     recordPullFailure(state, "textDocument/diagnostic", new Error("empty response"));
@@ -194,7 +216,7 @@ function applyPullReport(
   if (isSupersededPull(state, request)) return { status: "unavailable" };
   const primaryCount = storePrimaryReport(state, request, report, now, sentHash);
   rememberPullResultId(state, request.sourceKey, report.resultId);
-  const relatedCount = storeRelatedReports(state, request.identifier, report.relatedDocuments, now);
+  const relatedCount = storeRelatedReports(state, request.identifier, relatedReports, now);
   const totalCount = primaryCount + relatedCount;
   state.diagnosticEmitter.emit("diagnostics", request.normalizedPath);
   if (totalCount === 0) return { status: "clean" };
@@ -244,13 +266,12 @@ function rememberPullResultId(
 function storeRelatedReports(
   state: LSPClientState,
   identifier: string | undefined,
-  relatedDocuments: Record<string, RelatedDocumentReport> | undefined,
+  relatedReports: readonly ResolvedRelatedReport[],
   now: number,
 ): number {
-  if (!relatedDocuments) return 0;
   let count = 0;
-  for (const [relatedUri, related] of Object.entries(relatedDocuments)) {
-    count += storeRelatedReport(state, identifier, relatedUri, related, now);
+  for (const { normalizedPath, related } of relatedReports) {
+    count += storeRelatedReport(state, identifier, normalizedPath, related, now);
   }
   return count;
 }
@@ -258,11 +279,10 @@ function storeRelatedReports(
 function storeRelatedReport(
   state: LSPClientState,
   identifier: string | undefined,
-  relatedUri: string,
+  relatedNormalized: string,
   related: RelatedDocumentReport | undefined,
   now: number,
 ): number {
-  const relatedNormalized = normalizeMapKey(uriToPath(relatedUri));
   let count: number;
   if (related?.kind === "unchanged") {
     count = pullSourceDiagnostics(state, relatedNormalized, identifier).length;

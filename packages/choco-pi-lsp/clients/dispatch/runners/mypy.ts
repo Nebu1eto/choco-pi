@@ -1,5 +1,5 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { hasMypyConfig } from "../../tool-policy.ts";
+import { hasMypyConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -47,7 +47,7 @@ const mypyRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    if (!hasMypyConfig(cwd)) {
+    if (!(await hasMypyConfigAsync(cwd))) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

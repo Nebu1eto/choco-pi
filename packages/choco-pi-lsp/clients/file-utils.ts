@@ -5,7 +5,11 @@ import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
 import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-ignore.ts";
 import { getPiLensGlobalConfigPath, loadGlobalIgnorePatterns } from "./lsp-config.ts";
-import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
+import {
+  normalizeEphemeralMapKey,
+  normalizeFilePath,
+  normalizeFilePathAsync,
+} from "./path-utils.ts";
 import { pathExists } from "./path-exists.ts";
 import {
   findPiLensProjectConfig,
@@ -22,7 +26,7 @@ export function getProjectDataDir(cwd: string): string {
   if (!configuredBase && fs.existsSync(localProjectDir)) {
     return localProjectDir;
   }
-  return sharedProjectDataDir(cwd, configuredBase);
+  return sharedProjectDataDir(configuredBase, normalizeFilePath(path.resolve(cwd)));
 }
 
 export async function getProjectDataDirAsync(cwd: string): Promise<string> {
@@ -31,12 +35,11 @@ export async function getProjectDataDirAsync(cwd: string): Promise<string> {
   if (!configuredBase && (await pathExists(localProjectDir))) {
     return localProjectDir;
   }
-  return sharedProjectDataDir(cwd, configuredBase);
+  return sharedProjectDataDir(configuredBase, await normalizeFilePathAsync(path.resolve(cwd)));
 }
 
-function sharedProjectDataDir(cwd: string, configuredBase: string | undefined): string {
+function sharedProjectDataDir(configuredBase: string | undefined, normalized: string): string {
   const base = (configuredBase ?? "") || path.join(getGlobalPiLensDir(), "projects");
-  const normalized = normalizeFilePath(path.resolve(cwd));
   const slug = normalized
     .replace(/^[a-z]:/i, "")
     .replace(/\/+/g, "-")

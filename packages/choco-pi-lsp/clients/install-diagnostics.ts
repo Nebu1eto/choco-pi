@@ -64,11 +64,11 @@ async function locateAstGrepCli(): Promise<boolean> {
 async function locateGrammars(): Promise<boolean> {
   const { vendoredGrammarsDir } = await import("./grammar-source.ts");
   const { resolvePackagePath } = await import("./package-root.ts");
-  const { findGrammarsDir } = await import("./tree-sitter/grammar-loader.ts");
+  const { findGrammarsDirAsync } = await import("./tree-sitter/grammar-loader.ts");
   const dirs = [
     safe(() => vendoredGrammarsDir(), ""),
     safe(() => resolvePackagePath(import.meta.url, "grammars"), ""),
-    safe(() => findGrammarsDir(), ""),
+    await safeAsync(() => findGrammarsDirAsync(), ""),
   ];
   const presence = await Promise.all(
     dirs.map(

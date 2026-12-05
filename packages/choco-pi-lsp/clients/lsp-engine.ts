@@ -10,11 +10,11 @@ import {
 } from "./instance-registry.ts";
 import { initLSPConfig } from "./lsp/config.ts";
 import { getLSPService } from "./lsp/index.ts";
-import { acquireWarmWordIndex } from "./mcp/analyze.ts";
+import { acquireWarmWordIndexAsync } from "./mcp/analyze.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { scanProjectDiagnostics } from "./project-diagnostics/scanner.ts";
 import type { ProjectDiagnosticsSnapshot } from "./project-diagnostics/types.ts";
-import { loadProjectSnapshotWithoutWordIndex } from "./project-snapshot.ts";
+import { loadProjectSnapshotWithoutWordIndexAsync } from "./project-snapshot.ts";
 import type { ReviewGraph } from "./review-graph/types.ts";
 import { getTreeSitterRuntimeStatus, type TreeSitterRuntimeStatus } from "./tree-sitter-shared.ts";
 import {
@@ -338,8 +338,8 @@ export async function symbolSearch(
   limit = 20,
   options: SymbolSearchOptions = {},
 ): Promise<SymbolSearchResult> {
-  const warmLease = acquireWarmWordIndex(cwd);
-  const snapshot = loadProjectSnapshotWithoutWordIndex(cwd);
+  const snapshot = await loadProjectSnapshotWithoutWordIndexAsync(cwd);
+  const warmLease = await acquireWarmWordIndexAsync(cwd);
   const index = warmLease.index;
   if (!index) {
     warmLease.release();
@@ -358,8 +358,8 @@ export async function symbolSearch(
   }
   const hits = results.map(toSymbolSearchHit);
 
-  const { getCachedReviewGraph } = await import("./review-graph/builder.ts");
-  const graph = getCachedReviewGraph(cwd);
+  const { getCachedReviewGraphAsync } = await import("./review-graph/builder.ts");
+  const graph = await getCachedReviewGraphAsync(cwd);
   if (graph) annotateSymbolSearchHitsWithGraph(hits, centrality, graph);
 
   return {

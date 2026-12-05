@@ -4,7 +4,7 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { findFirstExistingPath } from "../path-probes.ts";
 import { walkUpDirs } from "../../path-utils.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getJstsLintPolicyForCwd, hasVitePlusConfig } from "../../tool-policy.ts";
+import { getJstsLintPolicyForCwdAsync, hasVitePlusConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -44,14 +44,14 @@ const oxlintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getJstsLintPolicyForCwd(cwd);
+    const policy = await getJstsLintPolicyForCwdAsync(cwd);
     if (!policy.preferredRunners.includes("oxlint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
     let cmd: string | null = null;
     let args: string[];
-    if (hasVitePlusConfig(cwd)) {
+    if (await hasVitePlusConfigAsync(cwd)) {
       cmd = await resolveVitePlusCommand(cwd);
     }
     if (cmd) {

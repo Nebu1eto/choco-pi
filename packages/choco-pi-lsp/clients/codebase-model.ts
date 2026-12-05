@@ -1,10 +1,9 @@
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, lit, obj, oneOf, str } from "@earendil-works/pi-schema";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { parseSymbolKey } from "./call-graph.ts";
 import type { CallGraphCacheIdentity } from "./call-graph.ts";
 import { detectFileRole } from "./file-role.ts";
@@ -229,15 +228,6 @@ function codebaseModelMetaJson(model: CodebaseModel): string {
     entryCount: model.entries.length,
     totalTokens: model.totalTokens,
   });
-}
-
-export function saveCodebaseModel(cwd: string, model: CodebaseModel): void {
-  const { cacheFile, metaFile } = codebaseModelCachePathsIn(getProjectDataDir(cwd));
-  try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    writeFileAtomic(cacheFile, JSON.stringify(model));
-    writeFileAtomic(metaFile, codebaseModelMetaJson(model));
-  } catch {}
 }
 
 export async function saveCodebaseModelAsync(cwd: string, model: CodebaseModel): Promise<void> {

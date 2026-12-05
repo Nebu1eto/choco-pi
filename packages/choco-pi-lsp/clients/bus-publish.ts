@@ -1,5 +1,5 @@
 import { logBusEvent } from "./bus-events-logger.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import { appendRecentTouches } from "./recent-touches.ts";
 import {
   createLiveBusEmitter,
@@ -74,7 +74,7 @@ function noteFilesTouchedBusDisabled(args: PublishFilesTouchedArgs): void {
   logBusEvent({
     event: BUS_FILES_TOUCHED_EVENT,
     outcome: "skipped_disabled",
-    cwd: normalizeFilePath(args.cwd),
+    cwd: normalizeFilePathLexical(args.cwd),
     reason: args.reason,
   });
 }
@@ -85,7 +85,7 @@ function noteFilesTouchedBusUnwired(args: PublishFilesTouchedArgs): void {
   logBusEvent({
     event: BUS_FILES_TOUCHED_EVENT,
     outcome: "skipped_unwired",
-    cwd: normalizeFilePath(args.cwd),
+    cwd: normalizeFilePathLexical(args.cwd),
     reason: args.reason,
   });
 }
@@ -95,13 +95,13 @@ function emitFilesTouchedPayload(args: PublishFilesTouchedArgs, busEmit: BusEmit
     v: BUS_FILES_TOUCHED_VERSION,
     source: "choco-pi-lsp",
     reason: args.reason,
-    paths: args.paths.map((p) => normalizeFilePath(p)),
-    cwd: normalizeFilePath(args.cwd),
+    paths: args.paths.map((p) => normalizeFilePathLexical(p)),
+    cwd: normalizeFilePathLexical(args.cwd),
   };
   if (args.fixes && args.fixes.length > 0) {
     payload.fixes = args.fixes.map((f) => ({
       ...f,
-      path: normalizeFilePath(f.path),
+      path: normalizeFilePathLexical(f.path),
     }));
   }
   busEmit(BUS_FILES_TOUCHED_EVENT, payload);
@@ -134,7 +134,7 @@ export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
 
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
     event: BUS_FILES_TOUCHED_EVENT,
-    cwd: normalizeFilePath(args.cwd),
+    cwd: normalizeFilePathLexical(args.cwd),
     reason: args.reason,
   }));
   if (resolution.outcome === "stale-session") return;
@@ -148,7 +148,7 @@ export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
     logBusEvent({
       event: BUS_FILES_TOUCHED_EVENT,
       outcome: "emit_failed",
-      cwd: normalizeFilePath(args.cwd),
+      cwd: normalizeFilePathLexical(args.cwd),
       reason: args.reason,
       error: String(err),
       ctxSource: resolution.ctxSource,

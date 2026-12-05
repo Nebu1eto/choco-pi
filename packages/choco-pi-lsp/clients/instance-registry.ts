@@ -3,11 +3,11 @@ import { arr, compile, num, obj, opt, str, unknown } from "@earendil-works/pi-sc
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
 import { realIsPidAlive } from "./instance-reaper.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathAsync } from "./path-utils.ts";
 import { getSubagentIdentity, isSubagentSession } from "./subagent-mode.ts";
 
 export interface LspChildEntry {
@@ -108,19 +108,6 @@ function recordCorruptRegistryRead(reasonCode: string): void {
   });
 }
 
-function readRegistrySync(): RegistryFile {
-  try {
-    const registry = parseRegistryFile(JSON.parse(fs.readFileSync(registryPath(), "utf-8")));
-    if (registry) return registry;
-    recordCorruptRegistryRead("invalid shape");
-    return { instances: [] };
-  } catch (err) {
-    const code = hasErrorCode(err) ? err.code : undefined;
-    if (code !== "ENOENT") recordCorruptRegistryRead(code ?? "invalid");
-    return { instances: [] };
-  }
-}
-
 async function readRegistryAsync(): Promise<RegistryFile> {
   try {
     const registry = parseRegistryFile(
@@ -152,21 +139,10 @@ async function writeRegistryAsync(file: RegistryFile): Promise<void> {
   await writeFileAtomicAsync(target, JSON.stringify(file));
 }
 
-function writeRegistrySync(file: RegistryFile): void {
-  const dir = getGlobalPiLensDir();
-  const target = registryPath();
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-  } catch {
-    return;
-  }
-  writeFileAtomic(target, JSON.stringify(file));
-}
-
 export async function registerInstance(projectRoot: string): Promise<void> {
   if (!isInstanceRegistryEnabled()) return;
   const pid = process.pid;
-  const normalizedRoot = normalizeFilePath(projectRoot);
+  const normalizedRoot = await normalizeFilePathAsync(projectRoot);
   const file = await readRegistryAsync();
   const now = new Date().toISOString();
   const others = file.instances.filter((entry) => entry.pid !== pid);
@@ -254,6 +230,7 @@ export function recordLspChild(entry: RecordLspChildInput): Promise<void> {
 async function recordLspChildNow(entry: RecordLspChildInput): Promise<void> {
   if (!isInstanceRegistryEnabled()) return;
   const pid = process.pid;
+  const projectRoot = await normalizeFilePathAsync(process.cwd());
   const file = await readRegistryAsync();
   const idx = file.instances.findIndex((inst) => inst.pid === pid);
   const now = new Date().toISOString();
@@ -268,7 +245,7 @@ async function recordLspChildNow(entry: RecordLspChildInput): Promise<void> {
     file.instances.push({
       pid,
       startedAt: now,
-      projectRoot: normalizeFilePath(process.cwd()),
+      projectRoot,
       lspChildren: [childEntry],
       lspChildCount: 1,
       rssBytes: process.memoryUsage().rss,
@@ -312,15 +289,6 @@ async function removeLspChildNow(pid: number, expectedMarker?: string): Promise<
     lspChildCount: filtered.length,
   };
   await writeRegistryAsync(file);
-}
-
-export function deregisterInstance(): void {
-  if (!isInstanceRegistryEnabled()) return;
-  const pid = process.pid;
-  const file = readRegistrySync();
-  const remaining = file.instances.filter((entry) => entry.pid !== pid);
-  if (remaining.length === file.instances.length) return;
-  writeRegistrySync({ instances: remaining });
 }
 
 async function deregisterInstanceNow(): Promise<void> {

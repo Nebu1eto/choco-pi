@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectDataDir } from "../../file-utils.ts";
+import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { pathExists } from "../../path-exists.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -151,7 +151,7 @@ async function resolveElixirInvocation(
     return { command: "mix", args: ["compile", "--warnings-as-errors"] };
   }
   if (!(await elixirc.isAvailableAsync(cwd))) return undefined;
-  const outDir = path.join(getProjectDataDir(cwd), "elixir-check");
+  const outDir = path.join(await getProjectDataDirAsync(cwd), "elixir-check");
   await fs.promises.mkdir(outDir, { recursive: true });
   return { command: "elixirc", args: ["-o", outDir, absPath] };
 }

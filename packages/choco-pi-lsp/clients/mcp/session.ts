@@ -11,13 +11,13 @@ import { resetDispatchBaselines } from "../dispatch/integration.ts";
 import { resetFormatService } from "../format-service.ts";
 import { getLSPService, resetLSPService } from "../lsp/index.ts";
 import {
-  acknowledgeTestFindings,
-  acknowledgeTurnEndFindings,
-  consumeSessionStartGuidance,
-  consumeTestFindings,
-  consumeTurnEndFindings,
-  peekTestFindings,
-  peekTurnEndFindings,
+  acknowledgeTestFindingsAsync,
+  acknowledgeTurnEndFindingsAsync,
+  consumeSessionStartGuidanceAsync,
+  consumeTestFindingsAsync,
+  consumeTurnEndFindingsAsync,
+  peekTestFindingsAsync,
+  peekTurnEndFindingsAsync,
 } from "../runtime-context.ts";
 import { RuntimeCoordinator } from "../runtime-coordinator.ts";
 import { handleSessionStart } from "../runtime-session.ts";
@@ -79,7 +79,7 @@ export interface SessionStartOutcome {
 export async function runSessionStart(cwd: string): Promise<SessionStartOutcome> {
   const ctx = await getMcpSessionContext();
   await loadProjectLensConfig(cwd);
-  const host = createMcpHost(undefined, cwd);
+  const host = await createMcpHost(undefined, cwd);
 
   await handleSessionStart({
     ctxCwd: cwd,
@@ -108,8 +108,9 @@ export async function runSessionStart(cwd: string): Promise<SessionStartOutcome>
   });
 
   const baseline = ctx.runtime.errorDebtBaseline;
+  const guidance = await consumeSessionStartGuidanceAsync(ctx.cacheManager, cwd);
   return {
-    guidance: joinMessages(consumeSessionStartGuidance(ctx.cacheManager, cwd)),
+    guidance: joinMessages(guidance),
     errorDebtBaseline: baseline
       ? { testsPassed: baseline.testsPassed, buildPassed: baseline.buildPassed }
       : undefined,
@@ -130,7 +131,7 @@ export interface TurnEndDelivery {
 
 interface TurnEndTransaction {
   outcome: TurnEndOutcome;
-  commit: () => void;
+  commit: () => Promise<void>;
 }
 
 interface PendingTurnEndDelivery {
@@ -215,7 +216,7 @@ async function runTurnEndNow(
 ): Promise<TurnEndTransaction> {
   const ctx = await getMcpSessionContext();
   await loadProjectLensConfig(cwd);
-  const host = createMcpHost(undefined, cwd);
+  const host = await createMcpHost(undefined, cwd);
 
   const absPaths = files.map((file) => (path.isAbsolute(file) ? file : path.resolve(cwd, file)));
   const lineCounts = await mapBounded(absPaths, FS_FAN_OUT_LIMIT, readLineCount);
@@ -223,7 +224,7 @@ async function runTurnEndNow(
   for (const [index, abs] of absPaths.entries()) {
     const lineCount = lineCounts[index];
     if (lineCount === undefined) continue;
-    ctx.cacheManager.addModifiedRange(
+    await ctx.cacheManager.addModifiedRangeAsync(
       abs,
       { start: 1, end: lineCount },
       true,
@@ -254,25 +255,41 @@ async function runTurnEndNow(
   });
 
   const outcome: TurnEndOutcome = deferredDelivery
-    ? {
-        turnEnd: joinMessages(peekTurnEndFindings(ctx.cacheManager, cwd, ctx.runtime, true)),
-        tests: joinMessages(peekTestFindings(ctx.cacheManager, cwd, ctx.runtime, true)),
-        filesRegistered: registered,
-      }
-    : {
-        turnEnd: joinMessages(consumeTurnEndFindings(ctx.cacheManager, cwd, ctx.runtime)),
-        tests: joinMessages(consumeTestFindings(ctx.cacheManager, cwd, ctx.runtime)),
-        filesRegistered: registered,
-      };
+    ? await peekTurnEndOutcome(ctx, cwd, registered)
+    : await consumeTurnEndOutcome(ctx, cwd, registered);
 
   return {
     outcome,
-    commit: () => {
+    commit: async () => {
       if (!deferredDelivery) return;
-      acknowledgeTurnEndFindings(ctx.cacheManager, cwd);
-      acknowledgeTestFindings(ctx.cacheManager, cwd);
+      await acknowledgeTurnEndOutcome(ctx, cwd);
     },
   };
+}
+
+async function peekTurnEndOutcome(
+  ctx: McpSessionContext,
+  cwd: string,
+  filesRegistered: number,
+): Promise<TurnEndOutcome> {
+  const turnEnd = await peekTurnEndFindingsAsync(ctx.cacheManager, cwd, ctx.runtime, true);
+  const tests = await peekTestFindingsAsync(ctx.cacheManager, cwd, ctx.runtime, true);
+  return { turnEnd: joinMessages(turnEnd), tests: joinMessages(tests), filesRegistered };
+}
+
+async function consumeTurnEndOutcome(
+  ctx: McpSessionContext,
+  cwd: string,
+  filesRegistered: number,
+): Promise<TurnEndOutcome> {
+  const turnEnd = await consumeTurnEndFindingsAsync(ctx.cacheManager, cwd, ctx.runtime);
+  const tests = await consumeTestFindingsAsync(ctx.cacheManager, cwd, ctx.runtime);
+  return { turnEnd: joinMessages(turnEnd), tests: joinMessages(tests), filesRegistered };
+}
+
+async function acknowledgeTurnEndOutcome(ctx: McpSessionContext, cwd: string): Promise<void> {
+  await acknowledgeTurnEndFindingsAsync(ctx.cacheManager, cwd);
+  await acknowledgeTestFindingsAsync(ctx.cacheManager, cwd);
 }
 
 export function runTurnEnd(cwd: string, files: string[] = []): Promise<TurnEndOutcome> {
@@ -325,18 +342,11 @@ function runTurnEndForIpcNow(cwd: string): Promise<TurnEndDelivery> {
     }
 
     const ctx = await getMcpSessionContext();
-    const cachedOutcome: TurnEndOutcome = {
-      turnEnd: joinMessages(peekTurnEndFindings(ctx.cacheManager, cwd, ctx.runtime, true)),
-      tests: joinMessages(peekTestFindings(ctx.cacheManager, cwd, ctx.runtime, true)),
-      filesRegistered: 0,
-    };
+    const cachedOutcome = await peekTurnEndOutcome(ctx, cwd, 0);
     const transaction = hasTurnEndFindings(cachedOutcome)
       ? {
           outcome: cachedOutcome,
-          commit: () => {
-            acknowledgeTurnEndFindings(ctx.cacheManager, cwd);
-            acknowledgeTestFindings(ctx.cacheManager, cwd);
-          },
+          commit: () => acknowledgeTurnEndOutcome(ctx, cwd),
         }
       : await runTurnEndNow(cwd, [], true);
 
@@ -355,12 +365,12 @@ function runTurnEndForIpcNow(cwd: string): Promise<TurnEndDelivery> {
   });
 }
 
-export function acknowledgeTurnEnd(cwd: string, deliveryId: string): boolean {
+export async function acknowledgeTurnEnd(cwd: string, deliveryId: string): Promise<boolean> {
   prunePendingTurnEndDeliveries();
   const delivery = pendingTurnEndDeliveries.get(deliveryId);
   if (!delivery || delivery.cwd !== cwd) return false;
-  delivery.transaction.commit();
   pendingTurnEndDeliveries.delete(deliveryId);
+  await delivery.transaction.commit();
   return true;
 }
 

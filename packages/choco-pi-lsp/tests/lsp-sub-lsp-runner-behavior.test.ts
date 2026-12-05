@@ -64,7 +64,7 @@ async function runOnPythonFile(
     await writeFile(filePath, content);
     const pi = { getFlag: (flag: string) => flags[flag] };
     const inputs = await loadDispatchFileInputs(filePath, dir);
-    return await lspRunner.run(createDispatchContext(dir, pi, new FactStore(), inputs));
+    return await lspRunner.run(createDispatchContext(pi, new FactStore(), inputs));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

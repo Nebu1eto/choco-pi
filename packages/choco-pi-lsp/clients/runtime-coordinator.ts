@@ -9,7 +9,7 @@ import type { CascadeRun } from "./cascade-types.ts";
 import { logCascade } from "./cascade-logger.ts";
 import type { CodeQualityWarningRecord } from "./code-quality-warnings.ts";
 import type { FileComplexity } from "./complexity-client.ts";
-import { normalizeMapKey, pathsEqual } from "./path-utils.ts";
+import { normalizeMapKey, pathsEqualLexical } from "./path-utils.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { pathExists } from "./path-exists.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
@@ -863,7 +863,7 @@ export class RuntimeCoordinator {
       const age = now - record.lastTouchedAt;
       if (age > staleAfterMs) {
         const originMatches =
-          currentOriginCwd === undefined || pathsEqual(record.originCwd, currentOriginCwd);
+          currentOriginCwd === undefined || pathsEqualLexical(record.originCwd, currentOriginCwd);
         if (originMatches) {
           this._pendingDeferredMutations.delete(key);
           staleClaimed.push(record);

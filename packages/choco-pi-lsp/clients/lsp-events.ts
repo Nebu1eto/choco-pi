@@ -2,7 +2,7 @@ import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-g
 import { logExtension } from "./extension-log.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
 import { logBusEvent } from "./bus-events-logger.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import {
   createLiveBusEmitter,
   recordStaleBusFailure,
@@ -99,7 +99,7 @@ function emitLensEvent(eventName: LensEventName, payload: LspBoundaryValue): voi
     const rawCwd = isString(payloadCwd) ? payloadCwd : process.cwd();
     const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
       event: eventName,
-      cwd: normalizeFilePath(rawCwd),
+      cwd: normalizeFilePathLexical(rawCwd),
     }));
     if (resolution.outcome === "stale-session") return;
     if (resolution.outcome === "unwired") {
@@ -114,7 +114,7 @@ function emitLensEvent(eventName: LensEventName, payload: LspBoundaryValue): voi
       }
       return;
     }
-    const cwd = normalizeFilePath(rawCwd);
+    const cwd = normalizeFilePathLexical(rawCwd);
     try {
       resolution.emit(eventName, payload);
       hasLoggedFailure = false;

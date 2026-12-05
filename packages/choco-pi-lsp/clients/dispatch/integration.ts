@@ -43,7 +43,7 @@ import {
   type CascadeBudgetZone,
   deriveCascadeNeighbourBudget,
 } from "../cascade-budget.ts";
-import { formatCascadeNeighborDiagnostics } from "../cascade-format.ts";
+import { formatCascadeNeighborDiagnosticsAsync } from "../cascade-format.ts";
 import { logCascade } from "../cascade-logger.ts";
 import type { CascadeResult, CascadeRun, CascadeSkipReason } from "../cascade-types.ts";
 import { getDiagnosticTracker } from "../diagnostic-tracker.ts";
@@ -60,7 +60,12 @@ import {
 } from "../lsp/diagnostic-binding.ts";
 import { getServersForFileWithConfig } from "../lsp/config.ts";
 import { getLSPService } from "../lsp/index.ts";
-import { isExternalOrVendorFile, normalizeMapKey } from "../path-utils.ts";
+import {
+  isExternalOrVendorFile,
+  normalizeFilePathAsync,
+  normalizeFilePathLexical,
+} from "../path-utils.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { findIgnoredProjectFiles } from "../file-utils.ts";
 import {
   resetAstGrepNapiLoadState,
@@ -78,7 +83,7 @@ import {
   buildReverseDependencyIndexFromGraph,
   getAffectedFilesFromIndex,
   patchReverseDependencyIndex,
-  writeReverseDependencyIndexToSnapshot,
+  writeReverseDependencyIndexToSnapshotAsync,
   type ReverseDependencyIndex,
 } from "../reverse-deps.ts";
 import {
@@ -91,7 +96,7 @@ import { clearModuleGraphCache } from "../review-graph/workspace-modules.ts";
 import { releaseWorkspaceTopologyIdleTimers } from "../workspace-topology.ts";
 import { idleEvictionTimersSuspended, registerIdleTimerRelease } from "../idle-timer-release.ts";
 import { RUNTIME_CONFIG } from "../runtime-config.ts";
-import { findCompiledClassesDir, hasJavaBuildDescriptor } from "../tool-policy.ts";
+import { findCompiledClassesDirAsync, hasJavaBuildDescriptorAsync } from "../tool-policy.ts";
 import {
   removeWordIndexDocument,
   updateWordIndexDocument,
@@ -178,7 +183,7 @@ interface SessionDispatchRequest {
   filePath: string;
   cwd: string;
   pi: PiAgentAPI;
-  options: Omit<DispatchContextOptions, keyof DispatchFileInputs>;
+  options: Omit<DispatchContextOptions, keyof DispatchFileInputs> & { projectRoot?: string };
 }
 
 async function loadSessionDispatchContext(
@@ -186,11 +191,12 @@ async function loadSessionDispatchContext(
   isCurrent: () => boolean,
 ): Promise<DispatchContext | undefined> {
   const { filePath, cwd, pi, options } = request;
-  await loadDispatchProjectConfig(filePath, cwd, options.projectRoot);
+  const { projectRoot, ...contextOptions } = options;
+  await loadDispatchProjectConfig(filePath, cwd, projectRoot);
   if (!isCurrent()) return undefined;
-  const inputs = await loadDispatchFileInputs(filePath, cwd);
+  const inputs = await loadDispatchFileInputs(filePath, cwd, projectRoot);
   if (!isCurrent()) return undefined;
-  return createDispatchContext(cwd, pi, sessionFacts, { ...options, ...inputs });
+  return createDispatchContext(pi, sessionFacts, { ...contextOptions, ...inputs });
 }
 const cascadeDiagnosticBaselines = new Map<string, import("./types.ts").Diagnostic[]>();
 const sessionRunnerRegistry = new RunnerRegistry();
@@ -334,14 +340,17 @@ export function getDispatchSlopScoreLine(): string {
 
 const SPOTBUGS_SUPPORTED_KINDS = new Set<FileKind>(["java", "kotlin"]);
 
-function withSpotbugsGroup(
+async function withSpotbugsGroup(
   kind: FileKind,
   groups: RunnerGroup[],
   ctx: Awaited<ReturnType<typeof createDispatchContext>>,
-): RunnerGroup[] {
+): Promise<RunnerGroup[]> {
   if (!SPOTBUGS_SUPPORTED_KINDS.has(kind)) return groups;
   if (!ctx.pi.getFlag("lens-spotbugs")) return groups;
-  if (!hasJavaBuildDescriptor(ctx.cwd) || !findCompiledClassesDir(ctx.cwd)) {
+  if (
+    !(await hasJavaBuildDescriptorAsync(ctx.cwd)) ||
+    !(await findCompiledClassesDirAsync(ctx.cwd))
+  ) {
     return groups;
   }
   if (groups.some((group) => group.runnerIds.includes("spotbugs"))) return groups;
@@ -729,13 +738,13 @@ function importChangesAltered(changes: ImportChange[] | undefined): boolean | un
   );
 }
 
-function storeReverseDeps(
+async function storeReverseDeps(
   target: CascadeTarget,
   workspaceKey: string,
   index: ReverseDependencyIndex,
   generation: ReviewGraph["buildGeneration"],
-): boolean {
-  const savedToSnapshot = writeReverseDependencyIndexToSnapshot({
+): Promise<boolean> {
+  const savedToSnapshot = await writeReverseDependencyIndexToSnapshotAsync({
     cwd: target.cwd,
     index,
     dbg: target.dbg,
@@ -752,13 +761,13 @@ function generationUnchanged(cached: ReverseDepsCacheEntry, graph: ReviewGraph):
   return graph.buildGeneration !== undefined && cached.generation === graph.buildGeneration;
 }
 
-function resolveReverseDeps(
+async function resolveReverseDeps(
   target: CascadeTarget,
   graph: ReviewGraph,
   graphStart: number,
-): ReverseDependencyIndex {
+): Promise<ReverseDependencyIndex> {
   const { filePath } = target;
-  const workspaceKey = normalizeMapKey(target.cwd);
+  const workspaceKey = normalizeFilePathLexical(target.cwd);
   const cachedReverseDeps = reverseDepsIndexCache.get(workspaceKey);
   if (cachedReverseDeps) touchReverseDepsEntry(workspaceKey, cachedReverseDeps, false);
 
@@ -794,7 +803,12 @@ function resolveReverseDeps(
 
   if (cachedReverseDeps && importChanges && importsChanged) {
     const index = patchReverseDependencyIndex(cachedReverseDeps.index, importChanges);
-    const savedToSnapshot = storeReverseDeps(target, workspaceKey, index, graph.buildGeneration);
+    const savedToSnapshot = await storeReverseDeps(
+      target,
+      workspaceKey,
+      index,
+      graph.buildGeneration,
+    );
     logCascade({
       phase: "reverse_deps_cache",
       filePath,
@@ -809,7 +823,12 @@ function resolveReverseDeps(
   }
 
   const index = buildReverseDependencyIndexFromGraph({ cwd: target.cwd, graph });
-  const savedToSnapshot = storeReverseDeps(target, workspaceKey, index, graph.buildGeneration);
+  const savedToSnapshot = await storeReverseDeps(
+    target,
+    workspaceKey,
+    index,
+    graph.buildGeneration,
+  );
   logCascade({
     phase: "reverse_deps_cache",
     filePath,
@@ -976,9 +995,10 @@ async function addSymbolReferenceFiles(
     const referencedPaths = refs
       .map((ref) => referencePath(ref.uri))
       .filter((resolved) => resolved !== undefined)
-      .filter((resolved) => normalizeMapKey(resolved) !== target.normalizedFileKey);
-    for (const resolved of await filterExistingPaths(referencedPaths)) {
-      refFiles.add(normalizeMapKey(resolved));
+      .filter((resolved) => normalizeFilePathLexical(resolved) !== target.normalizedFileKey);
+    const existing = await filterExistingPaths(referencedPaths);
+    for (const canonical of await mapBounded(existing, FS_FAN_OUT_LIMIT, normalizeFilePathAsync)) {
+      refFiles.add(canonical);
     }
   } catch {
   } finally {
@@ -1055,7 +1075,7 @@ function mergeTransitiveNeighbors(
     ...new Set(
       transitive.hits
         .map((hit) => hit.file)
-        .filter((file) => file && normalizeMapKey(file) !== target.normalizedFileKey),
+        .filter((file) => file && normalizeFilePathLexical(file) !== target.normalizedFileKey),
     ),
   ].filter((file) => !impact.neighborFiles.includes(file));
   if (added.length > 0) {
@@ -1099,7 +1119,7 @@ async function eligibleCascadeNeighbors(
   const ignored = await ignoredCascadeNeighbors(candidates, cwd);
   return candidates
     .filter((n) => !ignored.has(n))
-    .filter((n) => !primaryFilesThisTurn.has(normalizeMapKey(n)))
+    .filter((n) => !primaryFilesThisTurn.has(normalizeFilePathLexical(n)))
     .sort((a, b) => rank(a) - rank(b));
 }
 
@@ -1179,7 +1199,7 @@ async function computeNeighborSelection(
   const graphMs = Date.now() - graphStart;
   const graphBuildInfo = getGraphBuildInfoForGraph(graph);
   const graphBuildInfoTrustworthy = graphBuildInfoIsTrustworthy(graph);
-  const reverseDepsIndex = resolveReverseDeps(target, graph, graphStart);
+  const reverseDepsIndex = await resolveReverseDeps(target, graph, graphStart);
   logGraphBuild(target, graph, graphMs, graphBuildInfo);
 
   const impact = await computeImpactCascade(graph, target.normalizedFile, target.cwd);
@@ -1310,7 +1330,7 @@ function scanNeighborReason(
 function readSnapshotNeighbor(scan: CascadeNeighborScan, neighborPath: string): void {
   const { filePath } = scan.target;
   const neighborStart = Date.now();
-  const entry = scan.allDiags.get(normalizeMapKey(neighborPath));
+  const entry = scan.allDiags.get(normalizeFilePathLexical(neighborPath));
   const snapshotAgeSec = entry ? Math.round((Date.now() - entry.ts) / 1000) : undefined;
   const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
   const bindingRejected = boundToDisk === false;
@@ -1604,7 +1624,7 @@ async function touchNeighbor(
 ): Promise<CascadeNeighbor | undefined> {
   const isColdSnapshot = scan.coldSnapshotPaths.includes(neighborPath);
   const neighborStart = Date.now();
-  const cacheKey = normalizeMapKey(neighborPath);
+  const cacheKey = normalizeFilePathLexical(neighborPath);
 
   const reused =
     recentlyCleanNeighbor(scan, neighborPath, cacheKey, neighborStart) ??
@@ -1633,7 +1653,7 @@ async function touchNeighbor(
 function fallbackNeighbor(scan: CascadeNeighborScan, neighborPath: string, reason: string): void {
   scan.counters.touchFailures++;
   scan.target.dbg?.(`cascade neighbor touch error for ${neighborPath}: ${reason}`);
-  const entry = scan.allDiags.get(normalizeMapKey(neighborPath));
+  const entry = scan.allDiags.get(normalizeFilePathLexical(neighborPath));
   const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
   const bindingRejected = boundToDisk === false;
   if (bindingRejected) scan.fallbackBindingRejected = true;
@@ -1834,7 +1854,13 @@ async function cascadeTargetFor(
   dbg: CascadeOptions["dbg"],
 ): Promise<CascadeTarget> {
   const normalizedFile = await resolveRunnerPathAsync(cwd, filePath);
-  return { filePath, cwd, normalizedFile, normalizedFileKey: normalizeMapKey(normalizedFile), dbg };
+  return {
+    filePath,
+    cwd,
+    normalizedFile,
+    normalizedFileKey: normalizeFilePathLexical(normalizedFile),
+    dbg,
+  };
 }
 
 async function runCascade(
@@ -1914,7 +1940,7 @@ function applyCascadeDeltaBaselines(
   neighbors: CascadeResult["neighbors"],
 ): CascadeResult["neighbors"] {
   return neighbors.map((neighbor) => {
-    const baselineKey: `session.baseline.${string}` = `session.baseline.cascade.${normalizeMapKey(neighbor.filePath)}`;
+    const baselineKey: `session.baseline.${string}` = `session.baseline.cascade.${normalizeFilePathLexical(neighbor.filePath)}`;
     const previous =
       cascadeDiagnosticBaselines.get(baselineKey) ?? sessionFacts.getSessionFact(baselineKey);
     cascadeDiagnosticBaselines.set(baselineKey, [...neighbor.diagnostics]);
@@ -1938,7 +1964,7 @@ function fallbackIgnoreCandidates(
 ): string[] {
   const candidates: string[] = [];
   for (const diagPath of allDiags.keys()) {
-    const diagKey = normalizeMapKey(diagPath);
+    const diagKey = normalizeFilePathLexical(diagPath);
     if (diagKey === normalizedFileKey) continue;
     if (allowedPaths && !allowedPaths.has(diagKey)) continue;
     if (primaryFilesThisTurn.has(diagKey)) continue;
@@ -1957,7 +1983,7 @@ async function appendFallbackNeighbors(
   allowedPaths?: ReadonlySet<string>,
 ): Promise<boolean> {
   const now = Date.now();
-  const seen = new Set(neighbors.map((n) => normalizeMapKey(n.filePath)));
+  const seen = new Set(neighbors.map((n) => normalizeFilePathLexical(n.filePath)));
   const ignored = await ignoredCascadeNeighbors(
     fallbackIgnoreCandidates(allDiags, normalizedFileKey, cwd, allowedPaths),
     cwd,
@@ -1965,7 +1991,7 @@ async function appendFallbackNeighbors(
   let bindingRejected = false;
   for (const [diagPath, entry] of allDiags) {
     const { diags, ts } = entry;
-    const diagKey = normalizeMapKey(diagPath);
+    const diagKey = normalizeFilePathLexical(diagPath);
     if (diagKey === normalizedFileKey || seen.has(diagKey)) continue;
     if (allowedPaths && !allowedPaths.has(diagKey)) continue;
     if (primaryFilesThisTurn.has(diagKey)) continue;
@@ -2025,7 +2051,7 @@ async function formatCascadeResult(
   neighbors: CascadeResult["neighbors"],
   totalNeighbors: number,
 ): Promise<string> {
-  const diagnosticsBlock = formatCascadeNeighborDiagnostics(cwd, neighbors, {
+  const diagnosticsBlock = await formatCascadeNeighborDiagnosticsAsync(cwd, neighbors, {
     noun: "neighbor",
     includeReason: true,
   });
@@ -2067,8 +2093,8 @@ export async function dispatchLint(
   const kind = ctx.kind;
   if (!kind) return "";
 
-  const groups = withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
-  if (groups.length === 0) return "";
+  const groups = await withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
+  if (!isCurrent() || groups.length === 0) return "";
 
   await runProviders(ctx);
   if (!isCurrent()) return "";
@@ -2108,8 +2134,8 @@ export async function dispatchLintWithResult(
   const kind = ctx.kind;
   if (!kind) return emptyDispatchResult();
 
-  const groups = withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
-  if (groups.length === 0) return emptyDispatchResult();
+  const groups = await withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
+  if (!isCurrent() || groups.length === 0) return emptyDispatchResult();
 
   await runProviders(ctx);
   if (!isCurrent()) return emptyDispatchResult();
@@ -2151,8 +2177,8 @@ export async function dispatchLintDetailed(
   const kind = ctx.kind;
   if (!kind) return empty;
 
-  const groups = withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
-  if (groups.length === 0) return empty;
+  const groups = await withSpotbugsGroup(kind, getDispatchGroupsForKind(kind, pi), ctx);
+  if (!isCurrent() || groups.length === 0) return empty;
 
   const runners: RunnerOutcome[] = [];
   const sink: RunnerResultSink = (runnerId, result) => {

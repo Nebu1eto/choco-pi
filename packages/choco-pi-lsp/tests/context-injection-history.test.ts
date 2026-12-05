@@ -54,7 +54,7 @@ const user = (content: string, timestamp = 1): UserMessage => ({
 class ThrowingCacheManager extends CacheManager {
   failReads = false;
 
-  override readCache<T extends RuntimeValue>(
+  override async readCacheAsync<T extends RuntimeValue>(
     name: string,
     cwd: string,
     isRecord: RuntimeGuard<T>,
@@ -63,7 +63,7 @@ class ThrowingCacheManager extends CacheManager {
     if (this.failReads && name === "turn-end-findings") {
       throw new Error("collector failed");
     }
-    return super.readCache(name, cwd, isRecord, maxAgeMs);
+    return super.readCacheAsync(name, cwd, isRecord, maxAgeMs);
   }
 }
 

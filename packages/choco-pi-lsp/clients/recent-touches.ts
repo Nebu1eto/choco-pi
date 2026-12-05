@@ -2,10 +2,10 @@ import { compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
-import { FS_FAN_OUT_LIMIT, filterBounded } from "./bounded-map.ts";
+import { FS_FAN_OUT_LIMIT, filterBounded, mapBounded } from "./bounded-map.ts";
 import { getProjectDataDirAsync } from "./file-utils.ts";
 import { pathExists } from "./path-exists.ts";
-import { normalizeFilePath } from "./path-utils.ts";
+import { normalizeFilePathAsync, normalizeFilePathLexical } from "./path-utils.ts";
 import { finite, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export const RECENT_TOUCHES_MAX_ENTRIES = 50;
@@ -93,8 +93,9 @@ export async function appendRecentTouches(args: AppendRecentTouchesArgs): Promis
   if (args.paths.length === 0) return;
   const now = Date.now();
   const pid = process.pid;
-  const newEntries: RecentTouchEntry[] = args.paths.map((p) => ({
-    path: normalizeFilePath(p),
+  const normalizedPaths = await mapBounded(args.paths, FS_FAN_OUT_LIMIT, normalizeFilePathAsync);
+  const newEntries: RecentTouchEntry[] = normalizedPaths.map((normalizedPath) => ({
+    path: normalizedPath,
     reason: args.reason,
     ts: now,
     pid,
@@ -176,7 +177,7 @@ export async function readCrossProcessTouchesForTurnStart(
     const now = args.now ?? Date.now();
     const freshnessMs = args.freshnessMs ?? RECENT_TOUCHES_FRESHNESS_MS;
     const file = await readRecentTouchesAsync(args.cwd);
-    const cursorKey = normalizeFilePath(args.cwd);
+    const cursorKey = normalizeFilePathLexical(args.cwd);
     const cursor = _lastConsumedCursor.get(cursorKey) ?? 0;
     const candidates = file.entries.filter(
       (e) => e.ts > cursor && isForeignFreshEntry(e, selfPid, now, freshnessMs),

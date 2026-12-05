@@ -1,6 +1,6 @@
 import { logCascade } from "../cascade-logger.ts";
 import { logLatency } from "../latency-logger.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import { registerQuietWindowTask } from "../quiet-window.ts";
 import type { LSPDiagnostic } from "./client.ts";
 import type { LSPService } from "./index.ts";
@@ -53,7 +53,7 @@ interface OutstandingTouch {
 const _outstandingTouches = new Map<string, OutstandingTouch>();
 
 export function recordOutstandingCascadeTouch(entry: OutstandingTouch): void {
-  _outstandingTouches.set(normalizeMapKey(entry.filePath), entry);
+  _outstandingTouches.set(normalizeFilePathLexical(entry.filePath), entry);
 }
 
 export function _resetOutstandingCascadeTouchesForTests(): void {
@@ -94,7 +94,9 @@ export async function reconcileOutstandingCascadeTouches(
         });
         continue;
       }
-      const entry = spawned.client.getAllDiagnostics().get(normalizeMapKey(touch.filePath));
+      const entry = spawned.client
+        .getAllDiagnostics()
+        .get(normalizeFilePathLexical(touch.filePath));
       if (!entry || entry.ts <= touch.touchedAt) {
         outcomes.push({
           filePath: touch.filePath,

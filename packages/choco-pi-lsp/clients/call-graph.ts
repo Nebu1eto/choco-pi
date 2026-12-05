@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -22,8 +21,8 @@ import {
   isString,
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
-import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { parseSymbolKey as parseCanonicalSymbolKey } from "./review-graph/symbol-id.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
 import type { Symbol, SymbolRef, SymbolResolution } from "./symbol-types.ts";
@@ -742,19 +741,6 @@ function callGraphMetaJson(graph: FunctionCallGraph): string {
   return JSON.stringify({ savedAt: new Date().toISOString(), edgeCount: graph.edges.length });
 }
 
-export function saveCallGraph(
-  cwd: string,
-  graph: FunctionCallGraph,
-  identity: CallGraphCacheIdentity,
-): void {
-  const { cacheFile, metaFile } = callGraphCachePathsIn(getProjectDataDir(cwd));
-  try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    writeFileAtomic(cacheFile, JSON.stringify(persistedCallGraphOf(graph, identity)));
-    writeFileAtomic(metaFile, callGraphMetaJson(graph));
-  } catch {}
-}
-
 export async function saveCallGraphAsync(
   cwd: string,
   graph: FunctionCallGraph,
@@ -1078,24 +1064,6 @@ function validatePersistedCallGraph(
   if (!sameAdjacency(actualCallees, expected.callees)) return false;
   if (!sameAdjacency(actualCallers, expected.callers)) return false;
   return sameInDegree(readInDegree(raw.inDegree), expected.inDegree);
-}
-
-export function loadCallGraph(
-  cwd: string,
-  expectedIdentity?: CallGraphCacheIdentity,
-):
-  | {
-      graph: FunctionCallGraph;
-      identity: CallGraphCacheIdentity;
-    }
-  | undefined {
-  const { cacheFile } = callGraphCachePathsIn(getProjectDataDir(cwd));
-  try {
-    const raw: LspBoundaryValue = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
-    return callGraphFromPersisted(raw, expectedIdentity);
-  } catch {
-    return undefined;
-  }
 }
 
 export async function loadCallGraphAsync(

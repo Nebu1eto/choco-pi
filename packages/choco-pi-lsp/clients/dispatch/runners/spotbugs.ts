@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { BoundedLruCache } from "../../bounded-cache.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { findCompiledClassesDir } from "../../tool-policy.ts";
+import { findCompiledClassesDirAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type {
   DefectClass,
@@ -212,7 +212,7 @@ const spotbugsRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    const classesDir = findCompiledClassesDir(cwd);
+    const classesDir = await findCompiledClassesDirAsync(cwd);
     if (!classesDir) {
       ctx.log?.(
         "spotbugs: Java project detected but no compiled .class files found — run `mvn compile` / `gradle build` first",

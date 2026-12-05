@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { arr, obj, str, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { findNearestDirWithAnyBasename } from "../../workspace-topology.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
@@ -78,7 +78,7 @@ const tflintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("tflint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }

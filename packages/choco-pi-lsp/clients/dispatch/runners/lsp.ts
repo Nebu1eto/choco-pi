@@ -8,7 +8,7 @@ import { resolveRunnerPathAsync } from "../runner-context.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { convertLspDiagnostics } from "../utils/lsp-diagnostics.ts";
 import { demoteInferredProjectDiagnostics } from "../../lsp/inferred-project.ts";
-import { enabledAuxiliaryLspServerIds, retagAuxiliaryDiagnostics } from "../auxiliary-lsp.ts";
+import { enabledAuxiliaryLspServerIds, retagAuxiliaryDiagnosticsAsync } from "../auxiliary-lsp.ts";
 import { readFileContentAsync } from "./utils.ts";
 import { tryWarmAttachedCodeActions, tryWarmAttachedDiagnostics } from "../../warm-attach.ts";
 import { contentHash, WARM_CODE_ACTION_LOOKUP_LIMIT } from "../../mcp/ipc.ts";
@@ -242,10 +242,15 @@ async function diagnosticsResult(
   const diagnostics: Diagnostic[] = convertLspDiagnostics(validLspDiags, diagnosticPath, {
     fixSuggestionByIndex,
   });
-  const keptDiagnostics = retagAuxiliaryDiagnostics(diagnostics, validLspDiags, content, {
-    cwd: ctx.cwd,
-    fileRole: ctx.fileRole,
-  });
+  const keptDiagnostics = await retagAuxiliaryDiagnosticsAsync(
+    diagnostics,
+    validLspDiags,
+    content,
+    {
+      cwd: ctx.cwd,
+      fileRole: ctx.fileRole,
+    },
+  );
 
   const hasErrors = keptDiagnostics.some((d) => d.semantic === "blocking");
   return {

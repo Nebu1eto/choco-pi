@@ -3,7 +3,7 @@ import { isFiniteNumber } from "./runtime-guards.ts";
 
 import * as path from "node:path";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
-import { loadProjectSnapshotWithoutWordIndex } from "./project-snapshot.ts";
+import { loadProjectSnapshotWithoutWordIndexAsync } from "./project-snapshot.ts";
 import type { ReviewGraph } from "./review-graph/types.ts";
 
 type SuggestedNextResultContract = {
@@ -231,9 +231,9 @@ function lowCoverageNote(
   return `Partial persisted graph: ${p.persistedNodes}/${p.totalNodes} nodes, ${p.persistedEdges}/${p.totalEdges} edges, and ${persistedFiles}/${totalFiles} files were retained under the ${p.cap}-element cap — whole subsystems may be invisible below.`;
 }
 
-function computeTrust(graph: ReviewGraph, cwd: string): ProjectReportTrust {
+async function computeTrust(graph: ReviewGraph, cwd: string): Promise<ProjectReportTrust> {
   const filesCovered = graph.fileNodes.size;
-  const snapshot = loadProjectSnapshotWithoutWordIndex(cwd);
+  const snapshot = await loadProjectSnapshotWithoutWordIndexAsync(cwd);
   const snapshotFileCount = snapshot ? Object.keys(snapshot.files).length : 0;
   const persistedTotal = graph.persistCoverage?.totalFiles ?? 0;
   const filesTotal = Math.max(filesCovered, snapshotFileCount, persistedTotal);
@@ -619,6 +619,14 @@ function valueOrUndefined<T>(read: () => T): T | undefined {
   }
 }
 
+async function settledValueOrUndefined<T>(read: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await read();
+  } catch {
+    return undefined;
+  }
+}
+
 function withBuildContext<T extends object>(
   report: T,
   lastBuildAttempt: ReviewGraphBuildAttempt,
@@ -681,11 +689,11 @@ export async function projectReport(
   const view = options?.view;
 
   const builder = await import("./review-graph/builder.ts");
-  const graph = valueOrUndefined(() => builder.getCachedReviewGraph(cwd));
+  const graph = await settledValueOrUndefined(() => builder.getCachedReviewGraphAsync(cwd));
   if (!graph) return unavailableProjectReport(cwd, view, builder);
 
   const degrees = buildFileDegrees(graph);
-  const trust = computeTrust(graph, cwd);
+  const trust = await computeTrust(graph, cwd);
   const hubs = await computeHubs(graph, degrees, cwd, limit, focusTerms);
   const { entryPoints, entryPointFiles } = computeEntryPoints(
     graph,

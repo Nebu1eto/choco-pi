@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { emitBounded } from "../../bounded-telemetry.ts";
 import { withTimeout } from "../../deadline-utils.ts";
 import { getAmbientAbortSignal } from "../../safe-spawn.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
+import { normalizeFilePathLexical } from "../../path-utils.ts";
 import { convertCharacterOffset, lineTextAt } from "../position-encoding.ts";
 import {
   LIVENESS_PING_QUERY,
@@ -49,7 +49,8 @@ export async function navRequest<T>(
   signal: AbortSignal | undefined = getAmbientAbortSignal(),
 ): Promise<T | null | undefined> {
   if (!isClientAlive(state)) return null;
-  const normalizedPath = staleCheckPath !== undefined ? normalizeMapKey(staleCheckPath) : undefined;
+  const normalizedPath =
+    staleCheckPath !== undefined ? normalizeFilePathLexical(staleCheckPath) : undefined;
   const requestVersion =
     normalizedPath !== undefined ? state.documentVersions.get(normalizedPath) : undefined;
   const requestStartedAt = Date.now();

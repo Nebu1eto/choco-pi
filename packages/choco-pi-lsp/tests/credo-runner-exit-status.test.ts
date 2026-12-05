@@ -48,7 +48,7 @@ async function runCredoWithFakeMix(stdout: string, exitCode: number): Promise<Ru
     process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
     const pi = { getFlag: (): boolean => false };
     const inputs = await loadDispatchFileInputs(filePath, projectDir);
-    return await credoRunner.run(createDispatchContext(projectDir, pi, new FactStore(), inputs));
+    return await credoRunner.run(createDispatchContext(pi, new FactStore(), inputs));
   } finally {
     process.env.PATH = originalPath;
     await rm(dir, { recursive: true, force: true });

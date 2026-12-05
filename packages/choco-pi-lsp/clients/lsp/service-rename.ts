@@ -3,8 +3,8 @@ import path from "node:path";
 import { pathToFileURL, URL } from "node:url";
 import { logLatency } from "../latency-logger.ts";
 import { withTimeout } from "../deadline-utils.ts";
-import { normalizeMapKey } from "../path-utils.ts";
-import { recordLspMutation, type LspMutationContext } from "../lsp-mutation.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
+import { recordLspMutationAsync, type LspMutationContext } from "../lsp-mutation.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getLanguageId } from "./language.ts";
 import type { LSPClientInfo } from "./client.ts";
@@ -44,7 +44,7 @@ export function destinationUriPreservingSpelling(
     const canonicalDestination = () => `${original.protocol}//${authority}${canonical.pathname}`;
     const oldParent = path.resolve(path.dirname(oldFilePath));
     const newParent = path.resolve(path.dirname(newFilePath));
-    if (normalizeMapKey(oldParent) !== normalizeMapKey(newParent)) {
+    if (normalizeFilePathLexical(oldParent) !== normalizeFilePathLexical(newParent)) {
       return canonicalDestination();
     }
     const slash = original.pathname.lastIndexOf("/");
@@ -150,7 +150,7 @@ export async function renameFile(
 
   const files = [...new Set([...applied.files, oldFilePath, newFilePath])];
   if (request.mutationContext) {
-    recordLspMutation(request.mutationContext, {
+    await recordLspMutationAsync(request.mutationContext, {
       results: [combinedRenameEdit(applied, renameApplied, files)],
       status: "success",
     });
@@ -239,7 +239,7 @@ async function applyWillRenameEdits(
   } catch (err) {
     const partial = mutationContext ? partialAppliedWorkspaceEdit(err) : undefined;
     if (mutationContext && partial) {
-      recordLspMutation(mutationContext, { results: [partial], status: "failed" });
+      await recordLspMutationAsync(mutationContext, { results: [partial], status: "failed" });
     }
     throw err;
   }
@@ -291,7 +291,7 @@ async function closeOpenDocuments(
   );
   if (closeFailures.length === 0) return;
   if (request.mutationContext) {
-    recordLspMutation(request.mutationContext, {
+    await recordLspMutationAsync(request.mutationContext, {
       results: [applied],
       status: "failed",
     });
@@ -341,7 +341,7 @@ async function applyFileRename(
     return await applyWorkspaceEdit(fileRenameEdit(request), request.cwd, { observe: false });
   } catch (err) {
     if (request.mutationContext) {
-      recordLspMutation(request.mutationContext, {
+      await recordLspMutationAsync(request.mutationContext, {
         results: [applied],
         status: "failed",
       });

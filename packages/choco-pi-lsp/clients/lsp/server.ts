@@ -20,17 +20,17 @@ import {
   isAtOrAboveHomeDir,
   isFullyQualified,
   isWindowsPath,
-  normalizeMapKey,
-  pathsEqual,
+  normalizeFilePathAsync,
+  normalizeFilePathLexical,
 } from "../path-utils.ts";
 import { ensureTool, getToolEnvironment, getToolPath } from "../installer/index.ts";
-import { resolveOpengrepConfig } from "../opengrep-config.ts";
+import { resolveOpengrepConfigAsync } from "../opengrep-config.ts";
 import { buildOpengrepInitialization } from "../opengrep-runtime.ts";
 import { isZizmorAuditTarget, resolveZizmorGitHubToken } from "../zizmor-config.ts";
 import { logLatency } from "../latency-logger.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
-import { findLocalSgconfig, resolveBaselineSgconfig } from "../sgconfig.ts";
-import { findLocalTyposConfig } from "../typos-config.ts";
+import { findLocalSgconfigAsync, resolveBaselineSgconfigAsync } from "../sgconfig.ts";
+import { findLocalTyposConfigAsync } from "../typos-config.ts";
 import { resolvePackagePath } from "../package-root.ts";
 import { pathExists } from "../path-exists.ts";
 import { resolveAstGrepNativeExe } from "./wait-policy/index.ts";
@@ -112,7 +112,7 @@ export function enforceLspRootCeiling(root: string, sessionCwd: string, filePath
   }
   if (isSameOrWithin(resolvedCwd, resolvedRoot)) return resolvedRoot;
 
-  const logKey = `${normalizeMapKey(resolvedCwd)}:${normalizeMapKey(resolvedRoot)}`;
+  const logKey = `${normalizeFilePathLexical(resolvedCwd)}:${normalizeFilePathLexical(resolvedRoot)}`;
   if (!loggedRootCeilingClamps.has(logKey)) {
     loggedRootCeilingClamps.add(logKey);
     logSessionStart(
@@ -916,7 +916,7 @@ export function NearestRoot(
 
   return async (file: string): Promise<string | undefined> => {
     const startDir = path.resolve(path.dirname(file));
-    const dirKey = normalizeMapKey(startDir);
+    const dirKey = normalizeFilePathLexical(startDir);
 
     const cached = cache.get(dirKey);
     if (cached !== undefined) return cached;
@@ -1660,9 +1660,10 @@ async function declaresMavenModule(
     const content = stripXmlComments(await readFile(parentPomPath, "utf-8"));
     const modulesBlock = /<modules>([\s\S]*?)<\/modules>/.exec(content);
     if (!modulesBlock) return false;
-    const resolvedChild = path.resolve(childDir);
+    const canonicalChild = await normalizeFilePathAsync(path.resolve(childDir));
     for (const match of modulesBlock[1].matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
-      if (pathsEqual(path.resolve(parentDir, match[1]), resolvedChild)) return true;
+      const canonicalModule = await normalizeFilePathAsync(path.resolve(parentDir, match[1]));
+      if (canonicalModule === canonicalChild) return true;
     }
     return false;
   } catch {
@@ -2483,8 +2484,8 @@ const OPENGREP_EXTENSIONS: readonly string[] = Array.from(
   new Set(OPENGREP_KINDS.flatMap(extensionsForKind)),
 );
 
-function opengrepInitialization(root: string): InitializationConfig {
-  const resolved = resolveOpengrepConfig(root, { enabled: true });
+async function opengrepInitialization(root: string): Promise<InitializationConfig> {
+  const resolved = await resolveOpengrepConfigAsync(root, { enabled: true });
   return buildOpengrepInitialization(resolved.configArg ?? "auto");
 }
 
@@ -2507,7 +2508,7 @@ export const OpengrepServer: LSPServerInfo = {
       options?.allowInstall,
     );
     if (!launched) return undefined;
-    return { ...launched, initialization: opengrepInitialization(root) };
+    return { ...launched, initialization: await opengrepInitialization(root) };
   },
   autoInstall: async () => Boolean(await ensureTool("opengrep")),
 };
@@ -2553,10 +2554,10 @@ export const AstGrepServer: LSPServerInfo = {
   notifyInflightLimit: 4,
   initializeTimeoutMs: 15000,
   async spawn(root, options) {
-    const projectSgconfig = findLocalSgconfig(root);
+    const projectSgconfig = await findLocalSgconfigAsync(root);
     let args = ["lsp"];
     if (!projectSgconfig) {
-      const baseline = resolveBaselineSgconfig(root);
+      const baseline = await resolveBaselineSgconfigAsync(root);
       if (baseline) args = ["lsp", "--config", baseline];
     }
     const nativeExe = resolveAstGrepNativeExe();
@@ -2602,8 +2603,8 @@ const TYPOS_EXTENSIONS: readonly string[] = Array.from(
   new Set([...OPENGREP_EXTENSIONS, ...KIND_EXTENSIONS.markdown]),
 );
 
-function typosInitialization(root: string): InitializationConfig | undefined {
-  const localConfig = findLocalTyposConfig(root);
+async function typosInitialization(root: string): Promise<InitializationConfig | undefined> {
+  const localConfig = await findLocalTyposConfigAsync(root);
   if (localConfig) {
     logLatency({
       type: "phase",
@@ -2645,7 +2646,7 @@ export const TyposServer: LSPServerInfo = {
       options?.allowInstall,
     );
     if (!launched) return undefined;
-    const initialization = typosInitialization(root);
+    const initialization = await typosInitialization(root);
     return initialization ? { ...launched, initialization } : launched;
   },
   autoInstall: async () => Boolean(await ensureTool("typos-lsp")),

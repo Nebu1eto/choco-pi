@@ -22,7 +22,7 @@ import { resetLSPService } from "../clients/lsp/index.ts";
 import { warmLspService } from "../clients/lsp-lazy.ts";
 import { sweepOrphans, sweepUntrackedOrphans } from "../clients/instance-reaper.ts";
 import {
-  deregisterInstance,
+  deregisterInstanceAsync,
   readInstanceRegistry,
   registerInstance,
 } from "../clients/instance-registry.ts";
@@ -60,6 +60,7 @@ import {
   log,
   notifyUi,
   settleAsync,
+  snapshotSessionOwner,
 } from "./shared.ts";
 import type { LazyToolRegistration } from "./tool-registrations.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
@@ -81,10 +82,8 @@ function invalidateSessionOwnership(activation: ExtensionActivation): void {
 }
 
 function claimSessionOwnership(activation: ExtensionActivation): () => boolean {
-  const { activationState } = activation;
   invalidateSessionOwnership(activation);
-  const sessionToken = activationState.sessionToken;
-  return () => activationState.sessionToken === sessionToken;
+  return snapshotSessionOwner(activation.activationState);
 }
 
 function startBackgroundWarmups(): void {
@@ -228,7 +227,10 @@ async function runSessionStartHandler(
   });
 }
 
-function adoptForkedWidgetState(activation: ExtensionActivation, start: PrimarySessionStart): void {
+async function adoptForkedWidgetState(
+  activation: ExtensionActivation,
+  start: PrimarySessionStart,
+): Promise<void> {
   const { activationState, runtime } = activation;
   const { stableSessionId } = start;
   const snapshot = activationState.pendingForkSnapshot;
@@ -237,11 +239,12 @@ function adoptForkedWidgetState(activation: ExtensionActivation, start: PrimaryS
   importWidgetState(snapshot);
   const forkedFileCount = snapshot.files.length;
   activationState.pendingForkSnapshot = undefined;
-  let forkReadImport: { imported: number; dropped: number } | undefined;
-  if (activationState.pendingForkReadGuard) {
-    forkReadImport = runtime.readGuard.importState(activationState.pendingForkReadGuard);
-    activationState.pendingForkReadGuard = undefined;
-  }
+  const pendingReadGuard = activationState.pendingForkReadGuard;
+  activationState.pendingForkReadGuard = undefined;
+  const forkReadImport = pendingReadGuard
+    ? await runtime.readGuard.importStateAsync(pendingReadGuard)
+    : undefined;
+  if (!start.isOwner()) return;
   if (stableSessionId) {
     void saveSessionState(
       start.cwd,
@@ -297,21 +300,22 @@ async function rehydratePersistedWidgetState(
   if (!start.isOwner()) return;
   const dropped = persisted.widget.files.length - fresh.files.length;
   importWidgetState(fresh);
-  const readImport = activation.runtime.readGuard.importState(persisted.readGuard);
+  const readImport = await activation.runtime.readGuard.importStateAsync(persisted.readGuard);
+  if (!start.isOwner()) return;
   dbg(
     `session_start: ${reasonLabel} ${stableSessionId} — rehydrated ${fresh.files.length} file(s)` +
       rehydratedStateSummary(dropped, readImport),
   );
 }
 
-function restoreWidgetStateInPlace(
+async function restoreWidgetStateInPlace(
   activation: ExtensionActivation,
   start: PrimarySessionStart,
-): boolean {
+): Promise<boolean> {
   const { activationState } = activation;
   const startMode = sessionStartMode(start.sessionReason, !!activationState.pendingForkSnapshot);
   if (startMode === "fork" && activationState.pendingForkSnapshot) {
-    adoptForkedWidgetState(activation, start);
+    await adoptForkedWidgetState(activation, start);
     return true;
   }
   if (startMode === "keep") {
@@ -358,7 +362,9 @@ async function startPrimarySession(
     sessionId: stableSessionId,
     reason: sessionReason,
   });
-  if (!restoreWidgetStateInPlace(activation, start)) {
+  const restoredInPlace = await restoreWidgetStateInPlace(activation, start);
+  if (!start.isOwner()) return;
+  if (!restoredInPlace) {
     await rehydratePersistedWidgetState(activation, start);
     if (!start.isOwner()) return;
   }
@@ -438,7 +444,7 @@ export function registerSessionStartHooks(
 
 export function registerSessionShutdown(activation: ExtensionActivation): void {
   const { pi, runtime, contextInjectionHistory } = activation;
-  pi.on("session_shutdown", (_event: RuntimeValue, ctx: RuntimeValue) => {
+  pi.on("session_shutdown", async (_event: RuntimeValue, ctx: RuntimeValue) => {
     const stableSessionId = getStableSessionId(ctx);
     contextInjectionHistory.clear(stableSessionId);
     const shutdownClassification = noteSessionShutdown(ctx, stableSessionId);
@@ -452,7 +458,7 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
     clearCachePrefixSession(stableSessionId);
 
     cancelLSPIdleReset();
-    deregisterInstance();
+    const deregistration = deregisterInstanceAsync();
     resetLSPService({
       fast: true,
       processExiting: true,
@@ -461,5 +467,6 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
     releaseIdleEvictionTimers();
     emitBusEventRollupAtSessionEnd(runtime.projectRoot);
     dumpActiveHandles("session_shutdown");
+    await deregistration;
   });
 }

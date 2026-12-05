@@ -6,11 +6,11 @@ import { logExtension } from "../../extension-log.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { type LspMutationContext, newLspMutationCorrelationId } from "../../lsp-mutation.ts";
 import { applyWorkspaceEdit } from "../edits.ts";
-import { normalizeMapKey, uriToPath } from "../../path-utils.ts";
+import { normalizeFilePathLexical, uriToPathAsync } from "../../path-utils.ts";
 import { getStrategy } from "../wait-policy/index.ts";
 import {
-  clearAllWorkspaceDiagnosticsCaches,
-  clearWorkspaceDiagnosticsCache,
+  clearAllWorkspaceDiagnosticsCachesAsync,
+  clearWorkspaceDiagnosticsCacheAsync,
 } from "../workspace-diagnostics-cache.ts";
 import { applyDynamicCapabilities, resolveConfigurationSection } from "./capabilities.ts";
 import { REFRESH_REPULL_CONCURRENCY, mapWithConcurrency } from "./constants.ts";
@@ -50,6 +50,8 @@ interface PushPublication {
 
 type PushSettleSource = "first-push" | "quiet-window" | "publication";
 
+const publishIngressTails = new WeakMap<LSPClientState, Promise<void>>();
+
 type DynamicRegistrationEntry = NonNullable<DynamicRegistrationParams["registrations"]>[number];
 
 type RegistrationOptions = NonNullable<DynamicRegistrationEntry["registerOptions"]>;
@@ -85,7 +87,7 @@ export function setupIncomingHandlers(
   connection.onNotification(
     "textDocument/publishDiagnostics",
     (params: PublishDiagnosticsParams) => {
-      handlePublishDiagnostics(state, params);
+      enqueuePublishDiagnostics(state, params);
     },
   );
   connection.onRequest("workspace/workspaceFolders", () => [
@@ -106,15 +108,41 @@ export function setupIncomingHandlers(
   );
   connection.onRequest("window/workDoneProgress/create", async () => {});
   const refreshRepull = new RefreshRepullQueue(state);
-  connection.onRequest("workspace/diagnostic/refresh", () => {
-    handleDiagnosticRefresh(state, refreshRepull);
+  connection.onRequest("workspace/diagnostic/refresh", async () => {
+    await handleDiagnosticRefresh(state, refreshRepull);
     return null;
   });
 }
 
-function handlePublishDiagnostics(state: LSPClientState, params: PublishDiagnosticsParams): void {
+function isClientGone(state: LSPClientState): boolean {
+  return state.isDestroyed || state.connectionDisposed;
+}
+
+function enqueuePublishDiagnostics(state: LSPClientState, params: PublishDiagnosticsParams): void {
   const receivedAt = Date.now();
-  const normalizedPath = normalizeMapKey(uriToPath(params.uri));
+  const canonicalPath = uriToPathAsync(params.uri);
+  const previous = publishIngressTails.get(state) ?? Promise.resolve();
+  const next = previous.then(async () => {
+    const filePath = await canonicalPath;
+    if (isClientGone(state)) return;
+    try {
+      handlePublishDiagnostics(state, params, normalizeFilePathLexical(filePath), receivedAt);
+    } catch (err) {
+      logExtension({
+        subsystem: "lsp-pub",
+        message: `server=${state.serverId} publishDiagnostics handler failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+  publishIngressTails.set(state, next);
+}
+
+function handlePublishDiagnostics(
+  state: LSPClientState,
+  params: PublishDiagnosticsParams,
+  normalizedPath: string,
+  receivedAt: number,
+): void {
   if (state.closedDocuments?.has(normalizedPath)) return;
   const diagnostics = normalizeLspDiagnostics(params.diagnostics ?? []);
   const version = params.version;
@@ -372,13 +400,17 @@ function resolveConfigurationItems(
   return items.map((item) => resolveConfigurationSection(initialization, item?.section));
 }
 
-function handleDiagnosticRefresh(state: LSPClientState, refreshRepull: RefreshRepullQueue): void {
+async function handleDiagnosticRefresh(
+  state: LSPClientState,
+  refreshRepull: RefreshRepullQueue,
+): Promise<void> {
   state.workspacePullResultCache.clear();
-  clearAllWorkspaceDiagnosticsCaches();
-  clearWorkspaceDiagnosticsCache(state.root);
   for (const normalizedPath of state.openDocuments) {
     clearDiagnosticsForPath(state, normalizedPath);
   }
+  await clearAllWorkspaceDiagnosticsCachesAsync();
+  await clearWorkspaceDiagnosticsCacheAsync(state.root);
+  if (isClientGone(state)) return;
   if (state.workspaceDiagnosticsSupport.mode === "pull" && state.openDocuments.size > 0) {
     refreshRepull.request();
   }
@@ -420,7 +452,8 @@ async function repullOpenDocuments(state: LSPClientState): Promise<void> {
   try {
     await mapWithConcurrency(toRepull, REFRESH_REPULL_CONCURRENCY, async (normalizedPath) => {
       const uri = state.openDocumentUris?.get(normalizedPath);
-      const filePath = uri ? uriToPath(uri) : normalizedPath;
+      const filePath = uri ? await uriToPathAsync(uri) : normalizedPath;
+      if (isClientGone(state)) return;
       await clientRequestPullDiagnostics(state, filePath);
     });
   } catch (err) {

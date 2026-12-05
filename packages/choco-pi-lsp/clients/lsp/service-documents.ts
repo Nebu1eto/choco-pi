@@ -1,4 +1,4 @@
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getLanguageId } from "./language.ts";
 import { checkDestroyed, resolveServerRoot, withClientForFileUse } from "./service-clients.ts";
@@ -48,7 +48,7 @@ export function recentTouchKey(
   clientScope: LSPTouchClientScope,
   serverId: string,
 ): string {
-  return `${normalizeMapKey(filePath)}:${clientScope}:${serverId}`;
+  return `${normalizeFilePathLexical(filePath)}:${clientScope}:${serverId}`;
 }
 
 export function markTouched(
@@ -83,7 +83,7 @@ export async function notifyExternalFileChange(
   for (const server of getServersForFileWithConfig(filePath)) {
     const root = await resolveServerRoot(core, server, filePath);
     if (!root) continue;
-    const key = `${server.id}:${normalizeMapKey(root)}`;
+    const key = `${server.id}:${normalizeFilePathLexical(root)}`;
     const existing = core.state.clients.get(key);
     if (existing?.isAlive()) {
       existing.notify.watchedFileChange(filePath, type);

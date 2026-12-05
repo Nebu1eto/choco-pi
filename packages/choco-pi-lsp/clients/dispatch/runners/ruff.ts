@@ -2,7 +2,11 @@ import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema"
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { stripAnsi } from "../../sanitize.ts";
-import { getAutofixCapability, getLinterPolicyForCwd, ruffConfigArgs } from "../../tool-policy.ts";
+import {
+  getAutofixCapability,
+  getLinterPolicyForCwdAsync,
+  ruffConfigArgsAsync,
+} from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { nonEmpty } from "../utils/falsy-fallback.ts";
@@ -69,7 +73,7 @@ const ruffRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("ruff-lint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
@@ -78,7 +82,7 @@ const ruffRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const configArgs = ruffConfigArgs(cwd);
+    const configArgs = await ruffConfigArgsAsync(cwd);
 
     const checkResult = await safeSpawnAsync(
       cmd,

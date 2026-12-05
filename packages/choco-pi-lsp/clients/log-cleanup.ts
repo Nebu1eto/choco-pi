@@ -1,11 +1,10 @@
-import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
 import { getRegisteredLogFiles } from "./ndjson-logger.ts";
 import { pathExists } from "./path-exists.ts";
-import { pathsEqual } from "./path-utils.ts";
+import { pathsEqualLexical } from "./path-utils.ts";
 
 type CleanupOldLogsResultContract = { deleted: string[]; errors: string[] };
 type RotateLogIfNeededResultContract = { rotated: boolean; newFile?: string };
@@ -53,7 +52,7 @@ function isUnrotatedLogName(entry: string): boolean {
 function registeredLogNames(dir: string): Set<string> {
   const names = new Set<string>();
   for (const absPath of getRegisteredLogFiles()) {
-    if (pathsEqual(path.dirname(absPath), dir)) {
+    if (pathsEqualLexical(path.dirname(absPath), dir)) {
       names.add(path.basename(absPath));
     }
   }
@@ -277,100 +276,4 @@ export async function getLogStorageSummary(): Promise<GetLogStorageSummaryResult
   let totalMB = 0;
   for (const file of files) totalMB += file.sizeMB;
   return { totalMB, files };
-}
-
-function getFileAgeDaysSync(filePath: string): number {
-  try {
-    return (Date.now() - fsSync.statSync(filePath).mtime.getTime()) / MS_PER_DAY;
-  } catch {
-    return 0;
-  }
-}
-
-function getFileSizeMBSync(filePath: string): number {
-  try {
-    return fsSync.statSync(filePath).size / BYTES_PER_MB;
-  } catch {
-    return 0;
-  }
-}
-
-function cleanupOldLogsSync(
-  directory: string,
-  pattern: RegExp,
-  maxAge: number,
-): CleanupOldLogsResultContract {
-  const result: CleanupOldLogsResultContract = { deleted: [], errors: [] };
-  try {
-    if (!fsSync.existsSync(directory)) return result;
-    for (const file of fsSync.readdirSync(directory)) {
-      if (!pattern.test(file)) continue;
-      const filePath = path.join(directory, file);
-      if (getFileAgeDaysSync(filePath) <= maxAge) continue;
-      try {
-        fsSync.unlinkSync(filePath);
-        result.deleted.push(file);
-      } catch (err) {
-        result.errors.push(`${file}: ${String(err)}`);
-      }
-    }
-  } catch (err) {
-    result.errors.push(`Directory read failed: ${String(err)}`);
-  }
-  return result;
-}
-
-function addUnrotatedLogNamesSync(dir: string, names: Set<string>): void {
-  if (!fsSync.existsSync(dir)) return;
-  for (const entry of fsSync.readdirSync(dir)) {
-    if (isUnrotatedLogName(entry)) names.add(entry);
-  }
-}
-
-function getManagedLogFilesSync(): string[] {
-  const names = registeredLogNames(LOG_DIR);
-  try {
-    addUnrotatedLogNamesSync(LOG_DIR, names);
-  } catch {}
-  return sortedLogNames(names);
-}
-
-function rotateLogIfNeededSync(logFile: string, maxSize: number): RotateLogIfNeededResultContract {
-  if (getFileSizeMBSync(logFile) < maxSize) return { rotated: false };
-  try {
-    const backupFile = rotationBackupFile(logFile);
-    fsSync.renameSync(logFile, backupFile);
-    fsSync.writeFileSync(logFile, "", "utf8");
-    return { rotated: true, newFile: backupFile };
-  } catch {
-    return { rotated: false };
-  }
-}
-
-export function runLogCleanup(dbg?: (msg: string) => void): RunLogCleanupResultContract {
-  const config = getConfig();
-  const dailyLogs = cleanupOldLogsSync(LOGS_SUBDIR, /\.jsonl$/, config.retentionDays);
-  const rotatedLogs = cleanupOldLogsSync(LOG_DIR, ROTATED_BACKUP_RE, config.retentionDays);
-  let rotated = 0;
-  for (const name of getManagedLogFilesSync()) {
-    const logFile = path.join(LOG_DIR, name);
-    const rotation = rotateLogIfNeededSync(logFile, config.maxSizeMB);
-    if (!rotation.rotated) continue;
-    rotated++;
-    if (rotation.newFile) {
-      dbg?.(rotationMessage(logFile, rotation.newFile, getFileSizeMBSync(rotation.newFile)));
-    }
-  }
-  const report = cleanupReport(
-    config,
-    dailyLogs.deleted.length,
-    rotatedLogs.deleted.length,
-    rotated,
-  );
-  reportCleanupErrors(dbg, dailyLogs, rotatedLogs);
-  return {
-    cleaned: dailyLogs.deleted.length + rotatedLogs.deleted.length,
-    rotated,
-    report,
-  };
 }

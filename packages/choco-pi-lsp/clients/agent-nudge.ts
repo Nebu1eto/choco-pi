@@ -1,7 +1,7 @@
 import { arr, compile, lit, obj, oneOf, str } from "@earendil-works/pi-schema";
 import type { FilesTouchedPayload } from "./bus-publish.ts";
 import { logLatency } from "./latency-logger.ts";
-import { normalizeMapKey } from "./path-utils.ts";
+import { normalizeFilePathLexical } from "./path-utils.ts";
 import type { ReadGuard } from "./read-guard.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -63,7 +63,7 @@ function recordTouchedEvent(
       continue;
     }
 
-    const mapKey = normalizeMapKey(rawPath);
+    const mapKey = normalizeFilePathLexical(rawPath);
     const existing = _touched.get(mapKey);
     if (existing) {
       existing.reasons.add(payload.reason);
@@ -85,7 +85,7 @@ export function recordCrossProcessTouches(
 ): void {
   if (!isAgentNudgeEnabled()) return;
   for (const entry of entries) {
-    const mapKey = normalizeMapKey(entry.path);
+    const mapKey = normalizeFilePathLexical(entry.path);
     const existing = _touched.get(mapKey);
     if (existing) {
       existing.reasons.add(entry.reason);
@@ -102,7 +102,7 @@ export function recordCrossProcessTouches(
 }
 
 export function noteAuthoritativeContentAttachment(filePath: string, attached: boolean): void {
-  const entry = _touched.get(normalizeMapKey(filePath));
+  const entry = _touched.get(normalizeFilePathLexical(filePath));
   if (entry) entry.contentDelivered = attached;
 }
 

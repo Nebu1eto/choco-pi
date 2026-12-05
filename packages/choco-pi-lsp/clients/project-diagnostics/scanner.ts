@@ -39,7 +39,7 @@ import {
   getSharedTreeSitterClient,
   isTreeSitterWasmAborted,
 } from "../tree-sitter-shared.ts";
-import { PROJECT_DIAGNOSTICS_CACHE_VERSION, saveProjectDiagnosticsSnapshot } from "./cache.ts";
+import { PROJECT_DIAGNOSTICS_CACHE_VERSION, saveProjectDiagnosticsSnapshotAsync } from "./cache.ts";
 import type {
   ProjectDiagnostic,
   ProjectDiagnosticsScanOptions,
@@ -140,7 +140,7 @@ async function createScanSession(
 ): Promise<ProjectScanSession> {
   const client = getSharedTreeSitterClient() ?? undefined;
   client?.ensureTreeCacheCapacity(fileCount);
-  const treeSitterReady = !!client && client.isAvailable() && (await client.init());
+  const treeSitterReady = !!client && (await client.isAvailableAsync()) && (await client.init());
   const queryMap = treeSitterReady ? await queryLoader.loadQueries(cwd) : undefined;
   const facts = new FactStore();
   const sgModule = await loadSg();
@@ -222,7 +222,7 @@ async function scanFactRulesFile(
   facts.setFileFact(filePath, "file.content", content);
   await loadDispatchProjectConfig(filePath, session.cwd);
   const inputs = await loadDispatchFileInputs(filePath, session.cwd);
-  const ctx = createDispatchContext(session.cwd, session.pi, facts, {
+  const ctx = createDispatchContext(session.pi, facts, {
     ...inputs,
     blockingOnly: false,
   });
@@ -552,6 +552,6 @@ export async function scanProjectDiagnostics(
   applyCollectionStats(snapshot, collected);
   if (scan.wasmAborted) markWasmAborted(snapshot, cwd, scan.filesScanned, files.length);
   if (signal?.aborted || options.files || scan.wasmAborted) return snapshot;
-  saveProjectDiagnosticsSnapshot(cwd, snapshot);
+  await saveProjectDiagnosticsSnapshotAsync(cwd, snapshot);
   return snapshot;
 }

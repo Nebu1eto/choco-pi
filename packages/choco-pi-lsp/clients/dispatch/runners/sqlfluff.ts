@@ -1,7 +1,7 @@
 import { arr, obj, opt, str, compile, type Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwd, hasSqlfluffConfig } from "../../tool-policy.ts";
+import { getLinterPolicyForCwdAsync, hasSqlfluffConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
@@ -10,8 +10,6 @@ import {
 } from "./utils/runner-helpers.ts";
 
 const sqlfluff = createAvailabilityChecker("sqlfluff", ".exe");
-
-export { hasSqlfluffConfig };
 
 const SqlfluffViolationSchema = obj(
   {
@@ -125,11 +123,11 @@ const sqlfluffRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = getLinterPolicyForCwd(ctx.filePath, cwd);
+    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
     if (policy && !policy.preferredRunners.includes("sqlfluff")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
-    const hasConfig = hasSqlfluffConfig(cwd);
+    const hasConfig = await hasSqlfluffConfigAsync(cwd);
     if (!hasConfig) {
       ctx.log("sqlfluff: no config detected, using ANSI dialect defaults");
     }

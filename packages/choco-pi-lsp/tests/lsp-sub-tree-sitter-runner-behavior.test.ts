@@ -84,7 +84,7 @@ async function createWorkspace(): Promise<string> {
 async function runOn(dir: string, name: string, options: RunOptions = {}): Promise<RunnerResult> {
   const filePath = path.join(dir, name);
   const facts = new FactStore();
-  const ctx = createDispatchContext(dir, { getFlag: () => undefined }, facts, {
+  const ctx = createDispatchContext({ getFlag: () => undefined }, facts, {
     ...(await loadDispatchFileInputs(filePath, dir)),
     blockingOnly: options.blockingOnly,
     modifiedRanges: options.modifiedRanges,

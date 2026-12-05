@@ -6,7 +6,7 @@ import { bool, obj, opt, compile } from "@earendil-works/pi-schema";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { PathKeyedMap } from "../../path-keyed-map.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
+import { normalizeFilePathLexical } from "../../path-utils.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../../project-lsp-config.ts";
 import { getProjectTrustState, projectTrustDenialReason } from "../../project-trust.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
@@ -20,7 +20,7 @@ import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/ru
 
 const helm = createAvailabilityChecker("helm", ".exe");
 
-const inFlightByChartRoot = new PathKeyedMap<Promise<RunnerResult>>(normalizeMapKey);
+const inFlightByChartRoot = new PathKeyedMap<Promise<RunnerResult>>(normalizeFilePathLexical);
 
 const RENDER_TIMEOUT_MS = 30_000;
 const MAX_RENDERED_FILES = 400;

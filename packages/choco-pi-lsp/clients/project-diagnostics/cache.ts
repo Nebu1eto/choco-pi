@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { getProjectDataDir, getProjectDataDirAsync } from "../file-utils.ts";
 import { writeFileAtomic, writeFileAtomicAsync } from "../atomic-write.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
-import { readJsonCache, readJsonCacheAsync } from "../json-cache-read.ts";
+import { readJsonCacheAsync } from "../json-cache-read.ts";
 import { MTIME_DRIFT_TOLERANCE_MS } from "../blocker-freshness.ts";
 import type { LspBoundaryValue } from "../runtime-guards.ts";
 import type { ProjectDiagnosticsDeltaReport, ProjectDiagnosticsSnapshot } from "./types.ts";
@@ -46,12 +46,6 @@ async function writeCacheFile(
   await writeFileAtomicAsync(filePath, JSON.stringify(value, null, 2));
 }
 
-export function loadProjectDiagnosticsSnapshot(
-  cwd: string,
-): ProjectDiagnosticsSnapshot | undefined {
-  return readJsonCache(cachePath(cwd, SNAPSHOT_CACHE_FILE), parseSnapshot);
-}
-
 export async function loadProjectDiagnosticsSnapshotAsync(
   cwd: string,
 ): Promise<ProjectDiagnosticsSnapshot | undefined> {
@@ -74,25 +68,10 @@ export function saveProjectDiagnosticsSnapshotAsync(
   return writeCacheFile(cwd, SNAPSHOT_CACHE_FILE, snapshot);
 }
 
-export function loadProjectDiagnosticsDeltaReport(
-  cwd: string,
-): ProjectDiagnosticsDeltaReport | undefined {
-  return readJsonCache(cachePath(cwd, DELTA_CACHE_FILE), parseDeltaReport);
-}
-
 export async function loadProjectDiagnosticsDeltaReportAsync(
   cwd: string,
 ): Promise<ProjectDiagnosticsDeltaReport | undefined> {
   return readJsonCacheAsync(await cachePathAsync(cwd, DELTA_CACHE_FILE), parseDeltaReport);
-}
-
-export function writeProjectDiagnosticsDeltaReport(
-  cwd: string,
-  report: ProjectDiagnosticsDeltaReport,
-): void {
-  const filePath = cachePath(cwd, DELTA_CACHE_FILE);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileAtomic(filePath, JSON.stringify(report, null, 2));
 }
 
 export function writeProjectDiagnosticsDeltaReportAsync(
@@ -100,32 +79,6 @@ export function writeProjectDiagnosticsDeltaReportAsync(
   report: ProjectDiagnosticsDeltaReport,
 ): Promise<void> {
   return writeCacheFile(cwd, DELTA_CACHE_FILE, report);
-}
-
-export function reconcileProjectDiagnosticsSnapshot(snapshot: ProjectDiagnosticsSnapshot) {
-  const scannedAtMs = Date.parse(snapshot.scannedAt);
-  if (!Number.isFinite(scannedAtMs)) return { snapshot, staleDropped: 0 };
-
-  const staleByFile = new Map<string, boolean>();
-  const isStale = (filePath: string): boolean => {
-    const cached = staleByFile.get(filePath);
-    if (cached !== undefined) return cached;
-    let stale: boolean;
-    try {
-      stale = fs.statSync(filePath).mtimeMs > scannedAtMs + MTIME_DRIFT_TOLERANCE_MS;
-    } catch {
-      stale = true;
-    }
-    staleByFile.set(filePath, stale);
-    return stale;
-  };
-
-  const kept = snapshot.diagnostics.filter((d) => !isStale(d.filePath));
-  if (kept.length === snapshot.diagnostics.length) {
-    return { snapshot, staleDropped: 0 };
-  }
-  const staleDropped = [...staleByFile.values()].filter(Boolean).length;
-  return { snapshot: { ...snapshot, diagnostics: kept }, staleDropped };
 }
 
 export async function reconcileProjectDiagnosticsSnapshotAsync(

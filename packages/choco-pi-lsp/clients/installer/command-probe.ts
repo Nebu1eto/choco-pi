@@ -9,7 +9,7 @@ import { debugLog, installerPlatform } from "./installer-env.ts";
 
 const pathWalkMemo = new Map<string, boolean>();
 
-function hashSync(value: string): string {
+function fnv1aHash(value: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < value.length; i += 1) {
     hash ^= value.charCodeAt(i);
@@ -58,7 +58,7 @@ export async function isSpawnableCommand(command: string): Promise<boolean> {
   if (/[\\/]/.test(command)) {
     return isNonEmptyFile(command);
   }
-  const memoKey = `${command}:${hashSync(process.env.PATH ?? "")}`;
+  const memoKey = `${command}:${fnv1aHash(process.env.PATH ?? "")}`;
   if (pathWalkMemo.has(memoKey)) return pathWalkMemo.get(memoKey) ?? false;
   const isSpawnable = await isCommandAvailable(command);
   pathWalkMemo.set(memoKey, isSpawnable);

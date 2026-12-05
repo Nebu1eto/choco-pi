@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import type { CacheManager, ModifiedRange } from "./cache-manager.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
-import { toRunnerDisplayPath } from "./dispatch/runner-context.ts";
-import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { toRunnerDisplayPath, toRunnerDisplayPathAsync } from "./dispatch/runner-context.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
 export interface CodeQualityWarningRecord {
@@ -116,16 +116,19 @@ function lineInModifiedRanges(line: number | undefined, ranges: ModifiedRange[])
   return ranges.some((range) => line >= range.start - 2 && line <= range.end + 2);
 }
 
-export function recordFromCodeQualityDiagnostic(
+function isCodeQualityCandidate(diagnostic: Diagnostic): boolean {
+  if (diagnostic.semantic !== "warning" && diagnostic.semantic !== "none") return false;
+  if (diagnostic.severity === "error") return false;
+  if (diagnostic.fixable || diagnostic.fixSuggestion || diagnostic.autoFixAvailable) return false;
+  return true;
+}
+
+function codeQualityRecordFor(
   diagnostic: Diagnostic,
   cwd: string,
-): CodeQualityWarningRecord | undefined {
-  if (diagnostic.semantic !== "warning" && diagnostic.semantic !== "none") return undefined;
-  if (diagnostic.severity === "error") return undefined;
-  if (diagnostic.fixable || diagnostic.fixSuggestion || diagnostic.autoFixAvailable)
-    return undefined;
-
-  const filePath = path.resolve(cwd, diagnostic.filePath);
+  filePath: string,
+  displayPath: string,
+): CodeQualityWarningRecord {
   return {
     id: createCodeQualityWarningId({
       cwd,
@@ -137,7 +140,7 @@ export function recordFromCodeQualityDiagnostic(
       line: diagnostic.line,
     }),
     filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
+    displayPath,
     line: diagnostic.line,
     column: diagnostic.column,
     severity: codeQualitySeverity(diagnostic.severity),
@@ -150,12 +153,31 @@ export function recordFromCodeQualityDiagnostic(
   };
 }
 
+export function recordFromCodeQualityDiagnostic(
+  diagnostic: Diagnostic,
+  cwd: string,
+): CodeQualityWarningRecord | undefined {
+  if (!isCodeQualityCandidate(diagnostic)) return undefined;
+  const filePath = path.resolve(cwd, diagnostic.filePath);
+  return codeQualityRecordFor(diagnostic, cwd, filePath, toRunnerDisplayPath(cwd, filePath));
+}
+
+export async function recordFromCodeQualityDiagnosticAsync(
+  diagnostic: Diagnostic,
+  cwd: string,
+): Promise<CodeQualityWarningRecord | undefined> {
+  if (!isCodeQualityCandidate(diagnostic)) return undefined;
+  const filePath = path.resolve(cwd, diagnostic.filePath);
+  const displayPath = await toRunnerDisplayPathAsync(cwd, filePath);
+  return codeQualityRecordFor(diagnostic, cwd, filePath, displayPath);
+}
+
 function codeQualitySeverity(severity: string | undefined): "hint" | "info" | "warning" {
   if (severity === "hint") return "hint";
   return severity === "info" ? "info" : "warning";
 }
 
-export function buildCodeQualityWarningsReport(args: {
+interface CodeQualityWarningsReportArgs {
   cwd: string;
   sessionId: string;
   turnIndex: number;
@@ -165,8 +187,13 @@ export function buildCodeQualityWarningsReport(args: {
   projectSeqEnd?: number;
   fileSeqByPath?: Map<string, number>;
   maxWarnings?: number;
-}): CodeQualityWarningsReport {
-  const cwd = path.resolve(args.cwd);
+}
+
+type CodeQualityReportFile = CodeQualityWarningsReport["files"][number];
+
+function selectCodeQualityWarnings(
+  args: CodeQualityWarningsReportArgs,
+): CodeQualityWarningRecord[] {
   const maxWarnings = Math.max(1, args.maxWarnings ?? 50);
   const byId = new Map<string, CodeQualityWarningRecord>();
   for (const warning of args.warnings) {
@@ -188,19 +215,39 @@ export function buildCodeQualityWarningsReport(args: {
     }
   }
   merged.sort(byDisplayOrder);
+  return merged;
+}
 
+function groupWarningsByFile(
+  merged: readonly CodeQualityWarningRecord[],
+): Array<[string, CodeQualityWarningRecord[]]> {
   const byFile = new Map<string, CodeQualityWarningRecord[]>();
   for (const warning of merged) {
     const arr = byFile.get(warning.filePath) ?? [];
     arr.push(warning);
     byFile.set(warning.filePath, arr);
   }
-  const files = [...byFile.entries()].map(([filePath, warnings]) => ({
+  return [...byFile.entries()];
+}
+
+function reportFileFor(
+  args: CodeQualityWarningsReportArgs,
+  [filePath, warnings]: [string, CodeQualityWarningRecord[]],
+  displayPath: string,
+): CodeQualityReportFile {
+  return {
     filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
+    displayPath,
     fileSeq: args.fileSeqByPath?.get(normalizeMapKey(filePath)),
     warnings,
-  }));
+  };
+}
+
+function assembleCodeQualityWarningsReport(
+  args: CodeQualityWarningsReportArgs,
+  merged: readonly CodeQualityWarningRecord[],
+  files: CodeQualityReportFile[],
+): CodeQualityWarningsReport {
   const ruleCounts = new Map<string, number>();
   for (const warning of merged) {
     const rule = warning.rule ?? warning.tool;
@@ -233,12 +280,26 @@ export function buildCodeQualityWarningsReport(args: {
   };
 }
 
-export function writeCodeQualityWarningsReport(
-  cacheManager: CacheManager,
-  cwd: string,
-  report: CodeQualityWarningsReport,
-): void {
-  cacheManager.writeCache("code-quality-warnings", report, cwd);
+export function buildCodeQualityWarningsReport(
+  args: CodeQualityWarningsReportArgs,
+): CodeQualityWarningsReport {
+  const cwd = path.resolve(args.cwd);
+  const merged = selectCodeQualityWarnings(args);
+  const files = groupWarningsByFile(merged).map((entry) =>
+    reportFileFor(args, entry, toRunnerDisplayPath(cwd, entry[0])),
+  );
+  return assembleCodeQualityWarningsReport(args, merged, files);
+}
+
+export async function buildCodeQualityWarningsReportAsync(
+  args: CodeQualityWarningsReportArgs,
+): Promise<CodeQualityWarningsReport> {
+  const cwd = path.resolve(args.cwd);
+  const merged = selectCodeQualityWarnings(args);
+  const files = await mapBounded(groupWarningsByFile(merged), FS_FAN_OUT_LIMIT, async (entry) =>
+    reportFileFor(args, entry, await toRunnerDisplayPathAsync(cwd, entry[0])),
+  );
+  return assembleCodeQualityWarningsReport(args, merged, files);
 }
 
 export function writeCodeQualityWarningsReportAsync(
@@ -250,10 +311,6 @@ export function writeCodeQualityWarningsReportAsync(
 }
 
 const CODE_QUALITY_HISTORY_FILE = "code-quality-warnings.jsonl";
-
-export function getCodeQualityWarningsHistoryPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), CODE_QUALITY_HISTORY_FILE);
-}
 
 function codeQualityHistoryLines(report: CodeQualityWarningsReport): string | undefined {
   const warnings = report.files.flatMap((file) =>
@@ -278,19 +335,6 @@ function codeQualityHistoryLines(report: CodeQualityWarningsReport): string | un
   );
   if (warnings.length === 0) return undefined;
   return `${warnings.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
-}
-
-export function appendCodeQualityWarningsHistory(
-  cwd: string,
-  report: CodeQualityWarningsReport,
-): void {
-  const lines = codeQualityHistoryLines(report);
-  if (lines === undefined) return;
-  const historyPath = getCodeQualityWarningsHistoryPath(cwd);
-  try {
-    fs.mkdirSync(path.dirname(historyPath), { recursive: true });
-    fs.appendFileSync(historyPath, lines, "utf8");
-  } catch {}
 }
 
 export async function appendCodeQualityWarningsHistoryAsync(

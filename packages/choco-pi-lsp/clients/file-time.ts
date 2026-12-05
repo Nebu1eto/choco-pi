@@ -54,12 +54,6 @@ export class FileTime {
     return sessionReads?.get(absolutePath);
   }
 
-  assert(filePath: string): void {
-    const absolutePath = path.resolve(filePath);
-    const recorded = this.requireRecorded(absolutePath);
-    assertUnchanged(absolutePath, recorded, createStamp(absolutePath));
-  }
-
   async assertAsync(filePath: string): Promise<void> {
     const absolutePath = path.resolve(filePath);
     const recorded = this.requireRecorded(absolutePath);
@@ -76,16 +70,6 @@ export class FileTime {
       );
     }
     return recorded;
-  }
-
-  hasChanged(filePath: string): boolean {
-    const absolutePath = path.resolve(filePath);
-    const sessionReads = globalState.reads.get(this.sessionID);
-    const recorded = sessionReads?.get(absolutePath);
-
-    if (!recorded) return true;
-
-    return stampChanged(recorded, createStamp(absolutePath));
   }
 
   async hasChangedAsync(filePath: string): Promise<boolean> {

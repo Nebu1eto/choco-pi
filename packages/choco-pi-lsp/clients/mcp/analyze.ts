@@ -12,8 +12,8 @@ import { detectFileKind } from "../file-kinds.ts";
 import { getDiagnosticTracker } from "../diagnostic-tracker.ts";
 import { getLSPService } from "../lsp/index.ts";
 import { PathKeyedMap } from "../path-keyed-map.ts";
-import { normalizeMapKey } from "../path-utils.ts";
-import { loadProjectSnapshot } from "../project-snapshot.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
+import { loadProjectSnapshot, loadProjectSnapshotAsync } from "../project-snapshot.ts";
 import { buildOrUpdateGraph } from "../review-graph/service.ts";
 import { recordDiagnostics } from "../widget-state.ts";
 import {
@@ -42,7 +42,11 @@ interface WarmWordIndexEntry {
   generation: number;
 }
 
-const warmWordIndexes = new PathKeyedMap<WarmWordIndexEntry>(normalizeMapKey);
+const warmWordIndexes = new PathKeyedMap<WarmWordIndexEntry>(normalizeFilePathLexical);
+const warmWordIndexLoads = new PathKeyedMap<Promise<WordIndex | undefined>>(
+  normalizeFilePathLexical,
+);
+let warmWordIndexEpoch = 0;
 
 function positiveEnv(name: string, fallback: number): number {
   const parsed = Number.parseInt(process.env[name] ?? "", 10);
@@ -110,21 +114,26 @@ export interface WarmWordIndexLease {
   release(): void;
 }
 
-export function acquireWarmWordIndex(cwd: string): WarmWordIndexLease {
-  const key = path.resolve(cwd);
-  let entry = warmWordIndexes.get(key);
-  if (!entry) {
-    const snapshot = loadProjectSnapshot(key);
-    const index = deserializeWordIndex(snapshot?.wordIndex) ?? undefined;
-    entry = {
-      index: index?.forward ? index : undefined,
-      timer: undefined,
-      leases: 0,
-      lastUsedAt: Date.now(),
-      generation: 0,
-    };
-    warmWordIndexes.set(key, entry);
-  }
+function warmIndexFromSnapshot(
+  wordIndex: Parameters<typeof deserializeWordIndex>[0],
+): WordIndex | undefined {
+  const index = deserializeWordIndex(wordIndex) ?? undefined;
+  return index?.forward ? index : undefined;
+}
+
+function installWarmWordIndex(key: string, index: WordIndex | undefined): WarmWordIndexEntry {
+  const entry: WarmWordIndexEntry = {
+    index,
+    timer: undefined,
+    leases: 0,
+    lastUsedAt: Date.now(),
+    generation: 0,
+  };
+  warmWordIndexes.set(key, entry);
+  return entry;
+}
+
+function leaseWarmWordIndex(key: string, entry: WarmWordIndexEntry): WarmWordIndexLease {
   entry.leases++;
   entry.lastUsedAt = Date.now();
   scheduleWarmWordIndexIdleEviction(key, entry);
@@ -145,9 +154,42 @@ export function acquireWarmWordIndex(cwd: string): WarmWordIndexLease {
   };
 }
 
+export function acquireWarmWordIndex(cwd: string): WarmWordIndexLease {
+  const key = path.resolve(cwd);
+  const entry =
+    warmWordIndexes.get(key) ??
+    installWarmWordIndex(key, warmIndexFromSnapshot(loadProjectSnapshot(key)?.wordIndex));
+  return leaseWarmWordIndex(key, entry);
+}
+
+function loadWarmWordIndex(key: string): Promise<WordIndex | undefined> {
+  const inFlight = warmWordIndexLoads.get(key);
+  if (inFlight) return inFlight;
+  const loading = loadProjectSnapshotAsync(key)
+    .then((snapshot) => warmIndexFromSnapshot(snapshot?.wordIndex))
+    .finally(() => {
+      if (warmWordIndexLoads.get(key) === loading) warmWordIndexLoads.delete(key);
+    });
+  warmWordIndexLoads.set(key, loading);
+  return loading;
+}
+
+export async function acquireWarmWordIndexAsync(cwd: string): Promise<WarmWordIndexLease> {
+  const key = path.resolve(cwd);
+  const existing = warmWordIndexes.get(key);
+  if (existing) return leaseWarmWordIndex(key, existing);
+  const epoch = warmWordIndexEpoch;
+  const index = await loadWarmWordIndex(key);
+  if (epoch !== warmWordIndexEpoch) return acquireWarmWordIndexAsync(cwd);
+  const entry = warmWordIndexes.get(key) ?? installWarmWordIndex(key, index);
+  return leaseWarmWordIndex(key, entry);
+}
+
 export function _resetWarmWordIndexCacheForTests(): void {
   for (const entry of warmWordIndexes.values()) clearWarmWordIndexTimer(entry);
   warmWordIndexes.clear();
+  warmWordIndexLoads.clear();
+  warmWordIndexEpoch += 1;
 }
 
 export function _getWarmWordIndexCacheStateForTests() {
@@ -234,7 +276,7 @@ function toMcpDiagnostic(diagnostic: Diagnostic): McpAnalyzeDiagnostic {
 
 async function warmLspForFile(
   absPath: string,
-  host: ReturnType<typeof createMcpHost>,
+  host: Awaited<ReturnType<typeof createMcpHost>>,
 ): Promise<void> {
   if (host.getFlag("no-lsp")) return;
   const lspService = getLSPService();
@@ -266,7 +308,7 @@ async function registerAnalyzedRange(
 ): Promise<void> {
   try {
     const lineCount = (await fs.promises.readFile(absPath, "utf8")).split("\n").length;
-    new CacheManager().addModifiedRange(
+    await new CacheManager().addModifiedRangeAsync(
       absPath,
       { start: 1, end: lineCount },
       true,
@@ -278,7 +320,7 @@ async function registerAnalyzedRange(
 }
 
 async function refreshWarmWordIndex(cwd: string, absPath: string): Promise<void> {
-  const warmLease = acquireWarmWordIndex(cwd);
+  const warmLease = await acquireWarmWordIndexAsync(cwd);
   const warmIndex = warmLease.index;
   try {
     if (!warmIndex) return;
@@ -346,7 +388,7 @@ export async function analyzeFile(
 ): Promise<McpAnalyzeResult> {
   const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath);
   await Promise.all([loadProjectLensConfig(path.dirname(absPath)), loadProjectLensConfig(cwd)]);
-  const host = createMcpHost({ "no-delta": true, ...options.flags }, cwd);
+  const host = await createMcpHost({ "no-delta": true, ...options.flags }, cwd);
 
   if (options.warmLsp !== false) {
     await warmLspForFile(absPath, host);

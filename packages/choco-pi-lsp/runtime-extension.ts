@@ -63,8 +63,8 @@ logLatency({
 
 const runtime = new RuntimeCoordinator();
 
-function activateExtension(hostPi: ExtensionAPI) {
-  const activation = createActivation(hostPi, runtime);
+async function activateExtension(hostPi: ExtensionAPI): Promise<void> {
+  const activation = await createActivation(hostPi, runtime);
   registerTurnSummaryRenderer(activation);
   registerToggleCommands(activation);
   registerReportCommands(activation);
@@ -79,10 +79,8 @@ function activateExtension(hostPi: ExtensionAPI) {
   registerContextHook(activation);
 }
 
-export default function (pi: ExtensionAPI) {
-  runInConsoleCaptureWindow(() => {
-    activateExtension(pi);
-  });
+export default function (pi: ExtensionAPI): Promise<void> {
+  return runInConsoleCaptureWindow(() => activateExtension(pi));
 }
 
 closeModuleLoadConsoleWindow();

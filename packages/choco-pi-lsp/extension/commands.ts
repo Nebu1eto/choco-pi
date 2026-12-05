@@ -2,10 +2,19 @@ import { readExtensionMode, supportsTuiWidget } from "../clients/extension-mode.
 import * as path from "node:path";
 import { getFailedLspServerIds, getSessionLanguages } from "../clients/widget-state.ts";
 import { selectLspStatus } from "../clients/lsp-status.ts";
-import { persistPiLensGlobalConfigKey, setRuntimeLensFlagOverride } from "../clients/lsp-config.ts";
+import {
+  persistPiLensGlobalConfigKeyAsync,
+  setRuntimeLensFlagOverride,
+} from "../clients/lsp-config.ts";
 import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import type { ExtensionActivation } from "./activation.ts";
-import { dbg, normalizeCommandArgs, notifyUi, settleAsync } from "./shared.ts";
+import {
+  dbg,
+  normalizeCommandArgs,
+  notifyUi,
+  settleAsync,
+  snapshotSessionOwner,
+} from "./shared.ts";
 
 type CommandCtx = Parameters<
   Parameters<ExtensionActivation["pi"]["registerCommand"]>[1]["handler"]
@@ -24,9 +33,11 @@ function repaintLspStatusFor(activation: ExtensionActivation, ctx: CommandCtx): 
   }
 }
 
-function enableLsp(activation: ExtensionActivation, ctx: CommandCtx): void {
+async function enableLsp(activation: ExtensionActivation, ctx: CommandCtx): Promise<void> {
+  const isOwner = snapshotSessionOwner(activation.activationState);
   setRuntimeLensFlagOverride("no-lsp", false);
-  const persisted = persistPiLensGlobalConfigKey("lsp.enabled", true);
+  const persisted = await persistPiLensGlobalConfigKeyAsync("lsp.enabled", true);
+  if (!isOwner()) return;
   repaintLspStatusFor(activation, ctx);
   notifyUi(
     ctx,
@@ -37,10 +48,12 @@ function enableLsp(activation: ExtensionActivation, ctx: CommandCtx): void {
   );
 }
 
-function disableLsp(activation: ExtensionActivation, ctx: CommandCtx): void {
+async function disableLsp(activation: ExtensionActivation, ctx: CommandCtx): Promise<void> {
+  const isOwner = snapshotSessionOwner(activation.activationState);
   setRuntimeLensFlagOverride("no-lsp", true);
-  const persisted = persistPiLensGlobalConfigKey("lsp.enabled", false);
   resetLSPService({ fast: true, reason: "user_lsp_off" });
+  const persisted = await persistPiLensGlobalConfigKeyAsync("lsp.enabled", false);
+  if (!isOwner()) return;
   repaintLspStatusFor(activation, ctx);
   notifyUi(
     ctx,
@@ -76,14 +89,18 @@ function reportLspStatus(activation: ExtensionActivation, ctx: CommandCtx): void
   );
 }
 
-function handleLspCommand(activation: ExtensionActivation, args: string, ctx: CommandCtx): void {
+async function handleLspCommand(
+  activation: ExtensionActivation,
+  args: string,
+  ctx: CommandCtx,
+): Promise<void> {
   const [subcommand] = normalizeCommandArgs(args);
   if (subcommand === "on") {
-    enableLsp(activation, ctx);
+    await enableLsp(activation, ctx);
     return;
   }
   if (subcommand === "off") {
-    disableLsp(activation, ctx);
+    await disableLsp(activation, ctx);
     return;
   }
   if (subcommand === undefined || subcommand === "status") {
@@ -144,10 +161,7 @@ export function registerToggleCommands(activation: ExtensionActivation): void {
   pi.registerCommand("lsp", {
     description:
       "Turn choco-pi-lsp LSP usage on or off at runtime, or show its state. Usage: /lsp on|off|status",
-    handler: (args, ctx) =>
-      settleAsync(() => {
-        handleLspCommand(activation, args, ctx);
-      }),
+    handler: (args, ctx) => handleLspCommand(activation, args, ctx),
   });
 
   pi.registerCommand("lens-context-toggle", {

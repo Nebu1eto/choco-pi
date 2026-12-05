@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { logLatency } from "../latency-logger.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import {
   composeBoundToCurrentDisk,
   hashDiagnosticContent,
@@ -45,7 +46,7 @@ export function getDiagnosticsHealth(
   core: LSPServiceInternals,
   filePath: string,
 ): LSPDiagnosticsHealth | undefined {
-  return core.lastDiagnosticsHealth.get(normalizeMapKey(filePath));
+  return core.lastDiagnosticsHealth.get(normalizeFilePathLexical(filePath));
 }
 
 export function getLastKnownDiagnostics(
@@ -53,7 +54,7 @@ export function getLastKnownDiagnostics(
   filePath: string,
   expectedContentHash?: string,
 ): import("./client.ts").LSPDiagnostic[] | undefined {
-  const normalizedKey = normalizeMapKey(filePath);
+  const normalizedKey = normalizeFilePathLexical(filePath);
   if (expectedContentHash !== undefined) {
     const knownHash = core.lastKnownContentHash.get(normalizedKey);
     if (knownHash === undefined || knownHash !== expectedContentHash) {
@@ -249,7 +250,7 @@ export async function getDiagnostics(
   filePath: string,
   diagnosticsMode: LSPDiagnosticsMode = "full",
 ): Promise<LSPDiagnostic[]> {
-  const normalizedPath = normalizeMapKey(filePath);
+  const normalizedPath = normalizeFilePathLexical(filePath);
   if (checkDestroyed(core)) {
     recordDestroyedHealth(core, normalizedPath, filePath);
     return [];
@@ -283,16 +284,16 @@ export function hashContent(content: string): string {
   return hashDiagnosticContent(content);
 }
 
-export function mergeBinding(
+export async function mergeBinding(
   core: LSPServiceInternals,
   filePath: string,
   stored: readonly (StoredDiagnosticBinding | undefined)[],
-): DiagnosticBinding {
+): Promise<DiagnosticBinding> {
   const verdicts: BoundToCurrentDisk[] = [];
   let version: number | undefined;
   let contentHash: string | undefined;
   for (const entry of stored) {
-    verdicts.push(core.diskBindingCache.boundToCurrentDisk(filePath, entry ?? {}));
+    verdicts.push(await core.diskBindingCache.boundToCurrentDiskAsync(filePath, entry ?? {}));
     if (version === undefined && entry?.version !== undefined) {
       version = entry.version;
     }
@@ -330,15 +331,13 @@ export async function getAllDiagnostics(core: LSPServiceInternals): Promise<
   for (const [_key, client] of core.state.clients) {
     const trackedPaths = client.getTrackedDiagnosticPaths();
     const existingPaths = new Set<string>();
-    await Promise.all(
-      trackedPaths.map(async (filePath) => {
-        try {
-          await nodeFs.promises.access(filePath);
-          existingPaths.add(filePath);
-        } catch {}
-        return true;
-      }),
-    );
+    await mapBounded(trackedPaths, FS_FAN_OUT_LIMIT, async (filePath) => {
+      try {
+        await nodeFs.promises.access(filePath);
+        existingPaths.add(filePath);
+      } catch {}
+      return true;
+    });
     client.pruneDiagnostics(
       (filePath, ts) => !existingPaths.has(filePath) || now - ts > CASCADE_DIAGNOSTICS_TTL_MS,
     );
@@ -356,13 +355,15 @@ export async function getAllDiagnostics(core: LSPServiceInternals): Promise<
       bindingsByPath.set(filePath, list);
     }
   }
-  for (const [filePath, entry] of all) {
-    const stored = bindingsByPath.get(filePath) ?? [];
-    let memo: DiagnosticBinding | undefined;
+  const entries = [...all];
+  const bindings = await mapBounded(entries, FS_FAN_OUT_LIMIT, ([filePath]) =>
+    mergeBinding(core, filePath, bindingsByPath.get(filePath) ?? []),
+  );
+  for (const [index, [, entry]] of entries.entries()) {
     Object.defineProperty(entry, "binding", {
       enumerable: false,
       configurable: true,
-      get: () => (memo ??= mergeBinding(core, filePath, stored)),
+      value: bindings[index],
     });
   }
   return all;

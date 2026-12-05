@@ -20,7 +20,7 @@ import {
   isDisabledQueryFilePath,
   queriesForLanguage,
   queryLoader,
-  ruleFilesForLanguage,
+  ruleFilesForLanguageAsync,
   ruleSourceLanguages,
   type TreeSitterQuery,
 } from "../../tree-sitter-query-loader.ts";
@@ -397,7 +397,7 @@ async function loadFreshLanguageQueries(
     ),
     languageId,
   );
-  cache.set(
+  await cache.setAsync(
     ruleFiles,
     languageQueries.map((q) => ({
       id: q.id,
@@ -424,9 +424,11 @@ async function loadFreshLanguageQueries(
 }
 
 async function loadLanguageQueries(languageId: string, cwd: string): Promise<LoadedQueries> {
-  const cache = new RuleCache(languageId, cwd);
-  const ruleFiles = ruleFilesForLanguage(languageId, cwd);
-  const cached = cache.get(ruleFiles);
+  const [cache, ruleFiles] = await Promise.all([
+    RuleCache.openAsync(languageId, cwd),
+    ruleFilesForLanguageAsync(languageId, cwd),
+  ]);
+  const cached = await cache.getAsync(ruleFiles);
   if (!cached) {
     return {
       queries: await loadFreshLanguageQueries(languageId, cwd, cache, ruleFiles),
@@ -654,7 +656,7 @@ const treeSitterRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const client = getSharedTreeSitterClient();
     logTreeSitter({ phase: "runner_start", filePath: ctx.filePath });
-    if (!client || !client.isAvailable()) {
+    if (!client || !(await client.isAvailableAsync())) {
       return skipRun(
         ctx.filePath,
         isTreeSitterWasmAborted() ? "wasm_aborted" : "client_unavailable",

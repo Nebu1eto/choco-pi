@@ -5,8 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import {
   buildCallGraph,
-  loadCallGraph,
-  saveCallGraph,
+  loadCallGraphAsync,
+  saveCallGraphAsync,
   type CallGraphEvidenceCoverage,
   type FunctionCallGraph,
 } from "../clients/call-graph.ts";
@@ -244,13 +244,13 @@ test("buildCallGraph reports completeness only for fully covered languages with 
 
 const identity = { reviewGraphVersion: "v1", reviewGraphSignature: "sig" };
 
-async function withCacheDir(run: (cwd: string) => void): Promise<void> {
+async function withCacheDir(run: (cwd: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(path.join(tmpdir(), "lsp-call-graph-"));
   const previous = process.env.PILENS_DATA_DIR;
   process.env.PILENS_DATA_DIR = path.join(root, "data");
   try {
     const cwd = path.join(root, "project");
-    run(cwd);
+    await run(cwd);
   } finally {
     if (previous === undefined) delete process.env.PILENS_DATA_DIR;
     else process.env.PILENS_DATA_DIR = previous;
@@ -279,15 +279,18 @@ function savedGraph(): FunctionCallGraph {
 }
 
 test("a saved call graph loads back identically when its identity matches", async () => {
-  await withCacheDir((cwd) => {
+  await withCacheDir(async (cwd) => {
     const graph = savedGraph();
-    saveCallGraph(cwd, graph, identity);
-    const loaded = loadCallGraph(cwd, identity);
+    await saveCallGraphAsync(cwd, graph, identity);
+    const loaded = await loadCallGraphAsync(cwd, identity);
     assert.ok(loaded);
     assert.deepEqual(loaded.identity, identity);
     assert.deepEqual({ ...loaded.graph, edges: [] }, { ...graph, edges: [] });
     assert.equal(JSON.stringify(loaded.graph.edges), JSON.stringify(graph.edges));
-    assert.equal(loadCallGraph(cwd, { ...identity, reviewGraphSignature: "other" }), undefined);
+    assert.equal(
+      await loadCallGraphAsync(cwd, { ...identity, reviewGraphSignature: "other" }),
+      undefined,
+    );
   });
 });
 
@@ -357,14 +360,14 @@ const corruptions: ReadonlyArray<readonly [string, GraphCorruption]> = [
 ];
 
 test("a corrupted call graph cache is rejected", async () => {
-  await withCacheDir((cwd) => {
+  await withCacheDir(async (cwd) => {
     for (const [label, corrupt] of corruptions) {
       const graph = savedGraph();
       const coverage = graph.coverage;
       assert.ok(coverage);
       corrupt(graph, coverage);
-      saveCallGraph(cwd, graph, identity);
-      assert.equal(loadCallGraph(cwd, identity), undefined, label);
+      await saveCallGraphAsync(cwd, graph, identity);
+      assert.equal(await loadCallGraphAsync(cwd, identity), undefined, label);
     }
   });
 });

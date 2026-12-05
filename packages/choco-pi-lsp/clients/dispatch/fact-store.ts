@@ -1,6 +1,6 @@
 import type { ReviewGraphExtractionStatus } from "../review-graph/shared-extraction-ir.ts";
 import type { ReviewGraph } from "../review-graph/types.ts";
-import { normalizeMapKey } from "../path-utils.ts";
+import { normalizeFilePathLexical } from "../path-utils.ts";
 import type { CommentSummary } from "./facts/comment-facts.ts";
 import type { FunctionSummary } from "./facts/function-facts.ts";
 import type { ImportEntry, ReExportEntry } from "./facts/import-facts.ts";
@@ -46,11 +46,11 @@ export class FactStore implements ReadonlyFactStore {
   private sessionFacts: Partial<SessionFacts> = {};
 
   getFileFact<K extends FileFactId>(filePath: string, factId: K): FileFacts[K] | undefined {
-    return this.fileFacts.get(normalizeMapKey(filePath))?.[factId];
+    return this.fileFacts.get(normalizeFilePathLexical(filePath))?.[factId];
   }
 
   setFileFact<K extends FileFactId>(filePath: string, factId: K, value: FileFacts[K]): void {
-    const key = normalizeMapKey(filePath);
+    const key = normalizeFilePathLexical(filePath);
     let facts = this.fileFacts.get(key);
     if (!facts) {
       facts = {};
@@ -60,12 +60,12 @@ export class FactStore implements ReadonlyFactStore {
   }
 
   hasFileFact(filePath: string, factId: FileFactId): boolean {
-    const facts = this.fileFacts.get(normalizeMapKey(filePath));
+    const facts = this.fileFacts.get(normalizeFilePathLexical(filePath));
     return facts !== undefined && Object.hasOwn(facts, factId);
   }
 
   deleteFileFact(filePath: string, factId: FileFactId): void {
-    const key = normalizeMapKey(filePath);
+    const key = normalizeFilePathLexical(filePath);
     const facts = this.fileFacts.get(key);
     if (!facts) return;
     delete facts[factId];
@@ -73,7 +73,7 @@ export class FactStore implements ReadonlyFactStore {
   }
 
   clearFileFactsFor(filePath: string): void {
-    this.fileFacts.delete(normalizeMapKey(filePath));
+    this.fileFacts.delete(normalizeFilePathLexical(filePath));
   }
 
   clearFileFacts(): void {
