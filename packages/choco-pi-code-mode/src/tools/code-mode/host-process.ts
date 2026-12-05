@@ -43,6 +43,9 @@ export class CodeModeHostProcess {
     child.stderr.on("data", (chunk: Buffer) => {
       if (this.child === child) this.stderr = (this.stderr + chunk.toString()).slice(-16_384);
     });
+    child.stdin.on("error", (error) => {
+      if (this.child === child) this.onFailure(error);
+    });
     child.on("error", (error) => {
       if (this.child === child) this.onFailure(error);
     });
