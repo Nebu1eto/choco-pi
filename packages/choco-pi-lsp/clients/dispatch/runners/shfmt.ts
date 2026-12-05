@@ -1,21 +1,13 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
+import { findNearestAncestorEntry } from "../path-probes.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 
 const shfmt = createAvailabilityChecker("shfmt", ".exe");
 
-function hasEditorConfig(cwd: string): boolean {
-  let current = path.resolve(cwd);
-  while (true) {
-    if (fs.existsSync(path.join(current, ".editorconfig"))) return true;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return false;
+async function hasEditorConfig(cwd: string): Promise<boolean> {
+  return (await findNearestAncestorEntry(cwd, ".editorconfig")) !== undefined;
 }
 
 const shfmtRunner: RunnerDefinition = {
@@ -68,7 +60,7 @@ const shfmtRunner: RunnerDefinition = {
       return { status: "failed", diagnostics, semantic: "blocking" };
     }
 
-    if (!hasEditorConfig(cwd)) {
+    if (!(await hasEditorConfig(cwd))) {
       return { status: "succeeded", diagnostics: [], semantic: "none" };
     }
 

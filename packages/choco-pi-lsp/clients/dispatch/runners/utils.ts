@@ -1,9 +1,18 @@
 import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import type { Diagnostic } from "../types.ts";
 
 export function readFileContent(filePath: string): string | undefined {
   try {
     return fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function readFileContentAsync(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf-8");
   } catch {
     return undefined;
   }

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getLinterPolicyForCwd } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -85,6 +86,12 @@ export function findDetektConfig(cwd: string): string | undefined {
   return undefined;
 }
 
+export function findDetektConfigAsync(cwd: string): Promise<string | undefined> {
+  return findFirstExistingPath(
+    DETEKT_CONFIG_CANDIDATES.map((candidate) => path.join(cwd, candidate)),
+  );
+}
+
 function parseDetektOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const pattern = /^(.+?):(\d+):(\d+): (error|warning): (.+?)(?:\s+\[([^\]]+)\])?$/gm;
@@ -136,7 +143,7 @@ const detektRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const configPath = findDetektConfig(cwd);
+    const configPath = await findDetektConfigAsync(cwd);
     if (!configPath) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }

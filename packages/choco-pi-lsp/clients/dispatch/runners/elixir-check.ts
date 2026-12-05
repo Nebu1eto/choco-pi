@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getProjectDataDir } from "../../file-utils.ts";
+import { pathExists } from "../../path-exists.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
@@ -9,8 +10,8 @@ import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
 const mix = createAvailabilityChecker("mix", ".bat");
 const elixirc = createAvailabilityChecker("elixirc", ".bat");
 
-function hasMixExs(cwd: string): boolean {
-  return fs.existsSync(path.join(cwd, "mix.exs"));
+function hasMixExs(cwd: string): Promise<boolean> {
+  return pathExists(path.join(cwd, "mix.exs"));
 }
 
 const ELIXIR_SNIPPET_LOCATION = /└─\s+(.+?):(\d+)(?::(\d+))?(?::|$)/;
@@ -146,7 +147,7 @@ async function resolveElixirInvocation(
   cwd: string,
   absPath: string,
 ): Promise<ElixirInvocation | undefined> {
-  if (hasMixExs(cwd) && (await mix.isAvailableAsync(cwd))) {
+  if ((await hasMixExs(cwd)) && (await mix.isAvailableAsync(cwd))) {
     return { command: "mix", args: ["compile", "--warnings-as-errors"] };
   }
   if (!(await elixirc.isAvailableAsync(cwd))) return undefined;

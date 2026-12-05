@@ -1,7 +1,8 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { arr, obj, opt, str, unknown, compile, type Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
+import { walkUpDirs } from "../../path-utils.ts";
+import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
@@ -12,20 +13,11 @@ import {
 
 const vale = createAvailabilityChecker("vale", ".exe");
 
-function findValeConfig(cwd: string): string | undefined {
-  const local = path.join(cwd, ".vale.ini");
-  if (fs.existsSync(local)) return local;
-
-  let current = path.resolve(cwd);
-  while (true) {
-    const candidate = path.join(current, ".vale.ini");
-    if (fs.existsSync(candidate)) return candidate;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  return undefined;
+function findValeConfig(cwd: string): Promise<string | undefined> {
+  return findFirstExistingPath([
+    path.join(cwd, ".vale.ini"),
+    ...Array.from(walkUpDirs(cwd), (dir) => path.join(dir, ".vale.ini")),
+  ]);
 }
 
 const ValeAlertSchema = obj(
@@ -111,7 +103,7 @@ const valeRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    if (!findValeConfig(cwd)) {
+    if (!(await findValeConfig(cwd))) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

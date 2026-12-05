@@ -1,7 +1,9 @@
-import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
+import { lstat, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { bool, obj, opt, compile } from "@earendil-works/pi-schema";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { PathKeyedMap } from "../../path-keyed-map.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
@@ -74,28 +76,28 @@ export function isHelmRenderEnabled(workspaceRoot: string): boolean {
   }
 }
 
-export function resolveTemplateSource(
+export async function resolveTemplateSource(
   sourceRef: string,
   chartRoot: string,
   realChartRoot?: string,
-): string | null {
+): Promise<string | null> {
   const segments = sourceRef.split(/[\\/]+/).filter((segment) => segment && segment !== ".");
   if (segments.length < 2) return null;
   const candidate = path.resolve(chartRoot, ...segments.slice(1));
   if (!isWithin(chartRoot, candidate)) return null;
   try {
-    if (!fs.lstatSync(candidate).isFile()) return null;
-    const root = realChartRoot ?? fs.realpathSync(chartRoot);
-    if (!isWithin(root, fs.realpathSync(candidate))) return null;
+    if (!(await lstat(candidate)).isFile()) return null;
+    const root = realChartRoot ?? (await realpath(chartRoot));
+    if (!isWithin(root, await realpath(candidate))) return null;
   } catch {
     return null;
   }
   return candidate;
 }
 
-function canonicalChartRoot(chartRoot: string): string {
+async function canonicalChartRoot(chartRoot: string): Promise<string> {
   try {
-    return fs.realpathSync(chartRoot);
+    return await realpath(chartRoot);
   } catch {
     return chartRoot;
   }
@@ -123,36 +125,56 @@ export function extractTemplateRef(line: string): { ref: string; line?: number }
   return null;
 }
 
-export function mapRenderedToSource(options: {
+export async function mapRenderedToSource(options: {
   renderedContent: string;
   renderedPath: string;
   outputDir: string;
   chartRoot: string;
   realChartRoot?: string;
-}): RenderedSourceMapping {
+}): Promise<RenderedSourceMapping> {
   const { chartRoot, realChartRoot } = options;
   const annotation = SOURCE_ANNOTATION.exec(options.renderedContent);
   if (annotation) {
-    const resolved = resolveTemplateSource(annotation[1], chartRoot, realChartRoot);
+    const resolved = await resolveTemplateSource(annotation[1], chartRoot, realChartRoot);
     if (resolved) return { filePath: resolved, mapped: true };
   }
   const relative = path.relative(options.outputDir, options.renderedPath);
   if (relative && !relative.startsWith("..")) {
-    const resolved = resolveTemplateSource(relative, chartRoot, realChartRoot);
+    const resolved = await resolveTemplateSource(relative, chartRoot, realChartRoot);
     if (resolved) return { filePath: resolved, mapped: true };
   }
   return { filePath: chartYaml(chartRoot), mapped: false };
 }
 
-export function parseHelmTemplateFailure(raw: string, chartRoot: string): Diagnostic[] {
+interface HelmErrorLine {
+  readonly text: string;
+  readonly location: { ref: string; line?: number } | null;
+  readonly resolved: string | null;
+}
+
+async function resolveHelmErrorLines(text: string, chartRoot: string): Promise<HelmErrorLine[]> {
+  const realRoot = await canonicalChartRoot(chartRoot);
+  const errorLines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((trimmed) => trimmed.startsWith("Error:"));
+  return mapBounded(errorLines, FS_FAN_OUT_LIMIT, async (trimmed) => {
+    const location = extractTemplateRef(trimmed);
+    const resolved = location
+      ? await resolveTemplateSource(location.ref, chartRoot, realRoot)
+      : null;
+    return { text: trimmed, location, resolved };
+  });
+}
+
+export async function parseHelmTemplateFailure(
+  raw: string,
+  chartRoot: string,
+): Promise<Diagnostic[]> {
   const diagnostics: Diagnostic[] = [];
   const text = raw.trim();
-  const realRoot = canonicalChartRoot(chartRoot);
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("Error:")) continue;
-    const location = extractTemplateRef(trimmed);
-    const resolved = location ? resolveTemplateSource(location.ref, chartRoot, realRoot) : null;
+  const errorLines = await resolveHelmErrorLines(text, chartRoot);
+  for (const { text: trimmed, location, resolved } of errorLines) {
     const chartName = path.basename(chartRoot);
     diagnostics.push({
       id: `helm-render-error-${diagnostics.length + 1}`,
@@ -267,16 +289,16 @@ function spawnFailureKind(result: {
   return null;
 }
 
-function collectRenderedFiles(root: string): RenderedFileCollection {
+async function collectRenderedFiles(root: string): Promise<RenderedFileCollection> {
   const files: string[] = [];
   const stack = [root];
   let truncated = false;
   while (stack.length > 0 && !truncated) {
     const dir = stack.pop();
     if (dir === undefined) continue;
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -318,35 +340,46 @@ interface RenderedManifest {
   sourceMapped: boolean;
 }
 
-function readRenderedTree(outputDir: string, chartRoot: string): RenderedTree {
-  const manifests: RenderedManifest[] = [];
-  const walk = collectRenderedFiles(outputDir);
-  const realChartRoot = canonicalChartRoot(chartRoot);
-  let unreadable = 0;
-  for (const renderedPath of walk.files) {
-    let content: string;
-    try {
-      content = fs.readFileSync(renderedPath, "utf-8");
-    } catch {
-      unreadable += 1;
-      continue;
-    }
-    const mapping = mapRenderedToSource({
-      renderedContent: content,
-      renderedPath,
-      outputDir,
-      chartRoot,
-      realChartRoot,
-    });
-    manifests.push({
-      renderedPath,
-      relativePath: path.relative(outputDir, renderedPath),
-      content,
-      sourcePath: mapping.filePath,
-      sourceMapped: mapping.mapped,
-    });
+async function readRenderedContent(renderedPath: string): Promise<string | undefined> {
+  try {
+    return await readFile(renderedPath, "utf-8");
+  } catch {
+    return undefined;
   }
-  return { manifests, truncated: walk.truncated, unreadable };
+}
+
+async function readRenderedManifest(
+  renderedPath: string,
+  outputDir: string,
+  chartRoot: string,
+  realChartRoot: string,
+): Promise<RenderedManifest | undefined> {
+  const content = await readRenderedContent(renderedPath);
+  if (content === undefined) return undefined;
+  const mapping = await mapRenderedToSource({
+    renderedContent: content,
+    renderedPath,
+    outputDir,
+    chartRoot,
+    realChartRoot,
+  });
+  return {
+    renderedPath,
+    relativePath: path.relative(outputDir, renderedPath),
+    content,
+    sourcePath: mapping.filePath,
+    sourceMapped: mapping.mapped,
+  };
+}
+
+async function readRenderedTree(outputDir: string, chartRoot: string): Promise<RenderedTree> {
+  const walk = await collectRenderedFiles(outputDir);
+  const realChartRoot = await canonicalChartRoot(chartRoot);
+  const read = await mapBounded(walk.files, FS_FAN_OUT_LIMIT, (renderedPath) =>
+    readRenderedManifest(renderedPath, outputDir, chartRoot, realChartRoot),
+  );
+  const manifests = read.filter((manifest) => manifest !== undefined);
+  return { manifests, truncated: walk.truncated, unreadable: read.length - manifests.length };
 }
 
 type CoverageRule =
@@ -388,15 +421,14 @@ function logRenderPass(
   });
 }
 
-export function discardScratchDir(
+export async function discardScratchDir(
   outputDir: string,
   filePath: string,
-  remove: (target: string) => void = (target) => {
-    fs.rmSync(target, { recursive: true, force: true });
-  },
-): void {
+  remove: (target: string) => Promise<void> = (target) =>
+    rm(target, { recursive: true, force: true }),
+): Promise<void> {
   try {
-    remove(outputDir);
+    await remove(outputDir);
   } catch (error) {
     logLatency({
       type: "phase",
@@ -419,11 +451,11 @@ interface RenderPass {
 
 type HelmSpawnResult = Awaited<ReturnType<typeof safeSpawnAsync>>;
 
-function renderFailureResult(
+async function renderFailureResult(
   pass: RenderPass,
   render: HelmSpawnResult,
   renderOutput: string,
-): RunnerResult {
+): Promise<RunnerResult> {
   const ourFlag = rejectedOurInvocation(renderOutput);
   if (ourFlag) {
     logRenderPass(pass.filePath, pass.chartRoot, pass.startedAt, {
@@ -436,7 +468,7 @@ function renderFailureResult(
       `helm rejected choco-pi-lsp's own invocation (${ourFlag}); this is a helm/choco-pi-lsp compatibility problem, not a chart defect: ${renderOutput.trim().slice(0, 160)}`,
     );
   }
-  const diagnostics = parseHelmTemplateFailure(renderOutput, pass.chartRoot);
+  const diagnostics = await parseHelmTemplateFailure(renderOutput, pass.chartRoot);
   if (render.outputTruncated) {
     diagnostics.push(
       coverageGap(
@@ -485,8 +517,8 @@ function renderedTreeCoverageGaps(tree: RenderedTree, chartRoot: string): Diagno
   return gaps;
 }
 
-function validateRenderedOutput(pass: RenderPass, outputDir: string): RunnerResult {
-  const tree = readRenderedTree(outputDir, pass.chartRoot);
+async function validateRenderedOutput(pass: RenderPass, outputDir: string): Promise<RunnerResult> {
+  const tree = await readRenderedTree(outputDir, pass.chartRoot);
   const diagnostics: Diagnostic[] = [
     ...tree.manifests.flatMap((manifest) =>
       validateRenderedManifests({
@@ -520,7 +552,7 @@ async function renderAndValidate(
   const helmCmd = await resolveAvailableOrInstall(helm, "helm", cwd);
   if (!helmCmd) return helmUnavailableResult(cwd);
 
-  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "choco-pi-lsp-helm-render-"));
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "choco-pi-lsp-helm-render-"));
   try {
     const render = await safeSpawnAsync(
       helmCmd,
@@ -545,10 +577,10 @@ async function renderAndValidate(
       );
     }
     const renderOutput = [render.stdout, render.stderr].filter(Boolean).join("\n");
-    if (render.status !== 0) return renderFailureResult(pass, render, renderOutput);
-    return validateRenderedOutput(pass, outputDir);
+    if (render.status !== 0) return await renderFailureResult(pass, render, renderOutput);
+    return await validateRenderedOutput(pass, outputDir);
   } finally {
-    discardScratchDir(outputDir, filePath);
+    await discardScratchDir(outputDir, filePath);
   }
 }
 

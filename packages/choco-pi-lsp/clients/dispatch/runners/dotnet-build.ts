@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readdir } from "node:fs/promises";
 import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -7,8 +7,8 @@ import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
 
 const dotnet = createAvailabilityChecker("dotnet", ".exe");
 
-function findProjectTarget(cwd: string): string | undefined {
-  const entries = fs.readdirSync(cwd);
+async function findProjectTarget(cwd: string): Promise<string | undefined> {
+  const entries = await readdir(cwd);
   const solution = entries.find((entry) => /\.(sln|slnx)$/i.test(entry));
   if (solution) return solution;
   return entries.find((entry) => /\.(csproj)$/i.test(entry));
@@ -152,7 +152,7 @@ const dotnetBuildRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const target = findProjectTarget(cwd);
+    const target = await findProjectTarget(cwd);
     if (!target) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }

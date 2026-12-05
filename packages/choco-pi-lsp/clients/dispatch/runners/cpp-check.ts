@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -37,9 +37,9 @@ const CPP_SOURCE_EXTENSIONS = new Set([
 ]);
 const CPP_HEADER_EXTENSIONS = new Set([".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp", ".txx"]);
 
-function headerLooksLikeCpp(absPath: string): boolean {
+async function headerLooksLikeCpp(absPath: string): Promise<boolean> {
   try {
-    const content = fs.readFileSync(absPath, "utf-8");
+    const content = await readFile(absPath, "utf-8");
     return /\b(namespace|template|class|constexpr|concept|using)\b|std::|\b(public|private|protected)\s*:/.test(
       content,
     );
@@ -48,10 +48,13 @@ function headerLooksLikeCpp(absPath: string): boolean {
   }
 }
 
-function getGccLikeCandidates(absPath: string): Array<{ key: CompilerKey; args: string[] }> {
+async function getGccLikeCandidates(
+  absPath: string,
+): Promise<Array<{ key: CompilerKey; args: string[] }>> {
   const ext = path.extname(absPath).toLowerCase();
   const cMode =
-    C_SOURCE_EXTENSIONS.has(ext) || (C_HEADER_EXTENSIONS.has(ext) && !headerLooksLikeCpp(absPath));
+    C_SOURCE_EXTENSIONS.has(ext) ||
+    (C_HEADER_EXTENSIONS.has(ext) && !(await headerLooksLikeCpp(absPath)));
   const cppMode = CPP_SOURCE_EXTENSIONS.has(ext) || CPP_HEADER_EXTENSIONS.has(ext);
 
   if (cMode) {
@@ -77,7 +80,7 @@ function getGccLikeCandidates(absPath: string): Array<{ key: CompilerKey; args: 
 }
 
 async function resolveCompiler(absPath: string, cwd: string): Promise<CompilerSpec> {
-  for (const candidate of getGccLikeCandidates(absPath)) {
+  for (const candidate of await getGccLikeCandidates(absPath)) {
     const checker = compilerCheckers[candidate.key];
     if (await checker.isAvailableAsync(cwd)) {
       const command = checker.getCommand(cwd) ?? candidate.key;

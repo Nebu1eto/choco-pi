@@ -1,7 +1,8 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
+import { walkUpDirs } from "../../path-utils.ts";
+import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
@@ -14,20 +15,11 @@ import {
 
 const shellcheck = createAvailabilityChecker("shellcheck", ".exe");
 
-function findShellcheckConfig(cwd: string): string | undefined {
-  const local = path.join(cwd, ".shellcheckrc");
-  if (fs.existsSync(local)) return local;
-
-  let current = path.resolve(cwd);
-  while (true) {
-    const candidate = path.join(current, ".shellcheckrc");
-    if (fs.existsSync(candidate)) return candidate;
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  return undefined;
+function findShellcheckConfig(cwd: string): Promise<string | undefined> {
+  return findFirstExistingPath([
+    path.join(cwd, ".shellcheckrc"),
+    ...Array.from(walkUpDirs(cwd), (dir) => path.join(dir, ".shellcheckrc")),
+  ]);
 }
 
 const ShellcheckJsonSchema = arr(
@@ -131,7 +123,7 @@ const shellcheckRunner: RunnerDefinition = {
 
     const args: string[] = ["--format", "json", "--shell", shellDialect];
 
-    const configPath = findShellcheckConfig(ctx.cwd);
+    const configPath = await findShellcheckConfig(ctx.cwd);
     if (!configPath) {
       args.push("--severity", "info");
     }

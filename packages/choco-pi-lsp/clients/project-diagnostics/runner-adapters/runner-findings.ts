@@ -3,6 +3,8 @@ import type { TestFailure, TestResult } from "../../test-runner-client.ts";
 import type { ProjectDiagnostic } from "../types.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathExists } from "../../path-exists.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 import type { RuntimeCoordinator } from "../../runtime-coordinator.ts";
 import {
   advisoryPathKey,
@@ -75,24 +77,42 @@ export function testResultToProjectDiagnostics(
   ];
 }
 
-export function testRunnerFindingsToProjectDiagnostics(
+interface FindingsProjection {
+  readonly results: readonly TestResult[];
+  readonly root: string;
+  readonly historical: boolean;
+  readonly provenancePaths: readonly string[];
+}
+
+function findingsProjection(
   cache: TestRunnerFindingsCache,
-  cwd?: string,
-  runtime?: RuntimeCoordinator,
-): ProjectDiagnostic[] {
-  if (!cache.results || cache.results.length === 0) return [];
+  cwd: string | undefined,
+  runtime: RuntimeCoordinator | undefined,
+): FindingsProjection | undefined {
+  if (!cache.results || cache.results.length === 0) return undefined;
   const validation = cwd
     ? validateAdvisoryProvenance(cache, cwd, runtime)
     : { status: "unknown" as const, reasons: ["validation-context-missing"] };
-  const root = cwd ?? process.cwd();
+  return {
+    results: cache.results,
+    root: cwd ?? process.cwd(),
+    historical:
+      cache.superseded === true || cache.stale === true || validation.status !== "current",
+    provenancePaths: (cache.provenance?.files ?? []).map((file) => file.path),
+  };
+}
+
+function projectFindings(
+  projection: FindingsProjection,
+  provenancePresent: readonly boolean[],
+): ProjectDiagnostic[] {
+  const { results, root, historical, provenancePaths } = projection;
   const missingKeys = new Set(
-    (cache.provenance?.files ?? [])
-      .filter((file) => !fs.existsSync(path.resolve(root, file.path)))
-      .map((file) => advisoryPathKey(file.path, root)),
+    provenancePaths
+      .filter((_, index) => !provenancePresent[index])
+      .map((filePath) => advisoryPathKey(filePath, root)),
   );
-  const historical =
-    cache.superseded === true || cache.stale === true || validation.status !== "current";
-  return cache.results
+  return results
     .filter((result) => !missingKeys.has(advisoryPathKey(result.file, root)))
     .flatMap((result) => testResultToProjectDiagnostics(result, historical))
     .map((diagnostic) =>
@@ -107,4 +127,32 @@ export function testRunnerFindingsToProjectDiagnostics(
           }
         : diagnostic,
     );
+}
+
+export function testRunnerFindingsToProjectDiagnostics(
+  cache: TestRunnerFindingsCache,
+  cwd?: string,
+  runtime?: RuntimeCoordinator,
+): ProjectDiagnostic[] {
+  const projection = findingsProjection(cache, cwd, runtime);
+  if (!projection) return [];
+  const provenancePresent = projection.provenancePaths.map((filePath) =>
+    fs.existsSync(path.resolve(projection.root, filePath)),
+  );
+  return projectFindings(projection, provenancePresent);
+}
+
+export async function testRunnerFindingsToProjectDiagnosticsAsync(
+  cache: TestRunnerFindingsCache,
+  cwd?: string,
+  runtime?: RuntimeCoordinator,
+): Promise<ProjectDiagnostic[]> {
+  const projection = findingsProjection(cache, cwd, runtime);
+  if (!projection) return [];
+  const provenancePresent = await mapBounded(
+    projection.provenancePaths,
+    FS_FAN_OUT_LIMIT,
+    (filePath) => pathExists(path.resolve(projection.root, filePath)),
+  );
+  return projectFindings(projection, provenancePresent);
 }

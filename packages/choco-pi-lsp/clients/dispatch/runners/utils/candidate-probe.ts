@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { pathExists } from "../../../path-exists.ts";
 import { safeSpawnAsync } from "../../../safe-spawn.ts";
 import {
   type AvailabilityCause,
@@ -32,7 +32,7 @@ export async function probeAvailabilityCandidates(
   for (const candidate of candidates) {
     try {
       const pathCandidate = isPathCandidate(candidate);
-      if (pathCandidate && fs.existsSync(candidate)) {
+      if (pathCandidate && (await pathExists(candidate))) {
         return {
           foundPath: candidate,
           sawTransient,

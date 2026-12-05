@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import type { Dirent } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { arr, bool, obj, opt, str, union, unknown, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
 import yaml from "../../deps/js-yaml.ts";
 import { BoundedLruCache } from "../../bounded-cache.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
 
 export interface YamlRuleCondition {
   kind?: string;
@@ -61,24 +63,28 @@ const rulesCache = new BoundedLruCache<string, CachedRules>(64);
 const blockingRulesCache = new BoundedLruCache<string, CachedRules>(64);
 const contentRulesCache = new BoundedLruCache<string, ContentCachedRules>(64);
 const contentBlockingRulesCache = new BoundedLruCache<string, ContentCachedRules>(64);
+const cachedRuleLoads = new Map<string, Promise<YamlRule[]>>();
+let rulesCacheEpoch = 0;
 
 export function clearRulesCache(): void {
+  rulesCacheEpoch += 1;
+  cachedRuleLoads.clear();
   rulesCache.clear();
   blockingRulesCache.clear();
   contentRulesCache.clear();
   contentBlockingRulesCache.clear();
 }
 
-export function loadYamlRules(ruleDir: string, severityFilter?: "error"): YamlRule[] {
+export function loadYamlRules(ruleDir: string, severityFilter?: "error"): Promise<YamlRule[]> {
   return getCachedRules(ruleDir, severityFilter);
 }
 
-function findYamlRuleFiles(ruleDir: string): string[] {
-  let entries: fs.Dirent[];
+async function findYamlRuleFiles(ruleDir: string): Promise<string[]> {
+  let entries: Dirent[];
   try {
-    entries = fs
-      .readdirSync(ruleDir, { withFileTypes: true })
-      .sort((a, b) => a.name.localeCompare(b.name));
+    entries = (await readdir(ruleDir, { withFileTypes: true })).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
   } catch {
     return [];
   }
@@ -86,7 +92,7 @@ function findYamlRuleFiles(ruleDir: string): string[] {
   for (const entry of entries) {
     const full = path.join(ruleDir, entry.name);
     if (entry.isDirectory()) {
-      files.push(...findYamlRuleFiles(full));
+      for (const nested of await findYamlRuleFiles(full)) files.push(nested);
     } else if (entry.isFile() && /\.ya?ml$/i.test(entry.name)) {
       files.push(full);
     }
@@ -94,15 +100,26 @@ function findYamlRuleFiles(ruleDir: string): string[] {
   return files;
 }
 
-function loadYamlRuleFiles(files: string[], severityFilter?: "error"): YamlRule[] {
+async function readRuleFileOrUndefined(file: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(file);
+  } catch {
+    return undefined;
+  }
+}
+
+function readRuleFiles(files: readonly string[]): Promise<Array<Buffer | undefined>> {
+  return mapBounded(files, FS_FAN_OUT_LIMIT, readRuleFileOrUndefined);
+}
+
+function parseYamlRuleFiles(
+  contents: ReadonlyArray<Buffer | undefined>,
+  severityFilter?: "error",
+): YamlRule[] {
   const rules: YamlRule[] = [];
-  for (const file of files) {
-    let content: string;
-    try {
-      content = fs.readFileSync(file, "utf-8");
-    } catch {
-      continue;
-    }
+  for (const buffer of contents) {
+    if (buffer === undefined) continue;
+    const content = buffer.toString("utf-8");
     const documents = content.split(/^---\s*$/m).filter((doc) => doc.trim());
     for (const document of documents) {
       const rule = parseSimpleYaml(document.trim());
@@ -114,43 +131,81 @@ function loadYamlRuleFiles(files: string[], severityFilter?: "error"): YamlRule[
   return rules;
 }
 
-export function loadYamlRulesUncached(ruleDir: string, severityFilter?: "error"): YamlRule[] {
-  return loadYamlRuleFiles(findYamlRuleFiles(ruleDir), severityFilter);
+export async function loadYamlRulesUncached(
+  ruleDir: string,
+  severityFilter?: "error",
+): Promise<YamlRule[]> {
+  const files = await findYamlRuleFiles(ruleDir);
+  return parseYamlRuleFiles(await readRuleFiles(files), severityFilter);
 }
 
-export function loadYamlRulesFresh(ruleDir: string, severityFilter?: "error"): YamlRule[] {
-  const files = findYamlRuleFiles(ruleDir);
+function ruleFilesSignature(
+  ruleDir: string,
+  files: readonly string[],
+  contents: ReadonlyArray<Buffer | undefined>,
+): string {
   const hash = createHash("sha256");
-  for (const file of files) {
+  files.forEach((file, index) => {
     hash.update(path.relative(ruleDir, file));
     hash.update("\0");
-    try {
-      hash.update(fs.readFileSync(file));
-    } catch {
-      hash.update("missing");
-    }
+    hash.update(contents[index] ?? "missing");
     hash.update("\0");
-  }
-  const signature = hash.digest("hex");
+  });
+  return hash.digest("hex");
+}
+
+export async function loadYamlRulesFresh(
+  ruleDir: string,
+  severityFilter?: "error",
+): Promise<YamlRule[]> {
+  const epoch = rulesCacheEpoch;
+  const files = await findYamlRuleFiles(ruleDir);
+  const contents = await readRuleFiles(files);
+  const signature = ruleFilesSignature(ruleDir, files, contents);
   const cache = severityFilter === "error" ? contentBlockingRulesCache : contentRulesCache;
   const cached = cache.get(ruleDir);
   if (cached?.signature === signature) return cached.rules;
-  const rules = loadYamlRuleFiles(files, severityFilter);
-  cache.set(ruleDir, { rules, signature });
+  const rules = parseYamlRuleFiles(contents, severityFilter);
+  if (epoch === rulesCacheEpoch) cache.set(ruleDir, { rules, signature });
   return rules;
 }
 
-export function getCachedRules(ruleDir: string, severityFilter?: "error"): YamlRule[] {
-  if (!fs.existsSync(ruleDir)) {
-    return [];
-  }
-
-  let currentMtime = 0;
+async function ruleDirMtime(ruleDir: string): Promise<number | undefined> {
   try {
-    currentMtime = fs.statSync(ruleDir).mtimeMs;
+    return (await stat(ruleDir)).mtimeMs;
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+function loadMtimeCachedRules(
+  ruleDir: string,
+  severityFilter: "error" | undefined,
+  mtime: number,
+): Promise<YamlRule[]> {
+  const loadKey = `${severityFilter ?? "all"}\0${mtime}\0${ruleDir}`;
+  const inFlight = cachedRuleLoads.get(loadKey);
+  if (inFlight) return inFlight;
+  const epoch = rulesCacheEpoch;
+  const cache = severityFilter === "error" ? blockingRulesCache : rulesCache;
+  const load = loadYamlRulesUncached(ruleDir, severityFilter)
+    .then((rules) => {
+      if (epoch === rulesCacheEpoch) cache.set(ruleDir, { rules, mtime });
+      return rules;
+    })
+    .finally(() => {
+      if (cachedRuleLoads.get(loadKey) === load) cachedRuleLoads.delete(loadKey);
+    });
+  cachedRuleLoads.set(loadKey, load);
+  return load;
+}
+
+export async function getCachedRules(
+  ruleDir: string,
+  severityFilter?: "error",
+): Promise<YamlRule[]> {
+  const currentMtime = await ruleDirMtime(ruleDir);
+  if (currentMtime === undefined) return [];
 
   const cache = severityFilter === "error" ? blockingRulesCache : rulesCache;
   const cached = cache.get(ruleDir);
@@ -158,9 +213,7 @@ export function getCachedRules(ruleDir: string, severityFilter?: "error"): YamlR
     return cached.rules;
   }
 
-  const rules = loadYamlRulesUncached(ruleDir, severityFilter);
-  cache.set(ruleDir, { rules, mtime: currentMtime });
-  return rules;
+  return loadMtimeCachedRules(ruleDir, severityFilter, currentMtime);
 }
 
 const YamlRichPatternSchema = obj(

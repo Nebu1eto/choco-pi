@@ -240,7 +240,7 @@ const spotbugsRunner: RunnerDefinition = {
 
     let xml = "";
     try {
-      xml = fs.readFileSync(tmpXml, "utf8");
+      xml = await fs.promises.readFile(tmpXml, "utf8");
     } catch {
       if (result.error || (result.status ?? 0) > 1) {
         return {
@@ -253,7 +253,7 @@ const spotbugsRunner: RunnerDefinition = {
       return { status: "succeeded", diagnostics: [], semantic: "none" };
     } finally {
       try {
-        fs.rmSync(tmpXml, { force: true });
+        await fs.promises.rm(tmpXml, { force: true });
       } catch {}
     }
 

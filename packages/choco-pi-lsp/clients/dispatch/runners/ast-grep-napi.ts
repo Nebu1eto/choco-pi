@@ -1,4 +1,6 @@
 import * as fs from "node:fs";
+import { pathExists } from "../../path-exists.ts";
+import { loadRuleIdLanguageSuffixes } from "../rule-id-normalize.ts";
 import * as path from "node:path";
 import { obj, opt, str, unknown, compile } from "@earendil-works/pi-schema";
 import {
@@ -475,17 +477,20 @@ function claimRuleId(context: RuleEvaluationContext, rule: YamlRule, duplicates:
   return true;
 }
 
-function loadSourceRules(source: AstGrepRuleSource): YamlRule[] | undefined {
+async function loadSourceRules(source: AstGrepRuleSource): Promise<YamlRule[] | undefined> {
   try {
     const loader = source.origin === "project" ? loadYamlRulesFresh : loadYamlRules;
-    return loader(source.dir);
+    return await loader(source.dir);
   } catch {
     return undefined;
   }
 }
 
-function evaluateRuleSource(context: RuleEvaluationContext, source: AstGrepRuleSource): boolean {
-  const rules = loadSourceRules(source);
+async function evaluateRuleSource(
+  context: RuleEvaluationContext,
+  source: AstGrepRuleSource,
+): Promise<boolean> {
+  const rules = await loadSourceRules(source);
   if (!rules) return false;
   const duplicates = duplicateRuleIds(rules);
   const { diagnostics, seenRuleIds, filePath, maxTotalDiagnostics } = context;
@@ -510,13 +515,14 @@ function evaluateRuleSource(context: RuleEvaluationContext, source: AstGrepRuleS
   return false;
 }
 
-export function evaluateAstGrepRules(
+export async function evaluateAstGrepRules(
   filePath: string,
   rootNode: ReturnType<SgRoot["root"]>,
   cwd: string,
   kind: string | undefined,
   options: AstGrepEvaluateOptions = {},
-): Diagnostic[] {
+): Promise<Diagnostic[]> {
+  await loadRuleIdLanguageSuffixes();
   const ignoreRoot = options.projectRoot ?? cwd;
   const context: RuleEvaluationContext = {
     filePath,
@@ -534,7 +540,7 @@ export function evaluateAstGrepRules(
     seenRuleIds: new Set(),
   };
   for (const source of getAstGrepRuleSources(ignoreRoot)) {
-    if (evaluateRuleSource(context, source)) break;
+    if (await evaluateRuleSource(context, source)) break;
   }
   flushUnsupportedRuleSkips(context);
   return context.diagnostics;
@@ -602,7 +608,7 @@ const astGrepNapiRunner: RunnerDefinition = {
     const sgModule = await loadSg();
     if (!sgModule) return skippedResult();
 
-    if (!fs.existsSync(ctx.filePath)) return skippedResult();
+    if (!(await pathExists(ctx.filePath))) return skippedResult();
 
     const lang = getLang(ctx.filePath, sgModule);
     if (!lang) return skippedResult();
@@ -613,7 +619,7 @@ const astGrepNapiRunner: RunnerDefinition = {
     const rootNode = parseRootNode(lang, content);
     if (!rootNode) return skippedResult();
 
-    const diagnostics = evaluateAstGrepRules(ctx.filePath, rootNode, ctx.cwd, ctx.kind, {
+    const diagnostics = await evaluateAstGrepRules(ctx.filePath, rootNode, ctx.cwd, ctx.kind, {
       blockingOnly: ctx.blockingOnly,
       projectRoot: ctx.projectRoot,
       log: (message: string) => {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   createDispatchContext,
-  resolveDispatchLanguageRoot,
+  loadDispatchFileInputs,
   RunnerRegistry,
 } from "../clients/dispatch/dispatcher.ts";
 import { FactStore } from "../clients/dispatch/fact-store.ts";
@@ -32,11 +32,10 @@ export async function dispatchContextFor(
   facts: FactStore = new FactStore(),
 ): Promise<DispatchContext> {
   return createDispatchContext(
-    workspace.filePath,
     workspace.dir,
     { getFlag: (flag: string) => flags[flag] },
     facts,
-    { languageRoot: await resolveDispatchLanguageRoot(workspace.filePath, workspace.dir) },
+    await loadDispatchFileInputs(workspace.filePath, workspace.dir),
   );
 }
 

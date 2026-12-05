@@ -4,7 +4,7 @@ import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getAutofixCapability, hasEslintConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { createCwdCachedProbe, resolveToolCommand } from "./utils/runner-helpers.ts";
+import { createCwdCachedProbe, resolveToolCommandAsync } from "./utils/runner-helpers.ts";
 import { toolAutofixFields } from "./utils/diagnostic-parsers.ts";
 
 const ESLINT_PROBE_BUDGET_MS = 5000;
@@ -106,7 +106,7 @@ const eslintRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const cmd = resolveToolCommand(cwd, "eslint") ?? "eslint";
+    const cmd = (await resolveToolCommandAsync(cwd, "eslint")) ?? "eslint";
 
     if (!(await getEslintProbe(cmd)(cwd))) {
       return { status: "skipped", diagnostics: [], semantic: "none" };

@@ -139,7 +139,7 @@ test("the runner rule loader keeps every bundled rule document", async () => {
   for (const source of sources) {
     assert.equal(source.origin, "bundled");
     const expectedIds = await bundledRuleIds(source.dir);
-    const loadedIds = loadYamlRulesUncached(source.dir).map((rule) => rule.id);
+    const loadedIds = (await loadYamlRulesUncached(source.dir)).map((rule) => rule.id);
     assert.deepEqual([...loadedIds].sort(), [...expectedIds].sort(), source.dir);
   }
 });
@@ -153,7 +153,7 @@ test("@ast-grep/napi accepts every bundled JS and TS rule through the runner pat
   for (const probe of probes) {
     const filePath = path.join(packageRoot, "src", probe.file);
     const rootNode = await parseProbe(probe.language, "");
-    evaluateAstGrepRules(filePath, rootNode, packageRoot, undefined, {
+    await evaluateAstGrepRules(filePath, rootNode, packageRoot, undefined, {
       projectRoot: packageRoot,
       unsupportedLanguageLog: new Set<string>(),
       log: (message) => {
@@ -170,7 +170,7 @@ test("the native findAll path reports bundled findings, including a normalized r
     "TypeScript",
     "const y = void 0;\n$sceProvider.enabled(false);\n",
   );
-  const diagnostics = evaluateAstGrepRules(filePath, rootNode, packageRoot, undefined, {
+  const diagnostics = await evaluateAstGrepRules(filePath, rootNode, packageRoot, undefined, {
     projectRoot: packageRoot,
     unsupportedLanguageLog: new Set<string>(),
   });

@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import * as fs from "node:fs";
+import { pathExists } from "../../path-exists.ts";
 import { arr, compile, nullable, obj, opt, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
@@ -69,8 +69,8 @@ export function parseCredoJson(
   }));
 }
 
-function hasMixExs(cwd: string): boolean {
-  return fs.existsSync(path.join(cwd, "mix.exs"));
+function hasMixExs(cwd: string): Promise<boolean> {
+  return pathExists(path.join(cwd, "mix.exs"));
 }
 
 const credoRunner: RunnerDefinition = {
@@ -83,7 +83,7 @@ const credoRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    if (!hasMixExs(cwd)) {
+    if (!(await hasMixExs(cwd))) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

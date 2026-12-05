@@ -1,35 +1,32 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { arr, obj, opt, str, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
+import { findFirstExistingPath } from "../path-probes.ts";
 import { walkUpDirs } from "../../path-utils.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getJstsLintPolicyForCwd, hasVitePlusConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
-  resolveToolCommand,
+  resolveToolCommandAsync,
   resolveToolCommandWithInstallFallback,
 } from "./utils/runner-helpers.ts";
 
-function resolveLocalVp(cwd: string): string | null {
+async function resolveLocalVp(cwd: string): Promise<string | null> {
   const isWin = process.platform === "win32";
-  for (const dir of walkUpDirs(cwd)) {
-    const candidates = isWin
+  const candidates = Array.from(walkUpDirs(cwd)).flatMap((dir) =>
+    isWin
       ? [
           path.join(dir, "node_modules", ".bin", "vp.cmd"),
           path.join(dir, "node_modules", ".bin", "vp"),
         ]
-      : [path.join(dir, "node_modules", ".bin", "vp")];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
+      : [path.join(dir, "node_modules", ".bin", "vp")],
+  );
+  return (await findFirstExistingPath(candidates)) ?? null;
 }
 
 async function resolveVitePlusCommand(cwd: string): Promise<string | null> {
-  const local = resolveLocalVp(cwd);
+  const local = await resolveLocalVp(cwd);
   if (local) return local;
   const version = await safeSpawnAsync("vp", ["--version"], {
     timeout: 5000,
@@ -60,7 +57,7 @@ const oxlintRunner: RunnerDefinition = {
     if (cmd) {
       args = ["lint", "--format", "json", ctx.filePath];
     } else {
-      const oxlintCmd = resolveToolCommand(cwd, "oxlint") ?? "oxlint";
+      const oxlintCmd = (await resolveToolCommandAsync(cwd, "oxlint")) ?? "oxlint";
       cmd = (await ctx.hasTool(oxlintCmd))
         ? oxlintCmd
         : await resolveToolCommandWithInstallFallback(cwd, "oxlint");

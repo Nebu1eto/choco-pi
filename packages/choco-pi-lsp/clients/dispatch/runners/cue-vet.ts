@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
@@ -202,7 +202,7 @@ const cueVetRunner: RunnerDefinition = {
 
     let touchedContent: string | null = null;
     try {
-      touchedContent = fs.readFileSync(absPath, "utf8");
+      touchedContent = await readFile(absPath, "utf8");
     } catch {
       touchedContent = null;
     }

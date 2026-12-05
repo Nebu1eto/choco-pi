@@ -4,12 +4,12 @@ import { touchCoverageGap } from "../../lsp/diagnostic-binding.ts";
 import { getLSPService } from "../../lsp/index.ts";
 import { RUNTIME_CONFIG } from "../../runtime-config.ts";
 import { PRIORITY } from "../priorities.ts";
-import { resolveRunnerPath } from "../runner-context.ts";
+import { resolveRunnerPathAsync } from "../runner-context.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { convertLspDiagnostics } from "../utils/lsp-diagnostics.ts";
 import { demoteInferredProjectDiagnostics } from "../../lsp/inferred-project.ts";
 import { enabledAuxiliaryLspServerIds, retagAuxiliaryDiagnostics } from "../auxiliary-lsp.ts";
-import { readFileContent } from "./utils.ts";
+import { readFileContentAsync } from "./utils.ts";
 import { tryWarmAttachedCodeActions, tryWarmAttachedDiagnostics } from "../../warm-attach.ts";
 import { contentHash, WARM_CODE_ACTION_LOOKUP_LIMIT } from "../../mcp/ipc.ts";
 import { semanticFromDiagnostics } from "./utils/runner-result.ts";
@@ -222,7 +222,7 @@ async function diagnosticsResult(
   content: string,
   touched: Extract<LspTouchOutcome, { kind: "touched" }>,
 ): Promise<RunnerResult> {
-  const diagnosticPath = resolveRunnerPath(ctx.cwd, ctx.filePath);
+  const diagnosticPath = await resolveRunnerPathAsync(ctx.cwd, ctx.filePath);
   const rawValidLspDiags = touched.diags.filter((d) => d.range?.start?.line !== undefined);
   const validLspDiags = touched.usedWarmAttach
     ? rawValidLspDiags
@@ -273,17 +273,19 @@ const lspRunner: RunnerDefinition = {
   enabledByDefault: true,
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
-    const diagnosticPath = resolveRunnerPath(ctx.cwd, ctx.filePath);
     if (ctx.pi.getFlag("no-lsp")) return skippedResult();
 
     const lspService = getLSPService();
     if (!lspService.supportsLSP(ctx.filePath)) return skippedResult();
 
-    const content = readFileContent(ctx.filePath);
+    const content = await readFileContentAsync(ctx.filePath);
     if (!content || exceedsLspFileLimits(content)) return skippedResult();
 
     const touched = await touchForDiagnostics(ctx, lspService, content);
-    if (touched.kind === "failed") return serverFailureResult(diagnosticPath, touched.reason);
+    if (touched.kind === "failed") {
+      const diagnosticPath = await resolveRunnerPathAsync(ctx.cwd, ctx.filePath);
+      return serverFailureResult(diagnosticPath, touched.reason);
+    }
     if (touched.kind === "no-client" || touched.inconclusive) return skippedResult();
     if (touched.diags.length === 0) return cleanTouchResult(touched.unconfirmedServerIds);
     return diagnosticsResult(ctx, lspService, content, touched);

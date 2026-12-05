@@ -1,5 +1,5 @@
 import { logExtension } from "../extension-log.ts";
-import * as fs from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import type { FileKind } from "../file-kinds.ts";
 import { recordRunner } from "../widget-state.ts";
@@ -25,7 +25,9 @@ import type { FactStore } from "./fact-store.ts";
 import { applyDispositions } from "../diagnostic-dispositions.ts";
 import { applyInlineSuppressions } from "./inline-suppressions.ts";
 import { getToolPlan } from "./plan.ts";
-import { resolveRunnerPath } from "./runner-context.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
+import { resolveRunnerPathAsync } from "./runner-context.ts";
+import { loadRuleIdLanguageSuffixes } from "./rule-id-normalize.ts";
 import { applyRulePolicy, rulePolicyMapFromConfig } from "./rule-policy.ts";
 import { getToolProfile } from "./tool-profile.ts";
 import type {
@@ -171,26 +173,31 @@ export async function checkToolAvailability(command: string, facts: FactStore): 
   }
 }
 
-function readFilePrefix(filePath: string, maxBytes = 4096): string | undefined {
-  let fd: number | undefined;
+async function readFilePrefix(filePath: string, maxBytes = 4096): Promise<string | undefined> {
+  let handle: FileHandle | undefined;
   try {
-    fd = fs.openSync(filePath, "r");
+    handle = await open(filePath, "r");
     const buffer = Buffer.alloc(maxBytes);
-    const bytesRead = fs.readSync(fd, buffer, 0, maxBytes, 0);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
     return buffer.subarray(0, bytesRead).toString("utf8");
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) {
+    if (handle !== undefined) {
       try {
-        fs.closeSync(fd);
+        await handle.close();
       } catch {}
     }
   }
 }
 
-export interface DispatchContextOptions {
+export interface DispatchFileInputs {
+  resolvedFilePath: string;
   languageRoot: string;
+  filePrefix: string | undefined;
+}
+
+export interface DispatchContextOptions extends DispatchFileInputs {
   blockingOnly?: boolean;
   modifiedRanges?: import("./types.ts").ModifiedRange[];
   projectRoot?: string;
@@ -199,12 +206,19 @@ export interface DispatchContextOptions {
   telemetryProvider?: string;
 }
 
-export function resolveDispatchLanguageRoot(filePath: string, cwd: string): Promise<string> {
-  return resolveLanguageRootForFile(resolveRunnerPath(cwd, filePath), cwd);
+export async function loadDispatchFileInputs(
+  filePath: string,
+  cwd: string,
+): Promise<DispatchFileInputs> {
+  const resolvedFilePath = await resolveRunnerPathAsync(cwd, filePath);
+  const [languageRoot, filePrefix] = await Promise.all([
+    resolveLanguageRootForFile(resolvedFilePath, cwd),
+    readFilePrefix(normalizeMapKey(resolvedFilePath)),
+  ]);
+  return { resolvedFilePath, languageRoot, filePrefix };
 }
 
 export function createDispatchContext(
-  filePath: string,
   cwd: string,
   pi: PiAgentAPI,
   facts: FactStore,
@@ -212,12 +226,11 @@ export function createDispatchContext(
 ): DispatchContext {
   const { blockingOnly, modifiedRanges, projectRoot, writeIndex } = options;
   const { telemetryModel, telemetryProvider } = options;
-  const absoluteFilePath = resolveRunnerPath(cwd, filePath);
   const normalizedProjectRoot = normalizeMapKey(path.resolve(projectRoot ?? cwd));
   const normalizedCwd = normalizeMapKey(options.languageRoot);
-  const normalizedFilePath = normalizeMapKey(absoluteFilePath);
+  const normalizedFilePath = normalizeMapKey(options.resolvedFilePath);
   const kind = detectFileKind(normalizedFilePath);
-  const fileRole = detectFileRole(normalizedFilePath, readFilePrefix(normalizedFilePath));
+  const fileRole = detectFileRole(normalizedFilePath, options.filePrefix);
   const projectConfig = loadPiLensProjectConfig(normalizedCwd);
 
   return {
@@ -257,7 +270,9 @@ export async function loadDispatchProjectConfig(
   projectRoot?: string,
 ): Promise<void> {
   await Promise.all([
-    loadProjectLensConfig(path.dirname(resolveRunnerPath(cwd, filePath))),
+    resolveRunnerPathAsync(cwd, filePath).then((resolvedFilePath) =>
+      loadProjectLensConfig(path.dirname(resolvedFilePath)),
+    ),
     loadProjectLensConfig(projectRoot ?? cwd),
   ]);
 }
@@ -896,9 +911,10 @@ export async function dispatchForFile(
     },
   });
 
-  const groupResults = await Promise.all(
-    groups.map((group) => runGroup(ctx, group, registry, onRunnerResult)),
-  );
+  const [groupResults] = await Promise.all([
+    Promise.all(groups.map((group) => runGroup(ctx, group, registry, onRunnerResult))),
+    loadRuleIdLanguageSuffixes(),
+  ]);
   const merged = mergeGroupResults(groupResults);
   const visible = applySessionBaseline(ctx, dedupeOverlappingDiagnostics(merged.diagnostics));
 
@@ -958,15 +974,25 @@ function looksLikeDiagnosticCodePath(value: string): boolean {
   return false;
 }
 
-function normalizeDiagnosticFilePath(ctx: DispatchContext, rawPath?: string): string {
+function normalizeDiagnosticFilePath(ctx: DispatchContext, rawPath?: string): Promise<string> {
   if (rawPath !== undefined && looksLikeDiagnosticCodePath(rawPath)) {
     ctx.log(
       `runner path normalization: ignored diagnostic code-like path '${rawPath}', using current file`,
     );
-    return resolveRunnerPath(ctx.cwd, ctx.filePath);
+    return resolveRunnerPathAsync(ctx.cwd, ctx.filePath);
   }
 
-  return resolveRunnerPath(ctx.cwd, nonEmpty(rawPath) ?? ctx.filePath);
+  return resolveRunnerPathAsync(ctx.cwd, nonEmpty(rawPath) ?? ctx.filePath);
+}
+
+async function normalizeDiagnosticFilePaths(
+  ctx: DispatchContext,
+  diagnostics: readonly Diagnostic[],
+): Promise<Diagnostic[]> {
+  const filePaths = await mapBounded(diagnostics, FS_FAN_OUT_LIMIT, (diagnostic) =>
+    normalizeDiagnosticFilePath(ctx, diagnostic.filePath),
+  );
+  return diagnostics.map((diagnostic, index) => ({ ...diagnostic, filePath: filePaths[index] }));
 }
 
 async function runRunner(
@@ -988,10 +1014,7 @@ async function runRunner(
       }),
     ]);
 
-    const diagnostics = result.diagnostics.map((d) => ({
-      ...d,
-      filePath: normalizeDiagnosticFilePath(ctx, d.filePath),
-    }));
+    const diagnostics = await normalizeDiagnosticFilePaths(ctx, result.diagnostics);
 
     return {
       ...result,
@@ -1020,8 +1043,8 @@ export async function dispatchLint(
   registry: RunnerRegistryContract,
 ): Promise<string> {
   await loadDispatchProjectConfig(filePath, cwd);
-  const languageRoot = await resolveDispatchLanguageRoot(filePath, cwd);
-  const ctx = createDispatchContext(filePath, cwd, pi, facts, { languageRoot, blockingOnly: true });
+  const inputs = await loadDispatchFileInputs(filePath, cwd);
+  const ctx = createDispatchContext(cwd, pi, facts, { ...inputs, blockingOnly: true });
 
   if (!ctx.kind) return "";
   const runners = registry.getForKind(ctx.kind, ctx.filePath);

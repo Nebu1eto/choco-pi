@@ -1,9 +1,9 @@
-import * as fs from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import {
   createDispatchContext,
   loadDispatchProjectConfig,
-  resolveDispatchLanguageRoot,
+  loadDispatchFileInputs,
 } from "../dispatch/dispatcher.ts";
 import { evaluateRules } from "../dispatch/fact-rule-runner.ts";
 import { runProviders } from "../dispatch/fact-runner.ts";
@@ -221,9 +221,9 @@ async function scanFactRulesFile(
   facts.clearFileFactsFor(filePath);
   facts.setFileFact(filePath, "file.content", content);
   await loadDispatchProjectConfig(filePath, session.cwd);
-  const languageRoot = await resolveDispatchLanguageRoot(filePath, session.cwd);
-  const ctx = createDispatchContext(filePath, session.cwd, session.pi, facts, {
-    languageRoot,
+  const inputs = await loadDispatchFileInputs(filePath, session.cwd);
+  const ctx = createDispatchContext(session.cwd, session.pi, facts, {
+    ...inputs,
     blockingOnly: false,
   });
   try {
@@ -234,19 +234,20 @@ async function scanFactRulesFile(
   } catch {}
 }
 
-function scanAstGrepFile(
+async function scanAstGrepFile(
   session: ProjectScanSession,
   filePath: string,
   content: string,
   lang: AstGrepLanguage,
-): void {
+): Promise<void> {
   const startedAt = Date.now();
   try {
     const rootNode = lang.parse(content).root();
-    const fileDiagnostics = evaluateAstGrepRules(filePath, rootNode, session.cwd, "jsts", {
+    const fileDiagnostics = await evaluateAstGrepRules(filePath, rootNode, session.cwd, "jsts", {
       maxMatchesPerRule: AST_GREP_SCAN_MAX_MATCHES_PER_RULE,
       maxTotalDiagnostics: AST_GREP_SCAN_MAX_DIAGNOSTICS_PER_FILE,
     });
+    if (session.signal?.aborted) return;
     for (const diagnostic of fileDiagnostics) {
       session.astGrep.push(fromDispatchDiagnostic(diagnostic, "ast-grep-napi"));
     }
@@ -257,35 +258,38 @@ function scanAstGrepFile(
   }
 }
 
-function astGrepLanguageFor(
+async function astGrepLanguageFor(
   session: ProjectScanSession,
   filePath: string,
-): AstGrepLanguage | undefined {
+): Promise<AstGrepLanguage | undefined> {
   const { sgModule } = session;
   if (!sgModule || !astGrepCanHandle(filePath)) return undefined;
   try {
-    if (fs.statSync(filePath).size <= AST_GREP_MAX_FILE_BYTES) {
+    if ((await stat(filePath)).size <= AST_GREP_MAX_FILE_BYTES) {
       return astGrepGetLang(filePath, sgModule) ?? undefined;
     }
   } catch {}
   return undefined;
 }
 
-function planFileScan(session: ProjectScanSession, filePath: string): FileScanPlan | undefined {
+async function planFileScan(
+  session: ProjectScanSession,
+  filePath: string,
+): Promise<FileScanPlan | undefined> {
   if (isTestFile(filePath)) return undefined;
   const ext = path.extname(filePath);
   const plan: FileScanPlan = {
     langId: TREE_SITTER_EXT_TO_LANG[ext],
     factEligible: FACT_RULE_EXTENSIONS.has(ext),
-    astGrepLang: astGrepLanguageFor(session, filePath),
+    astGrepLang: await astGrepLanguageFor(session, filePath),
   };
   if (!plan.langId && !plan.factEligible && !plan.astGrepLang) return undefined;
   return plan;
 }
 
-function readScanContent(filePath: string): string | null {
+async function readScanContent(filePath: string): Promise<string | null> {
   try {
-    return fs.readFileSync(filePath, "utf-8");
+    return await readFile(filePath, "utf-8");
   } catch {
     return null;
   }
@@ -349,7 +353,7 @@ async function scanPlannedFile(
       return false;
     }
     if (plan.astGrepLang && content !== null) {
-      scanAstGrepFile(session, filePath, content, plan.astGrepLang);
+      await scanAstGrepFile(session, filePath, content, plan.astGrepLang);
     }
     if (session.signal?.aborted) return false;
     publishGraphIr(session, filePath, content, extraction.graphIr);
@@ -366,10 +370,10 @@ async function scanAllFiles(session: ProjectScanSession, files: string[]): Promi
       session.wasmAborted ||= isTreeSitterWasmAborted();
       break;
     }
-    const plan = planFileScan(session, filePath);
+    const plan = await planFileScan(session, filePath);
     if (!plan) continue;
     if (plan.langId || plan.factEligible) session.phaseOneFilesScanned++;
-    const content = readScanContent(filePath);
+    const content = await readScanContent(filePath);
     if (!(await scanPlannedFile(session, filePath, plan, content))) break;
   }
   if (session.wasmAborted) {

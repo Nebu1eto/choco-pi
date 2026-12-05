@@ -8,13 +8,14 @@ import {
   clearCoverageNoticeState,
   clearLatencyReports,
   createDispatchContext,
+  type DispatchFileInputs,
   type DispatchContextOptions,
   type DispatchLatencyReport,
   dispatchForFile,
   loadDispatchProjectConfig,
   formatLatencyReport,
   getLatencyReports,
-  resolveDispatchLanguageRoot,
+  loadDispatchFileInputs,
   type RunnerLatency,
   RunnerRegistry,
   type RunnerResultSink,
@@ -105,7 +106,9 @@ import { fileContentProvider } from "./facts/file-content.ts";
 import { functionFactProvider } from "./facts/function-facts.ts";
 import { importFactProvider } from "./facts/import-facts.ts";
 import { tryCatchFactProvider } from "./facts/try-catch-facts.ts";
-import { resolveRunnerPath, toRunnerDisplayPath } from "./runner-context.ts";
+import { filterExistingPaths } from "./path-probes.ts";
+import { resolveRunnerPathAsync, toRunnerDisplayPathAsync } from "./runner-context.ts";
+import { pathExists } from "../path-exists.ts";
 import { registerDefaultRunners } from "./runners/index.ts";
 import { convertLspDiagnostics } from "./utils/lsp-diagnostics.ts";
 
@@ -175,7 +178,7 @@ interface SessionDispatchRequest {
   filePath: string;
   cwd: string;
   pi: PiAgentAPI;
-  options: Omit<DispatchContextOptions, "languageRoot">;
+  options: Omit<DispatchContextOptions, keyof DispatchFileInputs>;
 }
 
 async function loadSessionDispatchContext(
@@ -185,9 +188,9 @@ async function loadSessionDispatchContext(
   const { filePath, cwd, pi, options } = request;
   await loadDispatchProjectConfig(filePath, cwd, options.projectRoot);
   if (!isCurrent()) return undefined;
-  const languageRoot = await resolveDispatchLanguageRoot(filePath, cwd);
+  const inputs = await loadDispatchFileInputs(filePath, cwd);
   if (!isCurrent()) return undefined;
-  return createDispatchContext(filePath, cwd, pi, sessionFacts, { ...options, languageRoot });
+  return createDispatchContext(cwd, pi, sessionFacts, { ...options, ...inputs });
 }
 const cascadeDiagnosticBaselines = new Map<string, import("./types.ts").Diagnostic[]>();
 const sessionRunnerRegistry = new RunnerRegistry();
@@ -970,12 +973,12 @@ async function addSymbolReferenceFiles(
         }, 750);
       }),
     ]);
-    for (const ref of refs) {
-      const resolved = referencePath(ref.uri);
-      if (resolved === undefined) continue;
-      if (normalizeMapKey(resolved) !== target.normalizedFileKey && nodeFs.existsSync(resolved)) {
-        refFiles.add(normalizeMapKey(resolved));
-      }
+    const referencedPaths = refs
+      .map((ref) => referencePath(ref.uri))
+      .filter((resolved) => resolved !== undefined)
+      .filter((resolved) => normalizeMapKey(resolved) !== target.normalizedFileKey);
+    for (const resolved of await filterExistingPaths(referencedPaths)) {
+      refFiles.add(normalizeMapKey(resolved));
     }
   } catch {
   } finally {
@@ -1090,9 +1093,9 @@ async function eligibleCascadeNeighbors(
     if (importerSet.has(p)) return 0;
     return callerSet.has(p) ? 1 : 2;
   };
-  const candidates = [...impact.neighborFiles]
-    .filter((n) => nodeFs.existsSync(n))
-    .filter((n) => !isExternalOrVendorFile(n, cwd));
+  const candidates = (await filterExistingPaths(impact.neighborFiles)).filter(
+    (n) => !isExternalOrVendorFile(n, cwd),
+  );
   const ignored = await ignoredCascadeNeighbors(candidates, cwd);
   return candidates
     .filter((n) => !ignored.has(n))
@@ -1759,11 +1762,19 @@ function logCascadeResult(
   });
 }
 
-function finishCascade(scan: CascadeNeighborScan, selection: NeighborSelection): CascadeRun {
+async function finishCascade(
+  scan: CascadeNeighborScan,
+  selection: NeighborSelection,
+): Promise<CascadeRun> {
   const { filePath, cwd } = scan.target;
   const { impact } = selection;
   const visibleNeighbors = applyCascadeDeltaBaselines(scan.neighbors);
-  const formatted = formatCascadeResult(cwd, impact, visibleNeighbors, impact.neighborFiles.length);
+  const formatted = await formatCascadeResult(
+    cwd,
+    impact,
+    visibleNeighbors,
+    impact.neighborFiles.length,
+  );
 
   if (!formatted && scan.fallbackBindingRejected && !impact.indeterminate) {
     impact.indeterminate = {
@@ -1817,12 +1828,12 @@ function releaseCascadeIdleTimers(): void {
   releaseWorkspaceTopologyIdleTimers();
 }
 
-function cascadeTargetFor(
+async function cascadeTargetFor(
   filePath: string,
   cwd: string,
   dbg: CascadeOptions["dbg"],
-): CascadeTarget {
-  const normalizedFile = resolveRunnerPath(cwd, filePath);
+): Promise<CascadeTarget> {
+  const normalizedFile = await resolveRunnerPathAsync(cwd, filePath);
   return { filePath, cwd, normalizedFile, normalizedFileKey: normalizeMapKey(normalizedFile), dbg };
 }
 
@@ -1832,6 +1843,7 @@ async function runCascade(
   options: CascadeOptions,
   cascadeStart: number,
 ): Promise<CascadeRun> {
+  const target = await cascadeTargetFor(filePath, cwd, options.dbg);
   ensureCascadeTurnScope(options.turnSeq ?? 0);
 
   if (options.hasBlockers) {
@@ -1845,7 +1857,6 @@ async function runCascade(
     return skippedCascade(filePath, "non_code");
   }
 
-  const target = cascadeTargetFor(filePath, cwd, options.dbg);
   primaryFilesThisTurn.add(target.normalizedFileKey);
   updateWordIndexForCascade({
     wordIndex: options.wordIndex,
@@ -1961,7 +1972,7 @@ async function appendFallbackNeighbors(
     if (isExternalOrVendorFile(diagPath, cwd)) continue;
     if (ignored.has(diagPath)) continue;
     if (isTestRoleCollateral(diagPath)) continue;
-    if (!nodeFs.existsSync(diagPath)) continue;
+    if (!(await pathExists(diagPath))) continue;
     if (now - ts > CASCADE_TTL_MS) continue;
     const boundToDisk = readBoundToCurrentDisk(entry);
     if (boundToDisk === false) {
@@ -2008,12 +2019,12 @@ function neighborReason(
   return "references";
 }
 
-function formatCascadeResult(
+async function formatCascadeResult(
   cwd: string,
   impact: CascadeImpact,
   neighbors: CascadeResult["neighbors"],
   totalNeighbors: number,
-): string {
+): Promise<string> {
   const diagnosticsBlock = formatCascadeNeighborDiagnostics(cwd, neighbors, {
     noun: "neighbor",
     includeReason: true,
@@ -2025,10 +2036,10 @@ function formatCascadeResult(
 
   const truncated = totalNeighbors - neighbors.length;
   if (truncated > 0) {
-    const truncatedNames = impact.neighborFiles
-      .slice(neighbors.length, neighbors.length + 3)
-      .map((p) => toRunnerDisplayPath(cwd, p))
-      .join(", ");
+    const truncatedPaths = impact.neighborFiles.slice(neighbors.length, neighbors.length + 3);
+    const truncatedNames = (
+      await Promise.all(truncatedPaths.map((p) => toRunnerDisplayPathAsync(cwd, p)))
+    ).join(", ");
     const moreLabel = truncatedNames
       ? `${truncated} more dependent file(s): ${truncatedNames}`
       : `${truncated} more dependent file(s)`;

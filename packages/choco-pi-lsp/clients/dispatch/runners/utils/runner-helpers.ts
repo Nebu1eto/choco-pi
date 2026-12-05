@@ -18,6 +18,9 @@ import {
 import { getServersForFileWithConfig, isServerDisabled } from "../../../lsp/config.ts";
 import { findGlobalBinary } from "../../../package-manager.ts";
 import { safeSpawnAsync } from "../../../safe-spawn.ts";
+import { pathExists } from "../../../path-exists.ts";
+import { FS_FAN_OUT_LIMIT, filterBounded } from "../../../bounded-map.ts";
+import { findFirstExistingPath } from "../../path-probes.ts";
 import { getToolCommandSpec, shouldAutoInstallTool } from "../../../tool-policy.ts";
 import type { DispatchContext } from "../../types.ts";
 import { nonEmpty } from "../../utils/falsy-fallback.ts";
@@ -60,19 +63,23 @@ export function lspPrimaryCoversFile(ctx: DispatchContext, serverId: string): bo
   return primary?.id === serverId;
 }
 
-function findNodeBinRoots(startDir: string): string[] {
+function nodeBinRootCandidates(startDir: string): string[] {
   const roots: string[] = [];
   let current = startDir;
   const fsRoot = path.parse(current).root;
   while (current !== fsRoot) {
-    if (fs.existsSync(path.join(current, "node_modules", ".bin"))) {
-      roots.push(current);
-    }
+    roots.push(current);
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
   }
   return roots;
+}
+
+function findNodeBinRoots(startDir: string): Promise<string[]> {
+  return filterBounded(nodeBinRootCandidates(startDir), FS_FAN_OUT_LIMIT, (root) =>
+    pathExists(path.join(root, "node_modules", ".bin")),
+  );
 }
 
 let _thisDir = path.dirname(fileURLToPath(import.meta.url));
@@ -151,7 +158,7 @@ async function runManagedVerification(
 async function verifyManagedCandidate(candidate: string): Promise<ManagedVerdict> {
   let stamp: string;
   try {
-    const stat = fs.statSync(candidate);
+    const stat = await fs.promises.stat(candidate);
     stamp = `${candidate}:${stat.mtimeMs}:${stat.size}`;
   } catch {
     return "absent";
@@ -197,12 +204,10 @@ export function createVenvFinder(
       `venv/Scripts/${command}${windowsExt}`,
     ];
 
-    for (const venvPath of venvPaths) {
-      const fullPath = path.join(cwd, venvPath);
-      if (fs.existsSync(fullPath)) {
-        return fullPath;
-      }
-    }
+    const venvBinary = await findFirstExistingPath(
+      venvPaths.map((venvPath) => path.join(cwd, venvPath)),
+    );
+    if (venvBinary) return venvBinary;
 
     const managed = await findManagedNodeToolBinary(command);
     if (managed) return managed;
@@ -974,11 +979,23 @@ export function createCwdCachedProbe(
 }
 
 export function resolveNodeToolCommand(cwd: string, toolName: string, windowsExt = ".cmd"): string {
-  const isWin = process.platform === "win32";
-  const binName = isWin ? `${toolName}${windowsExt}` : toolName;
-  const local = path.join(cwd, "node_modules", ".bin", binName);
+  const local = localNodeToolPath(cwd, toolName, windowsExt);
   if (fs.existsSync(local)) return local;
   return toolName;
+}
+
+function localNodeToolPath(cwd: string, toolName: string, windowsExt: string): string {
+  const binName = process.platform === "win32" ? `${toolName}${windowsExt}` : toolName;
+  return path.join(cwd, "node_modules", ".bin", binName);
+}
+
+export async function resolveNodeToolCommandAsync(
+  cwd: string,
+  toolName: string,
+  windowsExt = ".cmd",
+): Promise<string> {
+  const local = localNodeToolPath(cwd, toolName, windowsExt);
+  return (await pathExists(local)) ? local : toolName;
 }
 
 export function resolveToolCommand(cwd: string, toolId: string): string | null {
@@ -987,28 +1004,32 @@ export function resolveToolCommand(cwd: string, toolId: string): string | null {
   return resolveNodeToolCommand(cwd, spec.command, spec.windowsExt ?? ".cmd");
 }
 
-export function resolveVendorToolCommand(
+export async function resolveToolCommandAsync(cwd: string, toolId: string): Promise<string | null> {
+  const spec = getToolCommandSpec(toolId);
+  if (!spec) return null;
+  return resolveNodeToolCommandAsync(cwd, spec.command, spec.windowsExt ?? ".cmd");
+}
+
+export async function resolveVendorToolCommand(
   cwd: string,
   toolName: string,
   windowsExt = ".bat",
-): string | null {
+): Promise<string | null> {
   const isWin = process.platform === "win32";
   const candidates = isWin
     ? [path.join("vendor", "bin", `${toolName}${windowsExt}`), path.join("vendor", "bin", toolName)]
     : [path.join("vendor", "bin", toolName)];
+  const probes: string[] = [];
   let dir = cwd;
   const root = path.parse(dir).root;
   while (true) {
-    for (const candidate of candidates) {
-      const full = path.join(dir, candidate);
-      if (fs.existsSync(full)) return full;
-    }
+    for (const candidate of candidates) probes.push(path.join(dir, candidate));
     if (dir === root) break;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return null;
+  return (await findFirstExistingPath(probes)) ?? null;
 }
 
 export async function resolveToolCommandWithInstallFallback(
@@ -1019,7 +1040,7 @@ export async function resolveToolCommandWithInstallFallback(
   const spec = getToolCommandSpec(toolId);
   if (!spec) return null;
   return resolveCommandWithInstallFallback(
-    resolveToolCommand(cwd, toolId) ?? spec.command,
+    (await resolveToolCommandAsync(cwd, toolId)) ?? spec.command,
     spec.managedToolId ?? toolId,
     cwd,
     spec.versionArgs ?? ["--version"],
@@ -1224,26 +1245,22 @@ function sgBinaryExtensions(isWin: boolean, hasBash: boolean): string[] {
   return hasBash ? ["", ".exe", ".cmd"] : [".cmd", ".exe", ""];
 }
 
-function buildSgLocalBins(): string[] {
+async function buildSgLocalBins(): Promise<string[]> {
   const isWin = process.platform === "win32";
   const hasBash = [process.env.MSYSTEM, process.env.GIT_SHELL, process.env.BASH].some(Boolean);
   const extensions = sgBinaryExtensions(isWin, hasBash);
   const binaryCandidates = ["ast-grep", "sg"].flatMap((base) =>
     extensions.map((ext) => `${base}${ext}`),
   );
-  const binRoots = [
-    ...findNodeBinRoots(_thisDir),
-    ...findNodeBinRoots(process.cwd()),
-    _managedToolsDir,
-  ];
-  const bins: string[] = [];
-  for (const root of binRoots) {
-    for (const candidate of binaryCandidates) {
-      const localBin = path.join(root, "node_modules", ".bin", candidate);
-      if (fs.existsSync(localBin)) bins.push(localBin);
-    }
-  }
-  return bins;
+  const [moduleBinRoots, cwdBinRoots] = await Promise.all([
+    findNodeBinRoots(_thisDir),
+    findNodeBinRoots(process.cwd()),
+  ]);
+  const binRoots = [...moduleBinRoots, ...cwdBinRoots, _managedToolsDir];
+  const localBins = binRoots.flatMap((root) =>
+    binaryCandidates.map((candidate) => path.join(root, "node_modules", ".bin", candidate)),
+  );
+  return filterBounded(localBins, FS_FAN_OUT_LIMIT, pathExists);
 }
 
 let sgAvailableInFlight: Promise<boolean> | null = null;
@@ -1270,7 +1287,7 @@ export async function isSgAvailableAsync(): Promise<boolean> {
     sgSweepHostStallMs = 0;
     sgSweepUnreachable = [];
     sgSweepDurablyMissing = [];
-    for (const localBin of buildSgLocalBins()) {
+    for (const localBin of await buildSgLocalBins()) {
       if (await probeAstGrepCommandAsync(localBin)) {
         sgResolution = { kind: "binary", command: localBin };
         noteSgAvailable(startedAt);
@@ -1389,11 +1406,8 @@ export async function resolveLocalFirstAsync(
   cwd: string,
   windowsExt = ".cmd",
 ): Promise<{ cmd: string; args: string[] }> {
-  const isWin = process.platform === "win32";
-  const binName = isWin ? `${toolName}${windowsExt}` : toolName;
-
-  const local = path.join(cwd, "node_modules", ".bin", binName);
-  if (fs.existsSync(local)) return { cmd: local, args: [] };
+  const local = localNodeToolPath(cwd, toolName, windowsExt);
+  if (await pathExists(local)) return { cmd: local, args: [] };
 
   const globalBin = await findGlobalBinary(toolName, windowsExt);
   if (globalBin) return { cmd: globalBin, args: [] };

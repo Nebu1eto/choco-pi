@@ -8,10 +8,13 @@ import {
 } from "./runtime-guards.ts";
 import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
+import { findFirstExistingPath } from "./dispatch/path-probes.ts";
 import { detectFileRole } from "./file-role.ts";
 import { findGlobalBinary } from "./package-manager.ts";
+import { pathExists } from "./path-exists.ts";
 import { isMeasuredDuration, toMeasuredDurationMs } from "./run-duration.ts";
 import { safeSpawn, safeSpawnAsync } from "./safe-spawn.ts";
 
@@ -371,6 +374,133 @@ function buildConfigPresent(cwd: string, configFile: string): boolean {
   return readDirNames(cwd).some((name) => configPattern.test(name));
 }
 
+async function readJsonFileAsync(filePath: string): Promise<LspBoundaryValue> {
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(await readFile(filePath, "utf-8"));
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+async function pyprojectConfiguresPytestAsync(pyprojectPath: string): Promise<boolean> {
+  try {
+    return (await readFile(pyprojectPath, "utf-8")).includes("[tool.pytest.ini_options]");
+  } catch {
+    return false;
+  }
+}
+
+async function composerRequiresPhpunitAsync(composerPath: string): Promise<boolean> {
+  if (!(await pathExists(composerPath))) return false;
+  return hasTruthyDependency(
+    await readJsonFileAsync(composerPath),
+    ["require", "require-dev"],
+    "phpunit/phpunit",
+  );
+}
+
+function runnerConfigFilePresentAsync(
+  runner: string,
+  cwd: string,
+  configFile: string,
+): Promise<boolean> {
+  const configPath = path.join(cwd, configFile);
+  if (runner === "pytest" && configFile === "pyproject.toml") {
+    return pyprojectConfiguresPytestAsync(configPath);
+  }
+  if (runner === "phpunit" && configFile === "composer.json") {
+    return composerRequiresPhpunitAsync(configPath);
+  }
+  return pathExists(configPath);
+}
+
+async function readDirNamesAsync(dir: string): Promise<string[]> {
+  try {
+    return await readdir(dir);
+  } catch {
+    return [];
+  }
+}
+
+async function buildConfigPresentAsync(cwd: string, configFile: string): Promise<boolean> {
+  if (!configFile.includes("*")) return pathExists(path.join(cwd, configFile));
+  const configPattern = new RegExp(configFile.replace(/\*/g, ".*"));
+  return (await readDirNamesAsync(cwd)).some((name) => configPattern.test(name));
+}
+
+async function someAsync<T>(
+  items: readonly T[],
+  predicate: (item: T) => Promise<boolean>,
+): Promise<boolean> {
+  for (const item of items) {
+    if (await predicate(item)) return true;
+  }
+  return false;
+}
+
+function importsSourceBasename(content: string, basename: string): boolean {
+  return (
+    content.includes(`/${basename}"`) ||
+    content.includes(`/${basename}'`) ||
+    content.includes(`/${basename}.`) ||
+    content.includes(`"${basename}"`) ||
+    content.includes(`'${basename}'`)
+  );
+}
+
+const IMPORT_SCAN_TEST_PATTERN = /\.(test|spec)\.(ts|tsx|js|jsx|mjs)$/;
+
+function importScanDirs(sourceFilePath: string, cwd: string): string[] {
+  return [path.join(cwd, "tests"), path.join(cwd, "__tests__"), path.dirname(sourceFilePath)];
+}
+
+type TestRunTargetStrategy = "failed-first" | "related" | "self";
+
+export interface TestRunTarget {
+  testFile: string;
+  runner: string;
+  config: RunnerConfig;
+  strategy: TestRunTargetStrategy;
+}
+
+interface TestRunTargetInputs {
+  readonly sourceFilePath: string;
+  readonly detected: DetectedTestRunner;
+  readonly failedSet: ReadonlySet<string> | undefined;
+  readonly selfIsTest: boolean;
+  readonly related: { testFile: string; runner: string } | null;
+}
+
+function failedFirstTestFile(inputs: TestRunTargetInputs, failedSet: ReadonlySet<string>): string {
+  const { related, selfIsTest, sourceFilePath } = inputs;
+  if (related) {
+    const relatedAbs = path.resolve(related.testFile);
+    if (failedSet.has(relatedAbs)) return relatedAbs;
+  }
+  if (selfIsTest) {
+    const selfAbs = path.resolve(sourceFilePath);
+    if (failedSet.has(selfAbs)) return selfAbs;
+  }
+  return [...failedSet][0];
+}
+
+function selectTestRunTarget(inputs: TestRunTargetInputs): TestRunTarget | null {
+  const { detected, failedSet, selfIsTest, related, sourceFilePath } = inputs;
+  const target = (testFile: string, strategy: TestRunTargetStrategy): TestRunTarget => ({
+    testFile,
+    runner: detected.runner,
+    config: detected.config,
+    strategy,
+  });
+  if (failedSet && failedSet.size > 0) {
+    return target(failedFirstTestFile(inputs, failedSet), "failed-first");
+  }
+  if (selfIsTest) return target(path.resolve(sourceFilePath), "self");
+  if (!related) return null;
+  return target(path.resolve(related.testFile), "related");
+}
+
 function isPytestCandidate(fileName: string, pattern: string, basename: string): boolean {
   if (fileName === pattern) return true;
   return fileName.startsWith("test_") && fileName.endsWith(".py") && fileName.includes(basename);
@@ -632,6 +762,19 @@ export class TestRunnerClient {
     );
   }
 
+  async detectRunnerAsync(
+    cwd: string,
+    sourceFilePath?: string,
+  ): Promise<DetectedTestRunner | null> {
+    return (
+      (await this.detectRunnerFromConfigFilesAsync(cwd)) ??
+      this.runnerFromPackageJson(cwd, await readJsonFileAsync(path.join(cwd, "package.json"))) ??
+      (await this.detectHoistedNodeRunnerAsync(cwd)) ??
+      (await this.detectBuildToolRunnerAsync(cwd)) ??
+      (await this.detectGlobalPytestAsync(sourceFilePath))
+    );
+  }
+
   private detectRunnerFromConfigFiles(cwd: string): DetectedTestRunner | null {
     for (const [name, config] of Object.entries(RUNNERS)) {
       const cacheKey = `${cwd}:${name}:config`;
@@ -651,8 +794,30 @@ export class TestRunnerClient {
     return null;
   }
 
+  private async detectRunnerFromConfigFilesAsync(cwd: string): Promise<DetectedTestRunner | null> {
+    for (const [name, config] of Object.entries(RUNNERS)) {
+      const cacheKey = `${cwd}:${name}:config`;
+      const cached = this.availableRunners.get(cacheKey);
+      if (cached === true) return { runner: name, config };
+      if (cached === false) continue;
+
+      const found = await someAsync(config.configFiles, (configFile) =>
+        runnerConfigFilePresentAsync(name, cwd, configFile),
+      );
+      this.availableRunners.set(cacheKey, found);
+      if (found) {
+        this.log(`Detected runner via config: ${name}`);
+        return { runner: name, config };
+      }
+    }
+    return null;
+  }
+
   private detectRunnerFromPackageJson(cwd: string): DetectedTestRunner | null {
-    const pkg = readJsonFile(path.join(cwd, "package.json"));
+    return this.runnerFromPackageJson(cwd, readJsonFile(path.join(cwd, "package.json")));
+  }
+
+  private runnerFromPackageJson(cwd: string, pkg: LspBoundaryValue): DetectedTestRunner | null {
     for (const candidate of PACKAGE_JSON_RUNNERS) {
       const declared = candidate.dependencies.some((dependency) =>
         hasTruthyDependency(pkg, PACKAGE_JSON_DEPENDENCY_SECTIONS, dependency),
@@ -676,10 +841,36 @@ export class TestRunnerClient {
     return null;
   }
 
+  private async detectHoistedNodeRunnerAsync(cwd: string): Promise<DetectedTestRunner | null> {
+    for (const runner of HOISTED_NODE_RUNNERS) {
+      const hoisted = await this.findHoistedNodeModulesPackageAsync(cwd, runner);
+      if (hoisted) {
+        this.log(`Detected ${runner} in node_modules (${hoisted})`);
+        return { runner, config: RUNNERS[runner] };
+      }
+    }
+    return null;
+  }
+
   private detectBuildToolRunner(cwd: string): DetectedTestRunner | null {
     for (const name of BUILD_TOOL_RUNNERS) {
       const config = RUNNERS[name];
       if (config.configFiles.some((configFile) => buildConfigPresent(cwd, configFile))) {
+        this.log(`Detected ${name} from config file`);
+        return { runner: name, config };
+      }
+    }
+    return null;
+  }
+
+  private async detectBuildToolRunnerAsync(cwd: string): Promise<DetectedTestRunner | null> {
+    for (const name of BUILD_TOOL_RUNNERS) {
+      const config = RUNNERS[name];
+      if (
+        await someAsync(config.configFiles, (configFile) =>
+          buildConfigPresentAsync(cwd, configFile),
+        )
+      ) {
         this.log(`Detected ${name} from config file`);
         return { runner: name, config };
       }
@@ -701,11 +892,44 @@ export class TestRunnerClient {
     }
   }
 
+  private async detectGlobalPytestAsync(
+    sourceFilePath: string | undefined,
+  ): Promise<DetectedTestRunner | null> {
+    const isPythonSource = isString(sourceFilePath) && sourceFilePath.endsWith(".py");
+    if (!isPythonSource) return null;
+    try {
+      const whichCmd = process.platform === "win32" ? "where" : "which";
+      const result = await safeSpawnAsync(whichCmd, ["pytest"], { timeout: 2000 });
+      if (result.status !== 0) return null;
+      this.log("Detected pytest globally");
+      return { runner: "pytest", config: RUNNERS.pytest };
+    } catch {
+      return null;
+    }
+  }
+
   private findHoistedNodeModulesPackage(cwd: string, packageName: string): string | null {
     let dir = path.resolve(cwd);
     for (let level = 0; level <= MAX_NODE_MODULES_WALK_UP; level++) {
       const nodeModulesPath = path.join(dir, "node_modules");
       if (fs.existsSync(path.join(nodeModulesPath, packageName))) {
+        return nodeModulesPath;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return null;
+  }
+
+  private async findHoistedNodeModulesPackageAsync(
+    cwd: string,
+    packageName: string,
+  ): Promise<string | null> {
+    let dir = path.resolve(cwd);
+    for (let level = 0; level <= MAX_NODE_MODULES_WALK_UP; level++) {
+      const nodeModulesPath = path.join(dir, "node_modules");
+      if (await pathExists(path.join(nodeModulesPath, packageName))) {
         return nodeModulesPath;
       }
       const parent = path.dirname(dir);
@@ -731,6 +955,38 @@ export class TestRunnerClient {
       let entries: import("node:fs").Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isFile() && isPytestCandidate(entry.name, pattern, basename)) return fullPath;
+        if (entry.isDirectory() && depth < maxDepth && !isSkippedPytestDir(entry.name)) {
+          queue.push({ dir: fullPath, depth: depth + 1 });
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private async findPytestMatchRecursiveAsync(
+    rootDir: string,
+    pattern: string,
+    basename: string,
+    maxDepth: number,
+  ): Promise<string | null> {
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (!next) break;
+      const { dir, depth } = next;
+
+      let entries: import("node:fs").Dirent[];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -773,6 +1029,35 @@ export class TestRunnerClient {
       }
     }
 
+    return this.cacheVitestTestGlobs(cwd, content);
+  }
+
+  private async parseVitestTestGlobsAsync(
+    cwd: string,
+  ): Promise<{ include?: string[]; exclude?: string[] } | null> {
+    if (this.vitestTestGlobsCache.has(cwd)) {
+      return this.vitestTestGlobsCache.get(cwd) ?? null;
+    }
+
+    const candidates = [...RUNNERS.vitest.configFiles, "vitest.config.mts"];
+
+    let content: string | null = null;
+    for (const cf of candidates) {
+      try {
+        content = await readFile(path.join(cwd, cf), "utf-8");
+        break;
+      } catch {
+        continue;
+      }
+    }
+
+    return this.cacheVitestTestGlobs(cwd, content);
+  }
+
+  private cacheVitestTestGlobs(
+    cwd: string,
+    content: string | null,
+  ): { include?: string[]; exclude?: string[] } | null {
     let result: { include?: string[]; exclude?: string[] } | null = null;
     if (content !== null) {
       const include = this.extractGlobArrayLiteral(content, "include");
@@ -810,23 +1095,32 @@ export class TestRunnerClient {
   }
 
   private isTestFile(sourceFilePath: string, cwd: string, runner: string): boolean {
-    let result = detectFileRole(sourceFilePath) === "test";
+    const globs = runner === "vitest" ? this.parseVitestTestGlobs(cwd) : null;
+    return this.isTestFileWithGlobs(sourceFilePath, cwd, globs);
+  }
 
-    if (runner === "vitest") {
-      const globs = this.parseVitestTestGlobs(cwd);
-      if (globs) {
-        const rel = path.relative(cwd, path.resolve(cwd, sourceFilePath)).replace(/\\/g, "/");
-        const matches = (globs_: string[] | undefined, filter?: (g: string) => boolean) =>
-          !!globs_?.some((g) => (!filter || filter(g)) && minimatch(rel, g, { dot: true }));
+  private async isTestFileAsync(
+    sourceFilePath: string,
+    cwd: string,
+    runner: string,
+  ): Promise<boolean> {
+    const globs = runner === "vitest" ? await this.parseVitestTestGlobsAsync(cwd) : null;
+    return this.isTestFileWithGlobs(sourceFilePath, cwd, globs);
+  }
 
-        if (matches(globs.exclude)) {
-          result = false;
-        } else if (!result && matches(globs.include, (g) => this.isNarrowTestGlob(g))) {
-          result = true;
-        }
-      }
-    }
+  private isTestFileWithGlobs(
+    sourceFilePath: string,
+    cwd: string,
+    globs: { include?: string[]; exclude?: string[] } | null,
+  ): boolean {
+    const result = detectFileRole(sourceFilePath) === "test";
+    if (!globs) return result;
+    const rel = path.relative(cwd, path.resolve(cwd, sourceFilePath)).replace(/\\/g, "/");
+    const matches = (globs_: string[] | undefined, filter?: (g: string) => boolean) =>
+      !!globs_?.some((g) => (!filter || filter(g)) && minimatch(rel, g, { dot: true }));
 
+    if (matches(globs.exclude)) return false;
+    if (!result && matches(globs.include, (g) => this.isNarrowTestGlob(g))) return true;
     return result;
   }
 
@@ -872,6 +1166,39 @@ export class TestRunnerClient {
     return importMatch ? { testFile: importMatch, runner: detected.runner } : null;
   }
 
+  async findTestFileAsync(
+    sourceFilePath: string,
+    cwd: string,
+    runnerOverride?: string,
+  ): Promise<{ testFile: string; runner: string } | null> {
+    const ext = path.extname(sourceFilePath);
+    const patterns = SOURCE_TO_TEST_PATTERNS.find((p) => p.ext === ext);
+    if (!patterns) return null;
+
+    const detected = runnerOverride
+      ? { runner: runnerOverride, config: RUNNERS[runnerOverride] }
+      : await this.detectRunnerAsync(cwd, sourceFilePath);
+    if (!detected) return null;
+
+    const search: TestFileSearch = {
+      sourceDir: path.dirname(sourceFilePath),
+      cwd,
+      basename: path.basename(sourceFilePath, ext),
+      relDir: this.relativeSourceDir(sourceFilePath, cwd),
+    };
+    for (let i = 0; i < patterns.testExts.length; i++) {
+      const testFile = await this.findTestFileForPatternAsync(
+        search,
+        patterns.testExts[i],
+        patterns.dirs[i],
+      );
+      if (testFile) return { testFile, runner: detected.runner };
+    }
+
+    const importMatch = await this.findTestFileByImportAsync(sourceFilePath, cwd);
+    return importMatch ? { testFile: importMatch, runner: detected.runner } : null;
+  }
+
   private findTestFileForPattern(
     search: TestFileSearch,
     testExt: string,
@@ -881,6 +1208,21 @@ export class TestRunnerClient {
       return this.findWildcardTestFile(search, testExt.replace(/\*/g, search.basename), testDir);
     }
     return this.findNamedTestFile(search, search.basename + testExt, testDir);
+  }
+
+  private findTestFileForPatternAsync(
+    search: TestFileSearch,
+    testExt: string,
+    testDir: string,
+  ): Promise<string | null> {
+    if (testExt.includes("*")) {
+      return this.findWildcardTestFileAsync(
+        search,
+        testExt.replace(/\*/g, search.basename),
+        testDir,
+      );
+    }
+    return this.findNamedTestFileAsync(search, search.basename + testExt, testDir);
   }
 
   private findWildcardTestFile(
@@ -910,13 +1252,64 @@ export class TestRunnerClient {
     return recursiveMatch;
   }
 
+  private async findWildcardTestFileAsync(
+    search: TestFileSearch,
+    pattern: string,
+    testDir: string,
+  ): Promise<string | null> {
+    for (const searchDir of wildcardTestSearchDirs(search, testDir)) {
+      const match = (await readDirNamesAsync(searchDir)).find((name) =>
+        isPytestCandidate(name, pattern, search.basename),
+      );
+      if (match) {
+        const testPath = path.join(searchDir, match);
+        this.log(`Found test file: ${testPath}`);
+        return testPath;
+      }
+    }
+    if (testDir === ".") return null;
+
+    const recursiveMatch = await this.findPytestMatchRecursiveAsync(
+      path.join(search.cwd, testDir),
+      pattern,
+      search.basename,
+      MAX_PYTEST_RECURSE_DEPTH,
+    );
+    if (recursiveMatch) this.log(`Found test file (recursive): ${recursiveMatch}`);
+    return recursiveMatch;
+  }
+
   private findNamedTestFile(
     search: TestFileSearch,
     testFilename: string,
     testDir: string,
   ): string | null {
+    const searchPaths = this.namedTestFileCandidates(search, testFilename, testDir);
+    const testPath = searchPaths.find((candidate) => fs.existsSync(candidate));
+    if (testPath === undefined) return null;
+    this.log(`Found test file: ${testPath}`);
+    return testPath;
+  }
+
+  private async findNamedTestFileAsync(
+    search: TestFileSearch,
+    testFilename: string,
+    testDir: string,
+  ): Promise<string | null> {
+    const searchPaths = this.namedTestFileCandidates(search, testFilename, testDir);
+    const testPath = await findFirstExistingPath(searchPaths);
+    if (testPath === undefined) return null;
+    this.log(`Found test file: ${testPath}`);
+    return testPath;
+  }
+
+  private namedTestFileCandidates(
+    search: TestFileSearch,
+    testFilename: string,
+    testDir: string,
+  ): string[] {
     const { sourceDir, cwd, relDir } = search;
-    const searchPaths = [
+    return [
       path.join(sourceDir, testFilename),
       path.join(sourceDir, "__tests__", testFilename),
       ...(relDir
@@ -929,80 +1322,28 @@ export class TestRunnerClient {
       path.join(cwd, "__tests__", testFilename),
       ...this.sourceRootMirroredCandidates(sourceDir, cwd, testDir, testFilename),
     ];
-    const testPath = searchPaths.find((candidate) => fs.existsSync(candidate));
-    if (testPath === undefined) return null;
-    this.log(`Found test file: ${testPath}`);
-    return testPath;
   }
 
-  getTestRunTarget(
-    sourceFilePath: string,
-    cwd: string,
-  ): {
-    testFile: string;
-    runner: string;
-    config: RunnerConfig;
-    strategy: "failed-first" | "related" | "self";
-  } | null {
+  getTestRunTarget(sourceFilePath: string, cwd: string): TestRunTarget | null {
     const detected = this.detectRunner(cwd, sourceFilePath);
     if (!detected) return null;
 
-    const key = this.failedKey(cwd, detected.runner);
-    const failedSet = this.failedTestsByRunner.get(key);
-
     const selfIsTest = this.isTestFile(sourceFilePath, cwd, detected.runner);
     const related = selfIsTest ? null : this.findTestFile(sourceFilePath, cwd, detected.runner);
+    const failedSet = this.failedTestsByRunner.get(this.failedKey(cwd, detected.runner));
+    return selectTestRunTarget({ sourceFilePath, detected, failedSet, selfIsTest, related });
+  }
 
-    if (failedSet && failedSet.size > 0) {
-      if (related) {
-        const relatedAbs = path.resolve(related.testFile);
-        if (failedSet.has(relatedAbs)) {
-          return {
-            testFile: relatedAbs,
-            runner: detected.runner,
-            config: detected.config,
-            strategy: "failed-first",
-          };
-        }
-      }
+  async getTestRunTargetAsync(sourceFilePath: string, cwd: string): Promise<TestRunTarget | null> {
+    const detected = await this.detectRunnerAsync(cwd, sourceFilePath);
+    if (!detected) return null;
 
-      if (selfIsTest) {
-        const selfAbs = path.resolve(sourceFilePath);
-        if (failedSet.has(selfAbs)) {
-          return {
-            testFile: selfAbs,
-            runner: detected.runner,
-            config: detected.config,
-            strategy: "failed-first",
-          };
-        }
-      }
-
-      return {
-        testFile: [...failedSet][0],
-        runner: detected.runner,
-        config: detected.config,
-        strategy: "failed-first",
-      };
-    }
-
-    if (selfIsTest) {
-      return {
-        testFile: path.resolve(sourceFilePath),
-        runner: detected.runner,
-        config: detected.config,
-        strategy: "self",
-      };
-    }
-
-    if (!related) return null;
-
-    return {
-      testFile: path.resolve(related.testFile),
-      runner: detected.runner,
-      config: detected.config,
-      strategy: "related",
-    };
+    const selfIsTest = await this.isTestFileAsync(sourceFilePath, cwd, detected.runner);
+    const related = selfIsTest
+      ? null
+      : await this.findTestFileAsync(sourceFilePath, cwd, detected.runner);
+    const failedSet = this.failedTestsByRunner.get(this.failedKey(cwd, detected.runner));
+    return selectTestRunTarget({ sourceFilePath, detected, failedSet, selfIsTest, related });
   }
 
   async runTestFileAsync(
@@ -1012,7 +1353,7 @@ export class TestRunnerClient {
     config: RunnerConfig,
   ): Promise<TestResult> {
     const absoluteTestFile = path.resolve(testFile);
-    if (!fs.existsSync(absoluteTestFile)) {
+    if (!(await pathExists(absoluteTestFile))) {
       return this.emptyResult(absoluteTestFile, "", runner, "Test file not found");
     }
 
@@ -1054,8 +1395,8 @@ export class TestRunnerClient {
     }
   }
 
-  hasTestFile(sourceFilePath: string, cwd: string): boolean {
-    return this.findTestFile(sourceFilePath, cwd) !== null;
+  async hasTestFile(sourceFilePath: string, cwd: string): Promise<boolean> {
+    return (await this.findTestFileAsync(sourceFilePath, cwd)) !== null;
   }
 
   private parseRunnerOutput(runner: string, run: RunnerOutput): TestResult {
@@ -1087,6 +1428,27 @@ export class TestRunnerClient {
     }> = [];
     for (const sourceFile of sourceFiles) {
       const found = this.findTestFile(sourceFile, cwd);
+      if (!found) continue;
+      const abs = path.resolve(found.testFile);
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      results.push({ testFile: abs, sourceFile, runner: found.runner });
+    }
+    return results;
+  }
+
+  async suggestTestFilesAsync(
+    sourceFiles: string[],
+    cwd: string,
+  ): Promise<Array<{ testFile: string; sourceFile: string; runner: string }>> {
+    const seen = new Set<string>();
+    const results: Array<{
+      testFile: string;
+      sourceFile: string;
+      runner: string;
+    }> = [];
+    for (const sourceFile of sourceFiles) {
+      const found = await this.findTestFileAsync(sourceFile, cwd);
       if (!found) continue;
       const abs = path.resolve(found.testFile);
       if (seen.has(abs)) continue;
@@ -1484,17 +1846,8 @@ export class TestRunnerClient {
   }
 
   private findTestFileByImport(sourceFilePath: string, cwd: string): string | null {
-    const ext = path.extname(sourceFilePath);
-    const basename = path.basename(sourceFilePath, ext);
-    const testPattern = /\.(test|spec)\.(ts|tsx|js|jsx|mjs)$/;
-
-    const searchDirs = [
-      path.join(cwd, "tests"),
-      path.join(cwd, "__tests__"),
-      path.dirname(sourceFilePath),
-    ];
-
-    for (const dir of searchDirs) {
+    const basename = path.basename(sourceFilePath, path.extname(sourceFilePath));
+    for (const dir of importScanDirs(sourceFilePath, cwd)) {
       let entries: string[];
       try {
         entries = fs.readdirSync(dir);
@@ -1502,7 +1855,7 @@ export class TestRunnerClient {
         continue;
       }
       for (const entry of entries) {
-        if (!testPattern.test(entry)) continue;
+        if (!IMPORT_SCAN_TEST_PATTERN.test(entry)) continue;
         const testPath = path.join(dir, entry);
         let content: string;
         try {
@@ -1510,16 +1863,44 @@ export class TestRunnerClient {
         } catch {
           continue;
         }
-        if (
-          content.includes(`/${basename}"`) ||
-          content.includes(`/${basename}'`) ||
-          content.includes(`/${basename}.`) ||
-          content.includes(`"${basename}"`) ||
-          content.includes(`'${basename}'`)
-        ) {
+        if (importsSourceBasename(content, basename)) {
           this.log(`Found test file via import scan: ${testPath}`);
           return testPath;
         }
+      }
+    }
+    return null;
+  }
+
+  private async findTestFileByImportAsync(
+    sourceFilePath: string,
+    cwd: string,
+  ): Promise<string | null> {
+    const basename = path.basename(sourceFilePath, path.extname(sourceFilePath));
+    for (const dir of importScanDirs(sourceFilePath, cwd)) {
+      const testPaths = (await readDirNamesAsync(dir))
+        .filter((entry) => IMPORT_SCAN_TEST_PATTERN.test(entry))
+        .map((entry) => path.join(dir, entry));
+      const match = await this.findImportingTestFile(testPaths, basename);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  private async findImportingTestFile(
+    testPaths: readonly string[],
+    basename: string,
+  ): Promise<string | null> {
+    for (const testPath of testPaths) {
+      let content: string;
+      try {
+        content = await readFile(testPath, "utf-8");
+      } catch {
+        continue;
+      }
+      if (importsSourceBasename(content, basename)) {
+        this.log(`Found test file via import scan: ${testPath}`);
+        return testPath;
       }
     }
     return null;
@@ -1534,7 +1915,7 @@ export class TestRunnerClient {
     if (runner === "phpunit") {
       const suffix = process.platform === "win32" ? ".bat" : "";
       const vendorBin = path.join(cwd, "vendor", "bin", `phpunit${suffix}`);
-      if (fs.existsSync(vendorBin)) {
+      if (await pathExists(vendorBin)) {
         return { command: vendorBin, args: config.args(testFile, cwd) };
       }
       return { command: "phpunit", args: config.args(testFile, cwd) };
@@ -1544,7 +1925,7 @@ export class TestRunnerClient {
     const suffix = process.platform === "win32" ? ".cmd" : "";
     const localBin = path.join(cwd, "node_modules", ".bin", binName + suffix);
 
-    if (fs.existsSync(localBin)) {
+    if (await pathExists(localBin)) {
       return { command: localBin, args: stripWrapperArgs(binName, config.args(testFile, cwd)) };
     }
 

@@ -3,10 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  createDispatchContext,
-  resolveDispatchLanguageRoot,
-} from "../clients/dispatch/dispatcher.ts";
+import { createDispatchContext, loadDispatchFileInputs } from "../clients/dispatch/dispatcher.ts";
 import { FactStore } from "../clients/dispatch/fact-store.ts";
 import lspRunner from "../clients/dispatch/runners/lsp.ts";
 import type { RunnerResult } from "../clients/dispatch/types.ts";
@@ -66,10 +63,8 @@ async function runOnPythonFile(
     const filePath = path.join(dir, "module.py");
     await writeFile(filePath, content);
     const pi = { getFlag: (flag: string) => flags[flag] };
-    const languageRoot = await resolveDispatchLanguageRoot(filePath, dir);
-    return await lspRunner.run(
-      createDispatchContext(filePath, dir, pi, new FactStore(), { languageRoot }),
-    );
+    const inputs = await loadDispatchFileInputs(filePath, dir);
+    return await lspRunner.run(createDispatchContext(dir, pi, new FactStore(), inputs));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
