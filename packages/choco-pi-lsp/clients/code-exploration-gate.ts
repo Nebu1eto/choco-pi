@@ -12,7 +12,14 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { detectFileKind, isCodeKindFile } from "./file-kinds.ts";
+import { subscribeCodeModeBroker, type PreflightEventBus } from "./code-mode-broker.ts";
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
+
+export {
+  PREFLIGHT_AVAILABLE_CHANNEL,
+  PREFLIGHT_REQUEST_CHANNEL,
+  type PreflightEventBus,
+} from "./code-mode-broker.ts";
 
 /** Enforcement level for the semantic-first code exploration gate. */
 export type CodeExplorationGateMode = "off" | "warn" | "block";
@@ -41,17 +48,8 @@ export type CodeExplorationVerdict =
 /** Classified result of a semantic tool invocation. */
 export type SemanticOutcome = "success" | "empty" | "failure";
 
-/** Minimal event bus used for the Code Mode nested-tool preflight protocol. */
-export interface PreflightEventBus {
-  on(channel: string, handler: (data: LspBoundaryValue) => void): () => void;
-  emit(channel: string, data: LspBoundaryValue): void;
-}
-
 export const CODE_EXPLORATION_GATE_ENV = "CHOCO_PI_CODE_EXPLORATION_GATE";
 export const CODE_EXPLORATION_GATE_MARKER = Symbol.for("choco-pi.code-exploration-gate");
-const PREFLIGHT_PROTOCOL = "@howaboua/pi-codex-conversion/code-mode-preflight/v1";
-export const PREFLIGHT_REQUEST_CHANNEL = `${PREFLIGHT_PROTOCOL}/request`;
-export const PREFLIGHT_AVAILABLE_CHANNEL = `${PREFLIGHT_PROTOCOL}/available`;
 
 const MAX_UNGATED_LINES = 150;
 const MAX_SLICE_LINES = 80;
@@ -203,11 +201,6 @@ export type CodeExplorationPreflightResult = { block: true; reason: string } | u
 export type CodeExplorationPreflight = (
   call: CodeExplorationCall,
 ) => Promise<CodeExplorationPreflightResult>;
-
-interface PreflightBroker {
-  isActive(): boolean;
-  register(preflight: CodeExplorationPreflight): () => void;
-}
 
 interface HeadTailSlice {
   readonly files: string[];
@@ -731,15 +724,6 @@ function outlineFileOutcomes(
   }
 }
 
-function isPreflightBroker(value: LspBoundaryValue): value is PreflightBroker {
-  return (
-    isObjectRecord(value) &&
-    value.protocol === PREFLIGHT_PROTOCOL &&
-    value.isActive instanceof Function &&
-    value.register instanceof Function
-  );
-}
-
 interface ShellInvocation {
   readonly command: string | undefined;
   readonly workdir: string | undefined;
@@ -1101,28 +1085,11 @@ export function registerCodeExplorationPreflight(
   events: PreflightEventBus,
   gate: CodeExplorationGate,
 ): () => void {
-  let broker: PreflightBroker | undefined;
-  let unregister: (() => void) | undefined;
-  let disposed = false;
   const preflight: CodeExplorationPreflight = async (call) => {
     const verdict = await gate.check(call);
     return verdict.action === "block" ? { block: true, reason: verdict.reason } : undefined;
   };
-  const unsubscribe = events.on(PREFLIGHT_AVAILABLE_CHANNEL, (value) => {
-    if (disposed || !isPreflightBroker(value) || value === broker) return;
-    unregister?.();
-    broker = value;
-    unregister = value.register(preflight);
-  });
-  events.emit(PREFLIGHT_REQUEST_CHANNEL, { protocol: PREFLIGHT_PROTOCOL });
-  return () => {
-    if (disposed) return;
-    disposed = true;
-    unsubscribe();
-    unregister?.();
-    unregister = undefined;
-    broker = undefined;
-  };
+  return subscribeCodeModeBroker(events, { preflight });
 }
 
 function isGateRegistry(value: LspBoundaryValue): value is Set<LspBoundaryValue> {

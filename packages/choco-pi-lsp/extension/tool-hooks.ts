@@ -7,6 +7,7 @@ import type {
 import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { resetLSPService } from "../clients/lsp/index.ts";
 import { codeModeMutationToolResults } from "../clients/code-mode-tool-results.ts";
+import { registerCodeModeReadGuard } from "../clients/code-mode-read-guard.ts";
 import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "../clients/runtime-tool-result.ts";
 import { isString } from "../clients/runtime-guards.ts";
@@ -113,6 +114,29 @@ async function dispatchToolResults(
   return mergeToolResults(event, results);
 }
 
+function registerNestedToolGuards(activation: ExtensionActivation): () => void {
+  const { pi, runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } =
+    activation;
+  const disposeExplorationGate = registerCodeExplorationPreflight(pi.events, codeExplorationGate);
+  const disposeReadGuard = registerCodeModeReadGuard(pi.events, {
+    isLensEnabled: () => activationState.lensEnabled,
+    getFlag: (name: string) => getLensFlag(name),
+    dbg,
+    runtime,
+    cacheManager,
+    ensureLSPConfigInitialized,
+    updateLspStatus: activation.updateLspStatus,
+    resetLSPService,
+    noteEditBlocked: (toolName, input, cwd) => {
+      codeExplorationGate.recordEditBlocked(toolName, input, cwd);
+    },
+  });
+  return () => {
+    disposeExplorationGate();
+    disposeReadGuard();
+  };
+}
+
 export function registerToolHooks(activation: ExtensionActivation): void {
   const {
     pi,
@@ -126,7 +150,7 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     updateRuntimeIdentityFromCtx,
   } = activation;
   const gateWarnings = new Map<string, string>();
-  const disposePreflight = registerCodeExplorationPreflight(pi.events, codeExplorationGate);
+  const disposeNestedGuards = registerNestedToolGuards(activation);
   const unpublishGate = publishCodeExplorationGateActive(codeExplorationGate);
   pi.on("session_start", () => {
     codeExplorationGate.reset();
@@ -135,7 +159,7 @@ export function registerToolHooks(activation: ExtensionActivation): void {
   pi.on("session_shutdown", () => {
     codeExplorationGate.reset();
     gateWarnings.clear();
-    disposePreflight();
+    disposeNestedGuards();
     unpublishGate();
   });
   pi.on("tool_call", async (event, ctx) => {

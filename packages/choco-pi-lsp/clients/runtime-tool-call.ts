@@ -247,7 +247,7 @@ interface ToolCallCtx {
   };
 }
 
-interface ToolCallDeps {
+export interface ToolCallDeps {
   event: ToolCallEvent;
   ctx: ToolCallCtx;
   lensEnabled: boolean;
@@ -272,6 +272,17 @@ interface ToolCallBlock {
 }
 
 export type ToolCallResult = ToolCallBlock | void;
+
+export type NestedGuardTarget = "read" | "edit" | "write" | "whole-file";
+
+interface EditGuardMode {
+  readonly mutableInput: boolean;
+  readonly wholeFile: boolean;
+}
+
+const NATIVE_EDIT_GUARD: EditGuardMode = { mutableInput: true, wholeFile: false };
+const NESTED_EDIT_GUARD: EditGuardMode = { mutableInput: false, wholeFile: false };
+const NESTED_WHOLE_FILE_GUARD: EditGuardMode = { mutableInput: false, wholeFile: true };
 
 interface ToolCallRun {
   readonly deps: ToolCallDeps;
@@ -766,7 +777,11 @@ async function trackExpandedRead(
   await finishReadTracking(run, window, isExternalOrVendor);
 }
 
-async function trackRead(run: ToolCallRun, isExternalOrVendor: boolean): Promise<void> {
+async function trackRead(
+  run: ToolCallRun,
+  isExternalOrVendor: boolean,
+  expandable: boolean,
+): Promise<void> {
   if (run.toolName !== "read") return;
   const readInput = getReadToolInput(run.toolName, run.deps.event.input);
   const requestedOffset = readInput?.offset ?? 1;
@@ -780,7 +795,9 @@ async function trackRead(run: ToolCallRun, isExternalOrVendor: boolean): Promise
     expandedByLsp: false,
     enclosingSymbol: undefined,
   };
-  const request = readExpansionRequest(run, readInput, window, isExternalOrVendor);
+  const request = expandable
+    ? readExpansionRequest(run, readInput, window, isExternalOrVendor)
+    : undefined;
   if (request) {
     await trackExpandedRead(run, request, window, isExternalOrVendor);
     return;
@@ -1094,8 +1111,11 @@ async function blockPreflightFailure(
   run: ToolCallRun,
   check: EditGuardCheck,
   preflightError: string,
+  mode: EditGuardMode,
 ): Promise<ToolCallBlock> {
-  const partialBlock = await tryPartialApply(run, check, preflightError);
+  const partialBlock = mode.mutableInput
+    ? await tryPartialApply(run, check, preflightError)
+    : undefined;
   if (partialBlock) return partialBlock;
   if (!check.editBatchSummary) logBlockedEditSummary(run, "preflight");
   return { block: true, reason: preflightError };
@@ -1121,6 +1141,7 @@ async function applyReadGuardVerdict(
   run: ToolCallRun,
   readGuard: ReadGuardInstance,
   check: EditGuardCheck,
+  mode: EditGuardMode,
 ): Promise<ToolCallBlock | undefined> {
   const verdict =
     readGuard.checkEdit instanceof Function
@@ -1131,7 +1152,11 @@ async function applyReadGuardVerdict(
       : { action: "allow" as const };
   if (!isCurrentRun(run)) return undefined;
   const relocation = verdict.relocation;
-  if (relocation && relocateEditRange(run.deps.event.input, relocation.from, relocation.to)) {
+  if (
+    relocation &&
+    mode.mutableInput &&
+    relocateEditRange(run.deps.event.input, relocation.from, relocation.to)
+  ) {
     await recordRelocatedRead(run, relocation.to);
     if (!isCurrentRun(run)) return undefined;
     logToolReadGuardEvent(run, {
@@ -1150,6 +1175,7 @@ async function applyReadGuardVerdict(
 async function guardEditAgainstReads(
   run: ToolCallRun,
   isExternalOrVendor: boolean,
+  mode: EditGuardMode,
 ): Promise<ToolCallBlock | undefined> {
   const { deps, filePath } = run;
   const readGuard = deps.runtime.readGuard;
@@ -1157,14 +1183,16 @@ async function guardEditAgainstReads(
     !(readGuard?.isNewFile instanceof Function) || !(await readGuard.isNewFile(filePath));
   if (!isCurrentRun(run)) return undefined;
   if (!readGuard || !isExistingFile || isExternalOrVendor) return undefined;
-  const check = await getTouchedLinesForGuard(
-    deps.event,
-    filePath,
-    deps.runtime.telemetrySessionId,
-    run.correlationId,
-  );
+  const check: EditGuardCheck = mode.wholeFile
+    ? { touchedLines: undefined }
+    : await getTouchedLinesForGuard(
+        deps.event,
+        filePath,
+        deps.runtime.telemetrySessionId,
+        run.correlationId,
+      );
   if (!isCurrentRun(run)) return undefined;
-  if (check.preflightError) return blockPreflightFailure(run, check, check.preflightError);
+  if (check.preflightError) return blockPreflightFailure(run, check, check.preflightError, mode);
   logToolReadGuardEvent(run, {
     event: "edit_check_started",
     sessionId: deps.runtime.telemetrySessionId,
@@ -1175,7 +1203,7 @@ async function guardEditAgainstReads(
       isExistingFile,
     },
   });
-  return applyReadGuardVerdict(run, readGuard, check);
+  return applyReadGuardVerdict(run, readGuard, check, mode);
 }
 
 async function preflightEdit(
@@ -1185,7 +1213,7 @@ async function preflightEdit(
   await autopatchEditOldTexts(run);
   if (!isCurrentRun(run)) return undefined;
   if (run.deps.getFlag("no-read-guard")) return undefined;
-  return guardEditAgainstReads(run, isExternalOrVendor);
+  return guardEditAgainstReads(run, isExternalOrVendor, NATIVE_EDIT_GUARD);
 }
 
 function noteCreatedFile(run: ToolCallRun): void {
@@ -1238,10 +1266,7 @@ async function checkDuplicateExports(run: ToolCallRun): Promise<ToolCallBlock | 
 
 async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | undefined> {
   const { event } = deps;
-  const correlationId = getReadGuardCorrelationId(event);
   const toolName = stringInputField(event, "toolName") ?? "";
-  const requestedEditTotal = requestedEditCount(toolName, event);
-  const requestedEditIndexes = boundedIndexesForCount(requestedEditTotal);
   if (!deps.lensEnabled) return undefined;
   const { runtime } = deps;
   const generation = runtime.sessionGeneration;
@@ -1250,7 +1275,18 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     if (!runtime.isCurrentSession(generation)) return undefined;
     if (gitBlock) return gitBlock;
   }
+  const run = await admitToolCallTarget(deps, toolName, generation);
+  if (!run) return undefined;
+  return processAdmittedTarget(run, generation);
+}
 
+async function admitToolCallTarget(
+  deps: ToolCallDeps,
+  toolName: string,
+  generation: number,
+): Promise<ToolCallRun | undefined> {
+  const { event, runtime } = deps;
+  const requestedEditTotal = requestedEditCount(toolName, event);
   const resolution = await resolveTargetPath(deps, toolName);
   if (!runtime.isCurrentSession(generation)) return undefined;
   if (!deps.getFlag("no-lsp")) {
@@ -1263,12 +1299,45 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     toolName,
     filePath: resolution.path,
     generation,
-    correlationId,
+    correlationId: getReadGuardCorrelationId(event),
     requestedEditTotal,
-    requestedEditIndexes,
+    requestedEditIndexes: boundedIndexesForCount(requestedEditTotal),
   };
-  if (!(await admitTarget(run, resolution, generation))) return undefined;
-  return processAdmittedTarget(run, generation);
+  return (await admitTarget(run, resolution, generation)) ? run : undefined;
+}
+
+export async function guardNestedToolCall(
+  deps: ToolCallDeps,
+  target: NestedGuardTarget,
+): Promise<ToolCallResult> {
+  try {
+    return await guardNestedToolCallImpl(deps, target);
+  } catch (error) {
+    reportToolCallHandlerThrow(deps, error);
+    return undefined;
+  }
+}
+
+async function guardNestedToolCallImpl(
+  deps: ToolCallDeps,
+  target: NestedGuardTarget,
+): Promise<ToolCallBlock | undefined> {
+  if (!deps.lensEnabled) return undefined;
+  const toolName = stringInputField(deps.event, "toolName") ?? "";
+  const run = await admitToolCallTarget(deps, toolName, deps.runtime.sessionGeneration);
+  if (!run || !isCurrentRun(run)) return undefined;
+  const isExternalOrVendor = isExternalOrVendorFile(run.filePath, deps.runtime.projectRoot);
+  if (target === "read") {
+    await trackRead(run, isExternalOrVendor, false);
+    return undefined;
+  }
+  if (target === "write") {
+    noteCreatedFile(run);
+    return undefined;
+  }
+  if (deps.getFlag("no-read-guard")) return undefined;
+  const mode = target === "whole-file" ? NESTED_WHOLE_FILE_GUARD : NESTED_EDIT_GUARD;
+  return guardEditAgainstReads(run, isExternalOrVendor, mode);
 }
 
 async function processAdmittedTarget(
@@ -1279,7 +1348,7 @@ async function processAdmittedTarget(
   const { event, runtime } = deps;
   const isExternalOrVendor = isExternalOrVendorFile(run.filePath, deps.runtime.projectRoot);
   warmLspForTarget(run);
-  await trackRead(run, isExternalOrVendor);
+  await trackRead(run, isExternalOrVendor, true);
   if (!runtime.isCurrentSession(generation)) return undefined;
   await captureComplexityBaseline(run, isExternalOrVendor);
   if (!runtime.isCurrentSession(generation)) return undefined;
