@@ -3,6 +3,7 @@ import type { Tree } from "./deps/web-tree-sitter.ts";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import { normalizeFilePath } from "./path-utils.ts";
 
 const TREE_RETIREMENT_GRACE_MICROTASKS = 4;
@@ -191,6 +192,45 @@ export class TreeCache {
   get(filePath: string, content: string | undefined, languageId: string): Tree | null {
     this.recordCounter("lookups");
     const key = this.getCacheKey(filePath, languageId);
+    const cached = this.lookupEntry(key, filePath, content);
+    if (!cached) return null;
+    let stats: fs.Stats | undefined;
+    try {
+      stats = fs.statSync(filePath);
+    } catch {
+      stats = undefined;
+    }
+    return this.resolveAfterStat(key, filePath, content, cached, stats);
+  }
+
+  async getAsync(
+    filePath: string,
+    content: string | undefined,
+    languageId: string,
+  ): Promise<Tree | null> {
+    this.recordCounter("lookups");
+    const key = this.getCacheKey(filePath, languageId);
+    const cached = this.lookupEntry(key, filePath, content);
+    if (!cached) return null;
+    let stats: fs.Stats | undefined;
+    try {
+      stats = await fsp.stat(filePath);
+    } catch {
+      stats = undefined;
+    }
+    if (this.cache.get(key) !== cached) {
+      this.recordCounter("coldMisses");
+      this.debug(`Cache entry replaced during lookup: ${filePath}`);
+      return null;
+    }
+    return this.resolveAfterStat(key, filePath, content, cached, stats);
+  }
+
+  private lookupEntry(
+    key: string,
+    filePath: string,
+    content: string | undefined,
+  ): CachedTree | null {
     const cached = this.cache.get(key);
 
     if (!cached) {
@@ -218,22 +258,29 @@ export class TreeCache {
         return null;
       }
     }
+    return cached;
+  }
 
-    try {
-      const stats = fs.statSync(filePath);
-      if (content !== undefined) {
-        if (stats.mtimeMs !== cached.lastModified) {
-          cached.lastModified = stats.mtimeMs;
-          this.debug(`Refreshed mtime on hash-matched entry: ${filePath}`);
-        }
-      } else if (stats.mtimeMs !== cached.lastModified) {
-        this.recordCounter("mtimeMisses");
-        this.debug(`File modified on disk: ${filePath}`);
-        this.removeEntry(key);
-        return null;
-      }
-    } catch {
+  private resolveAfterStat(
+    key: string,
+    filePath: string,
+    content: string | undefined,
+    cached: CachedTree,
+    stats: fs.Stats | undefined,
+  ): Tree | null {
+    if (!stats) {
       this.recordCounter("statFailedMisses");
+      this.removeEntry(key);
+      return null;
+    }
+    if (content !== undefined) {
+      if (stats.mtimeMs !== cached.lastModified) {
+        cached.lastModified = stats.mtimeMs;
+        this.debug(`Refreshed mtime on hash-matched entry: ${filePath}`);
+      }
+    } else if (stats.mtimeMs !== cached.lastModified) {
+      this.recordCounter("mtimeMisses");
+      this.debug(`File modified on disk: ${filePath}`);
       this.removeEntry(key);
       return null;
     }
@@ -247,6 +294,28 @@ export class TreeCache {
   }
 
   set(filePath: string, content: string, languageId: string, tree: Tree): void {
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(filePath).mtimeMs;
+    } catch {}
+    this.store(filePath, content, languageId, tree, mtime);
+  }
+
+  async setAsync(filePath: string, content: string, languageId: string, tree: Tree): Promise<void> {
+    let mtime = 0;
+    try {
+      mtime = (await fsp.stat(filePath)).mtimeMs;
+    } catch {}
+    this.store(filePath, content, languageId, tree, mtime);
+  }
+
+  private store(
+    filePath: string,
+    content: string,
+    languageId: string,
+    tree: Tree,
+    mtime: number,
+  ): void {
     this.recordCounter("sets");
     const key = this.getCacheKey(filePath, languageId);
     const contentHash = this.hashContent(content);
@@ -265,11 +334,6 @@ export class TreeCache {
         this.debug(`Evicted: ${firstKey}`);
       }
     }
-
-    let mtime = 0;
-    try {
-      mtime = fs.statSync(filePath).mtimeMs;
-    } catch {}
 
     this.cache.set(key, {
       tree,

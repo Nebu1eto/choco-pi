@@ -1,7 +1,9 @@
 import { arr, bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { finite, hasErrorCode, isFiniteNumber, type LspBoundaryValue } from "./runtime-guards.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -91,9 +93,27 @@ export function advisoryFileHash(filePath: string): string {
   try {
     return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
   } catch (error) {
-    const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
-    return code === "ENOENT" ? "missing" : `unreadable:${code}`;
+    return unhashableMarker(error);
   }
+}
+
+export async function advisoryFileHashAsync(filePath: string): Promise<string> {
+  try {
+    return createHash("sha256")
+      .update(await fsp.readFile(filePath))
+      .digest("hex");
+  } catch (error) {
+    return unhashableMarker(error);
+  }
+}
+
+function errorCodeOf(error: LspBoundaryValue): string {
+  return hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
+}
+
+function unhashableMarker(error: LspBoundaryValue): string {
+  const code = errorCodeOf(error);
+  return code === "ENOENT" ? "missing" : `unreadable:${code}`;
 }
 
 function snapshotOne(
@@ -112,33 +132,63 @@ function snapshotOne(
       sha256: advisoryFileHash(resolved),
     };
   } catch (error) {
-    const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
-    return {
-      path: resolved,
-      role,
-      mtimeMs: -1,
-      size: -1,
-      sha256: code === "ENOENT" ? "missing" : `unreadable:${code}`,
-    };
+    return unstattableProvenance(resolved, role, error);
   }
 }
 
-export function snapshotAdvisoryProvenance(args: {
+async function snapshotOneAsync(
+  filePath: string,
+  cwd: string,
+  role: AdvisoryFileRole,
+): Promise<AdvisoryFileProvenance> {
+  const resolved = path.resolve(cwd, filePath);
+  try {
+    const stat = await fsp.stat(resolved);
+    return {
+      path: resolved,
+      role,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      sha256: await advisoryFileHashAsync(resolved),
+    };
+  } catch (error) {
+    return unstattableProvenance(resolved, role, error);
+  }
+}
+
+function unstattableProvenance(
+  resolved: string,
+  role: AdvisoryFileRole,
+  error: LspBoundaryValue,
+): AdvisoryFileProvenance {
+  return { path: resolved, role, mtimeMs: -1, size: -1, sha256: unhashableMarker(error) };
+}
+
+interface SnapshotAdvisoryProvenanceArgs {
   cwd: string;
   runtime: Pick<RuntimeCoordinator, "telemetrySessionId" | "projectSeq" | "turnIndex">;
   generation: number;
   files: Array<{ path: string; role: AdvisoryFileRole }>;
   capturedAt?: number;
   truncated?: boolean;
-}): AdvisoryProvenance {
+}
+
+function uniqueProvenanceFiles(
+  args: SnapshotAdvisoryProvenanceArgs,
+): Array<{ path: string; role: AdvisoryFileRole }> {
   const seen = new Set<string>();
-  const files: AdvisoryFileProvenance[] = [];
-  for (const file of args.files) {
+  return args.files.filter((file) => {
     const key = advisoryPathKey(file.path, args.cwd);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return false;
     seen.add(key);
-    files.push(snapshotOne(file.path, args.cwd, file.role));
-  }
+    return true;
+  });
+}
+
+function provenanceFrom(
+  args: SnapshotAdvisoryProvenanceArgs,
+  files: AdvisoryFileProvenance[],
+): AdvisoryProvenance {
   const provenance: AdvisoryProvenance = {
     revision: {
       sessionId: args.runtime.telemetrySessionId,
@@ -151,6 +201,24 @@ export function snapshotAdvisoryProvenance(args: {
   };
   if (args.truncated) provenance.truncated = true;
   return provenance;
+}
+
+export function snapshotAdvisoryProvenance(
+  args: SnapshotAdvisoryProvenanceArgs,
+): AdvisoryProvenance {
+  const files = uniqueProvenanceFiles(args).map((file) =>
+    snapshotOne(file.path, args.cwd, file.role),
+  );
+  return provenanceFrom(args, files);
+}
+
+export async function snapshotAdvisoryProvenanceAsync(
+  args: SnapshotAdvisoryProvenanceArgs,
+): Promise<AdvisoryProvenance> {
+  const files = await mapBounded(uniqueProvenanceFiles(args), FS_FAN_OUT_LIMIT, (file) =>
+    snapshotOneAsync(file.path, args.cwd, file.role),
+  );
+  return provenanceFrom(args, files);
 }
 
 function parseAdvisoryProvenance(value: LspBoundaryValue): AdvisoryProvenance | undefined {
@@ -178,19 +246,31 @@ function unstattableFileCheck(
 
 function capturedContentCheck(
   captured: AdvisoryFileProvenance,
-  resolved: string,
   key: string,
   stat: fs.Stats,
+  currentHash: string,
 ): CapturedFileCheck {
   const reasons: string[] = [];
   if (stat.mtimeMs !== captured.mtimeMs || stat.size !== captured.size) {
     reasons.push(`metadata-changed:${key}`);
   }
-  const currentHash = advisoryFileHash(resolved);
   const unknown = currentHash.startsWith("unreadable:");
   if (unknown) reasons.push(`${currentHash}:${key}`);
   else if (currentHash !== captured.sha256) reasons.push(`content-changed:${key}`);
   return { key, reasons, unknown, deleted: false };
+}
+
+function capturedMarkerCheck(
+  captured: AdvisoryFileProvenance,
+  key: string,
+): CapturedFileCheck | undefined {
+  if (captured.sha256.startsWith("unreadable:")) {
+    return { key, reasons: [`capture-unreadable:${key}`], unknown: true, deleted: false };
+  }
+  if (captured.sha256 === "missing") {
+    return { key, reasons: [`created:${key}`], unknown: false, deleted: false };
+  }
+  return undefined;
 }
 
 function checkCapturedFile(captured: AdvisoryFileProvenance, cwd: string): CapturedFileCheck {
@@ -200,16 +280,30 @@ function checkCapturedFile(captured: AdvisoryFileProvenance, cwd: string): Captu
   try {
     stat = fs.statSync(resolved);
   } catch (error) {
-    const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
-    return unstattableFileCheck(captured, key, code);
+    return unstattableFileCheck(captured, key, errorCodeOf(error));
   }
-  if (captured.sha256.startsWith("unreadable:")) {
-    return { key, reasons: [`capture-unreadable:${key}`], unknown: true, deleted: false };
+  return (
+    capturedMarkerCheck(captured, key) ??
+    capturedContentCheck(captured, key, stat, advisoryFileHash(resolved))
+  );
+}
+
+async function checkCapturedFileAsync(
+  captured: AdvisoryFileProvenance,
+  cwd: string,
+): Promise<CapturedFileCheck> {
+  const resolved = path.resolve(cwd, captured.path);
+  const key = advisoryPathKey(resolved, cwd);
+  let stat: fs.Stats;
+  try {
+    stat = await fsp.stat(resolved);
+  } catch (error) {
+    return unstattableFileCheck(captured, key, errorCodeOf(error));
   }
-  if (captured.sha256 === "missing") {
-    return { key, reasons: [`created:${key}`], unknown: false, deleted: false };
-  }
-  return capturedContentCheck(captured, resolved, key, stat);
+  return (
+    capturedMarkerCheck(captured, key) ??
+    capturedContentCheck(captured, key, stat, await advisoryFileHashAsync(resolved))
+  );
 }
 
 export function validateAdvisoryProvenance(
@@ -218,14 +312,41 @@ export function validateAdvisoryProvenance(
   runtime?: Pick<RuntimeCoordinator, "telemetrySessionId" | "projectSeq" | "turnIndex">,
 ): AdvisoryValidation {
   const provenance = parseAdvisoryProvenance(record.provenance);
-  if (!provenance) {
-    return {
-      status: "unknown",
-      reasons: ["malformed-or-legacy-provenance"],
-      allFilesDeleted: false,
-      changedPathCount: 0,
-    };
-  }
+  if (!provenance) return malformedProvenanceValidation();
+  return summarizeProvenanceChecks(
+    provenance,
+    provenance.files.map((captured) => checkCapturedFile(captured, cwd)),
+    runtime,
+  );
+}
+
+export async function validateAdvisoryProvenanceAsync(
+  record: { provenance?: unknown },
+  cwd: string,
+  runtime?: Pick<RuntimeCoordinator, "telemetrySessionId" | "projectSeq" | "turnIndex">,
+): Promise<AdvisoryValidation> {
+  const provenance = parseAdvisoryProvenance(record.provenance);
+  if (!provenance) return malformedProvenanceValidation();
+  const checks = await mapBounded(provenance.files, FS_FAN_OUT_LIMIT, (captured) =>
+    checkCapturedFileAsync(captured, cwd),
+  );
+  return summarizeProvenanceChecks(provenance, checks, runtime);
+}
+
+function malformedProvenanceValidation(): AdvisoryValidation {
+  return {
+    status: "unknown",
+    reasons: ["malformed-or-legacy-provenance"],
+    allFilesDeleted: false,
+    changedPathCount: 0,
+  };
+}
+
+function summarizeProvenanceChecks(
+  provenance: AdvisoryProvenance,
+  checks: readonly CapturedFileCheck[],
+  runtime: Pick<RuntimeCoordinator, "telemetrySessionId"> | undefined,
+): AdvisoryValidation {
   const reasons: string[] = [];
   let unknown = provenance.truncated === true;
   if (unknown) reasons.push("truncated-provenance");
@@ -234,9 +355,8 @@ export function validateAdvisoryProvenance(
   }
   let deletedFiles = 0;
   const changedPaths = new Set<string>();
-  for (const captured of provenance.files) {
-    const check = checkCapturedFile(captured, cwd);
-    reasons.push(...check.reasons);
+  for (const check of checks) {
+    for (const reason of check.reasons) reasons.push(reason);
     if (check.unknown) unknown = true;
     if (check.deleted) deletedFiles += 1;
     if (check.reasons.length > 0) changedPaths.add(check.key);
@@ -265,14 +385,33 @@ export function findingPathFreshness(
 ): FindingPathFreshness {
   try {
     const stat = fs.statSync(resolvedPath);
-    if (scannedAtMs !== undefined && stat.mtimeMs > scannedAtMs + MTIME_DRIFT_TOLERANCE_MS) {
-      return "stale";
-    }
-    return "live";
+    return freshnessOf(stat, scannedAtMs);
   } catch (error) {
-    const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
-    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown";
+    return unstattableFreshness(error);
   }
+}
+
+export async function findingPathFreshnessAsync(
+  resolvedPath: string,
+  scannedAtMs?: number,
+): Promise<FindingPathFreshness> {
+  try {
+    return freshnessOf(await fsp.stat(resolvedPath), scannedAtMs);
+  } catch (error) {
+    return unstattableFreshness(error);
+  }
+}
+
+function freshnessOf(stat: fs.Stats, scannedAtMs: number | undefined): FindingPathFreshness {
+  if (scannedAtMs !== undefined && stat.mtimeMs > scannedAtMs + MTIME_DRIFT_TOLERANCE_MS) {
+    return "stale";
+  }
+  return "live";
+}
+
+function unstattableFreshness(error: LspBoundaryValue): FindingPathFreshness {
+  const code = errorCodeOf(error);
+  return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown";
 }
 
 export function findingPathExistence(resolvedPath: string): FindingPathExistence {
@@ -325,7 +464,7 @@ function probeCitedPath(state: CitedPathProbe, cwd: string, cited: string): Find
   return verdict;
 }
 
-export function partitionFindingsByCitedPath<T>(args: {
+interface PartitionFindingsArgs<T> {
   findings: readonly T[];
   cwd: string;
   citedPath: (finding: T) => string | undefined;
@@ -333,7 +472,15 @@ export function partitionFindingsByCitedPath<T>(args: {
   scannedAt?: string | number;
   onMissing?: FindingMissingPolicy;
   existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
-}): FindingPathPartition<T> {
+}
+
+interface PartitionFindingsAsyncArgs<T> extends Omit<PartitionFindingsArgs<T>, "existence"> {
+  existence?: (resolvedPath: string, scannedAtMs?: number) => Promise<FindingPathFreshness>;
+}
+
+export function partitionFindingsByCitedPath<T>(
+  args: PartitionFindingsArgs<T>,
+): FindingPathPartition<T> {
   const state: CitedPathProbe = {
     limit: args.maxUniquePaths ?? MAX_FINDING_PATH_STATS,
     probe: args.existence ?? findingPathFreshness,
@@ -374,6 +521,36 @@ export function partitionFindingsByCitedPath<T>(args: {
   };
 }
 
+function pathsToProbe<T>(args: PartitionFindingsAsyncArgs<T>, limit: number): string[] {
+  const ordered = new Set<string>();
+  for (const finding of args.findings) {
+    const cited = args.citedPath(finding);
+    if (!cited) continue;
+    const resolved = resolveRunnerPath(args.cwd, cited);
+    if (ordered.has(resolved) || ordered.size >= limit) continue;
+    ordered.add(resolved);
+  }
+  return [...ordered];
+}
+
+export async function partitionFindingsByCitedPathAsync<T>(
+  args: PartitionFindingsAsyncArgs<T>,
+): Promise<FindingPathPartition<T>> {
+  const limit = args.maxUniquePaths ?? MAX_FINDING_PATH_STATS;
+  const scannedAtMs = parseScannedAtMs(args.scannedAt);
+  const probe = args.existence ?? findingPathFreshnessAsync;
+  const resolvedPaths = pathsToProbe(args, limit);
+  const verdicts = await mapBounded(resolvedPaths, FS_FAN_OUT_LIMIT, (resolved) =>
+    probe(resolved, scannedAtMs),
+  );
+  const probed = new Map(resolvedPaths.map((resolved, i) => [resolved, verdicts[i]] as const));
+  return partitionFindingsByCitedPath({
+    ...args,
+    maxUniquePaths: limit,
+    existence: (resolved) => probed.get(resolved) ?? "live",
+  });
+}
+
 export function dropFindingsForMissingPaths<T>(args: {
   store: string;
   findings: readonly T[];
@@ -403,6 +580,15 @@ export function gateFindingsByPathFreshness<T>(args: {
   existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
 }): FindingFreshnessGate<T> {
   const partition = partitionFindingsByCitedPath(args);
+  emitDeadPathDropRecord(args.store, args.cwd, partition);
+  emitStaleLineDemoteRecord(args.store, args.cwd, args.scannedAt, partition);
+  return { live: partition.live, stale: partition.stale };
+}
+
+export async function gateFindingsByPathFreshnessAsync<T>(
+  args: PartitionFindingsAsyncArgs<T> & { store: string },
+): Promise<FindingFreshnessGate<T>> {
+  const partition = await partitionFindingsByCitedPathAsync(args);
   emitDeadPathDropRecord(args.store, args.cwd, partition);
   emitStaleLineDemoteRecord(args.store, args.cwd, args.scannedAt, partition);
   return { live: partition.live, stale: partition.stale };

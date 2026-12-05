@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT } from "./bounded-map.ts";
 import { createDeadline, forEachCooperatively, yieldIfOverBudget } from "./cooperative-budget.ts";
 import { isKnownFileKind, KIND_EXTENSIONS } from "./file-kinds.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
@@ -477,28 +478,47 @@ export async function collectWordIndexDocs(
   const docs = Object.assign(entries, { truncated, skipped: 0 });
   if (!shouldContinue()) return docs;
   const deadline = createDeadline(WORD_INDEX_BUILD_YIELD_BUDGET_MS);
-  for (const file of files.slice(0, maxFiles)) {
+  const candidates = files.slice(0, maxFiles);
+  for (let start = 0; start < candidates.length; start += FS_FAN_OUT_LIMIT) {
     if (!shouldContinue()) return docs;
-    try {
-      const stat = fs.statSync(file);
-      if (stat.size <= WORD_INDEX_MAX_BYTES) {
-        docs.push({
-          path: file,
-          content: fs.readFileSync(file, "utf-8"),
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-        });
-      } else {
-        docs.skipped += 1;
-      }
-    } catch {
-      docs.skipped += 1;
-    }
+    const loaded = await Promise.all(
+      candidates.slice(start, start + FS_FAN_OUT_LIMIT).map(readWordIndexDoc),
+    );
+    if (!shouldContinue()) return docs;
+    appendLoadedDocs(docs, loaded);
     if (deadline.expired() && (await yieldIfOverBudget(deadline))) {
       if (!shouldContinue()) return docs;
     }
   }
   return docs;
+}
+
+async function readWordIndexDoc(file: string): Promise<WordIndexDoc | undefined> {
+  try {
+    const stat = await fs.promises.stat(file);
+    if (stat.size > WORD_INDEX_MAX_BYTES) return undefined;
+    const content = await fs.promises.readFile(file, "utf-8");
+    return { path: file, content, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return undefined;
+  }
+}
+
+interface WordIndexDoc {
+  path: string;
+  content: string;
+  mtimeMs: number;
+  size: number;
+}
+
+function appendLoadedDocs(
+  docs: WordIndexDoc[] & { skipped: number },
+  loaded: ReadonlyArray<WordIndexDoc | undefined>,
+): void {
+  for (const doc of loaded) {
+    if (doc) docs.push(doc);
+    else docs.skipped += 1;
+  }
 }
 
 export interface WordIndexRefreshResult {
@@ -667,7 +687,7 @@ async function refreshStaleDocument(
 ): Promise<boolean> {
   let content: string;
   try {
-    content = fs.readFileSync(stat.path, "utf-8");
+    content = await fs.promises.readFile(stat.path, "utf-8");
   } catch {
     return false;
   }
@@ -1254,24 +1274,13 @@ export function triggerBackgroundWordIndexBuild(
   void (async () => {
     const startMs = Date.now();
     try {
-      const { loadProjectSnapshot, saveProjectSnapshot, PROJECT_SNAPSHOT_VERSION } =
+      const { projectSnapshotWithWordIndex, updateProjectSnapshotAsync } =
         await import("./project-snapshot.ts");
       const docs = await collectWordIndexDocs(key);
       const index = await buildWordIndexAsync(docs);
-      const existing = loadProjectSnapshot(key);
-      const snapshot = existing ?? {
-        version: PROJECT_SNAPSHOT_VERSION,
-        projectRoot: key,
-        generatedAt: new Date().toISOString(),
-        seq: 0,
-        files: {},
-        symbols: {},
-        reverseDeps: {},
-        cachedExports: [],
-      };
-      snapshot.generatedAt = new Date().toISOString();
-      snapshot.wordIndex = serializeWordIndex(index);
-      saveProjectSnapshot(key, snapshot);
+      await updateProjectSnapshotAsync(key, (existing) =>
+        projectSnapshotWithWordIndex(existing, key, serializeWordIndex(index)),
+      );
       dbg?.(
         `word-index cold-build: ${index.docCount} files, ${index.postings.size} tokens (${Date.now() - startMs}ms)`,
       );
@@ -1334,22 +1343,11 @@ async function writeWordIndexSnapshot(
   dbg?: (msg: string) => void,
 ): Promise<void> {
   try {
-    const { loadProjectSnapshot, saveProjectSnapshot, PROJECT_SNAPSHOT_VERSION } =
+    const { projectSnapshotWithWordIndex, updateProjectSnapshotAsync } =
       await import("./project-snapshot.ts");
-    const existing = loadProjectSnapshot(cwd);
-    const snapshot = existing ?? {
-      version: PROJECT_SNAPSHOT_VERSION,
-      projectRoot: path.resolve(cwd),
-      generatedAt: new Date().toISOString(),
-      seq: 0,
-      files: {},
-      symbols: {},
-      reverseDeps: {},
-      cachedExports: [],
-    };
-    snapshot.generatedAt = new Date().toISOString();
-    snapshot.wordIndex = serializeWordIndex(index);
-    saveProjectSnapshot(cwd, snapshot);
+    await updateProjectSnapshotAsync(cwd, (existing) =>
+      projectSnapshotWithWordIndex(existing, path.resolve(cwd), serializeWordIndex(index)),
+    );
     dbg?.(`word-index persist: ${index.docCount} files, ${index.postings.size} tokens`);
     logWordIndex({
       phase: "persist_succeeded",

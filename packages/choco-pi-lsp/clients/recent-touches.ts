@@ -2,7 +2,9 @@ import { compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
-import { getProjectDataDir } from "./file-utils.ts";
+import { FS_FAN_OUT_LIMIT, filterBounded } from "./bounded-map.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
+import { pathExists } from "./path-exists.ts";
 import { normalizeFilePath } from "./path-utils.ts";
 import { finite, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -35,8 +37,10 @@ const RecentTouchEntrySchema = obj(
 );
 const isRecentTouchEntry = compile(RecentTouchEntrySchema).check;
 
-function recentTouchesPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "recent-touches.json");
+const RECENT_TOUCHES_FILE = "recent-touches.json";
+
+async function recentTouchesPath(cwd: string): Promise<string> {
+  return path.join(await getProjectDataDirAsync(cwd), RECENT_TOUCHES_FILE);
 }
 
 let _enabledCache: boolean | undefined;
@@ -54,7 +58,7 @@ export function _resetRecentTouchesForTests(): void {
 
 async function readRecentTouchesAsync(cwd: string): Promise<RecentTouchesFile> {
   try {
-    const raw = await fs.promises.readFile(recentTouchesPath(cwd), "utf-8");
+    const raw = await fs.promises.readFile(await recentTouchesPath(cwd), "utf-8");
     const parsed: LspBoundaryValue = JSON.parse(raw);
     if (isObjectRecord(parsed) && Array.isArray(parsed.entries)) {
       const entries: LspBoundaryValue[] = parsed.entries;
@@ -67,8 +71,8 @@ async function readRecentTouchesAsync(cwd: string): Promise<RecentTouchesFile> {
 }
 
 async function writeRecentTouchesAsync(cwd: string, file: RecentTouchesFile): Promise<void> {
-  const dir = getProjectDataDir(cwd);
-  const target = recentTouchesPath(cwd);
+  const dir = await getProjectDataDirAsync(cwd);
+  const target = path.join(dir, RECENT_TOUCHES_FILE);
   try {
     await fs.promises.mkdir(dir, { recursive: true });
   } catch {
@@ -105,19 +109,18 @@ export async function appendRecentTouches(args: AppendRecentTouchesArgs): Promis
   await writeRecentTouchesAsync(args.cwd, { entries: capped });
 }
 
-function passesForeignEntryFilter(
+function isForeignFreshEntry(
   entry: RecentTouchEntry,
   selfPid: number,
   now: number,
   freshnessMs: number,
 ): boolean {
   if (entry.pid === selfPid) return false;
-  if (now - entry.ts > freshnessMs) return false;
-  try {
-    return fs.existsSync(entry.path);
-  } catch {
-    return false;
-  }
+  return now - entry.ts <= freshnessMs;
+}
+
+function keepExistingEntries(entries: RecentTouchEntry[]): Promise<RecentTouchEntry[]> {
+  return filterBounded(entries, FS_FAN_OUT_LIMIT, (entry) => pathExists(entry.path));
 }
 
 export interface ReadCrossProcessTouchesForSessionStartArgs {
@@ -136,7 +139,9 @@ export async function readCrossProcessTouchesForSessionStart(
     const now = args.now ?? Date.now();
     const freshnessMs = args.freshnessMs ?? RECENT_TOUCHES_FRESHNESS_MS;
     const file = await readRecentTouchesAsync(args.cwd);
-    return file.entries.filter((e) => passesForeignEntryFilter(e, selfPid, now, freshnessMs));
+    return await keepExistingEntries(
+      file.entries.filter((e) => isForeignFreshEntry(e, selfPid, now, freshnessMs)),
+    );
   } catch {
     return [];
   }
@@ -157,7 +162,7 @@ export async function readCrossProcessTouchesForTurnStart(
 ): Promise<RecentTouchEntry[]> {
   if (!isRecentTouchesEnabled()) return [];
   try {
-    const target = recentTouchesPath(args.cwd);
+    const target = await recentTouchesPath(args.cwd);
     let mtimeMs: number;
     try {
       mtimeMs = (await fs.promises.stat(target)).mtimeMs;
@@ -173,14 +178,14 @@ export async function readCrossProcessTouchesForTurnStart(
     const file = await readRecentTouchesAsync(args.cwd);
     const cursorKey = normalizeFilePath(args.cwd);
     const cursor = _lastConsumedCursor.get(cursorKey) ?? 0;
-    const fresh = file.entries.filter(
-      (e) => e.ts > cursor && passesForeignEntryFilter(e, selfPid, now, freshnessMs),
+    const candidates = file.entries.filter(
+      (e) => e.ts > cursor && isForeignFreshEntry(e, selfPid, now, freshnessMs),
     );
     if (file.entries.length > 0) {
-      const maxTs = Math.max(...file.entries.map((e) => e.ts));
+      const maxTs = file.entries.reduce((max, e) => Math.max(max, e.ts), -Infinity);
       _lastConsumedCursor.set(cursorKey, Math.max(cursor, maxTs));
     }
-    return fresh;
+    return await keepExistingEntries(candidates);
   } catch {
     return [];
   }

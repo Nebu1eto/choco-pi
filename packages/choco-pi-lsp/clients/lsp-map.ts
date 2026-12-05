@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { FactStore } from "./dispatch/fact-store.ts";
-import { getProjectDataDir } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
 import { collectUntrackedIgnoredIds } from "./git-tracked-ignore.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
 import { canonicalSourceTwin } from "./source-filter.ts";
@@ -1199,10 +1199,10 @@ export async function generateLensMap(cwd: string): Promise<GenerateLensMapResul
   };
 
   const html = renderMapHtml(payload);
-  const outDir = path.join(getProjectDataDir(cwd), "reports");
-  fs.mkdirSync(outDir, { recursive: true });
+  const outDir = path.join(await getProjectDataDirAsync(cwd), "reports");
+  await fs.promises.mkdir(outDir, { recursive: true });
   const filePath = path.join(outDir, "lens-map.html");
-  fs.writeFileSync(filePath, html, "utf-8");
+  await fs.promises.writeFile(filePath, html, "utf-8");
 
   return {
     filePath,

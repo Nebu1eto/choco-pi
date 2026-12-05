@@ -55,29 +55,29 @@ test("codebase model: HEAD-format file loads; open objects, missing and non-fini
     const file = path.join(dataDir, "cache", "codebase-model.json");
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, JSON.stringify(modelFixture));
-    assert.equal(loadCodebaseModel(cwd, identity)?.entries[0]?.name, "f");
+    assert.equal((await loadCodebaseModel(cwd, identity))?.entries[0]?.name, "f");
 
     await writeFile(file, JSON.stringify({ ...modelFixture, reviewGraphVersion: "" }));
-    assert.equal(loadCodebaseModel(cwd, { ...identity, reviewGraphVersion: "" }), undefined);
+    assert.equal(await loadCodebaseModel(cwd, { ...identity, reviewGraphVersion: "" }), undefined);
 
     await writeFile(file, JSON.stringify({ ...modelFixture, version: 2 }));
-    assert.equal(loadCodebaseModel(cwd, identity), undefined);
+    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
 
     const { totalTokens: _omitted, ...missing } = modelFixture;
     await writeFile(file, JSON.stringify(missing));
-    assert.equal(loadCodebaseModel(cwd, identity), undefined);
+    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
 
     await writeFile(
       file,
       JSON.stringify(modelFixture).replace('"totalTokens":12', '"totalTokens":1e999'),
     );
-    assert.equal(loadCodebaseModel(cwd, identity), undefined);
+    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
   });
 });
 
 test("worklog: valid lines load, invalid lines are skipped, optional fields stay optional", async () => {
   await withProject(async (cwd) => {
-    const file = getWorklogPath(cwd);
+    const file = await getWorklogPath(cwd);
     await mkdir(path.dirname(file), { recursive: true });
     const legacy = {
       timestamp: "2026-01-01T00:00:00.000Z",
@@ -105,7 +105,7 @@ test("worklog: valid lines load, invalid lines are skipped, optional fields stay
       "not json",
     ];
     await writeFile(file, `${lines.join("\n")}\n`);
-    const entries = readWorklog(cwd);
+    const entries = await readWorklog(cwd);
     assert.equal(entries.length, 2);
     assert.equal(entries[1]?.provider, "p1");
   });

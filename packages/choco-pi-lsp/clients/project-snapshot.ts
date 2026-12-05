@@ -7,16 +7,19 @@ import {
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import { gunzipSync, gzipSync } from "node:zlib";
-import { writeFileAtomic } from "./atomic-write.ts";
-import { getProjectDataDir } from "./file-utils.ts";
+import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
+import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
 import { idleEvictionTimersSuspended, registerIdleTimerRelease } from "./idle-timer-release.ts";
-import { readJsonCache } from "./json-cache-read.ts";
+import { readJsonCache, readJsonCacheAsync } from "./json-cache-read.ts";
 import { logLatency } from "./latency-logger.ts";
 import { normalizeMapKey } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
 import type {
   ProjectSnapshotPersistWorkerRequest,
   ProjectSnapshotPersistWorkerResult,
@@ -37,6 +40,9 @@ type ReadSnapshotBodyResultContract = {
   snapshot: ProjectSnapshot | null;
   rawBytes: number;
 };
+
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
 
 export const PROJECT_SNAPSHOT_VERSION = 2;
 
@@ -98,16 +104,35 @@ function parseSequenceIndex(value: LspBoundaryValue): SnapshotSequenceIndex | un
   return { projectSeq, fileSeqByPath: fileSeqByPath.filter(isFileSeqEntry) };
 }
 
+export interface ProjectSnapshotPaths {
+  gzPath: string;
+  legacyPath: string;
+  metaPath: string;
+}
+
+function snapshotPathsIn(dataDir: string): ProjectSnapshotPaths {
+  const cacheDir = path.join(dataDir, "cache");
+  return {
+    gzPath: path.join(cacheDir, "project-snapshot.json.gz"),
+    legacyPath: path.join(cacheDir, "project-snapshot.json"),
+    metaPath: path.join(cacheDir, "project-snapshot.meta.json"),
+  };
+}
+
 export function getProjectSnapshotPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "project-snapshot.json.gz");
+  return snapshotPathsIn(getProjectDataDir(cwd)).gzPath;
 }
 
 export function getProjectSnapshotLegacyPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "project-snapshot.json");
+  return snapshotPathsIn(getProjectDataDir(cwd)).legacyPath;
 }
 
 export function getProjectSnapshotMetaPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "project-snapshot.meta.json");
+  return snapshotPathsIn(getProjectDataDir(cwd)).metaPath;
+}
+
+export async function getProjectSnapshotPathsAsync(cwd: string): Promise<ProjectSnapshotPaths> {
+  return snapshotPathsIn(await getProjectDataDirAsync(cwd));
 }
 
 export function isProjectSnapshotFresh(
@@ -171,6 +196,17 @@ function parseSnapshotMeta(value: LspBoundaryValue): ProjectSnapshotMeta | null 
 export function readProjectSnapshotMeta(cwd: string): ProjectSnapshotMeta | null {
   const meta = readJsonCache<ProjectSnapshotMeta>(
     getProjectSnapshotMetaPath(cwd),
+    (parsed) => parseSnapshotMeta(parsed) ?? undefined,
+  );
+  return meta ?? null;
+}
+
+export async function readProjectSnapshotMetaAsync(
+  cwd: string,
+): Promise<ProjectSnapshotMeta | null> {
+  const { metaPath } = await getProjectSnapshotPathsAsync(cwd);
+  const meta = await readJsonCacheAsync<ProjectSnapshotMeta>(
+    metaPath,
     (parsed) => parseSnapshotMeta(parsed) ?? undefined,
   );
   return meta ?? null;
@@ -285,26 +321,36 @@ export function _projectSnapshotParseCacheRetainsWordIndexForTests(): boolean {
   return [...snapshotParseCache.values()].some((entry) => entry.snapshot?.wordIndex !== undefined);
 }
 
-function resolveSnapshotBodyPath(cwd: string): {
+interface SnapshotBodyLocation {
   path: string;
   gz: boolean;
   mtimeMs: number;
   size: number;
-} | null {
-  const gzPath = getProjectSnapshotPath(cwd);
+}
+
+function resolveSnapshotBodyPath(paths: ProjectSnapshotPaths): SnapshotBodyLocation | null {
   try {
-    const stat = fs.statSync(gzPath);
-    return { path: gzPath, gz: true, mtimeMs: stat.mtimeMs, size: stat.size };
+    const stat = fs.statSync(paths.gzPath);
+    return { path: paths.gzPath, gz: true, mtimeMs: stat.mtimeMs, size: stat.size };
   } catch {}
-  const legacyPath = getProjectSnapshotLegacyPath(cwd);
   try {
-    const stat = fs.statSync(legacyPath);
-    return {
-      path: legacyPath,
-      gz: false,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-    };
+    const stat = fs.statSync(paths.legacyPath);
+    return { path: paths.legacyPath, gz: false, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSnapshotBodyPathAsync(
+  paths: ProjectSnapshotPaths,
+): Promise<SnapshotBodyLocation | null> {
+  try {
+    const stat = await fsp.stat(paths.gzPath);
+    return { path: paths.gzPath, gz: true, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {}
+  try {
+    const stat = await fsp.stat(paths.legacyPath);
+    return { path: paths.legacyPath, gz: false, mtimeMs: stat.mtimeMs, size: stat.size };
   } catch {
     return null;
   }
@@ -337,15 +383,117 @@ function readSnapshotBody(bodyPath: string, gz: boolean): ReadSnapshotBodyResult
 
     return { snapshot, rawBytes: Buffer.byteLength(json) };
   } catch (err) {
-    logLatency({
-      type: "phase",
-      phase: "project_snapshot_body_corrupt",
-      filePath: bodyPath,
-      durationMs: 0,
-      metadata: { error: err instanceof Error ? err.message : String(err) },
-    });
+    return corruptSnapshotBody(bodyPath, err);
+  }
+}
 
-    return { snapshot: null, rawBytes: 0 };
+async function readSnapshotBodyAsync(
+  bodyPath: string,
+  gz: boolean,
+): Promise<ReadSnapshotBodyResultContract> {
+  _snapshotBodyReadCountForTests++;
+  if (!gz) {
+    const snapshot =
+      (await readJsonCacheAsync<ProjectSnapshot>(
+        bodyPath,
+        (parsed) => parseSnapshot(parsed) ?? undefined,
+      )) ?? null;
+    let rawBytes = 0;
+    try {
+      rawBytes = (await fsp.stat(bodyPath)).size;
+    } catch {}
+    return { snapshot, rawBytes };
+  }
+  try {
+    const json = (await gunzipAsync(await fsp.readFile(bodyPath))).toString("utf-8");
+    const snapshot = parseSnapshot(JSON.parse(json)) ?? null;
+    return { snapshot, rawBytes: Buffer.byteLength(json) };
+  } catch (err) {
+    return corruptSnapshotBody(bodyPath, err);
+  }
+}
+
+function corruptSnapshotBody(
+  bodyPath: string,
+  err: LspBoundaryValue,
+): ReadSnapshotBodyResultContract {
+  logLatency({
+    type: "phase",
+    phase: "project_snapshot_body_corrupt",
+    filePath: bodyPath,
+    durationMs: 0,
+    metadata: { error: err instanceof Error ? err.message : String(err) },
+  });
+  return { snapshot: null, rawBytes: 0 };
+}
+
+const _snapshotBodyReadsInFlight = new Map<string, Promise<ReadSnapshotBodyResultContract>>();
+
+function readSnapshotBodyShared(
+  body: SnapshotBodyLocation,
+): Promise<ReadSnapshotBodyResultContract> {
+  const signature = `${body.path}\0${body.mtimeMs}\0${body.size}`;
+  const inFlight = _snapshotBodyReadsInFlight.get(signature);
+  if (inFlight) return inFlight;
+  const read = readSnapshotBodyAsync(body.path, body.gz).finally(() => {
+    if (_snapshotBodyReadsInFlight.get(signature) === read) {
+      _snapshotBodyReadsInFlight.delete(signature);
+    }
+  });
+  _snapshotBodyReadsInFlight.set(signature, read);
+  return read;
+}
+
+type CachedSnapshotLookup = { hit: true; snapshot: ProjectSnapshot | null } | { hit: false };
+
+function authoritativeSnapshotFor(
+  key: string,
+  body: SnapshotBodyLocation | null,
+): ProjectSnapshot | undefined {
+  const authoritative = authoritativeSnapshots.get(key);
+  if (!authoritative) return undefined;
+  const diskMtime = body ? body.mtimeMs : Number.NEGATIVE_INFINITY;
+  if (diskMtime <= authoritative.knownMtime) {
+    touchAuthoritativeSnapshot(key, authoritative);
+    return authoritative.snapshot;
+  }
+  deleteAuthoritativeSnapshot(key);
+  return undefined;
+}
+
+function lookupCachedSnapshot(
+  key: string,
+  gzPath: string,
+  body: SnapshotBodyLocation | null,
+  requireWordIndex: boolean,
+): CachedSnapshotLookup {
+  const authoritative = authoritativeSnapshotFor(key, body);
+  if (authoritative) return { hit: true, snapshot: authoritative };
+  if (!body) {
+    snapshotParseCache.delete(gzPath);
+    return { hit: true, snapshot: null };
+  }
+  const cached = snapshotParseCache.get(body.path);
+  if (cached && cached.mtimeMs === body.mtimeMs && cached.size === body.size) {
+    if (!requireWordIndex || !cached.snapshot || cached.snapshot.wordIndex !== undefined) {
+      return { hit: true, snapshot: cached.snapshot };
+    }
+  }
+  return { hit: false };
+}
+
+function rememberReadSnapshot(
+  body: SnapshotBodyLocation,
+  { snapshot, rawBytes }: ReadSnapshotBodyResultContract,
+): void {
+  if (rawBytes > 0 && (rawBytes <= SNAPSHOT_PARSE_CACHE_MAX_BYTES || snapshot?.wordIndex)) {
+    cacheParsedSnapshot(body.path, {
+      mtimeMs: body.mtimeMs,
+      size: body.size,
+      snapshot: withoutWordIndex(snapshot),
+    });
+  } else {
+    snapshotParseCache.delete(body.path);
   }
 }
 
@@ -354,39 +502,27 @@ function loadProjectSnapshotInternal(
   requireWordIndex: boolean,
 ): ProjectSnapshot | null {
   const key = normalizeMapKey(cwd);
-  const body = resolveSnapshotBodyPath(cwd);
-  const authoritative = authoritativeSnapshots.get(key);
-  if (authoritative) {
-    const diskMtime = body ? body.mtimeMs : Number.NEGATIVE_INFINITY;
-    if (diskMtime <= authoritative.knownMtime) {
-      touchAuthoritativeSnapshot(key, authoritative);
-      return authoritative.snapshot;
-    }
-    deleteAuthoritativeSnapshot(key);
-  }
-  if (!body) {
-    snapshotParseCache.delete(getProjectSnapshotPath(cwd));
-    return null;
-  }
-  const cacheKey = body.path;
-  const cached = snapshotParseCache.get(cacheKey);
-  if (cached && cached.mtimeMs === body.mtimeMs && cached.size === body.size) {
-    if (!requireWordIndex || !cached.snapshot || cached.snapshot.wordIndex !== undefined) {
-      return cached.snapshot;
-    }
-  }
-  const { snapshot, rawBytes } = readSnapshotBody(body.path, body.gz);
-  const cacheSnapshot = withoutWordIndex(snapshot);
-  if (rawBytes > 0 && (rawBytes <= SNAPSHOT_PARSE_CACHE_MAX_BYTES || snapshot?.wordIndex)) {
-    cacheParsedSnapshot(cacheKey, {
-      mtimeMs: body.mtimeMs,
-      size: body.size,
-      snapshot: cacheSnapshot,
-    });
-  } else {
-    snapshotParseCache.delete(cacheKey);
-  }
-  return snapshot;
+  const paths = snapshotPathsIn(getProjectDataDir(cwd));
+  const body = resolveSnapshotBodyPath(paths);
+  const lookup = lookupCachedSnapshot(key, paths.gzPath, body, requireWordIndex);
+  if (lookup.hit || !body) return lookup.hit ? lookup.snapshot : null;
+  const result = readSnapshotBody(body.path, body.gz);
+  rememberReadSnapshot(body, result);
+  return result.snapshot;
+}
+
+async function loadProjectSnapshotInternalAsync(
+  cwd: string,
+  requireWordIndex: boolean,
+): Promise<ProjectSnapshot | null> {
+  const key = normalizeMapKey(cwd);
+  const paths = await getProjectSnapshotPathsAsync(cwd);
+  const body = await resolveSnapshotBodyPathAsync(paths);
+  const lookup = lookupCachedSnapshot(key, paths.gzPath, body, requireWordIndex);
+  if (lookup.hit || !body) return lookup.hit ? lookup.snapshot : null;
+  const result = await readSnapshotBodyShared(body);
+  rememberReadSnapshot(body, result);
+  return authoritativeSnapshotFor(key, body) ?? result.snapshot;
 }
 
 export function loadProjectSnapshot(cwd: string): ProjectSnapshot | null {
@@ -395,6 +531,16 @@ export function loadProjectSnapshot(cwd: string): ProjectSnapshot | null {
 
 export function loadProjectSnapshotWithoutWordIndex(cwd: string): ProjectSnapshot | null {
   return loadProjectSnapshotInternal(cwd, false);
+}
+
+export function loadProjectSnapshotAsync(cwd: string): Promise<ProjectSnapshot | null> {
+  return loadProjectSnapshotInternalAsync(cwd, true);
+}
+
+export function loadProjectSnapshotWithoutWordIndexAsync(
+  cwd: string,
+): Promise<ProjectSnapshot | null> {
+  return loadProjectSnapshotInternalAsync(cwd, false);
 }
 
 interface PendingSnapshotBody {
@@ -408,6 +554,11 @@ interface PendingSnapshotBody {
 }
 const _snapshotGenerations = new Map<string, number>();
 const _snapshotWorkerRequests = new Map<number, PendingSnapshotBody>();
+interface QueuedSnapshotWrite {
+  pending: PendingSnapshotBody;
+}
+const _snapshotMainThreadWrites = new Set<QueuedSnapshotWrite>();
+const _snapshotWriteChains = new Map<string, Promise<void>>();
 let _snapshotPersistWorker: Worker | undefined;
 const _retiredSnapshotPersistWorkers = new WeakSet<Worker>();
 let _snapshotWorkerRequestId = 0;
@@ -452,18 +603,60 @@ function logSnapshotPersistSuccess(
   });
 }
 
-function reconcileAuthoritativeAfterWrite(pending: PendingSnapshotBody, rawBytes: number): void {
+function authoritativeEntryFor(
+  pending: PendingSnapshotBody,
+): AuthoritativeSnapshotEntry | undefined {
   const entry = authoritativeSnapshots.get(pending.key);
-  if (!entry || entry.snapshot !== pending.snapshot) return;
+  return entry && entry.snapshot === pending.snapshot ? entry : undefined;
+}
+
+function statOrUndefined(filePath: string): fs.Stats | undefined {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+async function statOrUndefinedAsync(filePath: string): Promise<fs.Stats | undefined> {
+  try {
+    return await fsp.stat(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function reconcileAuthoritativeAfterWrite(pending: PendingSnapshotBody, rawBytes: number): void {
+  const entry = authoritativeEntryFor(pending);
+  if (!entry) return;
+  applyAuthoritativeReconcile(pending, entry, rawBytes, statOrUndefined(pending.gzPath));
+}
+
+async function reconcileAuthoritativeAfterWriteAsync(
+  pending: PendingSnapshotBody,
+  rawBytes: number,
+): Promise<void> {
+  if (!authoritativeEntryFor(pending)) return;
+  const stat = await statOrUndefinedAsync(pending.gzPath);
+  const entry = authoritativeEntryFor(pending);
+  if (!entry) return;
+  applyAuthoritativeReconcile(pending, entry, rawBytes, stat);
+}
+
+function applyAuthoritativeReconcile(
+  pending: PendingSnapshotBody,
+  entry: AuthoritativeSnapshotEntry,
+  rawBytes: number,
+  stat: fs.Stats | undefined,
+): void {
   if (pending.snapshot.wordIndex) {
-    try {
-      const stat = fs.statSync(pending.gzPath);
+    if (stat) {
       cacheParsedSnapshot(pending.gzPath, {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         snapshot: withoutWordIndex(pending.snapshot),
       });
-    } catch {}
+    }
     deleteAuthoritativeSnapshot(pending.key);
     logLatency({
       type: "phase",
@@ -485,12 +678,10 @@ function reconcileAuthoritativeAfterWrite(pending: PendingSnapshotBody, rawBytes
     deleteAuthoritativeSnapshot(pending.key);
     return;
   }
-  try {
-    entry.knownMtime = fs.statSync(pending.gzPath).mtimeMs;
-  } catch {}
+  if (stat) entry.knownMtime = stat.mtimeMs;
 }
 
-function writeSnapshotBodyOnMainThread(pending: PendingSnapshotBody, reason?: string): void {
+function logMainThreadFallback(pending: PendingSnapshotBody, reason: string | undefined): void {
   if (reason) {
     logLatency({
       type: "phase",
@@ -504,20 +695,24 @@ function writeSnapshotBodyOnMainThread(pending: PendingSnapshotBody, reason?: st
       },
     });
   }
+}
+
+function writeSnapshotBodyOnMainThread(pending: PendingSnapshotBody, reason?: string): void {
+  logMainThreadFallback(pending, reason);
   try {
     const serializeStarted = performance.now();
     const json = JSON.stringify(pending.snapshot);
     const serializeMs = performance.now() - serializeStarted;
     const rawBytes = Buffer.byteLength(json);
     const writeStarted = performance.now();
-    const gzip = gzipSync(json);
+    const gzipped = gzipSync(json);
     fs.mkdirSync(path.dirname(pending.gzPath), { recursive: true });
-    writeFileAtomic(pending.gzPath, gzip, { bestEffort: false });
+    writeFileAtomic(pending.gzPath, gzipped, { bestEffort: false });
     fs.rmSync(pending.legacyPath, { force: true });
     reconcileAuthoritativeAfterWrite(pending, rawBytes);
     logSnapshotPersistSuccess(pending, {
       rawBytes,
-      gzBytes: gzip.byteLength,
+      gzBytes: gzipped.byteLength,
       serializeMs,
       writeMs: performance.now() - writeStarted,
       offloaded: false,
@@ -528,17 +723,77 @@ function writeSnapshotBodyOnMainThread(pending: PendingSnapshotBody, reason?: st
   }
 }
 
+async function writeSnapshotBodyOnMainThreadAsync(
+  pending: PendingSnapshotBody,
+  reason: string | undefined,
+): Promise<void> {
+  logMainThreadFallback(pending, reason);
+  try {
+    const serializeStarted = performance.now();
+    const json = JSON.stringify(pending.snapshot);
+    const serializeMs = performance.now() - serializeStarted;
+    const rawBytes = Buffer.byteLength(json);
+    const writeStarted = performance.now();
+    const gzipped = await gzipAsync(json);
+    await fsp.mkdir(path.dirname(pending.gzPath), { recursive: true });
+    await writeFileAtomicAsync(pending.gzPath, gzipped, { bestEffort: false });
+    await fsp.rm(pending.legacyPath, { force: true });
+    await reconcileAuthoritativeAfterWriteAsync(pending, rawBytes);
+    logSnapshotPersistSuccess(pending, {
+      rawBytes,
+      gzBytes: gzipped.byteLength,
+      serializeMs,
+      writeMs: performance.now() - writeStarted,
+      offloaded: false,
+    });
+    if (reason) _lastSnapshotPersistErrorForTests = reason;
+  } catch (err) {
+    recordSnapshotPersistFailure(pending.cwd, err instanceof Error ? err.message : String(err));
+  }
+}
+
+function enqueueSnapshotWrite(pending: PendingSnapshotBody, write: () => Promise<void>): void {
+  const queued: QueuedSnapshotWrite = { pending };
+  _snapshotMainThreadWrites.add(queued);
+  registerSnapshotPersistExitHook();
+  const previous = _snapshotWriteChains.get(pending.key) ?? Promise.resolve();
+  const next = previous
+    .then(async () => {
+      if (!_snapshotMainThreadWrites.has(queued)) return;
+      if (_snapshotPromotionSeamForTests) await _snapshotPromotionSeamForTests();
+      if (!_snapshotMainThreadWrites.has(queued)) return;
+      await write();
+    })
+    .catch(() => {})
+    .finally(() => {
+      _snapshotMainThreadWrites.delete(queued);
+      if (_snapshotWriteChains.get(pending.key) === next) _snapshotWriteChains.delete(pending.key);
+      settleSnapshotPersistQueue();
+    });
+  _snapshotWriteChains.set(pending.key, next);
+}
+
 function dispatchMainThreadWriteThroughSeam(
   pending: PendingSnapshotBody,
   reason: string | undefined,
 ): void {
-  if (_snapshotPromotionSeamForTests) {
-    void _snapshotPromotionSeamForTests().then(() => {
-      writeSnapshotBodyOnMainThread(pending, reason);
-    });
-    return;
+  enqueueSnapshotWrite(pending, () => writeSnapshotBodyOnMainThreadAsync(pending, reason));
+}
+
+async function promoteWorkerStage(
+  pending: PendingSnapshotBody,
+  result: ProjectSnapshotPersistWorkerResult & { rawBytes: number },
+  stats: { gzBytes: number; serializeMs: number; writeMs: number },
+): Promise<void> {
+  try {
+    await fsp.rename(result.stagePath, pending.gzPath);
+    await fsp.rm(pending.legacyPath, { force: true });
+    await reconcileAuthoritativeAfterWriteAsync(pending, result.rawBytes);
+    logSnapshotPersistSuccess(pending, { rawBytes: result.rawBytes, ...stats, offloaded: true });
+  } catch (err) {
+    fs.rm(result.stagePath, { force: true }, () => {});
+    dispatchMainThreadWriteThroughSeam(pending, err instanceof Error ? err.message : String(err));
   }
-  writeSnapshotBodyOnMainThread(pending, reason);
 }
 
 function handleSnapshotWorkerResult(result: ProjectSnapshotPersistWorkerResult): void {
@@ -566,21 +821,13 @@ function handleSnapshotWorkerResult(result: ProjectSnapshotPersistWorkerResult):
     fs.rm(result.stagePath, { force: true }, () => {});
     return;
   }
-  try {
-    fs.renameSync(result.stagePath, pending.gzPath);
-    fs.rmSync(pending.legacyPath, { force: true });
-    reconcileAuthoritativeAfterWrite(pending, result.rawBytes);
-    logSnapshotPersistSuccess(pending, {
-      rawBytes: result.rawBytes,
-      gzBytes: result.gzBytes,
-      serializeMs: result.serializeMs,
-      writeMs: result.writeMs,
-      offloaded: true,
-    });
-  } catch (err) {
-    fs.rm(result.stagePath, { force: true }, () => {});
-    dispatchMainThreadWriteThroughSeam(pending, err instanceof Error ? err.message : String(err));
-  }
+  const promoted = { ...result, rawBytes: result.rawBytes };
+  const stats = {
+    gzBytes: result.gzBytes,
+    serializeMs: result.serializeMs,
+    writeMs: result.writeMs,
+  };
+  enqueueSnapshotWrite(pending, () => promoteWorkerStage(pending, promoted, stats));
 }
 
 function handleSnapshotWorkerDeath(reason: string): void {
@@ -591,18 +838,39 @@ function handleSnapshotWorkerDeath(reason: string): void {
   for (const pending of requests) dispatchMainThreadWriteThroughSeam(pending, reason);
 }
 
-function resolveSnapshotPersistWorkerPath(): string | undefined {
-  const candidates = [
-    new URL("./project-snapshot-persist-worker.js", import.meta.url),
-    new URL("./clients/project-snapshot-persist-worker.js", import.meta.url),
-  ];
-  for (const url of candidates) {
+type ResolvedWorkerPath = { path: string | undefined };
+let _snapshotPersistWorkerPath: ResolvedWorkerPath | undefined;
+
+function snapshotPersistWorkerCandidates(): string[] {
+  const candidates: string[] = [];
+  for (const relative of [
+    "./project-snapshot-persist-worker.js",
+    "./clients/project-snapshot-persist-worker.js",
+  ]) {
     try {
-      const resolved = fileURLToPath(url);
-      if (fs.existsSync(resolved)) return resolved;
+      candidates.push(fileURLToPath(new URL(relative, import.meta.url)));
     } catch {}
   }
-  return undefined;
+  return candidates;
+}
+
+function resolveSnapshotPersistWorkerPath(): string | undefined {
+  if (_snapshotPersistWorkerPath) return _snapshotPersistWorkerPath.path;
+  const found = snapshotPersistWorkerCandidates().find((candidate) => fs.existsSync(candidate));
+  _snapshotPersistWorkerPath = { path: found };
+  return found;
+}
+
+async function preloadSnapshotPersistWorkerPath(): Promise<void> {
+  if (_snapshotPersistWorkerPath || !snapshotWorkerEnabled()) return;
+  let found: string | undefined;
+  for (const candidate of snapshotPersistWorkerCandidates()) {
+    if (await pathExists(candidate)) {
+      found = candidate;
+      break;
+    }
+  }
+  _snapshotPersistWorkerPath ??= { path: found };
 }
 
 function getSnapshotPersistWorker(): Worker | undefined {
@@ -671,8 +939,12 @@ function sweepStaleSnapshotStageFiles(cacheDir: string): void {
 let _snapshotExitHookRegistered = false;
 function flushSnapshotPersistsAtExit(): void {
   _snapshotExitHookRegistered = false;
-  const requests = [..._snapshotWorkerRequests.values()];
+  const requests = new Set([
+    ..._snapshotWorkerRequests.values(),
+    ...[..._snapshotMainThreadWrites].map((queued) => queued.pending),
+  ]);
   _snapshotWorkerRequests.clear();
+  _snapshotMainThreadWrites.clear();
   for (const pending of requests) {
     if (_snapshotGenerations.get(pending.key) !== pending.generation) continue;
     writeSnapshotBodyOnMainThread(pending, "exit_hook");
@@ -687,7 +959,7 @@ function registerSnapshotPersistExitHook(): void {
 }
 
 function settleSnapshotPersistQueue(): void {
-  if (_snapshotWorkerRequests.size > 0) return;
+  if (_snapshotWorkerRequests.size > 0 || _snapshotMainThreadWrites.size > 0) return;
   if (_snapshotExitHookRegistered) {
     _snapshotExitHookRegistered = false;
     process.off("exit", flushSnapshotPersistsAtExit);
@@ -699,27 +971,74 @@ function settleSnapshotPersistQueue(): void {
   void worker.terminate();
 }
 
+function snapshotMetaJson(snapshot: ProjectSnapshot): string {
+  return JSON.stringify(
+    assignOptionalProperties(
+      { timestamp: snapshot.generatedAt, version: snapshot.version, seq: snapshot.seq },
+      snapshot.sequenceIndex,
+      () => ({ sequenceIndex: snapshot.sequenceIndex }),
+    ),
+  );
+}
+
 export function saveProjectSnapshot(cwd: string, snapshot: ProjectSnapshot): void {
-  const gzPath = getProjectSnapshotPath(cwd);
-  const legacyPath = getProjectSnapshotLegacyPath(cwd);
-  const metaPath = getProjectSnapshotMetaPath(cwd);
+  const paths = snapshotPathsIn(getProjectDataDir(cwd));
+  fs.mkdirSync(path.dirname(paths.gzPath), { recursive: true });
+  writeFileAtomic(paths.metaPath, snapshotMetaJson(snapshot), { bestEffort: false });
+  commitSnapshotSave(cwd, snapshot, paths, resolveSnapshotBodyPath(paths));
+}
+
+const _snapshotSaveChains = new Map<string, Promise<void>>();
+
+function runSnapshotSaveExclusive<T>(cwd: string, task: () => Promise<T>): Promise<T> {
+  const key = normalizeMapKey(cwd);
+  const previous = _snapshotSaveChains.get(key) ?? Promise.resolve();
+  const run = previous.then(task);
+  const settled = run
+    .then(() => {})
+    .catch(() => {})
+    .finally(() => {
+      if (_snapshotSaveChains.get(key) === settled) _snapshotSaveChains.delete(key);
+    });
+  _snapshotSaveChains.set(key, settled);
+  return run;
+}
+
+async function persistSnapshotAsync(cwd: string, snapshot: ProjectSnapshot): Promise<void> {
+  const paths = await getProjectSnapshotPathsAsync(cwd);
+  await fsp.mkdir(path.dirname(paths.gzPath), { recursive: true });
+  await writeFileAtomicAsync(paths.metaPath, snapshotMetaJson(snapshot), { bestEffort: false });
+  const priorBody = await resolveSnapshotBodyPathAsync(paths);
+  await preloadSnapshotPersistWorkerPath();
+  commitSnapshotSave(cwd, snapshot, paths, priorBody);
+}
+
+export function saveProjectSnapshotAsync(cwd: string, snapshot: ProjectSnapshot): Promise<void> {
+  return runSnapshotSaveExclusive(cwd, () => persistSnapshotAsync(cwd, snapshot));
+}
+
+export function updateProjectSnapshotAsync(
+  cwd: string,
+  update: (
+    existing: ProjectSnapshot | null,
+  ) => ProjectSnapshot | null | Promise<ProjectSnapshot | null>,
+): Promise<ProjectSnapshot | null> {
+  return runSnapshotSaveExclusive(cwd, async () => {
+    const next = await update(await loadProjectSnapshotInternalAsync(cwd, true));
+    if (next) await persistSnapshotAsync(cwd, next);
+    return next;
+  });
+}
+
+function commitSnapshotSave(
+  cwd: string,
+  snapshot: ProjectSnapshot,
+  paths: ProjectSnapshotPaths,
+  priorBody: SnapshotBodyLocation | null,
+): void {
+  const { gzPath, legacyPath } = paths;
   const cacheDir = path.dirname(gzPath);
   const key = normalizeMapKey(cwd);
-  fs.mkdirSync(cacheDir, { recursive: true });
-
-  writeFileAtomic(
-    metaPath,
-    JSON.stringify(
-      assignOptionalProperties(
-        { timestamp: snapshot.generatedAt, version: snapshot.version, seq: snapshot.seq },
-        snapshot.sequenceIndex,
-        () => ({ sequenceIndex: snapshot.sequenceIndex }),
-      ),
-    ),
-    { bestEffort: false },
-  );
-
-  const priorBody = resolveSnapshotBodyPath(cwd);
   const knownMtime = priorBody ? priorBody.mtimeMs : Number.NEGATIVE_INFINITY;
   const authoritativeEntry: AuthoritativeSnapshotEntry = {
     snapshot,
@@ -771,7 +1090,12 @@ export function saveProjectSnapshot(cwd: string, snapshot: ProjectSnapshot): voi
 }
 
 export async function waitForProjectSnapshotPersistsForTests(): Promise<void> {
-  for (let attempts = 0; attempts < 200 && _snapshotWorkerRequests.size > 0; attempts++) {
+  await Promise.all(_snapshotSaveChains.values());
+  for (
+    let attempts = 0;
+    attempts < 200 && (_snapshotWorkerRequests.size > 0 || _snapshotMainThreadWrites.size > 0);
+    attempts++
+  ) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
@@ -809,6 +1133,7 @@ export function resetProjectSnapshotPersistWorkerForTests(): void {
   _snapshotGenerationGateEnabledForTests = true;
   _snapshotPromotionSeamForTests = undefined;
   _snapshotWorkerRequests.clear();
+  _snapshotMainThreadWrites.clear();
   settleSnapshotPersistQueue();
   _snapshotGenerations.clear();
   _lastSnapshotPersistErrorForTests = undefined;
@@ -858,6 +1183,26 @@ export function buildProjectSnapshotFromRuntime(args: {
   };
 }
 
+export function projectSnapshotWithWordIndex(
+  existing: ProjectSnapshot | null,
+  projectRoot: string,
+  wordIndex: SerializedWordIndex,
+): ProjectSnapshot {
+  const snapshot = existing ?? {
+    version: PROJECT_SNAPSHOT_VERSION,
+    projectRoot,
+    generatedAt: new Date().toISOString(),
+    seq: 0,
+    files: {},
+    symbols: {},
+    reverseDeps: {},
+    cachedExports: [],
+  };
+  snapshot.generatedAt = new Date().toISOString();
+  snapshot.wordIndex = wordIndex;
+  return snapshot;
+}
+
 export function hydrateRuntimeFromProjectSnapshot(
   runtime: RuntimeCoordinator,
   snapshot: ProjectSnapshot,
@@ -895,34 +1240,64 @@ function carryForwardSnapshotState(snapshot: ProjectSnapshot, existing: ProjectS
   }
 }
 
-export function saveRuntimeProjectSnapshot(args: {
+interface SaveRuntimeProjectSnapshotArgs {
   cwd: string;
   runtime: RuntimeCoordinator;
   startupScan?: StartupScanContext;
   languageProfile?: ProjectLanguageProfile;
   conventions?: ProjectConventions;
   dbg?: (msg: string) => void;
-}): void {
+}
+
+function runtimeSnapshotToSave(
+  args: SaveRuntimeProjectSnapshotArgs,
+  existing: ProjectSnapshot | null,
+): ProjectSnapshot {
+  const conventions = resolveSnapshotConventions(
+    args.cwd,
+    args.conventions ?? existing?.conventions,
+    args.dbg,
+  );
+  const snapshot = buildProjectSnapshotFromRuntime({
+    ...args,
+    startupScan: args.startupScan ?? existing?.startupScan,
+    languageProfile: args.languageProfile ?? existing?.languageProfile,
+    conventions,
+  });
+  if (existing) carryForwardSnapshotState(snapshot, existing);
+  return snapshot;
+}
+
+export function saveRuntimeProjectSnapshot(args: SaveRuntimeProjectSnapshotArgs): void {
   try {
     if (!isFiniteNumber(args.runtime.projectSeq)) return;
-    const existing = loadProjectSnapshot(args.cwd);
-    const conventions = resolveSnapshotConventions(
-      args.cwd,
-      args.conventions ?? existing?.conventions,
-      args.dbg,
-    );
-    const snapshot = buildProjectSnapshotFromRuntime({
-      ...args,
-      startupScan: args.startupScan ?? existing?.startupScan,
-      languageProfile: args.languageProfile ?? existing?.languageProfile,
-      conventions,
-    });
-    if (existing) carryForwardSnapshotState(snapshot, existing);
+    const snapshot = runtimeSnapshotToSave(args, loadProjectSnapshot(args.cwd));
     saveProjectSnapshot(args.cwd, snapshot);
     args.dbg?.(
       `project_snapshot: saved seq=${snapshot.seq} exports=${snapshot.cachedExports.length}`,
     );
   } catch (err) {
+    args.dbg?.(`project_snapshot: save failed: ${String(err)}`);
+  }
+}
+
+export async function saveRuntimeProjectSnapshotAsync(
+  args: SaveRuntimeProjectSnapshotArgs & { isCurrent?: () => boolean },
+): Promise<void> {
+  try {
+    if (!isFiniteNumber(args.runtime.projectSeq)) return;
+    const snapshot = await updateProjectSnapshotAsync(args.cwd, (existing) => {
+      if (args.isCurrent && !args.isCurrent()) return null;
+      if (!isFiniteNumber(args.runtime.projectSeq)) return null;
+      return runtimeSnapshotToSave(args, existing);
+    });
+    if (!snapshot) return;
+    if (args.isCurrent && !args.isCurrent()) return;
+    args.dbg?.(
+      `project_snapshot: saved seq=${snapshot.seq} exports=${snapshot.cachedExports.length}`,
+    );
+  } catch (err) {
+    if (args.isCurrent && !args.isCurrent()) return;
     args.dbg?.(`project_snapshot: save failed: ${String(err)}`);
   }
 }

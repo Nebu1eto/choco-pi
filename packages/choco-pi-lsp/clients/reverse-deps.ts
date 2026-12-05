@@ -1,10 +1,13 @@
 import { isFiniteNumber } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import {
   loadProjectSnapshot,
+  loadProjectSnapshotAsync,
   saveProjectSnapshot,
+  updateProjectSnapshotAsync,
   type ProjectSnapshot,
   type ProjectSnapshotFile,
 } from "./project-snapshot.ts";
@@ -188,10 +191,25 @@ export function loadReverseDependencyIndexFromSnapshot(args: {
   cwd: string;
   currentProjectSeq?: number;
 }): ReverseDependencyIndex | null {
-  const snapshot = loadProjectSnapshot(args.cwd);
-  if (!snapshot) return null;
+  return reverseDependencyIndexAtSeq(loadProjectSnapshot(args.cwd), args.currentProjectSeq);
+}
 
-  if (isFiniteNumber(args.currentProjectSeq) && snapshot.seq !== args.currentProjectSeq) {
+export async function loadReverseDependencyIndexFromSnapshotAsync(args: {
+  cwd: string;
+  currentProjectSeq?: number;
+}): Promise<ReverseDependencyIndex | null> {
+  return reverseDependencyIndexAtSeq(
+    await loadProjectSnapshotAsync(args.cwd),
+    args.currentProjectSeq,
+  );
+}
+
+function reverseDependencyIndexAtSeq(
+  snapshot: ProjectSnapshot | null,
+  currentProjectSeq: number | undefined,
+): ReverseDependencyIndex | null {
+  if (!snapshot) return null;
+  if (isFiniteNumber(currentProjectSeq) && snapshot.seq !== currentProjectSeq) {
     return null;
   }
   return buildReverseDependencyIndexFromSnapshot(snapshot);
@@ -228,17 +246,49 @@ export function getAffectedFilesFromIndex(
 
 function snapshotFileFor(filePath: string, imports: string[]): ProjectSnapshotFile {
   try {
-    const stat = fs.statSync(filePath);
-    return {
-      path: filePath,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      imports,
-      lastSeq: 0,
-    };
+    return statSnapshotFile(filePath, imports, fs.statSync(filePath));
   } catch {
-    return { path: filePath, mtimeMs: 0, size: 0, imports, lastSeq: 0 };
+    return missingSnapshotFile(filePath, imports);
   }
+}
+
+async function snapshotFileForAsync(
+  filePath: string,
+  imports: string[],
+): Promise<ProjectSnapshotFile> {
+  try {
+    return statSnapshotFile(filePath, imports, await fs.promises.stat(filePath));
+  } catch {
+    return missingSnapshotFile(filePath, imports);
+  }
+}
+
+function statSnapshotFile(
+  filePath: string,
+  imports: string[],
+  stat: fs.Stats,
+): ProjectSnapshotFile {
+  return { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, imports, lastSeq: 0 };
+}
+
+function missingSnapshotFile(filePath: string, imports: string[]): ProjectSnapshotFile {
+  return { path: filePath, mtimeMs: 0, size: 0, imports, lastSeq: 0 };
+}
+
+function reverseDepsOf(index: ReverseDependencyIndex): ProjectSnapshot["reverseDeps"] {
+  const reverseDeps: ProjectSnapshot["reverseDeps"] = {};
+  for (const [filePath, importers] of Object.entries(index.importedBy)) {
+    reverseDeps[normalizeMapKey(filePath)] = sortedUnique(importers);
+  }
+  return reverseDeps;
+}
+
+function snapshotWithIndex(
+  snapshot: ProjectSnapshot,
+  files: ProjectSnapshot["files"],
+  reverseDeps: ProjectSnapshot["reverseDeps"],
+): ProjectSnapshot {
+  return { ...snapshot, generatedAt: new Date().toISOString(), files, reverseDeps };
 }
 
 export function writeReverseDependencyIndexToSnapshot(args: {
@@ -249,10 +299,7 @@ export function writeReverseDependencyIndexToSnapshot(args: {
   try {
     const snapshot = loadProjectSnapshot(args.cwd);
     if (!snapshot) return false;
-    const reverseDeps: Record<string, string[]> = {};
-    for (const [filePath, importers] of Object.entries(args.index.importedBy)) {
-      reverseDeps[normalizeMapKey(filePath)] = sortedUnique(importers);
-    }
+    const reverseDeps = reverseDepsOf(args.index);
 
     interface FilesValues extends Record<string, ProjectSnapshotFile> {}
     const files: FilesValues = { ...snapshot.files };
@@ -264,12 +311,7 @@ export function writeReverseDependencyIndexToSnapshot(args: {
         imports: sortedUnique(imports),
       };
     }
-    saveProjectSnapshot(args.cwd, {
-      ...snapshot,
-      generatedAt: new Date().toISOString(),
-      files,
-      reverseDeps,
-    });
+    saveProjectSnapshot(args.cwd, snapshotWithIndex(snapshot, files, reverseDeps));
     args.dbg?.(
       `reverse_deps: saved ${Object.keys(reverseDeps).length} entries to project snapshot`,
     );
@@ -278,4 +320,44 @@ export function writeReverseDependencyIndexToSnapshot(args: {
     args.dbg?.(`reverse_deps: snapshot save failed: ${String(err)}`);
     return false;
   }
+}
+
+export async function writeReverseDependencyIndexToSnapshotAsync(args: {
+  cwd: string;
+  index: ReverseDependencyIndex;
+  dbg?: (msg: string) => void;
+}): Promise<boolean> {
+  try {
+    const reverseDeps = reverseDepsOf(args.index);
+    const saved = await updateProjectSnapshotAsync(args.cwd, async (snapshot) =>
+      snapshot
+        ? snapshotWithIndex(snapshot, await filesWithImports(snapshot, args.index), reverseDeps)
+        : null,
+    );
+    if (!saved) return false;
+    args.dbg?.(
+      `reverse_deps: saved ${Object.keys(reverseDeps).length} entries to project snapshot`,
+    );
+    return true;
+  } catch (err) {
+    args.dbg?.(`reverse_deps: snapshot save failed: ${String(err)}`);
+    return false;
+  }
+}
+
+async function filesWithImports(
+  snapshot: ProjectSnapshot,
+  index: ReverseDependencyIndex,
+): Promise<ProjectSnapshot["files"]> {
+  const files: ProjectSnapshot["files"] = { ...snapshot.files };
+  const importEntries = Object.entries(index.imports).map(
+    ([filePath, imports]) => [normalizeMapKey(filePath), sortedUnique(imports)] as const,
+  );
+  const baseFiles = await mapBounded(importEntries, FS_FAN_OUT_LIMIT, ([normalized, imports]) =>
+    Promise.resolve(files[normalized] ?? snapshotFileForAsync(normalized, imports)),
+  );
+  importEntries.forEach(([normalized, imports], position) => {
+    files[normalized] = { ...baseFiles[position], path: normalized, imports };
+  });
+  return files;
 }

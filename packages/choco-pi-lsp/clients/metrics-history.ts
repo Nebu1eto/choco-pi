@@ -1,8 +1,11 @@
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir } from "./file-utils.ts";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomicAsync } from "./atomic-write.ts";
+import { pathExists } from "./path-exists.ts";
+import { safeSpawnAsync } from "./safe-spawn.ts";
 import { arr, compile, map, obj, oneOf, str } from "@earendil-works/pi-schema";
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -101,6 +104,25 @@ function getCurrentCommit(): string {
   }
 }
 
+async function isInsideGitRepoAsync(startDir: string): Promise<boolean> {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    if (await pathExists(path.join(dir, ".git"))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+async function getCurrentCommitAsync(): Promise<string> {
+  if (!(await isInsideGitRepoAsync(process.cwd()))) return "unknown";
+  const result = await safeSpawnAsync("git", ["rev-parse", "--short", "HEAD"], {
+    timeout: 5000,
+  });
+  if (result.error || result.status !== 0) return "unknown";
+  return result.stdout.trim();
+}
+
 function emptyHistory(): MetricsHistory {
   return {
     version: 1,
@@ -115,46 +137,51 @@ export function loadHistory(): MetricsHistory {
   if (!fs.existsSync(historyPath)) return emptyHistory();
 
   try {
-    const content = fs.readFileSync(historyPath, "utf-8");
-    const parsed: LspBoundaryValue = JSON.parse(content);
-    return isMetricsHistory(parsed) ? parsed : emptyHistory();
+    return parseHistory(fs.readFileSync(historyPath, "utf-8"));
   } catch {
     return emptyHistory();
   }
 }
 
-export function saveHistory(history: MetricsHistory): void {
-  const historyDir = getProjectDataDir(process.cwd());
-  if (!fs.existsSync(historyDir)) {
-    fs.mkdirSync(historyDir, { recursive: true });
+export async function loadHistoryAsync(): Promise<MetricsHistory> {
+  const historyPath = path.join(await getProjectDataDirAsync(process.cwd()), HISTORY_FILE);
+  if (!(await pathExists(historyPath))) return emptyHistory();
+  try {
+    return parseHistory(await fsp.readFile(historyPath, "utf-8"));
+  } catch {
+    return emptyHistory();
   }
+}
 
+function parseHistory(content: string): MetricsHistory {
+  const parsed: LspBoundaryValue = JSON.parse(content);
+  return isMetricsHistory(parsed) ? parsed : emptyHistory();
+}
+
+export async function saveHistoryAsync(history: MetricsHistory): Promise<void> {
+  const historyDir = await getProjectDataDirAsync(process.cwd());
+  await fsp.mkdir(historyDir, { recursive: true });
   history.capturedAt = new Date().toISOString();
   const historyPath = path.join(historyDir, "metrics-history.json");
-  writeFileAtomic(historyPath, JSON.stringify(history, null, 2));
+  await writeFileAtomicAsync(historyPath, JSON.stringify(history, null, 2));
 }
 
 let pendingHistory: MetricsHistory | null = null;
+let pendingHistoryLoad: Promise<MetricsHistory> | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 const SAVE_DEBOUNCE_MS = 5000;
 
-export function captureSnapshot(
-  filePath: string,
-  metrics: {
-    maintainabilityIndex: number;
-    cognitiveComplexity: number;
-    maxNestingDepth: number;
-    linesOfCode: number;
-    maxCyclomatic: number;
-    entropy: number;
-  },
-): void {
-  pendingHistory ??= loadHistory();
+interface SnapshotMetrics {
+  maintainabilityIndex: number;
+  cognitiveComplexity: number;
+  maxNestingDepth: number;
+  linesOfCode: number;
+  maxCyclomatic: number;
+  entropy: number;
+}
 
-  const relativePath = path.relative(process.cwd(), filePath);
-  const commit = getCurrentCommit();
-
-  const snapshot: MetricSnapshot = {
+function snapshotOf(commit: string, metrics: SnapshotMetrics): MetricSnapshot {
+  return {
     commit,
     timestamp: new Date().toISOString(),
     mi: Math.round(metrics.maintainabilityIndex * 10) / 10,
@@ -164,14 +191,17 @@ export function captureSnapshot(
     maxCyclomatic: metrics.maxCyclomatic,
     entropy: Math.round(metrics.entropy * 100) / 100,
   };
+}
 
-  const existing = pendingHistory.files[relativePath];
-
+function recordPendingSnapshot(
+  history: MetricsHistory,
+  relativePath: string,
+  snapshot: MetricSnapshot,
+): boolean {
+  const existing = history.files[relativePath];
   if (existing) {
     const latest = existing.latest;
-    if (latest.commit === commit && latest.mi === snapshot.mi) {
-      return;
-    }
+    if (latest.commit === snapshot.commit && latest.mi === snapshot.mi) return false;
     existing.history.push(snapshot);
     if (existing.history.length > MAX_HISTORY_PER_FILE) {
       existing.history = existing.history.slice(-MAX_HISTORY_PER_FILE);
@@ -179,53 +209,62 @@ export function captureSnapshot(
     existing.latest = snapshot;
     existing.trend = computeTrend(existing.history);
   } else {
-    pendingHistory.files[relativePath] = {
+    history.files[relativePath] = {
       latest: snapshot,
       history: [snapshot],
       trend: "stable",
     };
   }
+  return true;
+}
 
+function scheduleHistorySave(): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    if (pendingHistory) {
-      saveHistory(pendingHistory);
-      pendingHistory = null;
-    }
+    const history = pendingHistory;
+    pendingHistory = null;
+    if (history) void saveHistoryAsync(history).catch(() => {});
   }, SAVE_DEBOUNCE_MS);
   saveTimer.unref?.();
 }
 
-export function captureSnapshots(
-  files: Array<{
-    filePath: string;
-    metrics: {
-      maintainabilityIndex: number;
-      cognitiveComplexity: number;
-      maxNestingDepth: number;
-      linesOfCode: number;
-      maxCyclomatic: number;
-      entropy: number;
-    };
-  }>,
-): MetricsHistory {
-  const history = loadHistory();
+export function captureSnapshot(filePath: string, metrics: SnapshotMetrics): void {
+  pendingHistory ??= loadHistory();
+  const relativePath = path.relative(process.cwd(), filePath);
+  const snapshot = snapshotOf(getCurrentCommit(), metrics);
+  if (recordPendingSnapshot(pendingHistory, relativePath, snapshot)) scheduleHistorySave();
+}
+
+async function loadPendingHistoryAsync(): Promise<MetricsHistory> {
+  if (pendingHistory) return pendingHistory;
+  pendingHistoryLoad ??= loadHistoryAsync().finally(() => {
+    pendingHistoryLoad = undefined;
+  });
+  const loaded = await pendingHistoryLoad;
+  pendingHistory ??= loaded;
+  return pendingHistory;
+}
+
+export async function captureSnapshotAsync(
+  filePath: string,
+  metrics: SnapshotMetrics,
+): Promise<void> {
+  const relativePath = path.relative(process.cwd(), filePath);
+  const commit = await getCurrentCommitAsync();
+  const history = await loadPendingHistoryAsync();
+  if (recordPendingSnapshot(history, relativePath, snapshotOf(commit, metrics))) {
+    scheduleHistorySave();
+  }
+}
+
+export async function captureSnapshots(
+  files: Array<{ filePath: string; metrics: SnapshotMetrics }>,
+): Promise<MetricsHistory> {
+  const history = await loadHistoryAsync();
 
   for (const file of files) {
     const relativePath = path.relative(process.cwd(), file.filePath);
-    const commit = getCurrentCommit();
-
-    const snapshot: MetricSnapshot = {
-      commit,
-      timestamp: new Date().toISOString(),
-      mi: Math.round(file.metrics.maintainabilityIndex * 10) / 10,
-      cognitive: file.metrics.cognitiveComplexity,
-      nesting: file.metrics.maxNestingDepth,
-      lines: file.metrics.linesOfCode,
-      maxCyclomatic: file.metrics.maxCyclomatic,
-      entropy: Math.round(file.metrics.entropy * 100) / 100,
-    };
-
+    const snapshot = snapshotOf(await getCurrentCommitAsync(), file.metrics);
     const existing = history.files[relativePath];
 
     if (existing) {
@@ -244,7 +283,7 @@ export function captureSnapshots(
     }
   }
 
-  saveHistory(history);
+  await saveHistoryAsync(history);
   return history;
 }
 

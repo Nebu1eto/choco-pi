@@ -1,9 +1,10 @@
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, lit, obj, oneOf, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectDataDir } from "./file-utils.ts";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
 import { parseSymbolKey } from "./call-graph.ts";
 import type { CallGraphCacheIdentity } from "./call-graph.ts";
 import { detectFileRole } from "./file-role.ts";
@@ -210,36 +211,53 @@ export async function buildCodebaseModel(
   return composeCodebaseModel({ graph, cwd, budget, identity, ranked, buildArtifacts });
 }
 
-function cacheFilePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "codebase-model.json");
+interface CodebaseModelCachePaths {
+  cacheFile: string;
+  metaFile: string;
 }
 
-function metaFilePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "codebase-model.meta.json");
+function codebaseModelCachePathsIn(dataDir: string): CodebaseModelCachePaths {
+  return {
+    cacheFile: path.join(dataDir, "cache", "codebase-model.json"),
+    metaFile: path.join(dataDir, "cache", "codebase-model.meta.json"),
+  };
+}
+
+function codebaseModelMetaJson(model: CodebaseModel): string {
+  return JSON.stringify({
+    savedAt: new Date().toISOString(),
+    entryCount: model.entries.length,
+    totalTokens: model.totalTokens,
+  });
 }
 
 export function saveCodebaseModel(cwd: string, model: CodebaseModel): void {
-  const cacheFile = cacheFilePath(cwd);
+  const { cacheFile, metaFile } = codebaseModelCachePathsIn(getProjectDataDir(cwd));
   try {
     fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
     writeFileAtomic(cacheFile, JSON.stringify(model));
-    writeFileAtomic(
-      metaFilePath(cwd),
-      JSON.stringify({
-        savedAt: new Date().toISOString(),
-        entryCount: model.entries.length,
-        totalTokens: model.totalTokens,
-      }),
-    );
+    writeFileAtomic(metaFile, codebaseModelMetaJson(model));
   } catch {}
 }
 
-export function loadCodebaseModel(
+export async function saveCodebaseModelAsync(cwd: string, model: CodebaseModel): Promise<void> {
+  const serialized = JSON.stringify(model);
+  const metaJson = codebaseModelMetaJson(model);
+  try {
+    const { cacheFile, metaFile } = codebaseModelCachePathsIn(await getProjectDataDirAsync(cwd));
+    await fsp.mkdir(path.dirname(cacheFile), { recursive: true });
+    await writeFileAtomicAsync(cacheFile, serialized);
+    await writeFileAtomicAsync(metaFile, metaJson);
+  } catch {}
+}
+
+export async function loadCodebaseModel(
   cwd: string,
   expectedIdentity: CallGraphCacheIdentity,
-): CodebaseModel | undefined {
+): Promise<CodebaseModel | undefined> {
   try {
-    const raw: LspBoundaryValue = JSON.parse(fs.readFileSync(cacheFilePath(cwd), "utf-8"));
+    const { cacheFile } = codebaseModelCachePathsIn(await getProjectDataDirAsync(cwd));
+    const raw: LspBoundaryValue = JSON.parse(await fsp.readFile(cacheFile, "utf-8"));
     if (!isCodebaseModel(raw)) return undefined;
     if (
       raw.reviewGraphVersion !== expectedIdentity.reviewGraphVersion ||

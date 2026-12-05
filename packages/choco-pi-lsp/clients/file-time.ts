@@ -28,15 +28,24 @@ export class FileTime {
   read(filePath: string): FileStamp {
     const absolutePath = path.resolve(filePath);
     const stamp = createStamp(absolutePath);
+    this.recordStamp(absolutePath, stamp);
+    return stamp;
+  }
 
+  async readAsync(filePath: string): Promise<FileStamp> {
+    const absolutePath = path.resolve(filePath);
+    const stamp = await createStampAsync(absolutePath);
+    this.recordStamp(absolutePath, stamp);
+    return stamp;
+  }
+
+  private recordStamp(absolutePath: string, stamp: FileStamp): void {
     let sessionReads = globalState.reads.get(this.sessionID);
     if (!sessionReads) {
       sessionReads = new Map();
       globalState.reads.set(this.sessionID, sessionReads);
     }
-
     sessionReads.set(absolutePath, stamp);
-    return stamp;
   }
 
   get(filePath: string): FileStamp | undefined {
@@ -47,9 +56,18 @@ export class FileTime {
 
   assert(filePath: string): void {
     const absolutePath = path.resolve(filePath);
-    const sessionReads = globalState.reads.get(this.sessionID);
-    const recorded = sessionReads?.get(absolutePath);
+    const recorded = this.requireRecorded(absolutePath);
+    assertUnchanged(absolutePath, recorded, createStamp(absolutePath));
+  }
 
+  async assertAsync(filePath: string): Promise<void> {
+    const absolutePath = path.resolve(filePath);
+    const recorded = this.requireRecorded(absolutePath);
+    assertUnchanged(absolutePath, recorded, await createStampAsync(absolutePath));
+  }
+
+  private requireRecorded(absolutePath: string): FileStamp {
+    const recorded = globalState.reads.get(this.sessionID)?.get(absolutePath);
     if (!recorded) {
       throw new FileTimeError(
         `You must read file ${absolutePath} before modifying it. Use the read tool first.`,
@@ -57,23 +75,7 @@ export class FileTime {
         "not-read",
       );
     }
-
-    const current = createStamp(absolutePath);
-    const changed =
-      current.mtime !== recorded.mtime ||
-      current.ctime !== recorded.ctime ||
-      current.size !== recorded.size;
-
-    if (changed) {
-      throw new FileTimeError(
-        `File ${absolutePath} has been modified since it was last read.\n` +
-          `Last modification: ${new Date(current.mtime ?? Date.now()).toISOString()}\n` +
-          `Last read: ${recorded.readAt.toISOString()}\n\n` +
-          `Please read the file again before modifying it.`,
-        absolutePath,
-        "modified",
-      );
-    }
+    return recorded;
   }
 
   hasChanged(filePath: string): boolean {
@@ -83,12 +85,14 @@ export class FileTime {
 
     if (!recorded) return true;
 
-    const current = createStamp(absolutePath);
-    return (
-      current.mtime !== recorded.mtime ||
-      current.ctime !== recorded.ctime ||
-      current.size !== recorded.size
-    );
+    return stampChanged(recorded, createStamp(absolutePath));
+  }
+
+  async hasChangedAsync(filePath: string): Promise<boolean> {
+    const absolutePath = path.resolve(filePath);
+    const recorded = globalState.reads.get(this.sessionID)?.get(absolutePath);
+    if (!recorded) return true;
+    return stampChanged(recorded, await createStampAsync(absolutePath));
   }
 
   async withLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
@@ -135,21 +139,56 @@ export class FileTimeError extends Error {
 
 function createStamp(filePath: string): FileStamp {
   try {
-    const stats = fs.statSync(filePath);
-    return {
-      readAt: new Date(),
-      mtime: stats.mtime.getTime(),
-      ctime: stats.ctime.getTime(),
-      size: stats.size,
-    };
+    return stampFromStats(fs.statSync(filePath));
   } catch {
-    return {
-      readAt: new Date(),
-      mtime: undefined,
-      ctime: undefined,
-      size: undefined,
-    };
+    return missingStamp();
   }
+}
+
+async function createStampAsync(filePath: string): Promise<FileStamp> {
+  try {
+    return stampFromStats(await fs.promises.stat(filePath));
+  } catch {
+    return missingStamp();
+  }
+}
+
+function stampFromStats(stats: fs.Stats): FileStamp {
+  return {
+    readAt: new Date(),
+    mtime: stats.mtime.getTime(),
+    ctime: stats.ctime.getTime(),
+    size: stats.size,
+  };
+}
+
+function missingStamp(): FileStamp {
+  return {
+    readAt: new Date(),
+    mtime: undefined,
+    ctime: undefined,
+    size: undefined,
+  };
+}
+
+function stampChanged(recorded: FileStamp, current: FileStamp): boolean {
+  return (
+    current.mtime !== recorded.mtime ||
+    current.ctime !== recorded.ctime ||
+    current.size !== recorded.size
+  );
+}
+
+function assertUnchanged(absolutePath: string, recorded: FileStamp, current: FileStamp): void {
+  if (!stampChanged(recorded, current)) return;
+  throw new FileTimeError(
+    `File ${absolutePath} has been modified since it was last read.\n` +
+      `Last modification: ${new Date(current.mtime ?? Date.now()).toISOString()}\n` +
+      `Last read: ${recorded.readAt.toISOString()}\n\n` +
+      `Please read the file again before modifying it.`,
+    absolutePath,
+    "modified",
+  );
 }
 
 export function createFileTime(sessionID: string): FileTime {

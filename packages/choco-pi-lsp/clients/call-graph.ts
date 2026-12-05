@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
 import {
   arr,
@@ -21,8 +22,8 @@ import {
   isString,
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
-import { getProjectDataDir } from "./file-utils.ts";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
 import { parseSymbolKey as parseCanonicalSymbolKey } from "./review-graph/symbol-id.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
 import type { Symbol, SymbolRef, SymbolResolution } from "./symbol-types.ts";
@@ -706,12 +707,39 @@ export function buildCallGraph(
   return finishCallGraph(build, allSymbols.size);
 }
 
-function cacheFilePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "call-graph.json");
+interface CallGraphCachePaths {
+  cacheFile: string;
+  metaFile: string;
 }
 
-function metaFilePath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "cache", "call-graph.meta.json");
+function callGraphCachePathsIn(dataDir: string): CallGraphCachePaths {
+  return {
+    cacheFile: path.join(dataDir, "cache", "call-graph.json"),
+    metaFile: path.join(dataDir, "cache", "call-graph.meta.json"),
+  };
+}
+
+function persistedCallGraphOf(
+  graph: FunctionCallGraph,
+  identity: CallGraphCacheIdentity,
+): PersistedCallGraph {
+  return {
+    version: CALL_GRAPH_CACHE_VERSION,
+    builtAt: graph.builtAt,
+    reviewGraphVersion: identity.reviewGraphVersion,
+    reviewGraphSignature: identity.reviewGraphSignature,
+    edges: graph.edges,
+    callees: [...graph.callees.entries()].map(([k, v]) => [k, [...v]]),
+    callers: [...graph.callers.entries()].map(([k, v]) => [k, [...v]]),
+    inDegree: [...graph.inDegree.entries()],
+    totalRefs: graph.totalRefs,
+    unresolvedRefs: graph.unresolvedRefs,
+    coverage: graph.coverage,
+  };
+}
+
+function callGraphMetaJson(graph: FunctionCallGraph): string {
+  return JSON.stringify({ savedAt: new Date().toISOString(), edgeCount: graph.edges.length });
 }
 
 export function saveCallGraph(
@@ -719,28 +747,26 @@ export function saveCallGraph(
   graph: FunctionCallGraph,
   identity: CallGraphCacheIdentity,
 ): void {
-  const cacheFile = cacheFilePath(cwd);
-  const metaFile = metaFilePath(cwd);
+  const { cacheFile, metaFile } = callGraphCachePathsIn(getProjectDataDir(cwd));
   try {
     fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    const persisted: PersistedCallGraph = {
-      version: CALL_GRAPH_CACHE_VERSION,
-      builtAt: graph.builtAt,
-      reviewGraphVersion: identity.reviewGraphVersion,
-      reviewGraphSignature: identity.reviewGraphSignature,
-      edges: graph.edges,
-      callees: [...graph.callees.entries()].map(([k, v]) => [k, [...v]]),
-      callers: [...graph.callers.entries()].map(([k, v]) => [k, [...v]]),
-      inDegree: [...graph.inDegree.entries()],
-      totalRefs: graph.totalRefs,
-      unresolvedRefs: graph.unresolvedRefs,
-      coverage: graph.coverage,
-    };
-    writeFileAtomic(cacheFile, JSON.stringify(persisted));
-    writeFileAtomic(
-      metaFile,
-      JSON.stringify({ savedAt: new Date().toISOString(), edgeCount: graph.edges.length }),
-    );
+    writeFileAtomic(cacheFile, JSON.stringify(persistedCallGraphOf(graph, identity)));
+    writeFileAtomic(metaFile, callGraphMetaJson(graph));
+  } catch {}
+}
+
+export async function saveCallGraphAsync(
+  cwd: string,
+  graph: FunctionCallGraph,
+  identity: CallGraphCacheIdentity,
+): Promise<void> {
+  const serialized = JSON.stringify(persistedCallGraphOf(graph, identity));
+  const metaJson = callGraphMetaJson(graph);
+  try {
+    const { cacheFile, metaFile } = callGraphCachePathsIn(await getProjectDataDirAsync(cwd));
+    await fsp.mkdir(path.dirname(cacheFile), { recursive: true });
+    await writeFileAtomicAsync(cacheFile, serialized);
+    await writeFileAtomicAsync(metaFile, metaJson);
   } catch {}
 }
 
@@ -1063,37 +1089,62 @@ export function loadCallGraph(
       identity: CallGraphCacheIdentity;
     }
   | undefined {
-  const cacheFile = cacheFilePath(cwd);
+  const { cacheFile } = callGraphCachePathsIn(getProjectDataDir(cwd));
   try {
     const raw: LspBoundaryValue = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
-    if (!isPersistedCallGraphRecord(raw)) return undefined;
-    const identity: CallGraphCacheIdentity = {
-      reviewGraphVersion: raw.reviewGraphVersion,
-      reviewGraphSignature: raw.reviewGraphSignature,
-    };
-    if (
-      expectedIdentity &&
-      (identity.reviewGraphVersion !== expectedIdentity.reviewGraphVersion ||
-        identity.reviewGraphSignature !== expectedIdentity.reviewGraphSignature)
-    )
-      return undefined;
-
-    const coverage = loadCoverage(raw.coverage, raw.edges);
-    if (!validatePersistedCallGraph(raw, coverage)) return undefined;
-    return {
-      graph: {
-        callees: new Map(raw.callees.map(([k, v]: [string, string[]]) => [k, new Set(v)])),
-        callers: new Map(raw.callers.map(([k, v]: [string, string[]]) => [k, new Set(v)])),
-        inDegree: new Map(raw.inDegree),
-        edges: raw.edges,
-        unresolvedRefs: raw.unresolvedRefs ?? coverage.unresolvedEvidence,
-        totalRefs: raw.totalRefs ?? coverage.totalEvidence,
-        coverage,
-        builtAt: raw.builtAt,
-      },
-      identity,
-    };
+    return callGraphFromPersisted(raw, expectedIdentity);
   } catch {
     return undefined;
   }
+}
+
+export async function loadCallGraphAsync(
+  cwd: string,
+  expectedIdentity?: CallGraphCacheIdentity,
+): Promise<LoadedCallGraph | undefined> {
+  try {
+    const { cacheFile } = callGraphCachePathsIn(await getProjectDataDirAsync(cwd));
+    const raw: LspBoundaryValue = JSON.parse(await fsp.readFile(cacheFile, "utf-8"));
+    return callGraphFromPersisted(raw, expectedIdentity);
+  } catch {
+    return undefined;
+  }
+}
+
+interface LoadedCallGraph {
+  graph: FunctionCallGraph;
+  identity: CallGraphCacheIdentity;
+}
+
+function callGraphFromPersisted(
+  raw: LspBoundaryValue,
+  expectedIdentity: CallGraphCacheIdentity | undefined,
+): LoadedCallGraph | undefined {
+  if (!isPersistedCallGraphRecord(raw)) return undefined;
+  const identity: CallGraphCacheIdentity = {
+    reviewGraphVersion: raw.reviewGraphVersion,
+    reviewGraphSignature: raw.reviewGraphSignature,
+  };
+  if (
+    expectedIdentity &&
+    (identity.reviewGraphVersion !== expectedIdentity.reviewGraphVersion ||
+      identity.reviewGraphSignature !== expectedIdentity.reviewGraphSignature)
+  )
+    return undefined;
+
+  const coverage = loadCoverage(raw.coverage, raw.edges);
+  if (!validatePersistedCallGraph(raw, coverage)) return undefined;
+  return {
+    graph: {
+      callees: new Map(raw.callees.map(([k, v]: [string, string[]]) => [k, new Set(v)])),
+      callers: new Map(raw.callers.map(([k, v]: [string, string[]]) => [k, new Set(v)])),
+      inDegree: new Map(raw.inDegree),
+      edges: raw.edges,
+      unresolvedRefs: raw.unresolvedRefs ?? coverage.unresolvedEvidence,
+      totalRefs: raw.totalRefs ?? coverage.totalEvidence,
+      coverage,
+      builtAt: raw.builtAt,
+    },
+    identity,
+  };
 }

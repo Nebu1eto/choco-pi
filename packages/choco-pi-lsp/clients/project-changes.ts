@@ -8,7 +8,7 @@ import {
 } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectDataDir } from "./file-utils.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
 export type ProjectChangeSource =
@@ -36,8 +36,14 @@ export interface ProjectChangeEntry {
   changedRange?: ProjectChangeRange;
 }
 
+const CHANGE_LOG_FILE = "change-log.jsonl";
+
 export function getProjectChangeLogPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "change-log.jsonl");
+  return path.join(getProjectDataDir(cwd), CHANGE_LOG_FILE);
+}
+
+export async function getProjectChangeLogPathAsync(cwd: string): Promise<string> {
+  return path.join(await getProjectDataDirAsync(cwd), CHANGE_LOG_FILE);
 }
 
 const PROJECT_CHANGE_SOURCES: ReadonlySet<string> = new Set([
@@ -92,36 +98,37 @@ function parseChangeLine(line: string): ProjectChangeEntry | undefined {
 export function readProjectChanges(cwd: string): ProjectChangeEntry[] {
   const logPath = getProjectChangeLogPath(cwd);
   try {
-    const content = fs.readFileSync(logPath, "utf-8");
-    return content
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map(parseChangeLine)
-      .filter((entry): entry is ProjectChangeEntry => Boolean(entry));
+    return parseChangeLog(fs.readFileSync(logPath, "utf-8"));
   } catch {
     return [];
   }
 }
 
 export async function readProjectChangesAsync(cwd: string): Promise<ProjectChangeEntry[]> {
-  const logPath = getProjectChangeLogPath(cwd);
   try {
-    const content = await fs.promises.readFile(logPath, "utf-8");
-    return content
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map(parseChangeLine)
-      .filter((entry): entry is ProjectChangeEntry => Boolean(entry));
+    const logPath = await getProjectChangeLogPathAsync(cwd);
+    return parseChangeLog(await fs.promises.readFile(logPath, "utf-8"));
   } catch {
     return [];
   }
 }
 
-export function readChangesSince(cwd: string, seq: number, maxEntries = 200): ProjectChangeEntry[] {
+function parseChangeLog(content: string): ProjectChangeEntry[] {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map(parseChangeLine)
+    .filter((entry): entry is ProjectChangeEntry => Boolean(entry));
+}
+
+export async function readChangesSince(
+  cwd: string,
+  seq: number,
+  maxEntries = 200,
+): Promise<ProjectChangeEntry[]> {
   const limit = Math.max(1, maxEntries);
-  return readProjectChanges(cwd)
+  return (await readProjectChangesAsync(cwd))
     .filter((entry) => entry.seq > seq)
     .sort((a, b) => a.seq - b.seq)
     .slice(-limit);
@@ -210,4 +217,13 @@ export function appendProjectChange(cwd: string, entry: ProjectChangeEntry): voi
   const logPath = getProjectChangeLogPath(cwd);
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf-8");
+}
+
+export async function appendProjectChangeAsync(
+  cwd: string,
+  entry: ProjectChangeEntry,
+): Promise<void> {
+  const logPath = await getProjectChangeLogPathAsync(cwd);
+  await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
+  await fs.promises.appendFile(logPath, `${JSON.stringify(entry)}\n`, "utf-8");
 }

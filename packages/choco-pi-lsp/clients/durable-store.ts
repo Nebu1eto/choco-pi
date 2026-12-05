@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
 import {
   acquireBoundedPidFileLock,
+  acquireBoundedPidFileLockAsync,
   acquireQuarantinePidFileLock,
 } from "./bounded-pid-file-lock.ts";
 
@@ -22,6 +23,10 @@ interface DurableStoreCommitBase<T> extends DurableStoreCommitCore<T> {
 
 interface AsyncDurableStoreCommitBase<T> extends DurableStoreCommitCore<T> {
   staleMs: number;
+  afterWriteLocked?: (value: T) => void | Promise<void>;
+}
+
+interface BoundedAsyncDurableStoreCommitBase<T> extends DurableStoreCommitCore<T> {
   afterWriteLocked?: (value: T) => void | Promise<void>;
 }
 
@@ -82,6 +87,57 @@ async function readLockedAsync(path: string): Promise<string | undefined> {
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
+  }
+}
+
+async function readLockedBestEffortAsync(path: string): Promise<string | undefined> {
+  try {
+    return await fsp.readFile(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function commitBoundedDurableStoreAsync<T>(
+  options: BoundedAsyncDurableStoreCommitBase<T> & { onContention?: "throw" },
+): Promise<T>;
+export async function commitBoundedDurableStoreAsync<T>(
+  options: BoundedAsyncDurableStoreCommitBase<T> & {
+    onContention: "skip-log";
+    logContention: () => void;
+  },
+): Promise<T | undefined>;
+export async function commitBoundedDurableStoreAsync<T>(
+  options: BoundedAsyncDurableStoreCommitBase<T> &
+    ({ onContention?: "throw" } | { onContention: "skip-log"; logContention: () => void }),
+): Promise<T | undefined> {
+  const release =
+    options.onContention === "skip-log"
+      ? await acquireBoundedPidFileLockAsync(`${options.path}.lock`, {
+          waitMs: options.waitMs,
+          retryMs: options.retryMs,
+          timeoutMessage: options.timeoutMessage,
+          onContention: "skip-log",
+          logContention: options.logContention,
+        })
+      : await acquireBoundedPidFileLockAsync(`${options.path}.lock`, {
+          waitMs: options.waitMs,
+          retryMs: options.retryMs,
+          timeoutMessage: options.timeoutMessage,
+          onContention: "throw",
+        });
+  if (!release) return undefined;
+  try {
+    const committed = options.merge(
+      options.deserialize(await readLockedBestEffortAsync(options.path)),
+    );
+    await writeFileAtomicAsync(options.path, options.serialize(committed), {
+      bestEffort: false,
+    });
+    await options.afterWriteLocked?.(committed);
+    return committed;
+  } finally {
+    await release();
   }
 }
 

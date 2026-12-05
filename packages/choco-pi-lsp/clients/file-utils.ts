@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
-import { access, readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
 import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-ignore.ts";
 import { getPiLensGlobalConfigPath, loadGlobalIgnorePatterns } from "./lsp-config.ts";
 import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
+import { pathExists } from "./path-exists.ts";
 import {
   findPiLensProjectConfig,
   loadPiLensProjectConfig,
@@ -21,6 +22,19 @@ export function getProjectDataDir(cwd: string): string {
   if (!configuredBase && fs.existsSync(localProjectDir)) {
     return localProjectDir;
   }
+  return sharedProjectDataDir(cwd, configuredBase);
+}
+
+export async function getProjectDataDirAsync(cwd: string): Promise<string> {
+  const localProjectDir = path.join(cwd, ".choco-pi-lsp");
+  const configuredBase = process.env.PILENS_DATA_DIR?.trim();
+  if (!configuredBase && (await pathExists(localProjectDir))) {
+    return localProjectDir;
+  }
+  return sharedProjectDataDir(cwd, configuredBase);
+}
+
+function sharedProjectDataDir(cwd: string, configuredBase: string | undefined): string {
   const base = (configuredBase ?? "") || path.join(getGlobalPiLensDir(), "projects");
   const normalized = normalizeFilePath(path.resolve(cwd));
   const slug = normalized
@@ -101,15 +115,6 @@ export interface ProjectIgnoreMatcher {
   loadPathChains: (filePaths: readonly string[]) => Promise<void>;
   isIgnored(filePath: string, isDirectory?: boolean): boolean;
   checkIgnored(filePath: string, isDirectory?: boolean): Promise<boolean>;
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function resolveGitIgnoreRoot(startDir: string): Promise<string> {

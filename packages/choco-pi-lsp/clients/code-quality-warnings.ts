@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { CacheManager, ModifiedRange } from "./cache-manager.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
 import { toRunnerDisplayPath } from "./dispatch/runner-context.ts";
-import { getProjectDataDir } from "./file-utils.ts";
+import { getProjectDataDir, getProjectDataDirAsync } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
 export interface CodeQualityWarningRecord {
@@ -240,14 +241,21 @@ export function writeCodeQualityWarningsReport(
   cacheManager.writeCache("code-quality-warnings", report, cwd);
 }
 
-export function getCodeQualityWarningsHistoryPath(cwd: string): string {
-  return path.join(getProjectDataDir(cwd), "code-quality-warnings.jsonl");
-}
-
-export function appendCodeQualityWarningsHistory(
+export function writeCodeQualityWarningsReportAsync(
+  cacheManager: CacheManager,
   cwd: string,
   report: CodeQualityWarningsReport,
-): void {
+): Promise<void> {
+  return cacheManager.writeCacheAsync("code-quality-warnings", report, cwd);
+}
+
+const CODE_QUALITY_HISTORY_FILE = "code-quality-warnings.jsonl";
+
+export function getCodeQualityWarningsHistoryPath(cwd: string): string {
+  return path.join(getProjectDataDir(cwd), CODE_QUALITY_HISTORY_FILE);
+}
+
+function codeQualityHistoryLines(report: CodeQualityWarningsReport): string | undefined {
   const warnings = report.files.flatMap((file) =>
     file.warnings.map((warning): CodeQualityWarningsHistoryEntry => ({
       timestamp: report.generatedAt,
@@ -268,15 +276,33 @@ export function appendCodeQualityWarningsHistory(
       warningId: warning.id,
     })),
   );
-  if (warnings.length === 0) return;
+  if (warnings.length === 0) return undefined;
+  return `${warnings.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+}
+
+export function appendCodeQualityWarningsHistory(
+  cwd: string,
+  report: CodeQualityWarningsReport,
+): void {
+  const lines = codeQualityHistoryLines(report);
+  if (lines === undefined) return;
   const historyPath = getCodeQualityWarningsHistoryPath(cwd);
   try {
     fs.mkdirSync(path.dirname(historyPath), { recursive: true });
-    fs.appendFileSync(
-      historyPath,
-      `${warnings.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-      "utf8",
-    );
+    fs.appendFileSync(historyPath, lines, "utf8");
+  } catch {}
+}
+
+export async function appendCodeQualityWarningsHistoryAsync(
+  cwd: string,
+  report: CodeQualityWarningsReport,
+): Promise<void> {
+  const lines = codeQualityHistoryLines(report);
+  if (lines === undefined) return;
+  try {
+    const historyPath = path.join(await getProjectDataDirAsync(cwd), CODE_QUALITY_HISTORY_FILE);
+    await fsp.mkdir(path.dirname(historyPath), { recursive: true });
+    await fsp.appendFile(historyPath, lines, "utf8");
   } catch {}
 }
 

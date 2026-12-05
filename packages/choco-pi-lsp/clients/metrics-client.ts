@@ -1,6 +1,20 @@
 import { createSubsystemLogger } from "./extension-log.ts";
-import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
+
+const MISSING_PATH_CODES: ReadonlySet<unknown> = new Set(["ENOENT", "ENOTDIR"]);
+
+async function readIfPresent(filePath: string): Promise<string | undefined> {
+  try {
+    return await fsp.readFile(filePath, "utf-8");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && MISSING_PATH_CODES.has(error.code)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
 
 export interface FileMetrics {
   filePath: string;
@@ -8,6 +22,13 @@ export interface FileMetrics {
   entropyStart: number;
   entropyCurrent: number;
   entropyDelta: number;
+}
+
+interface EntropyDelta {
+  file: string;
+  start: number;
+  current: number;
+  delta: number;
 }
 
 export interface SessionMetrics {
@@ -24,26 +45,24 @@ export class MetricsClient {
     this.log = verbose ? createSubsystemLogger("metrics") : () => {};
   }
 
-  recordBaseline(filePath: string): void {
+  async recordBaseline(filePath: string): Promise<void> {
     const absolutePath = path.resolve(filePath);
-    if (!fs.existsSync(absolutePath)) return;
     if (this.fileBaselines.has(absolutePath)) return;
-
-    const content = fs.readFileSync(absolutePath, "utf-8");
+    const content = await readIfPresent(absolutePath);
+    if (content === undefined || this.fileBaselines.has(absolutePath)) return;
     const entropy = this.calculateEntropy(content);
     this.fileBaselines.set(absolutePath, { content, entropy });
 
     this.log(`Baseline recorded: ${path.basename(filePath)} (entropy: ${entropy.toFixed(2)})`);
   }
 
-  getFileMetrics(filePath: string): FileMetrics | null {
+  async getFileMetrics(filePath: string): Promise<FileMetrics | null> {
     const absolutePath = path.resolve(filePath);
     const baseline = this.fileBaselines.get(absolutePath);
     if (!baseline) return null;
 
-    if (!fs.existsSync(absolutePath)) return null;
-
-    const currentContent = fs.readFileSync(absolutePath, "utf-8");
+    const currentContent = await readIfPresent(absolutePath);
+    if (currentContent === undefined) return null;
     const totalLines = currentContent.split("\n").length;
 
     const entropyCurrent = this.calculateEntropy(currentContent);
@@ -58,34 +77,23 @@ export class MetricsClient {
     };
   }
 
-  getEntropyDeltas(): Array<{
-    file: string;
-    start: number;
-    current: number;
-    delta: number;
-  }> {
-    const results: Array<{
-      file: string;
-      start: number;
-      current: number;
-      delta: number;
-    }> = [];
-
-    for (const [filePath, baseline] of this.fileBaselines) {
-      if (!fs.existsSync(filePath)) continue;
-
-      const content = fs.readFileSync(filePath, "utf-8");
+  async getEntropyDeltas(): Promise<EntropyDelta[]> {
+    const baselines = [...this.fileBaselines];
+    const contents = await mapBounded(baselines, FS_FAN_OUT_LIMIT, ([filePath]) =>
+      readIfPresent(filePath),
+    );
+    const results: EntropyDelta[] = [];
+    baselines.forEach(([filePath, baseline], position) => {
+      const content = contents[position];
+      if (content === undefined) return;
       const current = this.calculateEntropy(content);
-      const delta = current - baseline.entropy;
-
       results.push({
         file: path.relative(process.cwd(), filePath),
         start: baseline.entropy,
         current,
-        delta,
+        delta: current - baseline.entropy,
       });
-    }
-
+    });
     return results.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
   }
 

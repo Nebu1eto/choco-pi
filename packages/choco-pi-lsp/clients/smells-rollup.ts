@@ -5,6 +5,7 @@ import {
   type LspDictionaryValue,
 } from "./runtime-guards.ts";
 import * as fs from "node:fs";
+import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { getGlobalPiLensDir } from "./file-utils.ts";
 
@@ -47,10 +48,7 @@ export function tailReadText(filePath: string, maxBytes: number): string {
     const start = size - readBytes;
     const buf = Buffer.alloc(readBytes);
     fs.readSync(fd, buf, 0, readBytes, start);
-    const text = buf.toString("utf8");
-    if (start <= 0) return text;
-    const firstNewline = text.indexOf("\n");
-    return firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+    return completeLinesFrom(buf, start);
   } catch {
     return "";
   } finally {
@@ -58,6 +56,35 @@ export function tailReadText(filePath: string, maxBytes: number): string {
       fs.closeSync(fd);
     } catch {}
   }
+}
+
+export async function tailReadTextAsync(filePath: string, maxBytes: number): Promise<string> {
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(filePath, "r");
+  } catch {
+    return "";
+  }
+  try {
+    const size = (await handle.stat()).size;
+    const readBytes = Math.min(size, maxBytes);
+    if (readBytes <= 0) return "";
+    const start = size - readBytes;
+    const buf = Buffer.alloc(readBytes);
+    await handle.read(buf, 0, readBytes, start);
+    return completeLinesFrom(buf, start);
+  } catch {
+    return "";
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function completeLinesFrom(buf: Buffer, start: number): string {
+  const text = buf.toString("utf8");
+  if (start <= 0) return text;
+  const firstNewline = text.indexOf("\n");
+  return firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
 }
 
 function countMatchingLines(
@@ -115,7 +142,26 @@ export function countRecentSmells(
   const sinceMs = sessionStartMs ?? Date.now() - SMELLS_ROLLING_WINDOW_MS;
   const busTail = tailReadText(path.join(root, "bus-events.log"), SMELLS_TAIL_BYTES_PER_FILE);
   const latencyTail = tailReadText(path.join(root, "latency.log"), SMELLS_TAIL_BYTES_PER_FILE);
+  return countSmellTails(busTail, latencyTail, sinceMs);
+}
 
+export async function countRecentSmellsAsync(
+  root: string = getGlobalPiLensDir(),
+  sessionStartMs?: number,
+): Promise<CountRecentSmellsResultContract> {
+  const sinceMs = sessionStartMs ?? Date.now() - SMELLS_ROLLING_WINDOW_MS;
+  const [busTail, latencyTail] = await Promise.all([
+    tailReadTextAsync(path.join(root, "bus-events.log"), SMELLS_TAIL_BYTES_PER_FILE),
+    tailReadTextAsync(path.join(root, "latency.log"), SMELLS_TAIL_BYTES_PER_FILE),
+  ]);
+  return countSmellTails(busTail, latencyTail, sinceMs);
+}
+
+function countSmellTails(
+  busTail: string,
+  latencyTail: string,
+  sinceMs: number,
+): CountRecentSmellsResultContract {
   return {
     staleCtxEmitFailed: countMatchingLines(busTail, isStaleCtxEmitFailed, sinceMs),
     opengrepRespawn: countMatchingLines(latencyTail, isOpengrepRespawn, sinceMs),
