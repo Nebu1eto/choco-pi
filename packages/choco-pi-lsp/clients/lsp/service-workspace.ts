@@ -1,5 +1,6 @@
 import * as nodeFs from "node:fs";
 import path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { applyAuxiliarySuppressions } from "../dispatch/auxiliary-lsp.ts";
 import { detectFileRole } from "../file-role.ts";
 import { logLatency } from "../latency-logger.ts";
@@ -240,7 +241,7 @@ async function sweepGroup(sweep: WorkspaceSweep, group: SweepGroup): Promise<voi
   if (canPullWorkspaceDiagnostics(sweep, group)) {
     const pulled = await tryWorkspacePull(sweep.core, group.files, sweep.perFileMs);
     if (pulled) {
-      recordPulledGroup(sweep, group, pulled);
+      await recordPulledGroup(sweep, group, pulled);
       return;
     }
   }
@@ -252,20 +253,33 @@ function canPullWorkspaceDiagnostics(sweep: WorkspaceSweep, group: SweepGroup): 
   return !isWarmAttached() && sweep.workspacePullEnabled && !group.multiServer;
 }
 
-function recordScannedMtime(sweep: WorkspaceSweep, filePath: string): void {
+async function readMtimeMs(filePath: string): Promise<number | undefined> {
   try {
-    sweep.scannedMtimeByFile.set(filePath, nodeFs.statSync(filePath).mtimeMs);
-  } catch {}
+    return (await nodeFs.promises.stat(filePath)).mtimeMs;
+  } catch {
+    return undefined;
+  }
 }
 
-function recordPulledGroup(
+function recordScannedMtime(
+  sweep: WorkspaceSweep,
+  filePath: string,
+  mtimeMs: number | undefined,
+): void {
+  if (mtimeMs !== undefined) sweep.scannedMtimeByFile.set(filePath, mtimeMs);
+}
+
+async function recordPulledGroup(
   sweep: WorkspaceSweep,
   group: SweepGroup,
   pulled: LSPWorkspaceDiagnosticResult[],
-): void {
-  for (const result of pulled) {
+): Promise<void> {
+  const mtimes = await mapBounded(pulled, FS_FAN_OUT_LIMIT, (result) =>
+    readMtimeMs(result.filePath),
+  );
+  for (const [index, result] of pulled.entries()) {
     sweep.results.push({ ...result, writeIndex: writeIndexFor(sweep, result.filePath) });
-    recordScannedMtime(sweep, result.filePath);
+    recordScannedMtime(sweep, result.filePath, mtimes[index]);
   }
   sweep.completed += group.files.length;
   sweep.options.onProgress?.(sweep.completed, sweep.files.length);
@@ -437,9 +451,11 @@ async function openInSweepClient(
 
 async function sweepFile(sweep: WorkspaceSweep, filePath: string): Promise<void> {
   try {
-    const content =
-      sweep.contentCache.get(filePath) ?? (await nodeFs.promises.readFile(filePath, "utf-8"));
-    recordScannedMtime(sweep, filePath);
+    const [content, mtimeMs] = await Promise.all([
+      sweep.contentCache.get(filePath) ?? nodeFs.promises.readFile(filePath, "utf-8"),
+      readMtimeMs(filePath),
+    ]);
+    recordScannedMtime(sweep, filePath, mtimeMs);
     const touchResult = await collectFileDiagnostics(sweep, filePath, content);
     const unconfirmedReason = unconfirmedReasonFor(touchResult);
     if (unconfirmedReason !== undefined) sweep.timedOutFiles += 1;

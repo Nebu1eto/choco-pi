@@ -1,6 +1,5 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import type { Readable } from "node:stream";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { nodeExecutable } from "@choco-pi/shared/node-runtime";
 import {
@@ -9,6 +8,7 @@ import {
   resolveNodePackageManager,
   runScriptArgs,
 } from "../package-manager.ts";
+import { pathExists } from "../path-exists.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import type { AnalyzeFileOptions, McpAnalyzeResult } from "./analyze.ts";
 import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
@@ -98,9 +98,9 @@ export interface RebuildOutcome {
   output: string;
 }
 
-export function canRebuildPiLens(repoRoot: string): boolean {
+export async function canRebuildPiLens(repoRoot: string): Promise<boolean> {
   const inNodeModules = /(^|[\\/])node_modules([\\/]|$)/i.test(repoRoot);
-  return !inNodeModules && existsSync(join(repoRoot, "tsconfig.dist.json"));
+  return !inNodeModules && (await pathExists(join(repoRoot, "tsconfig.dist.json")));
 }
 
 export const REBUILD_UNAVAILABLE_MESSAGE =
@@ -112,7 +112,7 @@ export async function runRebuild(
   timeoutMs = 300_000,
 ): Promise<RebuildOutcome> {
   const start = Date.now();
-  if (!canRebuildPiLens(repoRoot)) {
+  if (!(await canRebuildPiLens(repoRoot))) {
     return {
       ok: false,
       script,

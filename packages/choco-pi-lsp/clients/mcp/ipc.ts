@@ -22,7 +22,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { writeFileAtomic } from "../atomic-write.ts";
+import { writeFileAtomicAsync } from "../atomic-write.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "../lsp/client.ts";
 import type { McpAnalyzeResult } from "./analyze.ts";
 import { diagnosticsIpcPathForCwd, isOwnSocket, workspaceHash } from "./warm-socket-path.ts";
@@ -451,9 +451,9 @@ export function turnEndStatusPathForCwd(cwd: string): string {
   return path.join(os.tmpdir(), `choco-pi-lsp-turn-end-${workspaceHash(cwd)}.json`);
 }
 
-export function readTurnEndStatus(cwd: string): TurnEndStatus | undefined {
+export async function readTurnEndStatus(cwd: string): Promise<TurnEndStatus | undefined> {
   try {
-    const raw = fs.readFileSync(turnEndStatusPathForCwd(cwd), "utf8");
+    const raw = await fs.promises.readFile(turnEndStatusPathForCwd(cwd), "utf8");
     const parsed: LspBoundaryValue = JSON.parse(raw);
     if (!isObjectRecord(parsed)) return undefined;
     const { ran, skipped, lastSkipReason, lastRunAt, lastSkipAt } = parsed;
@@ -469,13 +469,15 @@ export function readTurnEndStatus(cwd: string): TurnEndStatus | undefined {
   }
 }
 
-export function recordTurnEndOutcome(
+const turnEndStatusWrites = new Map<string, Promise<void>>();
+
+async function writeTurnEndOutcome(
   cwd: string,
   outcome: { ran: true } | { ran: false; reason: string },
-): void {
+): Promise<void> {
   try {
     const now = new Date().toISOString();
-    const previous = readTurnEndStatus(cwd) ?? { ran: 0, skipped: 0 };
+    const previous = (await readTurnEndStatus(cwd)) ?? { ran: 0, skipped: 0 };
     const next: TurnEndStatus = outcome.ran
       ? { ...previous, ran: previous.ran + 1, lastRunAt: now }
       : {
@@ -484,8 +486,22 @@ export function recordTurnEndOutcome(
           lastSkipReason: outcome.reason,
           lastSkipAt: now,
         };
-    writeFileAtomic(turnEndStatusPathForCwd(cwd), `${JSON.stringify(next)}\n`);
+    await writeFileAtomicAsync(turnEndStatusPathForCwd(cwd), `${JSON.stringify(next)}\n`);
   } catch {}
+}
+
+export function recordTurnEndOutcome(
+  cwd: string,
+  outcome: { ran: true } | { ran: false; reason: string },
+): Promise<void> {
+  const statusPath = turnEndStatusPathForCwd(cwd);
+  const previousWrite = turnEndStatusWrites.get(statusPath) ?? Promise.resolve();
+  const write = previousWrite.then(() => writeTurnEndOutcome(cwd, outcome));
+  turnEndStatusWrites.set(statusPath, write);
+  void write.then(() => {
+    if (turnEndStatusWrites.get(statusPath) === write) turnEndStatusWrites.delete(statusPath);
+  });
+  return write;
 }
 
 export function requestWarmAnalyze(

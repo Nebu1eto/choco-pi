@@ -107,6 +107,10 @@ export function bindingStateLabel(value: BoundToCurrentDisk): "bound" | "mismatc
 
 export interface DiskBindingCache {
   boundToCurrentDisk(filePath: string, stored: StoredDiagnosticBinding): BoundToCurrentDisk;
+  boundToCurrentDiskAsync(
+    filePath: string,
+    stored: StoredDiagnosticBinding,
+  ): Promise<BoundToCurrentDisk>;
 }
 
 const DISK_BINDING_MEMO_MAX = 4096;
@@ -115,6 +119,12 @@ export function createDiskBindingCache(): DiskBindingCache {
   const diskHashByPath = new PathKeyedMap<{ mtimeMs: number; hash: string }>(
     normalizeEphemeralMapKey,
   );
+  const remember = (filePath: string, entry: { mtimeMs: number; hash: string }): void => {
+    if (diskHashByPath.size >= DISK_BINDING_MEMO_MAX) {
+      diskHashByPath.clear();
+    }
+    diskHashByPath.set(filePath, entry);
+  };
   return {
     boundToCurrentDisk(filePath, stored) {
       if (stored.contentHash === undefined) return "unknown";
@@ -133,10 +143,28 @@ export function createDiskBindingCache(): DiskBindingCache {
           return "unknown";
         }
         cached = { mtimeMs, hash: diskHash };
-        if (diskHashByPath.size >= DISK_BINDING_MEMO_MAX) {
-          diskHashByPath.clear();
+        remember(filePath, cached);
+      }
+      return cached.hash === stored.contentHash;
+    },
+    async boundToCurrentDiskAsync(filePath, stored) {
+      if (stored.contentHash === undefined) return "unknown";
+      let mtimeMs: number;
+      try {
+        mtimeMs = (await fs.promises.stat(filePath)).mtimeMs;
+      } catch {
+        return "unknown";
+      }
+      let cached = diskHashByPath.get(filePath);
+      if (!cached || cached.mtimeMs !== mtimeMs) {
+        let diskHash: string;
+        try {
+          diskHash = hashDiagnosticContent(await fs.promises.readFile(filePath, "utf-8"));
+        } catch {
+          return "unknown";
         }
-        diskHashByPath.set(filePath, cached);
+        cached = { mtimeMs, hash: diskHash };
+        remember(filePath, cached);
       }
       return cached.hash === stored.contentHash;
     },

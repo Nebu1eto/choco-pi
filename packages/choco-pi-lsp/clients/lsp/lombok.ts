@@ -1,6 +1,7 @@
-import * as fs from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 
 const LOMBOK_ENV_KEYS = ["CHOCO_PI_LSP_LOMBOK_JAR", "LOMBOK_JAR"] as const;
 const LOMBOK_PROJECT_FILES = [
@@ -11,20 +12,19 @@ const LOMBOK_PROJECT_FILES = [
   path.join("gradle", "libs.versions.toml"),
 ] as const;
 
-function fileExists(filePath: string | undefined): filePath is string {
-  if (!filePath) return false;
+async function isRegularFile(filePath: string): Promise<boolean> {
   try {
-    return fs.statSync(filePath).isFile();
+    return (await stat(filePath)).isFile();
   } catch {
     return false;
   }
 }
 
-function readTextIfSmall(filePath: string, maxBytes = 512 * 1024): string {
+async function readTextIfSmall(filePath: string, maxBytes = 512 * 1024): Promise<string> {
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > maxBytes) return "";
-    return fs.readFileSync(filePath, "utf-8");
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile() || fileStat.size > maxBytes) return "";
+    return await readFile(filePath, "utf-8");
   } catch {
     return "";
   }
@@ -40,22 +40,22 @@ function containsLombokDependency(text: string): boolean {
   );
 }
 
-export function hasLombokProject(root: string): boolean {
+export async function hasLombokProject(root: string): Promise<boolean> {
   const lombokConfig = path.join(root, "lombok.config");
-  if (fileExists(lombokConfig)) return true;
+  if (await isRegularFile(lombokConfig)) return true;
 
   for (const name of LOMBOK_PROJECT_FILES) {
     if (name === "lombok.config") continue;
-    const text = readTextIfSmall(path.join(root, name));
+    const text = await readTextIfSmall(path.join(root, name));
     if (text && containsLombokDependency(text)) return true;
   }
   return false;
 }
 
-function envJarCandidate(env: NodeJS.ProcessEnv): string | undefined {
+async function envJarCandidate(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   for (const key of LOMBOK_ENV_KEYS) {
     const value = env[key]?.trim();
-    if (fileExists(value)) return path.resolve(value);
+    if (value && (await isRegularFile(value))) return path.resolve(value);
   }
   return undefined;
 }
@@ -69,25 +69,32 @@ function localJarCandidates(root: string): string[] {
   ];
 }
 
-function newestExistingJar(candidates: string[]): string | undefined {
+async function regularFileMtime(filePath: string): Promise<number | undefined> {
+  try {
+    const fileStat = await stat(filePath);
+    return fileStat.isFile() ? fileStat.mtimeMs : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function newestExistingJar(candidates: string[]): Promise<string | undefined> {
+  const mtimes = await mapBounded(candidates, FS_FAN_OUT_LIMIT, regularFileMtime);
   let best: { filePath: string; mtimeMs: number } | undefined;
-  for (const candidate of candidates) {
-    try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) continue;
-      if (!best || stat.mtimeMs > best.mtimeMs) {
-        best = { filePath: candidate, mtimeMs: stat.mtimeMs };
-      }
-    } catch {}
+  for (const [index, mtimeMs] of mtimes.entries()) {
+    if (mtimeMs === undefined) continue;
+    if (!best || mtimeMs > best.mtimeMs) {
+      best = { filePath: candidates[index], mtimeMs };
+    }
   }
   return best?.filePath;
 }
 
-function mavenLocalLombokJar(home = os.homedir()): string | undefined {
+async function mavenLocalLombokJar(home = os.homedir()): Promise<string | undefined> {
   const base = path.join(home, ".m2", "repository", "org", "projectlombok", "lombok");
   let versions: string[] = [];
   try {
-    versions = fs.readdirSync(base);
+    versions = await readdir(base);
   } catch {
     return undefined;
   }
@@ -96,7 +103,18 @@ function mavenLocalLombokJar(home = os.homedir()): string | undefined {
   );
 }
 
-function gradleCacheLombokJar(home = os.homedir()): string | undefined {
+async function gradleVersionJarCandidates(base: string, version: string): Promise<string[]> {
+  const versionDir = path.join(base, version);
+  let hashes: string[] = [];
+  try {
+    hashes = await readdir(versionDir);
+  } catch {
+    return [];
+  }
+  return hashes.map((hash) => path.join(versionDir, hash, `lombok-${version}.jar`));
+}
+
+async function gradleCacheLombokJar(home = os.homedir()): Promise<string | undefined> {
   const base = path.join(
     home,
     ".gradle",
@@ -106,36 +124,28 @@ function gradleCacheLombokJar(home = os.homedir()): string | undefined {
     "org.projectlombok",
     "lombok",
   );
-  const candidates: string[] = [];
   let versions: string[] = [];
   try {
-    versions = fs.readdirSync(base);
+    versions = await readdir(base);
   } catch {
     return undefined;
   }
-  for (const version of versions) {
-    const versionDir = path.join(base, version);
-    let hashes: string[] = [];
-    try {
-      hashes = fs.readdirSync(versionDir);
-    } catch {
-      continue;
-    }
-    for (const hash of hashes) {
-      candidates.push(path.join(versionDir, hash, `lombok-${version}.jar`));
-    }
-  }
-  return newestExistingJar(candidates);
+  const perVersion = await mapBounded(versions, FS_FAN_OUT_LIMIT, (version) =>
+    gradleVersionJarCandidates(base, version),
+  );
+  return newestExistingJar(perVersion.flat());
 }
 
-export function resolveLombokJar(
+export async function resolveLombokJar(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const explicit = envJarCandidate(env);
+): Promise<string | undefined> {
+  const explicit = await envJarCandidate(env);
   if (explicit) return explicit;
   return (
-    newestExistingJar(localJarCandidates(root)) ?? mavenLocalLombokJar() ?? gradleCacheLombokJar()
+    (await newestExistingJar(localJarCandidates(root))) ??
+    (await mavenLocalLombokJar()) ??
+    (await gradleCacheLombokJar())
   );
 }
 
@@ -148,33 +158,33 @@ function appendJvmArg(existing: string | undefined, next: string): string {
   return trimmed ? `${trimmed} ${next}` : next;
 }
 
-function resolveLombokJavaAgentArg(
+async function resolveLombokJavaAgentArg(
   root: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
-): string | undefined {
+): Promise<string | undefined> {
   if (baseEnv.CHOCO_PI_LSP_JAVA_LOMBOK === "0") return undefined;
   if (hasLombokJavaAgent(baseEnv.JDTLS_JVM_ARGS)) return undefined;
 
-  const explicitJar = envJarCandidate(baseEnv);
-  if (!explicitJar && !hasLombokProject(root)) return undefined;
+  const explicitJar = await envJarCandidate(baseEnv);
+  if (!explicitJar && !(await hasLombokProject(root))) return undefined;
 
-  const jar = explicitJar ?? resolveLombokJar(root, baseEnv);
+  const jar = explicitJar ?? (await resolveLombokJar(root, baseEnv));
   return jar ? `-javaagent:${jar}` : undefined;
 }
 
-export function createLombokJdtlsArgs(
+export async function createLombokJdtlsArgs(
   root: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const javaAgent = resolveLombokJavaAgentArg(root, baseEnv);
+): Promise<string[]> {
+  const javaAgent = await resolveLombokJavaAgentArg(root, baseEnv);
   return javaAgent ? [`--jvm-arg=${javaAgent}`] : [];
 }
 
-export function createLombokJdtlsEnv(
+export async function createLombokJdtlsEnv(
   root: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv | undefined {
-  const javaAgent = resolveLombokJavaAgentArg(root, baseEnv);
+): Promise<NodeJS.ProcessEnv | undefined> {
+  const javaAgent = await resolveLombokJavaAgentArg(root, baseEnv);
   if (!javaAgent) return undefined;
   return {
     ...baseEnv,

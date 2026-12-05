@@ -1,6 +1,7 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import {
   classifyProbeFailure,
   createAvailabilityLatch,
@@ -8,6 +9,7 @@ import {
   startHostStallSampler,
 } from "../dispatch/runners/utils/availability-policy.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
+import { pathExists } from "../path-exists.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 
 const JAVA_EXE = process.platform === "win32" ? "java.exe" : "java";
@@ -15,10 +17,10 @@ const JAVA_PROBE_TIMEOUT_MS = 5_000;
 
 const MIN_JAVA_MAJOR = 17;
 
-function jdkHomeFrom(dir: string): string | undefined {
-  if (existsSync(path.join(dir, "bin", JAVA_EXE))) return dir;
+async function jdkHomeFrom(dir: string): Promise<string | undefined> {
+  if (await pathExists(path.join(dir, "bin", JAVA_EXE))) return dir;
   const macHome = path.join(dir, "Contents", "Home");
-  if (existsSync(path.join(macHome, "bin", JAVA_EXE))) return macHome;
+  if (await pathExists(path.join(macHome, "bin", JAVA_EXE))) return macHome;
   return undefined;
 }
 
@@ -29,9 +31,9 @@ function parseMajorVersion(name: string): number {
   return modern ? Number.parseInt(modern[1], 10) : 0;
 }
 
-function childDirs(base: string): string[] {
+async function childDirs(base: string): Promise<string[]> {
   try {
-    return readdirSync(base, { withFileTypes: true })
+    return (await readdir(base, { withFileTypes: true }))
       .filter((e) => e.isDirectory() || e.isSymbolicLink())
       .map((e) => path.join(base, e.name));
   } catch {
@@ -78,22 +80,30 @@ interface JdkCandidate {
   major: number;
 }
 
-export function discoverJdkHome(
+async function jdkCandidatesUnder(root: string): Promise<JdkCandidate[]> {
+  const dirs = await childDirs(root);
+  const homes = await mapBounded(dirs, FS_FAN_OUT_LIMIT, jdkHomeFrom);
+  const candidates: JdkCandidate[] = [];
+  for (const [index, home] of homes.entries()) {
+    if (home) candidates.push({ home, major: parseMajorVersion(path.basename(dirs[index])) });
+  }
+  return candidates;
+}
+
+export async function discoverJdkHome(
   roots: string[] = candidateRoots(),
   javaHome: string | undefined = process.env.JAVA_HOME,
-): string | undefined {
+): Promise<string | undefined> {
   const found: JdkCandidate[] = [];
 
   if (javaHome) {
-    const resolved = jdkHomeFrom(javaHome);
+    const resolved = await jdkHomeFrom(javaHome);
     if (resolved) found.push({ home: resolved, major: Number.MAX_SAFE_INTEGER });
   }
 
   for (const root of roots) {
-    for (const dir of childDirs(root)) {
-      const resolved = jdkHomeFrom(dir);
-      if (!resolved) continue;
-      found.push({ home: resolved, major: parseMajorVersion(path.basename(dir)) });
+    for (const candidate of await jdkCandidatesUnder(root)) {
+      found.push(candidate);
     }
   }
 
@@ -104,6 +114,7 @@ export function discoverJdkHome(
 }
 
 let _cachedEnv: { value: NodeJS.ProcessEnv | undefined } | undefined;
+let cacheGeneration = 0;
 
 const javaAvailabilityLatch = createAvailabilityLatch();
 
@@ -111,6 +122,7 @@ let inFlightJavaProbe: Promise<boolean | undefined> | null = null;
 
 export function _resetJvmRuntimeCacheForTests(): void {
   _cachedEnv = undefined;
+  cacheGeneration += 1;
   javaAvailabilityLatch.reset();
   inFlightJavaProbe = null;
 }
@@ -190,30 +202,31 @@ async function runJavaProbe(): Promise<boolean | undefined> {
   return outcome === "transient" ? undefined : false;
 }
 
+function cacheJavaRuntimeEnv(
+  generation: number,
+  value: NodeJS.ProcessEnv | undefined,
+): NodeJS.ProcessEnv | undefined {
+  if (generation === cacheGeneration) _cachedEnv = { value };
+  return value;
+}
+
 export async function resolveJavaRuntimeEnv(): Promise<NodeJS.ProcessEnv | undefined> {
   if (_cachedEnv) return _cachedEnv.value;
+  const generation = cacheGeneration;
 
   const javaOnPath = await probeJavaOnPath();
-  if (javaOnPath === true) {
-    _cachedEnv = { value: undefined };
-    return undefined;
-  }
+  if (javaOnPath === true) return cacheJavaRuntimeEnv(generation, undefined);
 
-  const home = discoverJdkHome();
+  const home = await discoverJdkHome();
   if (home) {
     const binDir = path.join(home, "bin");
     const currentPath = process.env.PATH ?? process.env.Path ?? "";
-    _cachedEnv = {
-      value: {
-        JAVA_HOME: home,
-        PATH: binDir + path.delimiter + currentPath,
-      },
-    };
-    return _cachedEnv.value;
+    return cacheJavaRuntimeEnv(generation, {
+      JAVA_HOME: home,
+      PATH: binDir + path.delimiter + currentPath,
+    });
   }
 
-  if (javaOnPath === false) {
-    _cachedEnv = { value: undefined };
-  }
+  if (javaOnPath === false) return cacheJavaRuntimeEnv(generation, undefined);
   return undefined;
 }

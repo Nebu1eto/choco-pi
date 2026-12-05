@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { access, readFile, readdir, stat } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { obj, opt, str, compile } from "@earendil-works/pi-schema";
@@ -33,12 +32,13 @@ import { logSessionStart } from "../sessionstart-logger.ts";
 import { findLocalSgconfig, resolveBaselineSgconfig } from "../sgconfig.ts";
 import { findLocalTyposConfig } from "../typos-config.ts";
 import { resolvePackagePath } from "../package-root.ts";
+import { pathExists } from "../path-exists.ts";
 import { resolveAstGrepNativeExe } from "./wait-policy/index.ts";
 import { hasSpawnFailureKind, isCommandAvailableAsync, safeSpawnAsync } from "../safe-spawn.ts";
 import { type LSPProcess, launchLSP } from "./launch.ts";
 import { createLombokJdtlsArgs } from "./lombok.ts";
 import { resolveJavaRuntimeEnv } from "./jvm-runtime.ts";
-import { getRubyVersionDirNamesSync } from "./ruby-drive-dirs.ts";
+import { getRubyVersionDirNamesAsync } from "./ruby-drive-dirs.ts";
 import { defaultTypeScriptInitialization } from "./typescript-config.ts";
 import { resolveTypeScriptProtocolLaunch } from "./typescript-launch.ts";
 import { isAutomaticTypeAcquisitionEnabledAsync } from "../lsp-config.ts";
@@ -580,7 +580,7 @@ interface BundledServerLaunchSpec {
   runtimeCandidates: string[];
   bundleToolId: string;
   cwd: string;
-  args: (bundleDir: string) => string[];
+  args: (bundleDir: string) => Promise<string[]>;
   env?: Record<string, string>;
 }
 
@@ -614,7 +614,7 @@ async function resolveAndLaunchBundle(
   }
 
   try {
-    const proc = await launchLSP(runtime, spec.args(bundleDir), {
+    const proc = await launchLSP(runtime, await spec.args(bundleDir), {
       cwd: spec.cwd,
       env: spec.env,
     });
@@ -717,7 +717,7 @@ function IgnoreHomeRoot(primary: RootFunction): RootFunction {
   };
 }
 
-function rubyBinCandidates(baseName: string): string[] {
+async function rubyBinCandidates(baseName: string): Promise<string[]> {
   const candidates: string[] = [];
   const home = os.homedir();
   const isWin = process.platform === "win32";
@@ -730,7 +730,7 @@ function rubyBinCandidates(baseName: string): string[] {
 
   if (isWin) {
     const driveRoot = path.parse(home).root;
-    for (const entry of getRubyVersionDirNamesSync(driveRoot)) {
+    for (const entry of await getRubyVersionDirNamesAsync(driveRoot)) {
       candidates.push(path.join(driveRoot, entry, "bin", `${baseName}.bat`));
       candidates.push(path.join(driveRoot, entry, "bin", baseName));
     }
@@ -763,12 +763,15 @@ interface InteractiveServerSpec {
   root: RootFunction;
   language: string;
   command: string | ((root: string) => string);
-  args?: string[] | ((root: string) => string[]);
+  args?: string[] | ((root: string) => Promise<string[]>);
   initialization?: InitializationConfig | ((root: string) => InitializationConfig);
   runtime?: "java";
 }
 
-function interactiveArgs(args: InteractiveServerSpec["args"], root: string): string[] {
+async function interactiveArgs(
+  args: InteractiveServerSpec["args"],
+  root: string,
+): Promise<string[]> {
   if (args === undefined) return [];
   return Array.isArray(args) ? args : args(root);
 }
@@ -783,7 +786,7 @@ function createInteractiveServer(spec: InteractiveServerSpec): LSPServerInfo {
       isRuntimeString(spec.command) && isSimpleCommand(spec.command) ? spec.command : undefined,
     async spawn(root) {
       const command = isRuntimeString(spec.command) ? spec.command : spec.command(root);
-      const args = interactiveArgs(spec.args, root);
+      const args = await interactiveArgs(spec.args, root);
       if (isSimpleCommand(command) && isDirectLspCommandTemporarilyUnavailable(command)) {
         return undefined;
       }
@@ -979,7 +982,7 @@ export async function tryGoInstallGopls(): Promise<boolean> {
 }
 
 export async function tryDotnetToolInstall(tool: string): Promise<boolean> {
-  mkdirSync(CHOCO_PI_LSP_BIN_DIR, { recursive: true });
+  await mkdir(CHOCO_PI_LSP_BIN_DIR, { recursive: true });
   const result = await safeSpawnAsync(
     "dotnet",
     ["tool", "install", "--tool-path", CHOCO_PI_LSP_BIN_DIR, tool],
@@ -1732,15 +1735,16 @@ export const RubyServer: LSPServerInfo = {
   initializeTimeoutMs: 30_000,
   clientWaitTimeoutMs: 30_000,
   async spawn(root, options) {
+    const rubyLspCandidates = ["ruby-lsp", ...(await rubyBinCandidates("ruby-lsp"))];
     const rubylsp = await resolveAndLaunch(
       {
-        candidates: ["ruby-lsp", ...rubyBinCandidates("ruby-lsp")],
+        candidates: rubyLspCandidates,
         args: [],
         cwd: root,
         runtimeInstall: {
           runtimeCommand: "gem",
           install: () => tryGemInstall("ruby-lsp"),
-          retryCandidates: ["ruby-lsp", ...rubyBinCandidates("ruby-lsp")],
+          retryCandidates: [...rubyLspCandidates],
         },
       },
       options?.allowInstall,
@@ -1749,7 +1753,7 @@ export const RubyServer: LSPServerInfo = {
 
     const solargraph = await resolveAndLaunch(
       {
-        candidates: ["solargraph", ...rubyBinCandidates("solargraph")],
+        candidates: ["solargraph", ...(await rubyBinCandidates("solargraph"))],
         args: ["stdio"],
         cwd: root,
       },
@@ -1759,7 +1763,7 @@ export const RubyServer: LSPServerInfo = {
 
     return resolveAndLaunch(
       {
-        candidates: ["rubocop", ...rubyBinCandidates("rubocop")],
+        candidates: ["rubocop", ...(await rubyBinCandidates("rubocop"))],
         args: ["--lsp"],
         cwd: root,
       },
@@ -1793,10 +1797,10 @@ export const PHPServer: LSPServerInfo = {
   },
 };
 
-function buildPsesArgs(bundleDir: string): string[] {
+async function buildPsesArgs(bundleDir: string): Promise<string[]> {
   const script = path.join(bundleDir, "PowerShellEditorServices", "Start-EditorServices.ps1");
   const sessionDir = path.join(getGlobalPiLensDir(), "pses", `${process.pid}-${Date.now()}`);
-  mkdirSync(sessionDir, { recursive: true });
+  await mkdir(sessionDir, { recursive: true });
   const logPath = path.join(sessionDir, "pses.log");
   const sessionDetailsPath = path.join(sessionDir, "session.json");
   return [
@@ -2355,8 +2359,10 @@ export const VueServer: LSPServerInfo = {
   async spawn(root, options) {
     const tsserverPath = await findTsserverPath(root, options?.allowInstall);
 
-    const hasPackageJson = existsSync(path.join(root, "package.json"));
-    const hasNodeModules = existsSync(path.join(root, "node_modules"));
+    const [hasPackageJson, hasNodeModules] = await Promise.all([
+      pathExists(path.join(root, "package.json")),
+      pathExists(path.join(root, "node_modules")),
+    ]);
     if (hasPackageJson && !hasNodeModules) {
       logSessionStart(
         `lsp vue: node_modules missing in ${root} — Vue navigation may be limited. ` +

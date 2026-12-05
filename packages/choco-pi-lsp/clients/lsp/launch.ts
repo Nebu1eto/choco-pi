@@ -1,21 +1,25 @@
 import {
   type ChildProcess,
-  execFileSync,
+  execFile,
   spawn as nodeSpawn,
   type SpawnOptions,
 } from "node:child_process";
-import fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { isTestMode } from "../env-utils.ts";
+import { promisify } from "node:util";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { isFunction, type LspBoundaryValue } from "../runtime-guards.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
 import { isFullyQualified } from "../path-utils.ts";
+import { pathExists } from "../path-exists.ts";
 import { findGlobalBinary } from "../package-manager.ts";
-import { redactSecrets } from "../redact/secrets.ts";
 import { classifySpawnFailure, SpawnFailureError } from "../safe-spawn.ts";
+import { logSessionStart } from "../sessionstart-logger.ts";
 import { getRubyVersionDirNamesAsync } from "./ruby-drive-dirs.ts";
 import { nodeBinDirectory, nodeExecutable } from "@choco-pi/shared/node-runtime";
+
+const execFileAsync = promisify(execFile);
 
 export interface LSPProcess {
   process: ChildProcess;
@@ -40,21 +44,8 @@ function computeNeedsShell(resolvedCommand: string): boolean {
 
 const DEFAULT_STARTUP_FAILURE_WINDOW_MS = 50;
 const WINDOWS_NAV_STARTUP_FAILURE_WINDOW_MS = 500;
-const SESSIONSTART_LOG_DIR = getGlobalPiLensDir();
-const SESSIONSTART_LOG = path.join(SESSIONSTART_LOG_DIR, "sessionstart.log");
 const CHOCO_PI_LSP_BIN_DIR = path.join(getGlobalPiLensDir(), "bin");
 const CHOCO_PI_LSP_TOOLS_BIN_DIR = path.join(getGlobalPiLensDir(), "tools", "node_modules", ".bin");
-
-function logSessionStart(msg: string): void {
-  if (isTestMode()) {
-    return;
-  }
-  const line = redactSecrets(`[${new Date().toISOString()}] ${msg}\n`);
-  try {
-    fs.mkdirSync(SESSIONSTART_LOG_DIR, { recursive: true });
-    fs.appendFileSync(SESSIONSTART_LOG, line);
-  } catch {}
-}
 
 function compactLogValue(value: string, max = 280): string {
   const normalized = value.replace(/\s+/g, " ").trim();
@@ -103,9 +94,9 @@ function resolvePathValue(env: NodeJS.ProcessEnv): string {
   return combinePathValuesForPlatform([env.PATH, env.Path, env.path]);
 }
 
-function readWindowsRegistryPath(): string {
+async function readWindowsRegistryPath(): Promise<string> {
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileAsync(
       "powershell.exe",
       [
         "-NoProfile",
@@ -115,14 +106,14 @@ function readWindowsRegistryPath(): string {
       ],
       { timeout: 3000, encoding: "utf8" },
     );
-    return out.trim();
+    return stdout.trim();
   } catch {
     return "";
   }
 }
 
-let _liveWindowsPath: string | null = null;
-function getLiveWindowsPath(): string {
+let _liveWindowsPath: Promise<string> | null = null;
+function getLiveWindowsPath(): Promise<string> {
   _liveWindowsPath ??= readWindowsRegistryPath();
   return _liveWindowsPath;
 }
@@ -150,7 +141,7 @@ async function buildAugmentedPath(basePath?: string): Promise<string> {
   }
 
   const effectiveBase = isWindows
-    ? combinePathValuesForPlatform([basePath, getLiveWindowsPath()])
+    ? combinePathValuesForPlatform([basePath, await getLiveWindowsPath()])
     : basePath;
 
   const existing = new Set<string>();
@@ -159,9 +150,12 @@ async function buildAugmentedPath(basePath?: string): Promise<string> {
     existing.add(normalizePathEntry(entry, process.platform));
   }
 
+  const present = await mapBounded(candidates, FS_FAN_OUT_LIMIT, (candidate) =>
+    candidate ? pathExists(candidate) : Promise.resolve(false),
+  );
   const toAppend: string[] = [];
-  for (const candidate of candidates) {
-    if (!candidate || !fs.existsSync(candidate)) continue;
+  for (const [index, candidate] of candidates.entries()) {
+    if (!present[index]) continue;
     const normalized = normalizePathEntry(candidate, process.platform);
     if (existing.has(normalized)) continue;
     toAppend.push(candidate);
@@ -173,35 +167,35 @@ async function buildAugmentedPath(basePath?: string): Promise<string> {
   return `${basePath}${path.delimiter}${toAppend.join(path.delimiter)}`;
 }
 
-export function isCmdShimValid(cmdPath: string): boolean {
+export async function isCmdShimValid(cmdPath: string): Promise<boolean> {
   try {
-    const content = fs.readFileSync(cmdPath, "utf-8");
+    const content = await readFile(cmdPath, "utf-8");
     const match = /"%~dp0[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i.exec(content);
     if (!match) return true;
     const relPath = match[1].replace(/[/\\]/g, path.sep);
     const target = path.resolve(path.dirname(cmdPath), "..", relPath);
-    return fs.existsSync(target);
+    return await pathExists(target);
   } catch {
     return true;
   }
 }
 
-function bypassPs1OnWindows(
+async function bypassPs1OnWindows(
   ps1Path: string,
   args: string[],
-): { command: string; args: string[]; needsShell: boolean } | undefined {
+): Promise<{ command: string; args: string[]; needsShell: boolean } | undefined> {
   const cmdPath = `${ps1Path.slice(0, -4)}.cmd`;
-  if (fs.existsSync(cmdPath)) {
+  if (await pathExists(cmdPath)) {
     return { command: cmdPath, args, needsShell: true };
   }
 
   try {
-    const content = fs.readFileSync(ps1Path, "utf-8");
+    const content = await readFile(ps1Path, "utf-8");
     const match = /"\$basedir[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i.exec(content);
     if (match) {
       const relPath = match[1].replace(/[/\\]/g, path.sep);
       const jsPath = path.resolve(path.dirname(ps1Path), "..", relPath);
-      if (fs.existsSync(jsPath)) {
+      if (await pathExists(jsPath)) {
         return {
           command: nodeExecutable(),
           args: [jsPath, ...args],
@@ -214,22 +208,28 @@ function bypassPs1OnWindows(
   return undefined;
 }
 
-function findBinaryOnPath(command: string, env: NodeJS.ProcessEnv): string | undefined {
+async function findBinaryOnPath(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  let stdout: string;
   try {
-    const result = execFileSync(isWindows ? "where" : "which", [command], {
+    ({ stdout } = await execFileAsync(isWindows ? "where" : "which", [command], {
       encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
       env,
-    })
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    for (const candidate of result) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
+    }));
+  } catch {
+    return undefined;
+  }
+  const result = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const candidate of result) {
+    if (await pathExists(candidate)) {
+      return candidate;
     }
-  } catch {}
+  }
   return undefined;
 }
 
@@ -393,12 +393,16 @@ async function resolveLaunchEnv(
   return { cwd, env };
 }
 
-function resolveLaunchCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): string {
+async function resolveLaunchCommand(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
   const isRelativePath =
     !isFullyQualified(command) && (command.includes(path.sep) || command.includes("/"));
   const explicitCommand = isRelativePath ? path.resolve(cwd, command) : command;
   if (!isBareCommand(command)) return explicitCommand;
-  return findBinaryOnPath(command, env) ?? explicitCommand;
+  return (await findBinaryOnPath(command, env)) ?? explicitCommand;
 }
 
 async function assertWindowsCmdShimUsable(
@@ -406,7 +410,9 @@ async function assertWindowsCmdShimUsable(
   command: string,
   cwd: string,
 ): Promise<void> {
-  if (!isWindows || !/\.(cmd|bat)$/i.test(spawnCommand) || isCmdShimValid(spawnCommand)) return;
+  if (!isWindows || !/\.(cmd|bat)$/i.test(spawnCommand) || (await isCmdShimValid(spawnCommand))) {
+    return;
+  }
   logSessionStart(`lsp cmd-shim-invalid: ${spawnCommand} target missing — skipping candidate`);
   const cause = Object.assign(new Error(`LSP .cmd shim target not found: ${spawnCommand}`), {
     code: "ENOENT",
@@ -414,9 +420,9 @@ async function assertWindowsCmdShimUsable(
   throw await classifySpawnFailure(cause, { command, cwd });
 }
 
-function applyWindowsPs1Bypass(target: SpawnTarget): SpawnTarget {
+async function applyWindowsPs1Bypass(target: SpawnTarget): Promise<SpawnTarget> {
   if (!isWindows || !/\.ps1$/i.test(target.spawnCommand)) return target;
-  const bypass = bypassPs1OnWindows(target.spawnCommand, target.args);
+  const bypass = await bypassPs1OnWindows(target.spawnCommand, target.args);
   if (!bypass) {
     logSessionStart(
       `lsp ps1-bypass: no .cmd or JS entry found for ${target.spawnCommand}, spawn may hang`,
@@ -435,7 +441,7 @@ async function resolveSpawnTarget(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<SpawnTarget> {
-  const resolvedCommand = resolveLaunchCommand(command, cwd, env);
+  const resolvedCommand = await resolveLaunchCommand(command, cwd, env);
   let target: SpawnTarget = {
     spawnCommand: resolvedCommand,
     args,

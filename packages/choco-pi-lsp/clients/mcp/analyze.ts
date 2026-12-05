@@ -241,7 +241,7 @@ async function warmLspForFile(
   if (!lspService.supportsLSP(absPath)) return;
   let content: string;
   try {
-    content = fs.readFileSync(absPath, "utf8");
+    content = await fs.promises.readFile(absPath, "utf8");
   } catch {
     return;
   }
@@ -259,9 +259,13 @@ async function warmLspForFile(
 
 type LatencyReport = ReturnType<typeof getLatencyReports>[number];
 
-function registerAnalyzedRange(absPath: string, cwd: string, ownerId: string | undefined): void {
+async function registerAnalyzedRange(
+  absPath: string,
+  cwd: string,
+  ownerId: string | undefined,
+): Promise<void> {
   try {
-    const lineCount = fs.readFileSync(absPath, "utf8").split("\n").length;
+    const lineCount = (await fs.promises.readFile(absPath, "utf8")).split("\n").length;
     new CacheManager().addModifiedRange(
       absPath,
       { start: 1, end: lineCount },
@@ -273,13 +277,13 @@ function registerAnalyzedRange(absPath: string, cwd: string, ownerId: string | u
   } catch {}
 }
 
-function refreshWarmWordIndex(cwd: string, absPath: string): void {
+async function refreshWarmWordIndex(cwd: string, absPath: string): Promise<void> {
   const warmLease = acquireWarmWordIndex(cwd);
   const warmIndex = warmLease.index;
   try {
     if (!warmIndex) return;
     try {
-      const content = fs.readFileSync(absPath, "utf8");
+      const content = await fs.promises.readFile(absPath, "utf8");
       if (Buffer.byteLength(content, "utf-8") > WORD_INDEX_MAX_BYTES) {
         removeWordIndexDocument(warmIndex, absPath);
       } else {
@@ -299,7 +303,7 @@ async function refreshWarmGraphs(cwd: string, absPath: string): Promise<void> {
       await buildOrUpdateGraph(cwd, [absPath], warmGraphFacts);
     } catch {}
   }
-  refreshWarmWordIndex(cwd, absPath);
+  await refreshWarmWordIndex(cwd, absPath);
 }
 
 function latencyReportFor(reportsBefore: number, absPath: string): LatencyReport | undefined {
@@ -361,7 +365,7 @@ export async function analyzeFile(
       getDiagnosticTracker().trackShown(result.diagnostics);
     }
   }
-  if (options.registerTurnState) registerAnalyzedRange(absPath, cwd, options.ownerId);
+  if (options.registerTurnState) await registerAnalyzedRange(absPath, cwd, options.ownerId);
   if (options.updateGraph && !result.hasBlockers) await refreshWarmGraphs(cwd, absPath);
 
   const latencyReport = latencyReportFor(reportsBefore, absPath);

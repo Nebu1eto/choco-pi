@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { AstGrepClient } from "../ast-grep-client.ts";
 import { type BootstrapClients, loadBootstrapClients } from "../bootstrap.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { CacheManager, MCP_TURN_STATE_OWNER_ID, type TurnStateOwner } from "../cache-manager.ts";
 import { resetDispatchBaselines } from "../dispatch/integration.ts";
 import { resetFormatService } from "../format-service.ts";
@@ -199,6 +200,14 @@ const turnEndQueue = new TurnEndQueue();
 const pendingTurnEndDeliveries = new Map<string, PendingTurnEndDelivery>();
 const inFlightIpcTurnEnds = new Map<string, Promise<TurnEndDelivery>>();
 
+async function readLineCount(filePath: string): Promise<number | undefined> {
+  try {
+    return (await fs.promises.readFile(filePath, "utf8")).split("\n").length;
+  } catch {
+    return undefined;
+  }
+}
+
 async function runTurnEndNow(
   cwd: string,
   files: string[] = [],
@@ -208,15 +217,12 @@ async function runTurnEndNow(
   await loadProjectLensConfig(cwd);
   const host = createMcpHost(undefined, cwd);
 
+  const absPaths = files.map((file) => (path.isAbsolute(file) ? file : path.resolve(cwd, file)));
+  const lineCounts = await mapBounded(absPaths, FS_FAN_OUT_LIMIT, readLineCount);
   let registered = 0;
-  for (const file of files) {
-    const abs = path.isAbsolute(file) ? file : path.resolve(cwd, file);
-    let lineCount = 1;
-    try {
-      lineCount = fs.readFileSync(abs, "utf8").split("\n").length;
-    } catch {
-      continue;
-    }
+  for (const [index, abs] of absPaths.entries()) {
+    const lineCount = lineCounts[index];
+    if (lineCount === undefined) continue;
     ctx.cacheManager.addModifiedRange(
       abs,
       { start: 1, end: lineCount },
