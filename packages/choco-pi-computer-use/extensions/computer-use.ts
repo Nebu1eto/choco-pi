@@ -477,17 +477,6 @@ export function createComputerUseSessionHandlers(): ComputerUseSessionHandlers {
   };
 }
 
-let replayComputerUseSessionStartHandler:
-  | ((event: SessionStartEvent, ctx: ExtensionContext) => Promise<void> | void)
-  | undefined;
-
-export function replayComputerUseSessionStart(
-  event: SessionStartEvent,
-  ctx: ExtensionContext,
-): Promise<void> | void {
-  return replayComputerUseSessionStartHandler?.(event, ctx);
-}
-
 export default function computerUseExtension(pi: ExtensionAPI): void {
   for (const tool of [
     findTool,
@@ -520,7 +509,6 @@ export default function computerUseExtension(pi: ExtensionAPI): void {
   });
 
   const lifecycle = createComputerUseSessionHandlers();
-  replayComputerUseSessionStartHandler = lifecycle.sessionStart;
   pi.on("session_start", lifecycle.sessionStart);
   pi.on("session_shutdown", lifecycle.sessionShutdown);
 }

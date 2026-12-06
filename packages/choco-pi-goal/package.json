@@ -47,7 +47,7 @@
   },
   "pi": {
     "extensions": [
-      "./src/lazy-entry.ts"
+      "./src/index.ts"
     ]
   }
 }

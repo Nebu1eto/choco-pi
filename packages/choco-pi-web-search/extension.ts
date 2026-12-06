@@ -1,5 +1,4 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   bindSearchSession,
   confirmCanonicalSearchRegistration,
@@ -29,12 +28,6 @@ import { registerWebAccessCommands } from "./commands.ts";
 import { registerWebSearchPreferencesProvider } from "./preferences-section.ts";
 
 export { getSummaryGenerationDeadlineMs, type ProviderAvailability } from "./extension-config.ts";
-
-let replayWebSearchSessionStartHandler: ((ctx: ExtensionContext) => void) | undefined;
-
-export function replayWebSearchSessionStart(ctx: ExtensionContext): void {
-  replayWebSearchSessionStartHandler?.(ctx);
-}
 export {
   createWebAccessScope,
   getWebAccessScope,
@@ -84,15 +77,11 @@ export default async function unifiedWebSearch(pi: ExtensionAPI): Promise<void> 
       }),
   });
 
-  const sessionStarted = (ctx: ExtensionContext): void => {
+  pi.on("session_start", (_event, ctx) => {
     active = true;
     bindSearchSession(scope, ctx.sessionManager);
     runtime.clearPublishedReferences();
     handleSessionChange(ctx, "session_start");
-  };
-  replayWebSearchSessionStartHandler = sessionStarted;
-  pi.on("session_start", (_event, ctx) => {
-    sessionStarted(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
     active = true;

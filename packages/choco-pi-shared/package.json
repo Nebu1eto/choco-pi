@@ -12,7 +12,6 @@
     "./codex-compaction-contract": "./src/codex-compaction-contract.ts",
     "./codex-model": "./src/codex-model.ts",
     "./compaction-token-counter-slot": "./src/compaction-token-counter-slot.ts",
-    "./deferred-startup": "./src/deferred-startup.ts",
     "./exhaustiveness": "./src/exhaustiveness.ts",
     "./json": "./src/json.ts",
     "./lifecycle": "./src/lifecycle.ts",

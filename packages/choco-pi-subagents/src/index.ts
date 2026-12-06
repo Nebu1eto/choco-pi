@@ -29,7 +29,6 @@ import { installAgentsMenu } from "./extension/agents-menu.ts";
 import { installSettingsMenu } from "./extension/settings-menu.ts";
 import { installCommands } from "./extension/commands.ts";
 
-export { replaySubagentsSessionStart } from "./extension/session-lifecycle.ts";
 export { formatToolsSuffix } from "./extension/helpers.ts";
 
 export {

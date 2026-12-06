@@ -2,27 +2,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import type { GoalRuntimeEventHandlers } from "./goal-runtime-event-handler-types.ts";
 
-let installedHandlers: GoalRuntimeEventHandlers | undefined;
-
-export function replayGoalSessionStart(
-  event: Parameters<GoalRuntimeEventHandlers["onSessionStart"]>[0],
-  ctx: Parameters<GoalRuntimeEventHandlers["onSessionStart"]>[1],
-): ReturnType<GoalRuntimeEventHandlers["onSessionStart"]> | undefined {
-  return installedHandlers?.onSessionStart(event, ctx);
-}
-
-export function replayGoalBeforeAgentStart(
-  event: Parameters<GoalRuntimeEventHandlers["onBeforeAgentStart"]>[0],
-  ctx: Parameters<GoalRuntimeEventHandlers["onBeforeAgentStart"]>[1],
-): ReturnType<GoalRuntimeEventHandlers["onBeforeAgentStart"]> | undefined {
-  return installedHandlers?.onBeforeAgentStart(event, ctx);
-}
-
 export function registerGoalRuntimeEvents(
   pi: ExtensionAPI,
   controller: GoalRuntimeEventHandlers,
 ): void {
-  installedHandlers = controller;
   pi.on("input", (event, ctx) => controller.onInput(event, ctx));
   pi.on("context", (event, ctx) => controller.onContext(event, ctx));
   pi.on("session_start", (event, ctx) => controller.onSessionStart(event, ctx));

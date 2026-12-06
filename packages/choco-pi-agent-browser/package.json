@@ -42,7 +42,7 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/agent-browser/lazy-entry.ts"
+      "./extensions/agent-browser/index.ts"
     ]
   }
 }

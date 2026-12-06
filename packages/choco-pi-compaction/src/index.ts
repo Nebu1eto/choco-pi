@@ -137,14 +137,6 @@ export interface RegisterCompactionOptions {
   readonly background?: BackgroundCompactionOptions;
 }
 
-let replayIndex: ((ctx: ExtensionContext) => Promise<void>) | undefined;
-let replayBackground: ((ctx: ExtensionContext) => Promise<void>) | undefined;
-
-export async function replayCompactionSessionStart(ctx: ExtensionContext): Promise<void> {
-  await replayIndex?.(ctx);
-  await replayBackground?.(ctx);
-}
-
 export default function registerCompaction(
   pi: ExtensionAPI,
   options: RegisterCompactionOptions = {},
@@ -159,7 +151,7 @@ export default function registerCompaction(
   };
   const readState = (): CompactionSessionState => state;
 
-  replayIndex = async (ctx: ExtensionContext): Promise<void> => {
+  pi.on("session_start", async (_event, ctx) => {
     const host = injectedRetryPolicy === undefined ? readHostSettings(ctx.cwd) : undefined;
     const cwd = ctx.cwd;
     const projectTrusted = ctx.isProjectTrusted();
@@ -173,16 +165,12 @@ export default function registerCompaction(
     const codexCompaction = await readCodexCompactionSnapshot(cwd, projectTrusted);
     if (state.generation !== generation) return;
     state = { ...state, codexCompaction };
-  };
-  pi.on("session_start", async (_event, ctx) => {
-    await replayIndex?.(ctx);
   });
   pi.on("session_shutdown", () => {
     state = { ...state, generation: state.generation + 1 };
   });
   const backgroundOptions = injectedBackgroundOptions(options);
   const background = registerBackgroundCompaction(pi, readState, backgroundOptions);
-  replayBackground = (ctx) => background.sessionStarted(ctx);
   const summarize = createBeforeCompactHandler(readState, {
     lossAuthorized: (sessionId, entryId) =>
       opaqueLossAuthorized(background.modes(), sessionId, entryId),
