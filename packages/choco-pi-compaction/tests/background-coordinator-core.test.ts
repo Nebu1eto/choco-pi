@@ -870,6 +870,39 @@ test("reload after a committed candidate reconstructs installation and delivers 
   after.coordinator.dispose();
 });
 
+test("reload discards a committed record whose commit is no longer the latest checkpoint", async () => {
+  const before = fixture();
+  await ready(before);
+  before.appendSuffix();
+  await before.coordinator.arbitrateHostCompaction();
+  before.commit();
+  const record = before.sink.records[0];
+  assert.ok(record);
+  const newer = { id: "newer-checkpoint", version: 7 };
+  const claimed = {
+    ...record,
+    identity: {
+      ...record.identity,
+      priorCheckpointId: newer.id,
+      priorCheckpointVersion: newer.version,
+    },
+  };
+  const branch = structuredClone(before.state.entries);
+  const committed = before.state.committed;
+  before.coordinator.dispose();
+  const after = fixture({ generation: 2 });
+  after.state.entries = branch;
+  after.state.committed = committed;
+  after.state.latest = newer;
+  const consumer = new FakeConsumer();
+  after.coordinator.registerConsumer(consumer);
+  assert.equal(await after.coordinator.recover([claimed]), false);
+  assert.equal(after.coordinator.status().state, "discarded-stale");
+  assert.equal(after.coordinator.status().reason, "checkpoint-changed");
+  assert.equal(consumer.adoptions.length, 0);
+  after.coordinator.dispose();
+});
+
 test("an in-process reload sharing the delivery ledger does not redeliver the committed adoption", async () => {
   const delivered = new Map<string, Set<string>>();
   const before = fixture({ delivered });

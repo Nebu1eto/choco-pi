@@ -13,7 +13,7 @@ import {
   ownerCurrent,
   validate,
 } from "./state.ts";
-import { findCommit, reconcileCommit } from "./arbitration.ts";
+import { findCommit, installCommitted } from "./arbitration.ts";
 
 type RecoveryStep = "next" | "recovered" | "refused";
 
@@ -23,7 +23,6 @@ interface RecoveryContext {
   readonly backend: Backend;
   readonly captured: SnapshotContext;
   readonly committed: CommittedCandidate | undefined;
-  readonly comparison: SnapshotContext;
 }
 
 function recordedPriorCheckpoint(
@@ -49,16 +48,19 @@ function recoveryContext(
   const captured = captureContext(state, record.backendId);
   const committed = findCommit(state, record.candidateId, record.identity.prefixFingerprint);
   if (!ownerCurrent(state)) return "refused";
-  const comparison =
-    committed && captured.latestCheckpoint?.id === committed.id
-      ? { ...captured, latestCheckpoint: recordedPriorCheckpoint(record) }
-      : captured;
+  if (committed && captured.latestCheckpoint?.id !== committed.id) {
+    discardRecord(state, record, "checkpoint-changed");
+    return "next";
+  }
+  const comparison = committed
+    ? { ...captured, latestCheckpoint: recordedPriorCheckpoint(record) }
+    : captured;
   const reason = revalidateIdentity(record.identity, comparison, { acceptEarlierGeneration: true });
   if (reason || !backend || !backendEnabled(state, record.backendId)) {
     discardRecord(state, record, reason ?? "unsupported");
     return "next";
   }
-  return { state, record, backend, captured, committed, comparison };
+  return { state, record, backend, captured, committed };
 }
 
 function recoverySnapshot(context: RecoveryContext): FrozenSnapshot | undefined {
@@ -74,63 +76,8 @@ function recoverySnapshot(context: RecoveryContext): FrozenSnapshot | undefined 
   });
 }
 
-function committedRecoveryCurrent(
-  context: RecoveryContext,
-  current: Candidate,
-  committed: CommittedCandidate,
-): boolean {
-  const { state, comparison } = context;
-  const snapshot = current.snapshot;
-  if (!snapshot) return false;
-  const reason = revalidateIdentity(snapshot, {
-    ...captureContext(state, current.backendId),
-    latestCheckpoint: comparison.latestCheckpoint,
-  });
-  if (reason || state.deps.port.getBranchKey() !== current.branchKey) {
-    finish(state, current, "discarded-stale", reason ?? "stale-prefix");
-    return false;
-  }
-  const latest = state.deps.port.getLatestCompactionEntry();
-  if (latest?.id === committed.id && findCommit(state, current.id, snapshot.prefixFingerprint))
-    return true;
-  finish(state, current, "discarded-stale", "checkpoint-changed");
-  return false;
-}
-
-function recoveryStillCurrent(context: RecoveryContext, current: Candidate): boolean {
-  if (!active(context.state, current)) return false;
-  return context.committed
-    ? committedRecoveryCurrent(context, current, context.committed)
-    : validate(context.state, current);
-}
-
-async function restoreCandidate(
-  context: RecoveryContext,
-  current: Candidate,
-): Promise<RecoveryStep> {
+function recoveredCandidate(context: RecoveryContext): Candidate {
   const { state, record } = context;
-  current.machine.transition("preparing");
-  current.checkpoint = record.checkpoint;
-  current.machine.transition("ready", "recovered");
-  current.preparedAt = state.clock.now();
-  if (!context.committed) return "recovered";
-  current.machine.transition("adopting", "recovered");
-  await reconcileCommit(state);
-  if (!ownerCurrent(state)) return "refused";
-  return current.machine.state === "installed" ? "recovered" : "refused";
-}
-
-async function recoverRecord(
-  state: CoordinatorState,
-  record: CandidateRecord,
-): Promise<RecoveryStep> {
-  const context = recoveryContext(state, record);
-  if (context === "next" || context === "refused") return context;
-  const snapshot = recoverySnapshot(context);
-  if (!snapshot) {
-    discardRecord(state, record, "no-legal-cut");
-    return "next";
-  }
   const current = newCandidate(
     state,
     record.candidateId,
@@ -140,9 +87,40 @@ async function recoverRecord(
   );
   state.candidate = current;
   current.branchKey = state.deps.port.getBranchKey();
+  return current;
+}
+
+function restoreCheckpoint(context: RecoveryContext, current: Candidate): void {
+  current.machine.transition("preparing");
+  current.checkpoint = context.record.checkpoint;
+  current.machine.transition("ready", "recovered");
+  current.preparedAt = context.state.clock.now();
+}
+
+async function recoverCommitted(
+  context: RecoveryContext,
+  committed: CommittedCandidate,
+): Promise<RecoveryStep> {
+  const { state } = context;
+  const current = recoveredCandidate(context);
+  restoreCheckpoint(context, current);
+  current.machine.transition("adopting", "recovered");
+  await installCommitted(state, current, committed, committed.fingerprint);
+  if (!ownerCurrent(state)) return "refused";
+  return current.machine.state === "installed" ? "recovered" : "refused";
+}
+
+async function recoverUncommitted(context: RecoveryContext): Promise<RecoveryStep> {
+  const { state, record } = context;
+  const snapshot = recoverySnapshot(context);
+  if (!snapshot) {
+    discardRecord(state, record, "no-legal-cut");
+    return "next";
+  }
+  const current = recoveredCandidate(context);
   current.snapshot = snapshot;
   const capability = await context.backend.capability(snapshot.providerScope);
-  if (!recoveryStillCurrent(context, current)) return "refused";
+  if (!active(state, current) || !validate(state, current)) return "refused";
   if (!capability.supported) {
     finish(state, current, "discarded-stale", capability.reason);
     return "next";
@@ -152,7 +130,19 @@ async function recoverRecord(
     finish(state, current, "discarded-stale", legality.reason);
     return "next";
   }
-  return restoreCandidate(context, current);
+  restoreCheckpoint(context, current);
+  return "recovered";
+}
+
+async function recoverRecord(
+  state: CoordinatorState,
+  record: CandidateRecord,
+): Promise<RecoveryStep> {
+  const context = recoveryContext(state, record);
+  if (context === "next" || context === "refused") return context;
+  return context.committed
+    ? recoverCommitted(context, context.committed)
+    : recoverUncommitted(context);
 }
 
 function recoveryOpen(state: CoordinatorState): boolean {

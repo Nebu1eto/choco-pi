@@ -48,7 +48,7 @@ export function findCommit(
   return committedEntryMatches(state, committed, candidateId, fingerprint) ? committed : undefined;
 }
 
-async function installCommitted(
+export async function installCommitted(
   state: CoordinatorState,
   current: Candidate,
   committed: CommittedCandidate,

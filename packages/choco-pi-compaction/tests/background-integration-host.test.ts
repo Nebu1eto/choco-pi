@@ -1318,6 +1318,74 @@ test(
 );
 
 test(
+  "reload after the candidate committed reconstructs its installation without a fallback",
+  { timeout: 20_000 },
+  async () => {
+    await withDir(async (dir) => {
+      const summarizerGate = gate(false);
+      const first = await createRig({
+        dir,
+        persistent: true,
+        sidecar: ENABLED_SIDECAR,
+        summarizerGate,
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
+      });
+      let file: string | undefined;
+      let candidateId: string | undefined;
+      let committedId: string | undefined;
+      try {
+        await first.session.prompt("GO");
+        summarizerGate.open();
+        await waitFor(() => stateOf(first) === "ready", "ready candidate");
+        candidateId = getCoordinator(first.ownerKey)?.status().candidateId;
+        await first.session.prompt("ADOPT");
+        await waitFor(() => stateOf(first) === "installed", "installed candidate");
+        committedId = ownEntries(first)[0]?.id;
+        assert.deepEqual(
+          first.notices.map((notice) => notice.committedEntryId),
+          [committedId],
+        );
+        file = first.manager.getSessionFile();
+      } finally {
+        await first.dispose();
+      }
+      assert.ok(file);
+      assert.ok(candidateId);
+      assert.ok(committedId);
+      const second = await createRig({
+        dir,
+        manager: SessionManager.open(file, dir, dir),
+        sidecar: ENABLED_SIDECAR,
+        respond: (index) => Promise.resolve(reply(`S${index}`, { usageInput: 20_000 })),
+      });
+      try {
+        await waitFor(
+          () => ["installed", "discarded-stale"].includes(stateOf(second) ?? ""),
+          "settled recovery",
+        );
+        const status = getCoordinator(second.ownerKey)?.status();
+        assert.equal(status?.state, "installed", `recovery settled as ${status?.reason ?? ""}`);
+        assert.equal(status?.candidateId, candidateId);
+        assert.deepEqual(status?.recentFailures, []);
+        assert.deepEqual(second.notices, [], "the adoption ledger suppresses a second delivery");
+        await second.session.prompt("AFTER-RELOAD");
+        assert.deepEqual(
+          ownEntries(second).map((entry) => entry.id),
+          [committedId],
+          "the committed checkpoint is not reapplied",
+        );
+        assert.equal(second.backgroundCalls(), 0, "recovery never prepares again");
+        assert.equal(second.hostSummarizerCalls.length, 0, "no host fallback compaction");
+        assert.equal(second.compactEvents.length, 0);
+      } finally {
+        await second.dispose();
+      }
+    });
+  },
+);
+
+test(
   "the extension is inert in a child session; the runner bridge owns attachment",
   { timeout: 20_000 },
   async () => {
