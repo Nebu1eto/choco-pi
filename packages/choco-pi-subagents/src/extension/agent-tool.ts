@@ -20,7 +20,6 @@ import { hookWorktreePathOf } from "../hook-worktree-path.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isNonEmptyString } from "../value-guards.ts";
-import { loadAgentRunner } from "../manager/state.ts";
 import type {
   AgentLaunch,
   AgentToolCall,
@@ -250,7 +249,6 @@ async function executeAgentTool(call: AgentToolCall): Promise<AgentToolOutcome> 
       import("./agent-tool-launch.ts"),
       import("./agent-tool-resume.ts"),
       import("./agent-tool-spawn.ts"),
-      loadAgentRunner(),
     ]),
   ]);
   if (!refreshed || generation !== rt.state.revivalGeneration) {

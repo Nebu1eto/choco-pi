@@ -16,7 +16,7 @@ import {
   roundClassOf,
   type ReviewTicket,
 } from "../review-rounds.ts";
-import type { MainSessionFork, ToolActivity } from "../agent-runner.ts";
+import { resumeAgent, runAgent, type MainSessionFork, type ToolActivity } from "../agent-runner.ts";
 import { scratchDirForSession } from "@choco-pi/shared/scratch-path";
 import { OPENAI_SIGN_IN_USAGE_LIMIT_CODE } from "../openai-sign-in.ts";
 import { normalizeMaxConcurrent } from "../limits.ts";
@@ -64,40 +64,12 @@ export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
 
 export interface AgentManagerRunner {
-  runAgent: AgentRunnerModule["runAgent"];
-  resumeAgent: AgentRunnerModule["resumeAgent"];
+  runAgent: typeof runAgent;
+  resumeAgent: typeof resumeAgent;
   setSessionModel?: (session: AgentSession, model: Model<Api>) => Promise<void>;
 }
 
-type AgentRunnerModule = typeof import("../agent-runner.ts");
-
-let agentRunner: AgentRunnerModule | undefined;
-let agentRunnerModule: Promise<AgentRunnerModule> | undefined;
-
-export function loadAgentRunner(): Promise<AgentRunnerModule> {
-  agentRunnerModule ??= import("../agent-runner.ts").then(
-    (loaded) => {
-      agentRunner = loaded;
-      return loaded;
-    },
-    (cause: unknown) => {
-      agentRunnerModule = undefined;
-      throw cause;
-    },
-  );
-  return agentRunnerModule;
-}
-
-export const DEFAULT_AGENT_MANAGER_RUNNER: AgentManagerRunner = {
-  runAgent: (...args) =>
-    agentRunner
-      ? agentRunner.runAgent(...args)
-      : loadAgentRunner().then((loaded) => loaded.runAgent(...args)),
-  resumeAgent: (...args) =>
-    agentRunner
-      ? agentRunner.resumeAgent(...args)
-      : loadAgentRunner().then((loaded) => loaded.resumeAgent(...args)),
-};
+export const DEFAULT_AGENT_MANAGER_RUNNER: AgentManagerRunner = { runAgent, resumeAgent };
 
 export const USAGE_LIMIT_RESET_MARGIN_MS = 30_000;
 export const USAGE_LIMIT_MAX_WAIT_MS = 24 * 60 * 60_000;

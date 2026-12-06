@@ -8,6 +8,7 @@ import { normalizeFetchContentParams, type FetchContentParams } from "../fetch-p
 import { buildSearchErrorPlan } from "../render-search-error.ts";
 import type { DetailObject, ExtensionTheme, ToolNames } from "../extension-config.ts";
 import { renderSearchErrorPlan } from "../search-formatting.ts";
+import { prepareFetchRequest, runFetchRequest } from "./fetch-content-execution.ts";
 import {
   detailBoolean,
   detailNumber,
@@ -17,13 +18,6 @@ import {
   truncateDisplay,
   truncatePreview,
 } from "./result-details.ts";
-
-let fetchContentExecution: Promise<typeof import("./fetch-content-execution.ts")> | undefined;
-
-function loadFetchContentExecution(): Promise<typeof import("./fetch-content-execution.ts")> {
-  fetchContentExecution ??= import("./fetch-content-execution.ts");
-  return fetchContentExecution;
-}
 
 const FETCH_CONTENT_PARAMETERS = hostParams(
   obj({
@@ -223,7 +217,6 @@ export function registerFetchContentTool(
       ctx,
     ): Promise<AgentToolResult<DetailObject>> {
       rejectLegacyParamNames(Object.keys(params), ["forceClone", "answerModel"]);
-      const { prepareFetchRequest, runFetchRequest } = await loadFetchContentExecution();
       const prepared = await prepareFetchRequest(params);
       if ("result" in prepared) return prepared.result;
       const { request } = prepared;
