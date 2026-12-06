@@ -493,8 +493,8 @@ attach a separate coordinator to each child under
 touched. A child gets the same provider-native lanes as the main session for
 the same model (`nativeLaneSwitches`): a Codex child prepares with
 `codex-native-v2`, an admitted Anthropic child with `anthropic-native`, an
-admitted xAI child in `server-side` mode leaves compaction to xAI's foreground
-path, and every other model uses `text`. The child's provider scope is resolved
+admitted xAI child in `server-side` mode prepares with `xai-native`, and every
+other model uses `text`. The child's provider scope is resolved
 like the main session's (Anthropic auth mode, hashed Codex account); when its
 credentials cannot be read the native capability checks fail closed and the
 text lane serves the child. Children have no idle route. When a child's cut
@@ -526,12 +526,14 @@ child reattaches after cancel or resume.
 | ------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `text`             | `text`            | Any locally summarized model; summarizes the frozen prefix with the session model.                                                                   |
 | `anthropic-native` | `anthropicNative` | Combinations the foreground gate admits; on-demand native compaction on a separate lane, replayed byte-exact at the transport.                       |
+| `xai-native`       | `xaiNative`       | Admitted `grok-*` wire captures on `api.x.ai`; xAI `/responses/compact` on a separate lane, the persisted item replayed at the transport.            |
 | `codex-native-v2`  | `codexNative`     | Codex-owned models; registered by the Codex package. Prepares on a detached SSE lane from a frozen canonical request and installs only after commit. |
 
 Backends are created through the neutral registry (`registerBackendFactory`).
-The in-package `text` and `anthropic-native` factories are registered only when
-no factory exists for that ID, so a harness can register its own (for example
-with a scripted `fetch`) before the extension binds. Factories receive
+The in-package `text`, `anthropic-native` and `xai-native` factories are
+registered only when no factory exists for that ID, so a harness can register
+its own (for example with a scripted `fetch`) before the extension binds.
+Factories receive
 `{ ownerKey, ownerGeneration, providerScope }`.
 
 ### Diagnostics

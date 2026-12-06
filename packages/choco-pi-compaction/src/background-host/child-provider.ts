@@ -96,7 +96,9 @@ async function createChildAttachment(
 }
 
 export type ChildSpecRuntime = Pick<HostRuntime, "loaded" | "xaiMode" | "xaiGate"> &
-  Partial<Pick<HostRuntime, "journal" | "transitions" | "serverSide" | "foregroundGate">>;
+  Partial<
+    Pick<HostRuntime, "journal" | "transitions" | "serverSide" | "foregroundGate" | "xaiServerSide">
+  >;
 
 export function childOwnerSpec(
   rt: ChildSpecRuntime,
@@ -142,6 +144,8 @@ export function childOwnerSpec(
     },
     anthropicDisabled: () => rt.serverSide?.isDisabled(childSessionId) === true,
     anthropicGate: rt.foregroundGate,
+    xaiDisabled: () => rt.xaiServerSide?.isDisabled(childSessionId) === true,
+    xaiGate: rt.xaiGate,
   };
 }
 

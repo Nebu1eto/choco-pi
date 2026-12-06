@@ -200,6 +200,8 @@ test("selectBackendId follows the slot: no codex-native-v2 for an ineligible Cod
     },
     allowAnthropic: false,
     allowForeign: true,
+    allowXai: false,
+    xaiServerSide: false,
     report: () => {},
   };
   const both = new Map<string, Backend>([

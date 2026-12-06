@@ -6,7 +6,7 @@ import type { HostRuntime } from "./runtime.ts";
 
 export type NativeLaneSwitches = Pick<
   OwnerSpec,
-  "allowAnthropic" | "allowForeign" | "xaiServerSide"
+  "allowAnthropic" | "allowForeign" | "allowXai" | "xaiServerSide"
 >;
 
 export function nativeLaneSwitches(
@@ -16,6 +16,7 @@ export function nativeLaneSwitches(
   return {
     allowAnthropic: true,
     allowForeign: true,
+    allowXai: true,
     xaiServerSide:
       rt.xaiMode === "server-side" &&
       model.api === "openai-responses" &&

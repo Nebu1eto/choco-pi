@@ -24,6 +24,7 @@ interface ProfileEntry {
 
 const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "profile/extensions/anthropic-error-tool-results.ts",
+  "profile/extensions/anthropic-entitlement.ts",
   "profile/extensions/apex-provider.ts",
   "profile/extensions/autocomplete-anywhere.ts",
   "profile/extensions/cache-probe.ts",
@@ -43,6 +44,7 @@ const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "profile/extensions/model-context-cap.ts",
   "profile/extensions/model-controls.ts",
   "profile/extensions/multiplexer-images.ts",
+  "profile/extensions/mouse-escape-guard.ts",
   "profile/extensions/prompt-editor.ts",
   "profile/extensions/provider-usage.ts",
   "profile/extensions/review/index.ts",
@@ -55,6 +57,7 @@ const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "profile/extensions/session-bridge.ts",
   "profile/extensions/session-status.ts",
   "profile/extensions/stable-system-prompt.ts",
+  "profile/extensions/startup-header.ts",
   "profile/extensions/stats.ts",
   "profile/extensions/status-commands.ts",
   "profile/extensions/stop-control.ts",
@@ -63,6 +66,7 @@ const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "profile/extensions/usage-limit-policy.ts",
   "profile/extensions/verdict-block-render.ts",
   "profile/extensions/xai-search.ts",
+  "profile/extensions/xai-images.ts",
   "packages/choco-pi-web-search/extension.ts",
   "packages/choco-pi-shells/src/index.ts",
   "packages/choco-pi-hooks/src/extension.ts",
@@ -78,6 +82,8 @@ const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "packages/choco-pi-agent-browser/extensions/agent-browser/index.ts",
   "packages/choco-pi-computer-use/extensions/computer-use.ts",
   "packages/choco-pi-editor-context/src/context-extension.ts",
+  "packages/choco-pi-provider-google-antigravity/extensions/provider/index.ts",
+  "packages/choco-pi-provider-google-antigravity/extensions/web-search/index.ts",
 ]);
 
 const BUNDLER_RESOLUTION =

@@ -70,6 +70,7 @@ async function specFor(allowForeign: boolean, reports: string[]): Promise<Backen
     scope: { provider: "acme", baseUrl: MODEL.baseUrl, model: MODEL.id, authMode: "api-key" },
     allowAnthropic: false,
     allowForeign,
+    allowXai: false,
     report: (message) => reports.push(message),
   };
 }

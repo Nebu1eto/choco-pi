@@ -74,9 +74,9 @@ This page describes what choco-pi adds to Pi, grouped by area. [Common commands]
 - Compaction modes are set in `/preferences` under Session → Compaction:
   - **OpenAI compaction** uses OpenAI's remote compaction for the Codex transport and configured Responses providers. This profile's [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json) sets it to server-side.
   - **Anthropic compaction** defaults to server-side. It uses Anthropic's on-demand compaction only with OAuth on `api.anthropic.com`, for Fable 5+, Mythos 5+ and Preview, Opus 4.6+, Sonnet 4.6+, and Haiku 5.5+.
-  - **xAI compaction** defaults to server-side and uses xAI's `/responses/compact` for `grok-*` models on `api.x.ai`, with OAuth or an API key. It covers foreground compaction only.
+  - **xAI compaction** defaults to server-side and uses xAI's `/responses/compact` for `grok-*` models on `api.x.ai`, with OAuth or an API key. While the row stays server-side, background compaction runs this lane for Grok sessions; the foreground handler is the fallback.
 
-  If server-side compaction fails, choco-pi falls back to its local summary, which is reconciled with the retained messages. Background compaction is on by default. When it is on, it always runs the text lane, and runs each native lane (OpenAI and Anthropic) only while that vendor's row is set to server-side.
+  If server-side compaction fails, choco-pi falls back to its local summary, which is reconciled with the retained messages. Background compaction is on by default. When it is on, it always runs the text lane for any conversation model, and runs each native lane (OpenAI, Anthropic and xAI) only while that vendor's row is set to server-side.
 
 - The startup header shows the choco-pi logo, the choco-pi and Pi versions, and the key hints. Pi's model scope and its list of loaded resources are hidden unless you start with `--verbose`, but load problems such as skill collisions still show. `quietStartup: true` hides the header too.
 - New sessions are named automatically. `sessionAutoNameModel` selects the naming model (default `openai/gpt-6-luna`); set `sessionAutoName` to `false` to turn naming off.

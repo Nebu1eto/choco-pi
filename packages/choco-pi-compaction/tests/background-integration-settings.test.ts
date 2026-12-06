@@ -133,6 +133,7 @@ test("the Preferences switch writes chocoPi.backgroundCompaction and a project f
     const loaded = await loadEffectiveBackgroundSettings(location, {
       openaiServerSide: false,
       anthropicServerSide: false,
+      xaiServerSide: false,
     });
     assert.equal(loaded.source, sectionLocation);
     assert.equal(loaded.settings.enabled, true);
@@ -190,7 +191,11 @@ test("a structurally invalid legacy sidecar stays in place and still disables th
     const loaded = await loadAgentBackgroundSettings(agentDir);
     assert.equal(loaded.settings.enabled, false);
     assert.ok(loaded.diagnostic?.startsWith(legacy), loaded.diagnostic);
-    const lanes = deriveBackgroundLanes({ openaiServerSide: false, anthropicServerSide: false });
+    const lanes = deriveBackgroundLanes({
+      openaiServerSide: false,
+      anthropicServerSide: false,
+      xaiServerSide: false,
+    });
     await assert.rejects(
       writeGlobalBackgroundSettings(agentDir, { enabled: true, lanes }),
       (error) => error instanceof SidecarRefusedError,
@@ -246,7 +251,7 @@ for (const [name, settingsText] of [
       await writeFile(agentSettingsPath(agentDir), settingsText);
       const loaded = await loadEffectiveBackgroundSettings(
         { cwd: dir, agentDir, projectTrusted: false },
-        { openaiServerSide: false, anthropicServerSide: false },
+        { openaiServerSide: false, anthropicServerSide: false, xaiServerSide: false },
       );
       assert.equal(loaded.settings.enabled, false);
       assert.equal(backgroundCompactionActive(loaded.settings), false);
@@ -269,11 +274,19 @@ test("the vendor compaction rows derive the backend switches", () => {
   ];
   for (const [openaiServerSide, anthropicServerSide, codexNative, anthropicNative] of table) {
     assert.deepEqual(
-      deriveBackgroundLanes({ openaiServerSide, anthropicServerSide }),
-      { text: true, codexNative, anthropicNative },
+      deriveBackgroundLanes({ openaiServerSide, anthropicServerSide, xaiServerSide: true }),
+      { text: true, codexNative, anthropicNative, xaiNative: true },
       `openai=${openaiServerSide} anthropic=${anthropicServerSide}`,
     );
   }
+  assert.deepEqual(
+    deriveBackgroundLanes({
+      openaiServerSide: true,
+      anthropicServerSide: true,
+      xaiServerSide: false,
+    }),
+    { text: true, codexNative: true, anthropicNative: true, xaiNative: false },
+  );
 });
 
 test("with no sidecar the default switches are on and the native lanes follow the vendor rows", async () => {
@@ -281,13 +294,18 @@ test("with no sidecar the default switches are on and the native lanes follow th
     const defaults = await loadBackgroundSettings([join(dir, "absent.json")]);
     assert.equal(defaults.source, undefined);
     assert.equal(backgroundCompactionActive(defaults.settings), true, "on by default");
-    const lanes = deriveBackgroundLanes({ openaiServerSide: true, anthropicServerSide: true });
+    const lanes = deriveBackgroundLanes({
+      openaiServerSide: true,
+      anthropicServerSide: true,
+      xaiServerSide: true,
+    });
     const derived = withDerivedDefaultLanes(defaults, lanes).settings;
     assert.deepEqual(
       {
         text: derived.text,
         codexNative: derived.codexNative,
         anthropicNative: derived.anthropicNative,
+        xaiNative: derived.xaiNative,
       },
       lanes,
     );
@@ -314,7 +332,11 @@ test("the derived writer keeps other keys, skips unchanged files and refuses mal
   await withDir(async (dir) => {
     const agentDir = join(dir, "agent");
     const settingsPath = agentSettingsPath(agentDir);
-    const lanes = deriveBackgroundLanes({ openaiServerSide: true, anthropicServerSide: false });
+    const lanes = deriveBackgroundLanes({
+      openaiServerSide: true,
+      anthropicServerSide: false,
+      xaiServerSide: false,
+    });
     assert.equal(
       await writeGlobalBackgroundSettings(agentDir, { lanes, onlyIfExists: true }),
       false,
@@ -327,6 +349,7 @@ test("the derived writer keeps other keys, skips unchanged files and refuses mal
       text: true,
       codexNative: true,
       anthropicNative: false,
+      xaiNative: false,
       enabled: true,
     });
     assert.equal((await stat(settingsPath)).mode & 0o777, 0o600);
@@ -348,6 +371,7 @@ test("the derived writer keeps other keys, skips unchanged files and refuses mal
             enabled: true,
             prepareAt: 0.6,
             anthropicNative: false,
+            xaiNative: false,
             text: true,
             codexNative: true,
           },

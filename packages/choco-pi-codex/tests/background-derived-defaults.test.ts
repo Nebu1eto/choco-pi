@@ -44,7 +44,7 @@ test("no sidecar anywhere: the Codex lane follows responsesCompaction, like the 
   assert.deepEqual(off, { enabled: false, blockImages: false });
   const host = await loadEffectiveBackgroundSettings(
     { cwd, agentDir, projectTrusted: false },
-    { openaiServerSide: true, anthropicServerSide: false },
+    { openaiServerSide: true, anthropicServerSide: false, xaiServerSide: false },
   );
   assert.equal(host.source, undefined);
   assert.equal(host.settings.codexNative, true);
@@ -90,7 +90,7 @@ test("an invalid sidecar disables the lane with no Codex notice; the host owns t
   assert.deepEqual(resolved, { enabled: false, blockImages: false });
   const host = await loadEffectiveBackgroundSettings(
     { cwd, agentDir, projectTrusted: false },
-    { openaiServerSide: true, anthropicServerSide: false },
+    { openaiServerSide: true, anthropicServerSide: false, xaiServerSide: false },
   );
   assert.match(host.diagnostic ?? "", /not valid JSON/);
 

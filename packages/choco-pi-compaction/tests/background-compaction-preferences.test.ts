@@ -38,7 +38,7 @@ import { compactionEntries, createHost, type Host, reply } from "./host-boundary
 const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
 const ROW_ID = "backgroundCompaction.enabled";
 const ANTHROPIC_ROW_ID = "compactionAnthropic";
-const LOCAL_LANES = { text: true, codexNative: false, anthropicNative: false };
+const LOCAL_LANES = { text: true, codexNative: false, anthropicNative: false, xaiNative: false };
 const SWITCHED_OFF = {
   enabled: false,
   text: true,
@@ -352,7 +352,7 @@ test(
         async (rig) => {
           assert.deepEqual(
             await savedSection(agentDir),
-            { anthropicNative: true, text: true, codexNative: true },
+            { anthropicNative: true, text: true, codexNative: true, xaiNative: false },
             "session start moved the sidecar and re-derived its switches",
           );
           await toggle(rig, "on");
@@ -360,6 +360,7 @@ test(
             anthropicNative: true,
             text: true,
             codexNative: true,
+            xaiNative: false,
             enabled: true,
           });
         },

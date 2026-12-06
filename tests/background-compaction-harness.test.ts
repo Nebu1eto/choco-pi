@@ -423,11 +423,11 @@ function dryRunOptions(...args: string[]) {
 
 test("RPC probe: the xAI lane runs server-side with the text switch on by default", () => {
   assert.deepEqual(nativeLaneFor("xai"), {
-    backendId: undefined,
+    backendId: "xai-native",
     strategy: "xai-responses-compaction-v1",
     needsCapture: true,
     manualForeground: true,
-    foregroundOnly: true,
+    foregroundOnly: false,
   });
   assert.equal(logicSwitches("server-side", true).text, true, "text lane on by default");
   assert.equal(logicSwitches("server-side", false).text, false);

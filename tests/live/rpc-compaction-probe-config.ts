@@ -234,7 +234,7 @@ export function resolveCells(options: ProbeOptions): Cell[] {
 }
 
 export interface NativeLane {
-  readonly backendId: "anthropic-native" | "codex-native-v2" | undefined;
+  readonly backendId: "anthropic-native" | "codex-native-v2" | "xai-native" | undefined;
   readonly strategy:
     | "anthropic-compaction-on-demand-v1"
     | "openai-responses-compaction-v2"
@@ -255,11 +255,11 @@ export function nativeLaneFor(provider: string): NativeLane | undefined {
     };
   if (provider === "xai")
     return {
-      backendId: undefined,
+      backendId: "xai-native",
       strategy: "xai-responses-compaction-v1",
       needsCapture: true,
       manualForeground: true,
-      foregroundOnly: true,
+      foregroundOnly: false,
     };
   if (provider === "openai-codex")
     return {

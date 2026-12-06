@@ -29,12 +29,19 @@ export const BACKGROUND_COMPACTION_SETTINGS_LABEL = "background compaction";
 export const TEXT_BACKEND_SETTING_ID = "text";
 export const ANTHROPIC_BACKEND_SETTING_ID = "anthropic-native";
 export const CODEX_BACKEND_SETTING_ID = "codex-native-v2";
+export const XAI_BACKEND_SETTING_ID = "xai-native";
 
 const PROFILE_SETTINGS_PATH = fileURLToPath(
   new URL(`../../../../profile/extensions/${BACKGROUND_COMPACTION_SETTINGS_FILE}`, import.meta.url),
 );
 
-const LANE_SWITCH_KEYS = ["enabled", "text", "codexNative", "anthropicNative"] as const;
+const LANE_SWITCH_KEYS = [
+  "enabled",
+  "text",
+  "codexNative",
+  "anthropicNative",
+  "xaiNative",
+] as const;
 
 export interface LoadedBackgroundSettings {
   readonly settings: Readonly<BackgroundCompactionSettings>;
@@ -100,7 +107,10 @@ export async function writeGlobalBackgroundEnabled(
   await updateGlobalSidecar(agentDir, (current) => {
     const next: SettingsObject = { ...current, enabled };
     const anyBackendOn =
-      current?.text === true || current?.anthropicNative === true || current?.codexNative === true;
+      current?.text === true ||
+      current?.anthropicNative === true ||
+      current?.codexNative === true ||
+      current?.xaiNative === true;
     if (enabled && !anyBackendOn && current?.text === undefined) next.text = true;
     return next;
   });
@@ -109,12 +119,14 @@ export async function writeGlobalBackgroundEnabled(
 export interface VendorCompactionModes {
   readonly openaiServerSide: boolean;
   readonly anthropicServerSide: boolean;
+  readonly xaiServerSide: boolean;
 }
 
 export interface BackgroundLaneSwitches {
   readonly text: true;
   readonly codexNative: boolean;
   readonly anthropicNative: boolean;
+  readonly xaiNative: boolean;
 }
 
 export function deriveBackgroundLanes(modes: VendorCompactionModes): BackgroundLaneSwitches {
@@ -122,6 +134,7 @@ export function deriveBackgroundLanes(modes: VendorCompactionModes): BackgroundL
     text: true,
     codexNative: modes.openaiServerSide,
     anthropicNative: modes.anthropicServerSide,
+    xaiNative: modes.xaiServerSide,
   };
 }
 
@@ -158,6 +171,7 @@ export async function writeGlobalBackgroundSettings(
       text: update.lanes.text,
       codexNative: update.lanes.codexNative,
       anthropicNative: update.lanes.anthropicNative,
+      xaiNative: update.lanes.xaiNative,
     };
     if (update.enabled !== undefined) next.enabled = update.enabled;
     if (existing !== undefined && LANE_SWITCH_KEYS.every((key) => existing[key] === next[key])) {
@@ -323,7 +337,10 @@ export async function loadEffectiveBackgroundSettings(
 }
 
 export function backgroundCompactionActive(settings: BackgroundCompactionSettings): boolean {
-  return settings.enabled && (settings.text || settings.anthropicNative || settings.codexNative);
+  return (
+    settings.enabled &&
+    (settings.text || settings.anthropicNative || settings.codexNative || settings.xaiNative)
+  );
 }
 
 export function isBackendEnabled(
@@ -334,5 +351,6 @@ export function isBackendEnabled(
   if (backendId === TEXT_BACKEND_SETTING_ID) return settings.text;
   if (backendId === ANTHROPIC_BACKEND_SETTING_ID) return anthropicNativeEnabled(settings);
   if (backendId === CODEX_BACKEND_SETTING_ID) return settings.codexNative;
+  if (backendId === XAI_BACKEND_SETTING_ID) return settings.xaiNative;
   return false;
 }

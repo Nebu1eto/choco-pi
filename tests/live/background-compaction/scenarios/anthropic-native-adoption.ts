@@ -223,7 +223,7 @@ async function prepareDuringTurn(host: Host, sessionId: string): Promise<boolean
   host.setForegroundObserver(async (dispatch) => {
     if (dispatch.sessionId !== sessionId || dispatch.index !== 2 || requested) return;
     requested = true;
-    handle = await requestPreparation(host);
+    handle = await requestPreparation(host, undefined, "anthropic-native");
   });
   await host.session.prompt(
     withThinking(host, stepsPrompt(host, CAPTURE_REQUEST, 3, "HARNESS-NATIVE-CAPTURE-ACK")),

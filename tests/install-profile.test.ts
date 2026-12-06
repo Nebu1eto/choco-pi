@@ -137,11 +137,12 @@ type SidecarFixture = {
   sidecar?: string;
   responsesCompaction?: boolean;
   compactionAnthropic?: string;
+  compactionXai?: string;
 };
 
 async function sidecarFixture(
   context: TestContext,
-  { sidecar, responsesCompaction, compactionAnthropic }: SidecarFixture,
+  { sidecar, responsesCompaction, compactionAnthropic, compactionXai }: SidecarFixture,
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-sidecar-"));
   context.after(() => rm(root, { recursive: true, force: true }));
@@ -153,12 +154,11 @@ async function sidecarFixture(
   await writeFile(path.join(root, "profile", "choco-pi-codex.json"), JSON.stringify(codex), "utf8");
   await writeFile(path.join(root, "profile", "zentui.json"), "{}\n", "utf8");
   await mkdir(path.join(agentDir, "extensions"), { recursive: true });
-  if (compactionAnthropic !== undefined) {
-    await writeFile(
-      path.join(agentDir, "settings.json"),
-      JSON.stringify({ compactionAnthropic }),
-      "utf8",
-    );
+  const compaction: Record<string, string> = {};
+  if (compactionAnthropic !== undefined) compaction.compactionAnthropic = compactionAnthropic;
+  if (compactionXai !== undefined) compaction.compactionXai = compactionXai;
+  if (compactionAnthropic !== undefined || compactionXai !== undefined) {
+    await writeFile(path.join(agentDir, "settings.json"), JSON.stringify(compaction), "utf8");
   }
   const sidecarPath = path.join(agentDir, "extensions", "background-compaction.json");
   if (sidecar !== undefined) await writeFile(sidecarPath, sidecar, "utf8");
@@ -918,6 +918,7 @@ test("install migrates the background sidecar lanes and keeps the master switch"
     text: true,
     codexNative: true,
     anthropicNative: true,
+    xaiNative: true,
   });
   await assert.rejects(lstat(sidecarPath), { code: "ENOENT" });
   assert.equal(await readFile(`${sidecarPath}.migrated`, "utf8"), `${LEGACY_SIDECAR}\n`);
@@ -934,6 +935,7 @@ test("install derives the sidecar lanes from every vendor mode combination", asy
         sidecar: JSON.stringify({ enabled: false, text: false, maxQueued: 7 }),
         responsesCompaction: openaiServerSide,
         compactionAnthropic: anthropicServerSide ? "server-side" : "choco-pi",
+        compactionXai: "server-side",
       });
 
       await installProfile({ root, agentDir });
@@ -941,6 +943,7 @@ test("install derives the sidecar lanes from every vendor mode combination", asy
       const lanes = deriveBackgroundLanes({
         openaiServerSide,
         anthropicServerSide,
+        xaiServerSide: true,
       });
       assert.deepEqual(await backgroundSection(agentDir), {
         enabled: false,
@@ -949,6 +952,7 @@ test("install derives the sidecar lanes from every vendor mode combination", asy
       });
       assert.equal(lanes.codexNative, openaiServerSide);
       assert.equal(lanes.anthropicNative, anthropicServerSide);
+      assert.equal(lanes.xaiNative, true);
     }
   }
 });

@@ -23,6 +23,7 @@ export const SWITCH_ONLY_LIVE_MODELS: readonly string[] = ["xai/grok-4.6"];
 export const LIVE_EXPECTATIONS: ExpectationTable = {
   "text-boundary-adoption": { requests: 7, inputTokens: 220_000, outputTokens: 12_000 },
   "anthropic-native-adoption": { requests: 8, inputTokens: 260_000, outputTokens: 24_000 },
+  "xai-native-adoption": { requests: 8, inputTokens: 260_000, outputTokens: 24_000 },
   "idle-input-adoption": { requests: 3, inputTokens: 90_000, outputTokens: 8_000 },
   "manual-background-compaction": { requests: 8, inputTokens: 220_000, outputTokens: 14_000 },
   "manual-background-compaction-large": {

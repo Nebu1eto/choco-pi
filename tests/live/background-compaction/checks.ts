@@ -26,7 +26,11 @@ export type ObservedCheck =
   | "context-window-displayed"
   | "context-window-preset-change"
   | "compaction-point"
-  | "lane-journal";
+  | "lane-journal"
+  | "lane-request"
+  | "committed-checkpoint"
+  | "replay"
+  | "adoption-signal";
 export type HarnessCheck = "no-secret-leak" | "no-abort" | "zero-network" | "live-accepted";
 export type CheckName = ObservedCheck | HarnessCheck;
 

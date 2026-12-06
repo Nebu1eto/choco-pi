@@ -10,6 +10,7 @@ import {
   CODEX_BACKEND_SETTING_ID,
   isBackendEnabled,
   TEXT_BACKEND_SETTING_ID,
+  XAI_BACKEND_SETTING_ID,
 } from "../background/settings.ts";
 import {
   isFunction,
@@ -27,7 +28,7 @@ const BUILT_IN_BACKEND_IDS: ReadonlySet<string> = new Set([
   TEXT_BACKEND_SETTING_ID,
   ANTHROPIC_BACKEND_SETTING_ID,
   CODEX_BACKEND_SETTING_ID,
-  "xai-native",
+  XAI_BACKEND_SETTING_ID,
 ]);
 
 /** Handler signature for intercepting foreground `session_before_compact` events. */

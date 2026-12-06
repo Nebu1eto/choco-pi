@@ -30,6 +30,7 @@ function isPending(coordinator: Coordinator): boolean {
 export async function requestPreparation(
   host: Host,
   lookup: () => Coordinator | undefined = () => host.mainCoordinator(),
+  backendId?: string,
 ): Promise<PreparationHandle | undefined> {
   const coordinator = lookup();
   if (!coordinator) {
@@ -38,7 +39,10 @@ export async function requestPreparation(
   }
   const handle = { coordinator, generation: coordinator.ownerGeneration, lookup };
   host.observeCoordinators();
-  const requested = await coordinator.requestPreparation({ trigger: "threshold" });
+  const requested = await coordinator.requestPreparation({
+    trigger: "threshold",
+    backendId,
+  });
   assertSameOwner(host, handle);
   host.recorder.record("preparation-request", requested);
   return handle;

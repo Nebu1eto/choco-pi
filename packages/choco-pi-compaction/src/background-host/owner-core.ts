@@ -10,7 +10,9 @@ import {
   legalCutEntries,
   selectCapture,
 } from "../anthropic/backend.ts";
-import { capturesFor, type WireCapture } from "../anthropic/capture.ts";
+import { capturesFor } from "../anthropic/capture.ts";
+import { xaiCapturesFor, type XaiWireCapture } from "../xai/capture.ts";
+import { resolveXaiEntryCut, selectXaiCapture, XAI_BACKEND_ID } from "../xai/backend.ts";
 import type {
   CandidateState,
   CoordinatorStatus,
@@ -187,12 +189,14 @@ export async function createOwnerCore(
 const NATIVE_LANE_PROVIDERS: ReadonlyMap<string, LaneProvider> = new Map([
   [ANTHROPIC_BACKEND_ID, "anthropic"],
   [CODEX_BACKEND_SETTING_ID, "codex"],
+  [XAI_BACKEND_ID, "xai"],
 ]);
 
 export function laneIdOf(backendId: string): LaneId | undefined {
   if (backendId === TEXT_BACKEND_ID) return "text";
   if (backendId === ANTHROPIC_BACKEND_ID) return "anthropic-native";
   if (backendId === CODEX_BACKEND_SETTING_ID) return "codex-native-v2";
+  if (backendId === XAI_BACKEND_ID) return "xai-native";
   return undefined;
 }
 
@@ -210,9 +214,15 @@ export function opaqueBlockFor(
 
 function cutSaltOf(state: OwnerCoreState, backendId: string): string {
   const keep = keepRecentTokens(state.spec);
-  if (backendId !== ANTHROPIC_BACKEND_ID) return `keep=${keep}`;
-  const capture = capturesFor(state.spec.sessionId).at(-1);
-  return `keep=${keep}|capture=${capture?.sequence ?? "none"}`;
+  if (backendId === ANTHROPIC_BACKEND_ID) {
+    const capture = capturesFor(state.spec.sessionId).at(-1);
+    return `keep=${keep}|capture=${capture?.sequence ?? "none"}`;
+  }
+  if (backendId === XAI_BACKEND_ID) {
+    const capture = xaiCapturesFor(state.spec.sessionId).at(-1);
+    return `keep=${keep}|capture=${capture?.sequence ?? "none"}`;
+  }
+  return `keep=${keep}`;
 }
 
 function providerOfLane(state: OwnerCoreState, backendId: string): LaneProvider | undefined {
@@ -387,8 +397,9 @@ function freezeFresh(
     keepRecentTokens: keepRecentTokens(state.spec),
   });
   if (isSnapshotRefusal(base)) return base;
-  if (context.backendId !== ANTHROPIC_BACKEND_ID) return base;
-  return legalAnthropicCut(state, base, context);
+  if (context.backendId === ANTHROPIC_BACKEND_ID) return legalAnthropicCut(state, base, context);
+  if (context.backendId === XAI_BACKEND_ID) return legalXaiCut(state, base, context);
+  return base;
 }
 
 function legalAnthropicCut(
@@ -418,11 +429,55 @@ function legalAnthropicCut(
     : refusedCut("cut-not-reproducible", true);
 }
 
-function branchExtendsCapture(capture: WireCapture, entries: readonly SessionEntry[]): boolean {
+function branchExtendsCapture(
+  capture: { readonly mapping?: { readonly projection: readonly { readonly entryId: string }[] } },
+  entries: readonly SessionEntry[],
+): boolean {
   const tail = capture.mapping?.projection.at(-1)?.entryId;
   if (tail === undefined) return false;
   const position = entries.findIndex((entry) => entry.id === tail);
   return position >= 0 && position + 1 < entries.length;
+}
+
+function newestLegalXaiCutEntry(
+  capture: XaiWireCapture,
+  preferredCutEntryId: string,
+  options: { readonly branchExtendsCapture?: boolean } = {},
+): string {
+  const projection = capture.mapping?.projection ?? [];
+  const preferred = projection.findIndex((ref) => ref.entryId === preferredCutEntryId);
+  const start = preferred >= 0 ? preferred : projection.length - 1;
+  for (let index = start; index >= 0; index--) {
+    const entryId = projection[index]?.entryId;
+    if (entryId === undefined) continue;
+    const cut = resolveXaiEntryCut(capture, entryId);
+    if (!cut.ok) continue;
+    if (cut.projectedSuccessor !== undefined || options.branchExtendsCapture === true) {
+      return entryId;
+    }
+  }
+  return "defer";
+}
+
+function legalXaiCut(
+  state: OwnerCoreState,
+  base: PrefixSnapshot,
+  context: SnapshotContext,
+): PrefixSnapshot | SnapshotRefusal {
+  const capture = selectXaiCapture(
+    xaiCapturesFor(state.spec.sessionId),
+    base.cutEntryId,
+    context.providerScope,
+  );
+  if (capture === undefined) return base;
+  const legal = newestLegalXaiCutEntry(capture, base.cutEntryId, {
+    branchExtendsCapture: branchExtendsCapture(capture, context.entries),
+  });
+  if (legal === "defer") return refusedCut("no-legal-cut", true);
+  if (legal === base.cutEntryId) return base;
+  const exact = freezeAt(state, context.entries, legal, context);
+  if (exact !== undefined) return exact;
+  return refusedCut("cut-not-reproducible", true);
 }
 
 function refusedCut(
@@ -547,8 +602,11 @@ export function thresholdLane(input: {
   readonly status: CoordinatorStatus;
 }): string {
   const { selected, backendIds, hasAnthropicCapture, status } = input;
-  if (selected !== ANTHROPIC_BACKEND_ID || !backendIds.includes(TEXT_BACKEND_ID)) return selected;
-  if (input.anthropicDisabled === true || !hasAnthropicCapture) return TEXT_BACKEND_ID;
+  const native = selected === ANTHROPIC_BACKEND_ID || selected === XAI_BACKEND_ID;
+  if (!native || !backendIds.includes(TEXT_BACKEND_ID)) return selected;
+  if (selected === ANTHROPIC_BACKEND_ID) {
+    if (input.anthropicDisabled === true || !hasAnthropicCapture) return TEXT_BACKEND_ID;
+  }
   const refusedHere =
     status.state === "failed" &&
     status.backendId === selected &&

@@ -74,6 +74,7 @@ import { createXaiForegroundCompactHandler } from "../xai/foreground.ts";
 import {
   DEFAULT_XAI_COMPACTION_MODE,
   type XaiCompactionMode,
+  readXaiCompactionMode,
   writeXaiCompactionMode,
 } from "../xai/mode.ts";
 import {
@@ -618,10 +619,12 @@ async function lanesFor(
   rt: HostRuntime,
   location: SettingsLocation,
   anthropicMode: AnthropicCompactionMode,
+  xaiMode: XaiCompactionMode,
 ): Promise<BackgroundLaneSwitches> {
   return deriveBackgroundLanes({
     openaiServerSide: await codexServerSide(rt, location),
     anthropicServerSide: anthropicMode === "server-side",
+    xaiServerSide: xaiMode === "server-side",
   });
 }
 
@@ -676,10 +679,13 @@ async function syncLanesAtSessionStart(
   const readMode = rt.options.anthropic?.readMode ?? readAnthropicCompactionMode;
   const openaiServerSide = rt.readState().codexCompaction?.responsesCompaction ?? false;
   const anthropicMode = await readMode(location.agentDir);
+  const readXaiMode = rt.options.xai?.readMode ?? readXaiCompactionMode;
+  const xaiMode = await readXaiMode(location.agentDir);
   if (!current()) return;
   const lanes = deriveBackgroundLanes({
     openaiServerSide,
     anthropicServerSide: anthropicMode === "server-side",
+    xaiServerSide: xaiMode === "server-side",
   });
   try {
     await writeGlobalBackgroundSettings(location.agentDir, { lanes, onlyIfExists: true });
@@ -702,7 +708,7 @@ async function applyEnabled(
     const location = locationOf(change.commandCtx);
     await writeGlobalBackgroundSettings(location.agentDir, {
       enabled: change.enabled,
-      lanes: await lanesFor(rt, location, rt.anthropicMode),
+      lanes: await lanesFor(rt, location, rt.anthropicMode, rt.xaiMode),
     });
     const ctx = rt.parent?.ctx;
     if (ctx === undefined) return;
@@ -728,7 +734,7 @@ async function applyAnthropicMode(
     if (lifecycle === rt.lifecycle) rt.anthropicMode = change.mode;
     try {
       await writeGlobalBackgroundSettings(location.agentDir, {
-        lanes: await lanesFor(rt, location, change.mode),
+        lanes: await lanesFor(rt, location, change.mode, rt.xaiMode),
         onlyIfExists: true,
       });
     } catch (cause) {
@@ -763,6 +769,14 @@ async function applyXaiMode(
     const lifecycle = rt.lifecycle;
     await writeXaiCompactionMode(location.agentDir, change.mode);
     if (lifecycle === rt.lifecycle) rt.xaiMode = change.mode;
+    try {
+      await writeGlobalBackgroundSettings(location.agentDir, {
+        lanes: await lanesFor(rt, location, rt.anthropicMode, change.mode),
+        onlyIfExists: true,
+      });
+    } catch (cause) {
+      rt.notify(change.commandCtx, `backend switches not updated: ${errorText(cause)}`);
+    }
     const ctx = rt.parent?.ctx;
     if (ctx === undefined) return;
     await startMainSession(rt, ctx, { reloadSettings: true, childProvider: change.childProvider });

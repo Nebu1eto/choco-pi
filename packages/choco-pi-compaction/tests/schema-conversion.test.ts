@@ -112,7 +112,7 @@ test("in-process numbers stay finite and bounded as TypeBox required", () => {
 
 test("settings: integer, exclusive-bound and optional rules are unchanged", () => {
   const full = parsedRecord(
-    `{"enabled":true,"text":true,"codexNative":false,"anthropicNative":false,"maxConcurrent":2,"maxQueued":32,"maxAttempts":2,"retryBaseMs":1000,"cooldownMs":60000,"prepareAt":0.7,"hysteresis":0.1,"minReductionTokens":1024,"reserveTokens":8192,"maxInputTokens":1000000,"maxOutputTokens":8192,"maxResultBytes":1048576,"timeoutMs":120000,"countTokens":true}`,
+    `{"enabled":true,"text":true,"codexNative":false,"anthropicNative":false,"xaiNative":false,"maxConcurrent":2,"maxQueued":32,"maxAttempts":2,"retryBaseMs":1000,"cooldownMs":60000,"prepareAt":0.7,"hysteresis":0.1,"minReductionTokens":1024,"reserveTokens":8192,"maxInputTokens":1000000,"maxOutputTokens":8192,"maxResultBytes":1048576,"timeoutMs":120000,"countTokens":true}`,
   );
   assert.ok(isBackgroundCompactionSettings(full));
   assert.ok(!isBackgroundCompactionSettings({ ...full, maxQueued: 0 }));

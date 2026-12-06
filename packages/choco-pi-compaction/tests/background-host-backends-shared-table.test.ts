@@ -10,6 +10,7 @@ import {
 import type { Backend } from "../src/background/contract.ts";
 import { CODEX_BACKEND_SETTING_ID, parseBackgroundSettings } from "../src/background/settings.ts";
 import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
+import { XAI_BACKEND_ID } from "../src/xai/backend.ts";
 import type { CodexCompactionSnapshot } from "../src/ownership.ts";
 import { isFunction, readProperty, type RuntimeValue } from "../src/guards.ts";
 
@@ -62,6 +63,8 @@ test("a second module copy resolves the text backend registered by the first", a
     },
     allowAnthropic: false,
     allowForeign: false,
+    allowXai: false,
+    xaiServerSide: false,
     report: (message) => reports.push(message),
   };
   const options = { createTextSummarizer: () => undefined };
@@ -75,10 +78,13 @@ test("a second module copy resolves the text backend registered by the first", a
   assert.ok(backends.has(TEXT_BACKEND_ID));
 });
 
-function stubBackend(id: string): Backend {
+function stubBackend(id: string, supported = false): Backend {
   return {
     id,
-    capability: () => Promise.resolve({ supported: false, reason: "unsupported" }),
+    capability: () =>
+      supported
+        ? Promise.resolve({ supported: true })
+        : Promise.resolve({ supported: false, reason: "unsupported" }),
     isLegalCut: () => ({ legal: false, reason: "unsupported" }),
     prepare: () => Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
   };
@@ -121,6 +127,8 @@ test("a Codex transport selects the text lane with native off and the Codex lane
     },
     allowAnthropic: false,
     allowForeign: true,
+    allowXai: false,
+    xaiServerSide: false,
     report: (message) => reports.push(message),
   });
   const both = new Map<string, Backend>([
@@ -143,6 +151,69 @@ test("a Codex transport selects the text lane with native off and the Codex lane
     await selectBackendId(specFor(undefined), both),
     CODEX_BACKEND_SETTING_ID,
     "no loaded Codex configuration keeps the Codex abstention",
+  );
+  assert.deepEqual(reports, []);
+});
+
+const GROK_MODEL: Model<Api> = {
+  ...MODEL,
+  id: "grok-4.7",
+  name: "Grok 4.7",
+  api: "openai-responses",
+  provider: "xai",
+  baseUrl: "https://api.x.ai/v1",
+};
+
+test("an xAI server-side session selects the xai-native lane when supported, else falls back", async () => {
+  const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
+  const reports: string[] = [];
+  const specFor = (xaiServerSide: boolean): BackendOwnerSpec => ({
+    ownerKey: "main-session:xai-test",
+    ownerGeneration: 1,
+    sessionId: "session-xai-test",
+    model: GROK_MODEL,
+    modelRegistry: new ModelRegistry(runtime),
+    thinkingLevel: "off",
+    retryPolicy: undefined,
+    codexCompaction: undefined,
+    settings: parseBackgroundSettings(
+      JSON.stringify({ enabled: true, text: true, anthropicNative: false, xaiNative: true }),
+      "test",
+    ).settings,
+    scope: {
+      provider: "xai",
+      baseUrl: "https://api.x.ai/v1",
+      model: "grok-4.7",
+      authMode: "oauth",
+    },
+    allowAnthropic: false,
+    allowForeign: true,
+    allowXai: true,
+    xaiServerSide,
+    report: (message) => reports.push(message),
+  });
+  const lanes = new Map<string, Backend>([
+    [TEXT_BACKEND_ID, stubBackend(TEXT_BACKEND_ID)],
+    [XAI_BACKEND_ID, stubBackend(XAI_BACKEND_ID, true)],
+  ]);
+  assert.equal(await selectBackendId(specFor(true), lanes), XAI_BACKEND_ID);
+  assert.equal(
+    await selectBackendId(specFor(false), lanes),
+    TEXT_BACKEND_ID,
+    "choco-pi mode keeps the local background lane",
+  );
+  const cooling = new Map<string, Backend>([
+    [TEXT_BACKEND_ID, stubBackend(TEXT_BACKEND_ID)],
+    [XAI_BACKEND_ID, stubBackend(XAI_BACKEND_ID)],
+  ]);
+  assert.equal(
+    await selectBackendId(specFor(true), cooling),
+    TEXT_BACKEND_ID,
+    "an unsupported xAI lane falls back to the text lane",
   );
   assert.deepEqual(reports, []);
 });

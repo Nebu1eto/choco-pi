@@ -13,7 +13,7 @@ import {
   type ExtensionAPI,
   type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { arr, compile, lit, obj, oneOf, str, union } from "@earendil-works/pi-schema";
+import { arr, compile, lit, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 
 import {
@@ -21,6 +21,7 @@ import {
   freezeJson,
   type NativeProviderLookup,
   type WireKey,
+  WireMappingSchema,
   wireKey,
   type WireMapping,
 } from "../anthropic/capture.ts";
@@ -30,7 +31,7 @@ import {
   JsonRecordSchema,
   withJsonValueDefs,
 } from "../background/contract.ts";
-import { isString, nonEmptyStr } from "../guards.ts";
+import { finiteInt, hasProperty, isString, nonEmptyStr, nonNegative } from "../guards.ts";
 import { isXaiDetails } from "./details.ts";
 import { overlayNativeProvider } from "../shared/native-overlay.ts";
 import {
@@ -255,6 +256,31 @@ export interface XaiWireCapture {
   readonly bodyText: string;
   readonly body: XaiWireBody;
   readonly mapping: WireMapping | undefined;
+}
+
+const XaiWireCaptureSchema = withJsonValueDefs(
+  obj(
+    {
+      schemaVersion: lit(1),
+      sessionId: nonEmptyStr(),
+      sequence: finiteInt(0),
+      capturedAt: nonNegative(),
+      provider: nonEmptyStr(),
+      modelId: nonEmptyStr(),
+      baseUrl: str(),
+      endpoint: str(),
+      status: finiteInt(),
+      bodyText: str(),
+      body: xaiWireBody,
+      mapping: opt(WireMappingSchema),
+    },
+    { open: true },
+  ),
+);
+const isXaiWireCaptureFields = compile(XaiWireCaptureSchema).check;
+
+export function isXaiWireCapture<T>(value: T): value is T & XaiWireCapture {
+  return isXaiWireCaptureFields(value) && hasProperty(value, "mapping");
 }
 
 export interface XaiTransportRequest {

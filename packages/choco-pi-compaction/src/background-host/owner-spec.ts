@@ -60,6 +60,7 @@ export interface OwnerSpec {
   readonly isOwnerCurrent: () => boolean;
   readonly allowAnthropic: boolean;
   readonly allowForeign: boolean;
+  readonly allowXai: boolean;
   readonly xaiServerSide?: boolean;
   readonly report: (message: string) => void;
   readonly journal: (record: LaneRecordInput) => void;
@@ -71,4 +72,6 @@ export interface OwnerSpec {
   ) => void;
   readonly anthropicDisabled: () => boolean;
   readonly anthropicGate?: AnthropicCapabilityGate;
+  readonly xaiDisabled: () => boolean;
+  readonly xaiGate?: AnthropicCapabilityGate;
 }

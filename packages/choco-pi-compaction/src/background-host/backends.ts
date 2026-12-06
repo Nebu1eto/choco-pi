@@ -5,6 +5,10 @@ import {
 } from "../anthropic/backend.ts";
 import { AnthropicCapabilityGate } from "../anthropic/capability.ts";
 import { capturesFor } from "../anthropic/capture.ts";
+import { createXaiCapabilityGate } from "../xai/capability.ts";
+import { xaiCapturesFor } from "../xai/capture.ts";
+import { selectXaiCapture, XAI_BACKEND_ID } from "../xai/backend.ts";
+import { xaiBackendFactory } from "../xai/native-backend.ts";
 import type { ModelBudget } from "../budget.ts";
 import type {
   Backend,
@@ -49,10 +53,11 @@ export type BackendOwnerSpec = Pick<
   | "scope"
   | "allowAnthropic"
   | "allowForeign"
+  | "allowXai"
   | "xaiServerSide"
   | "report"
 > &
-  Partial<Pick<OwnerSpec, "anthropicDisabled" | "anthropicGate">>;
+  Partial<Pick<OwnerSpec, "anthropicDisabled" | "anthropicGate" | "xaiDisabled" | "xaiGate">>;
 
 interface OwnerBackendInputs {
   readonly spec: BackendOwnerSpec;
@@ -173,15 +178,39 @@ const defaultAnthropicBackendFactory: BackendFactory = anthropicBackendFactory((
   };
 });
 
+const defaultXaiBackendFactory: BackendFactory = xaiBackendFactory((context) => {
+  const { spec, options } = ownerInputs(context);
+  const registry = spec.modelRegistry;
+  const sessionId = spec.sessionId;
+  const clock = options.clock;
+  return {
+    gate:
+      spec.xaiGate ??
+      createXaiCapabilityGate({
+        cooldownMs: spec.settings.cooldownMs,
+        now: clock === undefined ? undefined : () => clock.now(),
+      }),
+    resolveModel: (scope) => registry.find(scope.provider, scope.model),
+    resolveAuth: (model) => registry.getApiKeyAndHeaders(model),
+    findCapture: (snapshot) =>
+      selectXaiCapture(xaiCapturesFor(sessionId), snapshot.cutEntryId, snapshot.providerScope),
+    fetch: options.xai?.fetch,
+    now: clock === undefined ? undefined : () => clock.now(),
+    disabled: spec.xaiDisabled,
+  };
+});
+
 export function registerDefaultBackendFactories(): void {
   registerBackendFactory(TEXT_BACKEND_ID, defaultTextBackendFactory);
   registerBackendFactory(ANTHROPIC_BACKEND_ID, defaultAnthropicBackendFactory);
+  registerBackendFactory(XAI_BACKEND_ID, defaultXaiBackendFactory);
 }
 
 function isBackendAllowed(spec: BackendOwnerSpec, id: string): boolean {
   if (!isCompactionBackendEnabled(id, spec.settings)) return false;
   if (id === TEXT_BACKEND_ID) return true;
   if (id === ANTHROPIC_BACKEND_ID) return spec.allowAnthropic;
+  if (id === XAI_BACKEND_ID) return spec.allowXai;
   return spec.allowForeign;
 }
 
@@ -241,7 +270,13 @@ export async function selectBackendId(
   if (resolveOwner({ model: spec.model }, spec.codexCompaction) === "codex-native") {
     return backends.has(CODEX_BACKEND_SETTING_ID) ? CODEX_BACKEND_SETTING_ID : undefined;
   }
-  if (spec.xaiServerSide === true) return undefined;
+  if (spec.xaiServerSide === true) {
+    const xai = backends.get(XAI_BACKEND_ID);
+    if (xai !== undefined) {
+      const verdict = await xai.capability(spec.scope);
+      if (verdict.supported) return XAI_BACKEND_ID;
+    }
+  }
   const anthropic = backends.get(ANTHROPIC_BACKEND_ID);
   if (anthropic !== undefined) {
     try {

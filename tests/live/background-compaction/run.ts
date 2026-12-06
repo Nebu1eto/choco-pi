@@ -28,12 +28,14 @@ import {
   scenario as restart,
 } from "./scenarios/restart-recovery.ts";
 import { scenario as textBoundary } from "./scenarios/text-boundary-adoption.ts";
+import { scenario as xaiNative } from "./scenarios/xai-native-adoption.ts";
 import { scenario as xaiForeground } from "./scenarios/xai-foreground-compaction.ts";
 import type { Host, PendingScenario, Scenario } from "./scenarios/types.ts";
 
 const SCENARIOS: readonly Scenario[] = [
   textBoundary,
   anthropicNative,
+  xaiNative,
   idleInput,
   restart,
   arbitration,

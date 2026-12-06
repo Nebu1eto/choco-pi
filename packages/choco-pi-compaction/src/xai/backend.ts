@@ -30,6 +30,7 @@ import { isXaiDetails, XAI_STRATEGY, type XaiDetails } from "./details.ts";
 import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
 
 export const MAX_XAI_COMPACTION_INSTRUCTIONS = 16_384;
+export const XAI_BACKEND_ID = "xai-native";
 
 export const DEFAULT_XAI_COMPACTION_INSTRUCTIONS = [
   "Compact this coding agent session so the work can continue without the original messages.",
@@ -129,6 +130,24 @@ export function xaiCaptureMatchesScope(capture: XaiWireCapture, scope: ProviderS
     scope.baseUrl !== undefined &&
     normalizeBaseUrl(capture.baseUrl) === normalizeBaseUrl(scope.baseUrl)
   );
+}
+
+export function selectXaiCapture(
+  captures: readonly XaiWireCapture[],
+  cutEntryId: string,
+  scope: ProviderScope,
+): XaiWireCapture | undefined {
+  for (let index = captures.length - 1; index >= 0; index--) {
+    const capture = captures[index];
+    if (
+      capture?.status === 200 &&
+      xaiCaptureMatchesScope(capture, scope) &&
+      capture.mapping?.projection.some((ref) => ref.entryId === cutEntryId) === true
+    ) {
+      return capture;
+    }
+  }
+  return undefined;
 }
 
 export interface CompactInput {

@@ -5,6 +5,7 @@ import { parseJsonValue, type JsonData } from "@choco-pi/shared/json";
 import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
 
 import { readAnthropicCompactionMode } from "../../packages/choco-pi-compaction/src/anthropic/mode.ts";
+import { readXaiCompactionMode } from "../../packages/choco-pi-compaction/src/xai/mode.ts";
 import {
   deriveBackgroundLanes,
   globalBackgroundSettingsPath,
@@ -75,9 +76,11 @@ export async function migrateBackgroundCompactionSidecar(
     return { target, action: "skipped" };
   }
   const anthropicServerSide = (await readAnthropicCompactionMode(agentDir)) === "server-side";
+  const xaiServerSide = (await readXaiCompactionMode(agentDir)) === "server-side";
   const lanes = deriveBackgroundLanes({
     openaiServerSide,
     anthropicServerSide,
+    xaiServerSide,
   });
   try {
     const changed = await writeGlobalBackgroundSettings(agentDir, {

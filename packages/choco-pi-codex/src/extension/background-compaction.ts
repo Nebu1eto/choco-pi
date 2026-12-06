@@ -17,6 +17,7 @@ import { ownerKeyFor } from "../../../choco-pi-compaction/src/ownership.ts";
 import { registerSessionNativeRefresher } from "../../../choco-pi-compaction/src/background-host/native-refresh.ts";
 import { loadEffectiveBackgroundSettings } from "../../../choco-pi-compaction/src/background/settings.ts";
 import { readAnthropicCompactionMode } from "../../../choco-pi-compaction/src/anthropic/mode.ts";
+import { readXaiCompactionMode } from "../../../choco-pi-compaction/src/xai/mode.ts";
 import {
   appendLaneRecord,
   type LaneAppend,
@@ -134,6 +135,7 @@ export async function resolveCodexBackgroundSettings(
     {
       openaiServerSide,
       anthropicServerSide: (await readAnthropicCompactionMode(agentDir)) === "server-side",
+      xaiServerSide: (await readXaiCompactionMode(agentDir)) === "server-side",
     },
   );
   if (!loaded.settings.enabled || !loaded.settings.codexNative) {

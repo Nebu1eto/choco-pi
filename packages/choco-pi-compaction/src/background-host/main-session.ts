@@ -106,7 +106,11 @@ async function reloadMainSettings(
   if (generation !== rt.lifecycle) return false;
   rt.loaded = withDerivedDefaultLanes(
     loaded,
-    deriveBackgroundLanes({ openaiServerSide, anthropicServerSide: mode === "server-side" }),
+    deriveBackgroundLanes({
+      openaiServerSide,
+      anthropicServerSide: mode === "server-side",
+      xaiServerSide: xaiMode === "server-side",
+    }),
   );
   rt.anthropicMode = mode;
   rt.xaiMode = xaiMode;
@@ -380,6 +384,8 @@ function mainOwnerSpec(
     },
     anthropicDisabled: () => rt.serverSide.isDisabled(session.sessionId),
     anthropicGate: rt.foregroundGate,
+    xaiDisabled: () => rt.xaiServerSide.isDisabled(session.sessionId),
+    xaiGate: rt.xaiGate,
   };
 }
 

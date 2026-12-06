@@ -74,9 +74,9 @@
 - compaction 방식은 `/preferences`의 Session → Compaction에서 정합니다.
   - **OpenAI compaction**은 Codex 전송과 설정된 Responses 공급자에서 OpenAI 원격 compaction을 씁니다. 이 프로필의 [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json)은 이 값을 server-side로 설정합니다.
   - **Anthropic compaction**의 기본값은 server-side입니다. Anthropic on-demand compaction은 `api.anthropic.com`에 OAuth로 접속했을 때, Fable 5+, Mythos 5+와 Preview, Opus 4.6+, Sonnet 4.6+, Haiku 5.5+에서만 씁니다.
-  - **xAI compaction**의 기본값도 server-side이며, `api.x.ai`의 `grok-*` 모델에서 OAuth나 API 키로 xAI `/responses/compact`를 씁니다. 포그라운드 compaction에만 적용됩니다.
+  - **xAI compaction**의 기본값도 server-side이며, `api.x.ai`의 `grok-*` 모델에서 OAuth나 API 키로 xAI `/responses/compact`를 씁니다. 해당 행이 server-side로 남아 있는 동안 백그라운드 compaction이 Grok 세션에서 이 레인을 실행하고, 포그라운드 핸들러는 남은 경로입니다.
 
-  server-side compaction이 실패하면 choco-pi는 로컬 요약으로 대신하며, 이 요약은 요약하지 않고 남긴 메시지와 대조해 만듭니다. 백그라운드 compaction은 기본으로 켜져 있습니다. 켜져 있으면 텍스트 레인은 항상 실행되고, 네이티브 레인(OpenAI, Anthropic)은 해당 공급자 행이 server-side로 설정되어 있을 때만 실행됩니다.
+  server-side compaction이 실패하면 choco-pi는 로컬 요약으로 대신하며, 이 요약은 요약하지 않고 남긴 메시지와 대조해 만듭니다. 백그라운드 compaction은 기본으로 켜져 있습니다. 켜져 있으면 텍스트 레인은 모든 대화 모델에서 항상 실행되고, 네이티브 레인(OpenAI, Anthropic, xAI)은 해당 공급자 행이 server-side로 설정되어 있을 때만 실행됩니다.
 
 - 시작 헤더에는 choco-pi 로고, choco-pi와 Pi 버전, 단축키 안내가 나옵니다. Pi의 모델 범위와 불러온 리소스 목록은 `--verbose`로 시작할 때만 보이며, 스킬 충돌 같은 로딩 문제는 이 옵션 없이도 표시됩니다. `quietStartup: true`로 설정하면 헤더도 숨겨집니다.
 - 새 세션에는 이름이 자동으로 붙습니다. 이름을 짓는 모델은 `sessionAutoNameModel`로 정하며 기본값은 `openai/gpt-6-luna`입니다. 자동 이름 짓기를 끄려면 `sessionAutoName`을 `false`로 설정하세요.

@@ -15,6 +15,7 @@ import {
   type BackendFactoryContext,
   type CoordinatorStatus,
   DEFAULT_BACKGROUND_COMPACTION_SETTINGS,
+  type ProviderScope,
 } from "../src/background/contract.ts";
 import { getRegistry, registerBackendFactory } from "../src/background/registry.ts";
 import { CODEX_BACKEND_SETTING_ID } from "../src/background/settings.ts";
@@ -29,6 +30,7 @@ import {
 import { createOwnerCore } from "../src/background-host/owner-core.ts";
 import { CHILD_OWNER_KEY_PREFIX, mainOwnerKey, ownerKeyFor } from "../src/ownership.ts";
 import type { CompactionSessionState } from "../src/session-state.ts";
+import { XAI_BACKEND_ID } from "../src/xai/backend.ts";
 import { createXaiCapabilityGate } from "../src/xai/capability.ts";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
@@ -87,6 +89,7 @@ const SETTINGS = {
   text: true,
   codexNative: true,
   anthropicNative: true,
+  xaiNative: true,
 };
 
 function runtime(xaiMode: ChildSpecRuntime["xaiMode"]): ChildSpecRuntime {
@@ -162,6 +165,7 @@ test("a child's lane switches equal the main session's for the same model", asyn
       const lanes = {
         allowAnthropic: spec.allowAnthropic,
         allowForeign: spec.allowForeign,
+        allowXai: spec.allowXai,
         xaiServerSide: spec.xaiServerSide,
       };
       assert.deepEqual(lanes, nativeLaneSwitches(rt, active), `${xaiMode} ${active.id}`);
@@ -172,6 +176,7 @@ test("a child's lane switches equal the main session's for the same model", asyn
   assert.deepEqual(nativeLaneSwitches(rt, ANTHROPIC), {
     allowAnthropic: true,
     allowForeign: true,
+    allowXai: true,
     xaiServerSide: false,
   });
   assert.equal(nativeLaneSwitches(rt, XAI).xaiServerSide, true, "admitted xAI model");
@@ -213,22 +218,33 @@ test("a Codex child's coordinator selects the Codex backend under the child's ow
   }
 });
 
-test("an admitted xAI child leaves compaction to xAI server-side, as the main session does", async () => {
+test("an admitted xAI child takes the xai-native lane; without credentials it falls back to text", async () => {
   const models = await registry();
   const child = childSession();
-  const spec = childOwnerSpec(runtime("server-side"), {
-    host: { modelRegistry: models, state: STATE },
-    child: childContext(child, XAI),
-    model: XAI,
-    scope: { provider: XAI.provider, model: XAI.id, baseUrl: XAI.baseUrl },
-    report: (message) => assert.fail(message),
-  });
-  const core = await createOwnerCore(spec, {});
-  assert.ok(core);
+  const specFor = (authMode: "api-key" | undefined) => {
+    const scope: ProviderScope = { provider: XAI.provider, model: XAI.id, baseUrl: XAI.baseUrl };
+    if (authMode !== undefined) scope.authMode = authMode;
+    return childOwnerSpec(runtime("server-side"), {
+      host: { modelRegistry: models, state: STATE },
+      child: childContext(child, XAI),
+      model: XAI,
+      scope,
+      report: (message) => assert.fail(message),
+    });
+  };
+  const admitted = await createOwnerCore(specFor("api-key"), {});
+  assert.ok(admitted);
   try {
-    assert.equal(core.backendId, undefined, "no background lane over an opaque xAI checkpoint");
+    assert.equal(admitted.backendId, XAI_BACKEND_ID, "the xai-native lane owns the child");
   } finally {
-    core.dispose();
+    admitted.dispose();
+  }
+  const unauthenticated = await createOwnerCore(specFor(undefined), {});
+  assert.ok(unauthenticated);
+  try {
+    assert.equal(unauthenticated.backendId, TEXT_BACKEND_ID, "no credentials fail closed to text");
+  } finally {
+    unauthenticated.dispose();
   }
 });
 

@@ -557,6 +557,7 @@ test("the background lane uses the shared gate: a foreground 529 streak cools it
     allowAnthropic: true,
     allowForeign: false,
     xaiServerSide: false,
+    allowXai: false,
     report: () => undefined,
     anthropicDisabled: () => disabled,
     anthropicGate,
