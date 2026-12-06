@@ -492,19 +492,20 @@ async function runEffortCommand(
   }
 
   const labels = levels.map((level) => (level === current ? `${level} (current)` : level));
-  const handled = await runDialogCommand(async (isCurrent) => {
+  await runDialogCommand(async (isCurrent) => {
     const { openPreferencesPicker } = await loadStatusCommands();
-    return !isCurrent() || (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS));
+    if (!isCurrent()) return;
+    if (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS)) return;
+    if (!isCurrent()) return;
+
+    const selected = await ctx.ui.select("Reasoning effort", labels);
+    if (!selected || !isCurrent()) return;
+
+    const level = supportedLevel(levels, selected.replace(/ \(current\)$/, ""));
+    if (level === undefined) return;
+    pi.setThinkingLevel(level);
+    ctx.ui.notify(`Reasoning effort: ${level}`, "info");
   });
-  if (handled) return;
-
-  const selected = await ctx.ui.select("Reasoning effort", labels);
-  if (!selected) return;
-
-  const level = supportedLevel(levels, selected.replace(/ \(current\)$/, ""));
-  if (level === undefined) return;
-  pi.setThinkingLevel(level);
-  ctx.ui.notify(`Reasoning effort: ${level}`, "info");
 }
 
 type FastDecision = ReturnType<FastModeController["decide"]>;

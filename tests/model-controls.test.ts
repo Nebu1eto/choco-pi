@@ -22,6 +22,7 @@ import {
   testKeybindings,
 } from "./helpers/host-fixtures.ts";
 import { globalPropertyValue, ownPropertyValue } from "./helpers/runtime-load.ts";
+import { closeOpenDialogs } from "../profile/extensions/lib/status-commands/host-state.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
@@ -710,4 +711,34 @@ test("wrapped editor reads the focused runtime Daybreak projection", () => {
     delete host[key];
   }
   assert.match(stripTerminalSequences(editor.render(80)[0] ?? ""), /daybreak {2}$/);
+});
+
+test("/effort fallback picker stays registered with the dialog token until it resolves", async () => {
+  const fixture = await loadFixtureExtension(modelControls, { getThinkingLevel: () => "low" });
+  let closed = false;
+  let selected = false;
+  const ui = makeExtensionUIContext({
+    select: () => {
+      assert.equal(closed, false, "select ran after closeOpenDialogs");
+      selected = true;
+      return Promise.resolve(undefined);
+    },
+  });
+  const ctx = makeExtensionCommandContext({
+    model: { ...model("openai"), reasoning: true },
+    ui,
+  });
+  Object.defineProperty(ctx, "mode", {
+    get() {
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          closed = true;
+          closeOpenDialogs();
+        });
+      });
+      return "print";
+    },
+  });
+  await fixture.command("effort").handler("", ctx);
+  assert.equal(selected, true);
 });
