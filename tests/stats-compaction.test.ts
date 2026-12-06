@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   compactionMethod,
   isAutoTrigger,
-  isNativeFallback,
+  isBuiltInFallback,
   isNoOpFallback,
   triggerOfField,
   triggerOfRoute,
@@ -69,6 +69,7 @@ function lane(overrides: Partial<LaneEvent>): LaneEvent {
     provider: "anthropic",
     event: "fallback",
     from: "anthropic-native",
+    to: "local",
     reason: "oversized",
     detail: undefined,
     route: "manual",
@@ -96,14 +97,14 @@ function compaction(overrides: Partial<CompactionEvent>): CompactionEvent {
 }
 
 test("fallbacks count only native lanes giving way; nothing-to-summarize is a no-op", () => {
-  assert.equal(isNativeFallback(lane({})), true);
+  assert.equal(isBuiltInFallback(lane({})), true);
   assert.equal(
-    isNativeFallback(lane({ from: "text" })),
+    isBuiltInFallback(lane({ from: "text" })),
     false,
     "the text lane yielding is not a method change",
   );
-  assert.equal(isNativeFallback(lane({ event: "cancel" })), false);
-  assert.equal(isNoOpFallback(lane({ detail: "nothing-to-summarize" })), true);
+  assert.equal(isBuiltInFallback(lane({ event: "cancel" })), false);
+  assert.equal(isNoOpFallback(lane({ to: undefined, detail: "nothing-to-summarize" })), true);
   const summary = compactionSummary(
     [
       compaction({ key: "c1", trigger: "manual" }),
@@ -120,7 +121,7 @@ test("fallbacks count only native lanes giving way; nothing-to-summarize is a no
     ],
     [
       lane({ key: "l1" }),
-      lane({ key: "l2", detail: "nothing-to-summarize", reason: "no-legal-cut" }),
+      lane({ key: "l2", to: undefined, detail: "nothing-to-summarize", reason: "no-legal-cut" }),
       lane({ key: "l3", from: "text", route: "resume", reason: "no-legal-cut" }),
       lane({ key: "l4", provider: "xai", from: "xai-native", reason: "auth" }),
     ],

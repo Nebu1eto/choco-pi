@@ -416,6 +416,7 @@ function applyLane(scan: SessionScan, entry: RuntimeValue, data: RuntimeValue): 
     provider: stringField(data, "provider") ?? "unknown",
     event,
     from: stringField(data, "from"),
+    to: stringField(data, "to"),
     reason: stringField(data, "reason"),
     detail: stringField(data, "detail"),
     route,

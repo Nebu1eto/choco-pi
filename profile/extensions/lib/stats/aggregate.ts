@@ -2,7 +2,7 @@ import { codeModeSplit, FEATURE_CODE_MODE, FEATURE_SUBAGENTS } from "./features.
 import { type CallRecord, type CallTokens, totalTokens } from "./records.ts";
 import {
   isAutoTrigger,
-  isNativeFallback,
+  isBuiltInFallback,
   isNoOpFallback,
   type CompactionEvent,
   type LaneEvent,
@@ -448,13 +448,11 @@ export function compactionSummary(
   let fallbacks = 0;
   let noOps = 0;
   for (const lane of lanes) {
-    if (!isNativeFallback(lane)) continue;
-    const target = row(lane.provider);
     if (isNoOpFallback(lane)) {
-      target.noOps += 1;
+      row(lane.provider).noOps += 1;
       noOps += 1;
-    } else {
-      target.fallbacks += 1;
+    } else if (isBuiltInFallback(lane)) {
+      row(lane.provider).fallbacks += 1;
       fallbacks += 1;
     }
   }

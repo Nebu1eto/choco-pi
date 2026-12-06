@@ -315,11 +315,19 @@ test(
       assert.deepEqual(notices, [
         `${NOTICE_PREFIX}checkpoint made by the text lane after the Anthropic lane failed (${failed.reason}${failed.detail ? `: ${failed.detail}` : ""})`,
       ]);
-      const fallbacks = laneRecordsOf(rig.manager.getBranch()).filter(
+      const records = laneRecordsOf(rig.manager.getBranch());
+      const fallbacks = records.filter(
         (record) => record.event === "fallback" && record.candidateId === failed.candidateId,
       );
       assert.equal(fallbacks.length, 1, "the failed native candidate is journaled");
       assert.equal(fallbacks[0]?.route, "manual");
+      assert.equal(fallbacks[0]?.to, undefined, "the failure itself names no destination");
+      const handoffs = records.filter((record) => record.event === "fallback" && record.to);
+      assert.deepEqual(
+        handoffs.map((record) => [record.from, record.to, record.route, record.candidateId]),
+        [["anthropic-native", "text", "manual", coordinatorOf(rig).status().candidateId]],
+        "one native-to-text hand-off names the text candidate",
+      );
     } finally {
       await rig.dispose();
     }

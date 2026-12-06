@@ -49,6 +49,7 @@ export type LaneEvent = {
   provider: string;
   event: string;
   from: string | undefined;
+  to: string | undefined;
   reason: string | undefined;
   detail: string | undefined;
   route: string | undefined;
@@ -94,12 +95,35 @@ const NATIVE_LANES: ReadonlySet<string> = new Set([
   "codex-foreground",
 ]);
 
-export function isNativeFallback(event: LaneEvent): boolean {
+const BUILT_IN_LANES: ReadonlySet<string> = new Set(["local", "text"]);
+
+const COMPACTION_ROUTES: ReadonlySet<string> = new Set([
+  "foreground",
+  "manual",
+  "threshold",
+  "boundary",
+  "idle",
+  "context-cap",
+  "resume",
+]);
+
+function isNativeLaneFallback(event: LaneEvent): boolean {
   return event.event === "fallback" && event.from !== undefined && NATIVE_LANES.has(event.from);
 }
 
 export function isNoOpFallback(event: LaneEvent): boolean {
-  return event.event === "fallback" && event.detail === "nothing-to-summarize";
+  return isNativeLaneFallback(event) && event.detail === "nothing-to-summarize";
+}
+
+export function isBuiltInFallback(event: LaneEvent): boolean {
+  return (
+    isNativeLaneFallback(event) &&
+    !isNoOpFallback(event) &&
+    event.to !== undefined &&
+    BUILT_IN_LANES.has(event.to) &&
+    event.route !== undefined &&
+    COMPACTION_ROUTES.has(event.route)
+  );
 }
 
 export function strategyOf(details: RuntimeValue): string | undefined {

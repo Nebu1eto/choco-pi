@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { dedupeRecords } from "../profile/extensions/lib/stats/aggregate.ts";
+import { compactionSummary, dedupeRecords } from "../profile/extensions/lib/stats/aggregate.ts";
 import {
   FEATURE_CACHE_WARMING,
   FEATURE_CODE_MODE,
@@ -776,6 +776,31 @@ function compactionJournalEntries() {
       candidateId: "cand-1",
     }),
     compactionEntry("k5", "k4", 8000, 90_000, { strategy: "local-reconciled", trigger: "someday" }),
+    customEntry("l2", "k5", 9000, COMPACTION_LANE_TYPE, {
+      provider: "anthropic",
+      route: "manual",
+      event: "fallback",
+      from: "anthropic-native",
+      to: "local",
+      reason: "oversized",
+      at: T0 + 9000,
+    }),
+    customEntry("l3", "l2", 9100, COMPACTION_LANE_TYPE, {
+      provider: "anthropic",
+      route: "resume",
+      event: "fallback",
+      from: "anthropic-native",
+      reason: "no-legal-cut",
+      at: T0 + 9100,
+    }),
+    customEntry("l4", "l3", 9200, COMPACTION_LANE_TYPE, {
+      provider: "anthropic",
+      route: "replay",
+      event: "fallback",
+      from: "anthropic-native",
+      reason: "unverifiable",
+      at: T0 + 9200,
+    }),
   ];
 }
 
@@ -807,8 +832,14 @@ test("compaction checkpoints become events with method, provider, and trigger fr
       [false, false, false, true, false],
       "a recorded trigger beats the journal; an unknown value is ignored",
     );
-    assert.equal(session?.laneEvents.length, 1);
+    assert.equal(session?.laneEvents.length, 4);
     assert.equal(session?.laneEvents[0]?.route, "threshold");
+    const summary = compactionSummary(session?.compactions ?? [], session?.laneEvents ?? []);
+    assert.deepEqual(
+      [summary.fallbacks, summary.noOps],
+      [1, 0],
+      "only the fallback that names a built-in destination counts; resume and replay without one do not",
+    );
     assert.equal(session?.compactions[0]?.key.startsWith("compaction|k1|"), true);
   } finally {
     await rm(root, { recursive: true, force: true });

@@ -200,6 +200,10 @@ export function laneIdOf(backendId: string): LaneId | undefined {
   return undefined;
 }
 
+export function nativeLaneProviderOf(backendId: string): LaneProvider | undefined {
+  return NATIVE_LANE_PROVIDERS.get(backendId);
+}
+
 export function opaqueBlockFor(
   sessionId: string,
   entries: readonly SessionEntry[],
