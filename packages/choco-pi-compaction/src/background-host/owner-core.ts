@@ -200,8 +200,31 @@ export function laneIdOf(backendId: string): LaneId | undefined {
   return undefined;
 }
 
-export function nativeLaneProviderOf(backendId: string): LaneProvider | undefined {
-  return NATIVE_LANE_PROVIDERS.get(backendId);
+export function textHandoffRecord(input: {
+  readonly at: number;
+  readonly sessionId: string;
+  readonly route: "manual" | "threshold";
+  readonly failed: Pick<CoordinatorStatus, "backendId" | "reason">;
+  readonly candidateId: string;
+}): LaneRecordInput | undefined {
+  const { failed } = input;
+  if (failed.backendId === undefined || failed.reason === undefined) return undefined;
+  const from = laneIdOf(failed.backendId);
+  const provider = NATIVE_LANE_PROVIDERS.get(failed.backendId);
+  if (from === undefined || provider === undefined) return undefined;
+  return {
+    at: input.at,
+    sessionId: input.sessionId,
+    provider,
+    route: input.route,
+    trigger: input.route,
+    event: "fallback",
+    from,
+    to: "text",
+    reason: ownedReasonOf(failed.reason),
+    candidateId: input.candidateId,
+    noticeAttempted: false,
+  };
 }
 
 export function opaqueBlockFor(
@@ -532,7 +555,7 @@ function observeUsage(
   rearmAfterFailure(state, status);
   if (!readyForThreshold(state, status, ratio)) return;
   const anthropicDisabled = state.spec.anthropicDisabled();
-  const lane = thresholdLane({
+  const { lane, refused } = thresholdChoice({
     selected: backendId,
     backendIds: state.backendIds,
     hasAnthropicCapture: hasUsableCapture(state.spec.sessionId, state.spec.scope),
@@ -544,7 +567,7 @@ function observeUsage(
   if (anthropicDisabled && backendId === ANTHROPIC_BACKEND_ID && lane === TEXT_BACKEND_ID) {
     announceDisabledYield(state);
   }
-  requestThresholdPreparation(state, coordinator, { lane, position }, usage.tokens);
+  requestThresholdPreparation(state, coordinator, { lane, position }, usage.tokens, refused);
 }
 
 function contextPosition(state: OwnerCoreState): string {
@@ -598,24 +621,36 @@ function announceDisabledYield(state: OwnerCoreState): void {
   );
 }
 
-export function thresholdLane(input: {
+interface ThresholdInput {
   readonly selected: string;
   readonly backendIds: readonly string[];
   readonly hasAnthropicCapture: boolean;
   readonly anthropicDisabled?: boolean;
   readonly status: CoordinatorStatus;
-}): string {
+}
+
+interface ThresholdChoice {
+  readonly lane: string;
+  readonly refused?: Pick<CoordinatorStatus, "backendId" | "reason">;
+}
+
+export function thresholdLane(input: ThresholdInput): string {
+  return thresholdChoice(input).lane;
+}
+
+function thresholdChoice(input: ThresholdInput): ThresholdChoice {
   const { selected, backendIds, hasAnthropicCapture, status } = input;
   const native = selected === ANTHROPIC_BACKEND_ID || selected === XAI_BACKEND_ID;
-  if (!native || !backendIds.includes(TEXT_BACKEND_ID)) return selected;
+  if (!native || !backendIds.includes(TEXT_BACKEND_ID)) return { lane: selected };
   if (selected === ANTHROPIC_BACKEND_ID) {
-    if (input.anthropicDisabled === true || !hasAnthropicCapture) return TEXT_BACKEND_ID;
+    if (input.anthropicDisabled === true || !hasAnthropicCapture) return { lane: TEXT_BACKEND_ID };
   }
   const refusedHere =
     status.state === "failed" &&
     status.backendId === selected &&
     (status.reason === "no-legal-cut" || status.reason === "incompatible");
-  return refusedHere ? TEXT_BACKEND_ID : selected;
+  if (!refusedHere) return { lane: selected };
+  return { lane: TEXT_BACKEND_ID, refused: { backendId: status.backendId, reason: status.reason } };
 }
 
 function rearmAfterFailure(state: OwnerCoreState, status: DetailedCoordinatorStatus): void {
@@ -650,6 +685,7 @@ function requestThresholdPreparation(
   coordinator: CoordinatorHandle,
   request: ThresholdRequest,
   tokensAtTrigger: number,
+  refused: ThresholdChoice["refused"],
 ): void {
   const report = state.spec.report;
   const requested = coordinator.requestPreparation({
@@ -663,6 +699,9 @@ function requestThresholdPreparation(
   requested.then(
     (result) => {
       recordPreparationRequest(state, request, result);
+      if (result.accepted && refused !== undefined) {
+        journalThresholdHandoff(state, coordinator, refused, result.candidateId);
+      }
     },
     (cause: unknown) => {
       report(`preparation request failed: ${errorText(cause)}`);
@@ -684,6 +723,25 @@ function recordPreparationRequest(
     state.requested = request;
     barRequestedLane(state, result.reason === "unsupported");
   }
+}
+
+function journalThresholdHandoff(
+  state: OwnerCoreState,
+  coordinator: CoordinatorHandle,
+  refused: NonNullable<ThresholdChoice["refused"]>,
+  candidateId: string,
+): void {
+  if (!state.spec.isOwnerCurrent()) return;
+  const current = coordinator.status();
+  if (current.candidateId !== candidateId || current.backendId !== TEXT_BACKEND_ID) return;
+  const record = textHandoffRecord({
+    at: now(state),
+    sessionId: state.spec.sessionId,
+    route: "threshold",
+    failed: refused,
+    candidateId,
+  });
+  if (record !== undefined) state.spec.journal(record);
 }
 
 function vetDraft(

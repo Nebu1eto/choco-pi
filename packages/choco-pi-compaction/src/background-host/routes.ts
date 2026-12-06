@@ -11,13 +11,13 @@ import type {
 import type { HostCompactionTrigger } from "../background/arbitration.ts";
 import { ANTHROPIC_BACKEND_ID, hasUsableCapture } from "../anthropic/backend.ts";
 import { TEXT_BACKEND_ID } from "../background/text-backend-factory.ts";
-import { ownedReasonOf, REASONS } from "../background/lane-journal.ts";
+import { REASONS } from "../background/lane-journal.ts";
 import { OPAQUE_GUARD_NOTICE, opaqueLaneOf, opaqueProviderOf } from "../opaque-checkpoint.ts";
 import { type BackgroundAdoptionOwner, readAdoptionIdentity } from "./adoption-signal.ts";
 import { boundaryDraft } from "./branch.ts";
 import { type ManualOutcome, manualFallbackPolicy } from "./manual-policy.ts";
 import { announce, errorText, tell } from "./notices.ts";
-import { laneIdOf, nativeLaneProviderOf, type OwnerCore } from "./owner-core.ts";
+import { laneIdOf, type OwnerCore, textHandoffRecord } from "./owner-core.ts";
 import {
   type Decision,
   type HostRuntime,
@@ -322,26 +322,16 @@ function journalTextHandoff(
   failed: ReturnType<OwnerCore["coordinator"]["status"]>,
   retried: string,
 ): void {
-  const backendId = failed.backendId;
-  if (backendId === undefined || failed.reason === undefined) return;
-  const from = laneIdOf(backendId);
-  const provider = nativeLaneProviderOf(backendId);
-  if (from === undefined || provider === undefined) return;
   const current = owner.core.coordinator.status();
   if (current.candidateId !== retried || current.backendId !== TEXT_BACKEND_ID) return;
-  rt.journal({
+  const record = textHandoffRecord({
     at: rt.options.clock?.now() ?? Date.now(),
     sessionId: owner.core.sessionId,
-    provider,
     route: "manual",
-    trigger: "manual",
-    event: "fallback",
-    from,
-    to: "text",
-    reason: ownedReasonOf(failed.reason),
+    failed,
     candidateId: retried,
-    noticeAttempted: false,
   });
+  if (record !== undefined) rt.journal(record);
 }
 
 async function adoptManualIfIdle(
