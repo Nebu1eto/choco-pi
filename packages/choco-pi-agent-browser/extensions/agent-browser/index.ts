@@ -41,6 +41,18 @@ import { createDeferredAgentBrowserWebSearchTool } from "./lib/web-search-regist
 type AgentBrowserTool = ToolDefinition<typeof AGENT_BROWSER_HOST_PARAMS>;
 type Awaitable<Value> = Value | Promise<Value>;
 
+const sessionStartByExtension = new WeakMap<
+  ExtensionAPI,
+  (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>
+>();
+const beforeAgentStartByExtension = new WeakMap<
+  ExtensionAPI,
+  (
+    event: BeforeAgentStartEvent,
+    ctx: ExtensionContext,
+  ) => Promise<BeforeAgentStartEventResult | void>
+>();
+
 type DeferredToolResultEventResult = {
   content?: AgentToolResult<unknown>["content"];
   details?: unknown;
@@ -166,6 +178,7 @@ function registerRuntimeEventProxies(
   pi: ExtensionAPI,
   getRuntime: () => Promise<CapturedRuntime>,
 ): void {
+  rememberAgentBrowserReplays(pi, getRuntime);
   pi.on("session_start", async (event, ctx) => {
     await (
       await requireRuntimeHandler(getRuntime(), "session_start")
@@ -190,6 +203,20 @@ function registerRuntimeEventProxies(
   pi.on("tool_result", async (event, ctx) =>
     (await requireRuntimeHandler(getRuntime(), "tool_result"))(event, ctx),
   );
+}
+
+function rememberAgentBrowserReplays(
+  pi: ExtensionAPI,
+  getRuntime: () => Promise<CapturedRuntime>,
+): void {
+  sessionStartByExtension.set(pi, async (event, ctx) => {
+    const runtime = await getRuntime();
+    await runtime.handlers.session_start?.(event, ctx);
+  });
+  beforeAgentStartByExtension.set(pi, async (event, ctx) => {
+    const runtime = await getRuntime();
+    return runtime.handlers.before_agent_start?.(event, ctx);
+  });
 }
 
 export interface AgentBrowserExtensionOptions {
@@ -299,4 +326,20 @@ export default async function agentBrowserExtension(pi: ExtensionAPI): Promise<v
     throw new Error("agent_browser extension scope changed while loading configuration.");
   }
   registerResolvedAgentBrowserExtension(pi, { initialConfigState }, searchScopeOwner);
+}
+
+export async function replayAgentBrowserSessionStart(
+  pi: ExtensionAPI,
+  event: SessionStartEvent,
+  ctx: ExtensionContext,
+): Promise<void> {
+  await sessionStartByExtension.get(pi)?.(event, ctx);
+}
+
+export async function replayAgentBrowserBeforeAgentStart(
+  pi: ExtensionAPI,
+  event: BeforeAgentStartEvent,
+  ctx: ExtensionContext,
+): Promise<BeforeAgentStartEventResult | void> {
+  return beforeAgentStartByExtension.get(pi)?.(event, ctx);
 }

@@ -1,7 +1,13 @@
 import { arr, bool, compile, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { isFunction } from "@choco-pi/shared/runtime-values";
+import {
+  ensureDeferredStartup,
+  registerDeferredLoader,
+  scheduleDeferredStartup,
+} from "@choco-pi/shared/deferred-startup";
 import { readObjectProperty, type LspBoundaryValue } from "./clients/runtime-guards.ts";
 import { readHostMember } from "./clients/host-member.ts";
+import { resolvePackagePath } from "./clients/package-root.ts";
 import { isRuntimeFunction, isRuntimeObject, type RuntimeGuard } from "./tools/runtime-values.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { TURN_SUMMARY_CUSTOM_TYPE } from "./clients/turn-summary.ts";
@@ -241,6 +247,7 @@ export default function chocoPiLspExtension(pi: ExtensionAPI): void {
     pi.registerCommand(command.name, {
       ...command.metadata,
       async handler(...args: Parameters<HostCommandHandler>) {
+        await ensureDeferredStartup();
         const captured = await getRuntime();
         const handler = captured.commands.get(command.name);
         if (!handler) {
@@ -256,6 +263,7 @@ export default function chocoPiLspExtension(pi: ExtensionAPI): void {
     const tool: HostTool = {
       ...item.metadata,
       async execute(...args: Parameters<HostTool["execute"]>) {
+        await ensureDeferredStartup();
         const captured = await getRuntime();
         return requireRuntimeTool(captured, name).execute(...args);
       },
@@ -286,21 +294,50 @@ export default function chocoPiLspExtension(pi: ExtensionAPI): void {
   }
 
   const hostOn = readObjectProperty(pi, "on");
-  if (!isRuntimeFunction(hostOn)) throw new Error("choco-pi-lsp host API has no on() registration");
-  for (const channel of manifest.events) {
-    const forwardEvent: DeferredEventHandler = async (event, ctx) => {
-      const captured = await getRuntime();
-      const handler = captured.events.get(channel);
-      if (!handler) throw new Error(`choco-pi-lsp runtime did not register ${channel}`);
-      return handler(event, ctx);
-    };
-    hostOn.call(pi, channel, forwardEvent);
-  }
+  registerStartupEvents(pi, hostOn, getRuntime);
 
   if (
     pi.registerMessageRenderer instanceof Function &&
     manifest.renderers.includes(TURN_SUMMARY_CUSTOM_TYPE)
   ) {
     pi.registerMessageRenderer(TURN_SUMMARY_CUSTOM_TYPE, renderTurnSummaryMessage);
+  }
+}
+
+function registerStartupEvents(
+  pi: ExtensionAPI,
+  hostOn: LspBoundaryValue,
+  getRuntime: () => Promise<CapturedRuntime>,
+): void {
+  let savedSessionStart: { event: DeferredEvent; ctx: DeferredContext } | undefined;
+  registerDeferredLoader(async () => {
+    const captured = await getRuntime();
+    const handler = captured.events.get("session_start");
+    if (!savedSessionStart || !handler) return;
+    await handler(savedSessionStart.event, savedSessionStart.ctx);
+  });
+  if (!isRuntimeFunction(hostOn)) throw new Error("choco-pi-lsp host API has no on() registration");
+  for (const channel of manifest.events) {
+    if (channel === "resources_discover") {
+      hostOn.call(pi, channel, () => ({
+        skillPaths: [resolvePackagePath(import.meta.url, "skills")],
+      }));
+      continue;
+    }
+    if (channel === "session_start") {
+      hostOn.call(pi, channel, (event: DeferredEvent, ctx: DeferredContext) => {
+        savedSessionStart = { event, ctx };
+        scheduleDeferredStartup();
+      });
+      continue;
+    }
+    const forwardEvent: DeferredEventHandler = async (event, ctx) => {
+      await ensureDeferredStartup();
+      const captured = await getRuntime();
+      const handler = captured.events.get(channel);
+      if (!handler) throw new Error("choco-pi-lsp runtime did not register " + channel);
+      return handler(event, ctx);
+    };
+    hostOn.call(pi, channel, forwardEvent);
   }
 }

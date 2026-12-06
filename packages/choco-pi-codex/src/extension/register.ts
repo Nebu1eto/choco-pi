@@ -1,4 +1,8 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import { claimCodeModeHost, probeCodeModeHostOwner } from "@choco-pi/code-mode/host-slot";
 import type { CodeModeRegistration } from "@choco-pi/code-mode/tools/code-mode/tools";
 import { registerNativeFeatures } from "./native-features.ts";
@@ -35,6 +39,13 @@ import {
 
 export const CODEX_PACKAGE_NAME = "choco-pi-codex";
 
+const codexSessionStartReplays: Array<(event: SessionStartEvent, ctx: ExtensionContext) => void> =
+  [];
+
+export function replayCodexSessionStart(event: SessionStartEvent, ctx: ExtensionContext): void {
+  for (const replay of codexSessionStartReplays) replay(event, ctx);
+}
+
 function externallyOwnedCodeMode(): CodeModeRegistration {
   return {
     prepare: () => undefined,
@@ -47,7 +58,7 @@ function externallyOwnedCodeMode(): CodeModeRegistration {
 
 function warnStandaloneCodeModeOwner(pi: ExtensionAPI): void {
   let warned = false;
-  pi.on("session_start", (_event, ctx: ExtensionContext) => {
+  const sessionStarted = (_event: SessionStartEvent, ctx: ExtensionContext): void => {
     if (warned || !ctx.hasUI) return;
     warned = true;
     withLiveCtx(() => {
@@ -56,7 +67,9 @@ function warnStandaloneCodeModeOwner(pi: ExtensionAPI): void {
         "warning",
       );
     });
-  });
+  };
+  codexSessionStartReplays.push(sessionStarted);
+  pi.on("session_start", sessionStarted);
 }
 
 type CodexExtensionRuntime = ReturnType<typeof createCodexExtensionRuntime>;
@@ -91,7 +104,7 @@ function publishCompactionHooks(
   let unpublishBudget: (() => void) | undefined = publishNativeCompactionBudgetHook(budgetHook);
   let configReaderPublished = false;
   let unpublishConfigReader: (() => void) | undefined;
-  pi.on("session_start", (_event, ctx) => {
+  const sessionStarted = (_event: SessionStartEvent, ctx: ExtensionContext): void => {
     const registry = ctx.modelRegistry;
     findModel = (provider, id) => registry.find(provider, id);
     registerOpenAIPlatformImages((name, config) => {
@@ -100,7 +113,9 @@ function publishCompactionHooks(
     unpublishBudget ??= publishNativeCompactionBudgetHook(budgetHook);
     if (configReaderPublished)
       unpublishConfigReader ??= publishCodexCompactionConfigReaderIfVacant();
-  });
+  };
+  codexSessionStartReplays.push(sessionStarted);
+  pi.on("session_start", sessionStarted);
   pi.on("session_shutdown", () => {
     findModel = undefined;
     const unpublish = unpublishBudget;
@@ -249,6 +264,7 @@ async function registerCodeModeOrRollback(
 }
 
 export async function registerCodexConversion(pi: ExtensionAPI): Promise<void> {
+  codexSessionStartReplays.length = 0;
   const codeModeOwner = probeCodeModeHostOwner(pi);
   const codeModeOwnedElsewhere = codeModeOwner !== undefined;
   const standaloneCodeMode = codeModeOwner?.kind === "standalone";

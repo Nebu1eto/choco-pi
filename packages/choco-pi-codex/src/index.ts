@@ -1,6 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerCodexConversion } from "./extension/register.ts";
 
+export { replayCodexSessionStart } from "./extension/register.ts";
+
 export default async function codexConversion(pi: ExtensionAPI): Promise<void> {
   await registerCodexConversion(pi);
 }

@@ -135,6 +135,7 @@ export interface BackgroundCompaction {
     event: SessionBeforeCompactEvent,
     ctx: ExtensionContext,
   ): Promise<SessionBeforeCompactResult | undefined>;
+  sessionStarted(ctx: ExtensionContext): Promise<void>;
   settings(): LoadedBackgroundSettings;
   modes(): CompactionModes;
 }
@@ -219,9 +220,9 @@ function registerSessionLifecycle(
   rt: HostRuntime,
   childProvider: ChildCompactionProvider,
   deferrals: CompactDeferrals,
-): void {
+): (ctx: ExtensionContext) => Promise<void> {
   const shutdowns = { count: 0 };
-  pi.on("session_start", async (_event, ctx) => {
+  const sessionStarted = async (ctx: ExtensionContext): Promise<void> => {
     publishConsent(rt);
     publishPreferences(rt, ctx, childProvider);
     rt.unwatchCodexEligibility ??= watchCodexEligibility(rt, () => {});
@@ -231,6 +232,9 @@ function registerSessionLifecycle(
     await syncLanesAtSessionStart(rt, ctx, () => shutdownCount === shutdowns.count);
     if (shutdownCount !== shutdowns.count) return;
     await startMainSession(rt, ctx, { reloadSettings: true, childProvider });
+  };
+  pi.on("session_start", async (_event, ctx) => {
+    await sessionStarted(ctx);
   });
   pi.on("model_select", async (_event, ctx) => {
     await startMainSession(rt, ctx, { reloadSettings: false, childProvider });
@@ -244,6 +248,7 @@ function registerSessionLifecycle(
     releaseSessionCompactBridge(deferrals.session);
     shutdown(rt);
   });
+  return sessionStarted;
 }
 
 function registerTurnBoundaries(pi: ExtensionAPI, rt: HostRuntime): void {
@@ -284,7 +289,7 @@ export function registerBackgroundCompaction(
   const deferrals = createCompactDeferrals(rt);
   installCompactCommandBridge(deferrals.typed);
   installSessionCompactBridge(deferrals.session);
-  registerSessionLifecycle(pi, rt, childProvider, deferrals);
+  const sessionStarted = registerSessionLifecycle(pi, rt, childProvider, deferrals);
   registerTurnBoundaries(pi, rt);
 
   return {
@@ -292,6 +297,7 @@ export function registerBackgroundCompaction(
     childAdopts: (event, ctx) => childAdopts(event, ctx),
     foregroundCompact: (event, ctx) =>
       firstForegroundAnswer([...builtInForeground, ...registeredForegroundHandlers()], event, ctx),
+    sessionStarted,
     settings: () => rt.loaded,
     modes: () => rt.modes(),
   };

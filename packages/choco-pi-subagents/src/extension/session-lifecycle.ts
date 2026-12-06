@@ -25,8 +25,20 @@ import type { LegacyProjectNoticeDelivery } from "@choco-pi/shared/agent-setting
 import { createMainCompactionActivity } from "../compaction-activity.ts";
 import { announceLegacyProjectSettings } from "../settings.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import type { SubagentsRuntime } from "./runtime.ts";
+
+let replaySubagentsSessionStartHandler:
+  | ((event: SessionStartEvent, ctx: ExtensionContext) => void)
+  | undefined;
+
+export function replaySubagentsSessionStart(event: SessionStartEvent, ctx: ExtensionContext): void {
+  replaySubagentsSessionStartHandler?.(event, ctx);
+}
 
 function noticeDelivery(
   rt: SubagentsRuntime,
@@ -244,7 +256,7 @@ function registerMentionProviderOnce(rt: SubagentsRuntime, ctx: ExtensionContext
 }
 
 export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
-  pi.on("session_start", (event, ctx) => {
+  const sessionStarted = (event: SessionStartEvent, ctx: ExtensionContext): void => {
     const generation = beginSessionStart(pi, rt, ctx);
     announceScratchChange(pi, {
       reason: event.reason,
@@ -270,7 +282,9 @@ export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
       rt.scheduling.startScheduler(ctx);
     registerMentionProviderOnce(rt, ctx);
     if (rt.state.journalActive) rt.revival.scheduleRevival(ctx, rootSessionId, generation);
-  });
+  };
+  replaySubagentsSessionStartHandler = sessionStarted;
+  pi.on("session_start", sessionStarted);
 }
 
 async function waitForPrintSettle(rt: SubagentsRuntime, ctx: ExtensionContext): Promise<void> {

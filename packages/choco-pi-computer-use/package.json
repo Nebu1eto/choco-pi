@@ -38,7 +38,7 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/computer-use.ts"
+      "./extensions/lazy-entry.ts"
     ]
   }
 }

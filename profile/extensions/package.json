@@ -1,0 +1,13 @@
+{
+  "name": "choco-pi-profile-extensions",
+  "private": true,
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./startup-header.ts",
+      "./session-status.ts",
+      "./context-status.ts",
+      "./deferred-profile.ts"
+    ]
+  }
+}
