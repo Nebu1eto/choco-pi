@@ -13,13 +13,7 @@ import { hasAntigravitySignIn, type AntigravitySignInRegistry } from "../auth/si
 import type { FetchLike } from "../client/http.ts";
 import { PROVIDER_ID, SIGN_IN_HINT } from "../config.ts";
 import type { AntigravityError, AntigravityErrorKind } from "../errors.ts";
-
-let executeModule: Promise<typeof import("./execute.ts")> | undefined;
-
-function loadExecute(): Promise<typeof import("./execute.ts")> {
-  executeModule ??= import("./execute.ts");
-  return executeModule;
-}
+import { executeGoogleSearch } from "./execute.ts";
 
 export const GOOGLE_SEARCH_ADAPTER_ID = "google-antigravity.grounding";
 export const GOOGLE_SEARCH_TRANSPORT = "v1internal-generate-content";
@@ -189,8 +183,7 @@ export function createGoogleSearchAdapter(options: GoogleSearchAdapterOptions = 
     availability(context): SearchAvailability {
       return searchAvailability(runtime, context);
     },
-    async execute(request, context): Promise<SearchAdapterResponse> {
-      const { executeGoogleSearch } = await loadExecute();
+    execute(request, context): Promise<SearchAdapterResponse> {
       return executeGoogleSearch(runtime, request, context);
     },
   };
