@@ -5,7 +5,7 @@ import {
   setDefaultMaxTurns,
   setGraceTurns,
   setRememberAgents,
-} from "../agent-runner.ts";
+} from "../runner/turn-limit.ts";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "../model-scope.ts";
 import { isRequireExplicitModel } from "../invocation-config.ts";
 import {

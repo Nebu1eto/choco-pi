@@ -23,7 +23,7 @@ import { resolveModel } from "../model-resolver.ts";
 import { promiseFrom } from "../promise-from.ts";
 import { chooseVariant, loadPreferredVariants } from "../model-tiers.ts";
 import { isWithinModelScope, checkModelScope } from "../model-scope.ts";
-import { normalizeMaxTurns, getDefaultMaxTurns } from "../agent-runner.ts";
+import { normalizeMaxTurns, getDefaultMaxTurns } from "../runner/turn-limit.ts";
 import type { AgentInvocation } from "../types.ts";
 import {
   getOutputTranscriptDefault,

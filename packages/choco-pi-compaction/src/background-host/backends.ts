@@ -23,7 +23,7 @@ import {
   createModelSummarizer,
   createTextBackend,
   TEXT_BACKEND_ID,
-} from "../background/text-backend.ts";
+} from "../background/text-backend-factory.ts";
 import { resolveOwner } from "../ownership.ts";
 import {
   compactionBackendProviders,

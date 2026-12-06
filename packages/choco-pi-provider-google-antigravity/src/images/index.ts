@@ -12,7 +12,7 @@ import type {
 import { calculateCost } from "@earendil-works/pi-ai";
 import { arr, bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
-import { parseAntigravityApiKey } from "../auth/oauth.ts";
+import { parseAntigravityApiKey } from "../auth/credential.ts";
 import { ANTIGRAVITY_IMAGES_API } from "../catalog/group.ts";
 import { postV1InternalText } from "../client/http.ts";
 import { ANTIGRAVITY_ENDPOINTS, DEFAULT_ANTIGRAVITY_ENDPOINT, SIGN_IN_HINT } from "../config.ts";

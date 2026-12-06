@@ -40,7 +40,7 @@ import {
 } from "../background/lane-journal.ts";
 import { CODEX_BACKEND_SETTING_ID } from "../background/settings.ts";
 import { isCompactionBackendEnabled } from "./backend-registry.ts";
-import { TEXT_BACKEND_ID } from "../background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../background/text-backend-factory.ts";
 import { deliveredAdoptionsFor } from "../background/registry.ts";
 import {
   type ExactFreezeOptions,

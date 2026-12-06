@@ -8,7 +8,8 @@ import {
   SUBAGENT_STATUS_TOOL_NAME,
   buildSubagentStatusBatch,
 } from "../subagent-tree.ts";
-import { SUBAGENT_TOOL_NAMES, getAgentConversation } from "../agent-runner.ts";
+import { SUBAGENT_TOOL_NAMES } from "../runner/subagent-tool-names.ts";
+import { getAgentConversation } from "../runner/result-collection.ts";
 import { delegationRenderers, buildRecordDetails } from "../delegation-render.ts";
 import {
   claimSubagentResultRead,

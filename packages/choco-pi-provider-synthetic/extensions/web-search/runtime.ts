@@ -6,7 +6,6 @@ import {
   isSyntheticConfigUpdatedPayload,
 } from "../../src/config-events.ts";
 import { ensureSyntheticConfig, publishSyntheticConfig } from "../../src/config-state.ts";
-import { detectBillingMode } from "../../src/utils/quotas.ts";
 import {
   shouldActivateWebSearch,
   syncToolActivation,
@@ -54,10 +53,12 @@ class WebSearchActivation {
   }
 
   private async loadEntitlement(checkId: number, signal: AbortSignal): Promise<void> {
-    const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await Promise.all([
-      import("../../src/client/utility-api.ts"),
-      import("../../src/client/synthetic-client.ts"),
-    ]);
+    const [{ resolveSyntheticClientOptions }, { SyntheticClient }, { detectBillingMode }] =
+      await Promise.all([
+        import("../../src/client/utility-api.ts"),
+        import("../../src/client/synthetic-client.ts"),
+        import("../../src/utils/quotas.ts"),
+      ]);
     const options = await resolveSyntheticClientOptions(this.config, () =>
       this.getApiKey ? this.getApiKey() : Promise.resolve(undefined),
     );

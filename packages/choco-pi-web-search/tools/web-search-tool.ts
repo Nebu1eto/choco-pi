@@ -4,6 +4,7 @@ import { hostParamsAs } from "../schema-bridge.ts";
 import { toCanonicalSearchParams } from "../snake-params.ts";
 import {
   normalizeQueryList,
+  requestedQueries,
   webSearchParams,
   type DetailObject,
   type ExtensionTheme,
@@ -11,15 +12,16 @@ import {
   type WebSearchParams,
 } from "../extension-config.ts";
 import type { SearchRuntime } from "../search-runtime.ts";
-import {
-  isDirectSearchAction,
-  requestedQueries,
-  runDirectSearchAction,
-  runQuerySearch,
-  type SearchToolEnvironment,
-} from "./web-search-execution.ts";
+import type { SearchToolEnvironment } from "./web-search-execution.ts";
 import { renderWebSearchResult } from "./web-search-rendering.ts";
 import { truncateDisplay } from "./result-details.ts";
+
+let webSearchExecution: Promise<typeof import("./web-search-execution.ts")> | undefined;
+
+function loadWebSearchExecution(): Promise<typeof import("./web-search-execution.ts")> {
+  webSearchExecution ??= import("./web-search-execution.ts");
+  return webSearchExecution;
+}
 
 function renderWebSearchCall(args: WebSearchParams, theme: ExtensionTheme): Component {
   const queryList = normalizeQueryList(requestedQueries(args));
@@ -59,8 +61,11 @@ export function registerWebSearchTool(
       ctx,
     ): Promise<AgentToolResult<DetailObject>> {
       const params = toCanonicalSearchParams(rawParams);
-      if (isDirectSearchAction(params)) return runDirectSearchAction(env, params, signal, ctx);
-      return runQuerySearch(env, params, signal, onUpdate, ctx);
+      const execution = await loadWebSearchExecution();
+      if (execution.isDirectSearchAction(params)) {
+        return execution.runDirectSearchAction(env, params, signal, ctx);
+      }
+      return execution.runQuerySearch(env, params, signal, onUpdate, ctx);
     },
 
     renderCall: renderWebSearchCall,

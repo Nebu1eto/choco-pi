@@ -11,11 +11,8 @@ import {
   performSearchUi,
 } from "./bridge/observation.ts";
 import { performReadText, performWaitFor } from "./bridge/read-wait.ts";
-import {
-  makeToolExecutor,
-  performAct,
-  reconstructStateFromBranch,
-} from "./bridge/session-lifecycle.ts";
+import { makeToolExecutor, performAct } from "./bridge/session-lifecycle.ts";
+import { reconstructStateFromBranch } from "./bridge/session-restore.ts";
 import { ensureComputerUseSetup, shutdownComputerUseSession } from "./bridge/state-store.ts";
 import { performListWindows } from "./bridge/targets.ts";
 import {

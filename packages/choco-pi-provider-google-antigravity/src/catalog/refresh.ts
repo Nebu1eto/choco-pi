@@ -4,7 +4,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { compile, lit, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import type { FetchLike } from "../client/http.ts";
-import { fetchAvailableModels, type FetchAvailableModelsResponse } from "./fetch.ts";
+import type { FetchAvailableModelsResponse } from "./fetch.ts";
 import {
   AntigravityCatalogSchema,
   FALLBACK_CATALOG,
@@ -17,6 +17,13 @@ import {
 
 export const CATALOG_TTL_MS = 4 * 60 * 60 * 1000;
 export const STORE_KEY = "google_antigravity";
+
+let fetchModule: Promise<typeof import("./fetch.ts")> | undefined;
+
+function loadFetch(): Promise<typeof import("./fetch.ts")> {
+  fetchModule ??= import("./fetch.ts");
+  return fetchModule;
+}
 
 const StoredCatalogSchema = obj(
   {
@@ -206,8 +213,8 @@ export function createAntigravityRefreshModels(
   const ttl = deps.ttlMs ?? CATALOG_TTL_MS;
   const fetchCatalog: FetchCatalog =
     deps.fetchCatalog ??
-    ((token, projectId, signal) =>
-      fetchAvailableModels({ token, projectId, signal, fetch: deps.fetch }));
+    (async (token, projectId, signal) =>
+      (await loadFetch()).fetchAvailableModels({ token, projectId, signal, fetch: deps.fetch }));
   const isWithinTtl = (checkedAt: number): boolean => now() - checkedAt < ttl;
 
   const use = (catalog: AntigravityCatalog): ProviderModelConfig[] => {

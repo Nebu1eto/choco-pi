@@ -7,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Static } from "@earendil-works/pi-schema";
 import { getAgentConfig, resolveSpawnType, resolveType } from "../agent-types.ts";
-import { normalizeMaxTurns, getDefaultMaxTurns } from "../agent-runner.ts";
+import { normalizeMaxTurns, getDefaultMaxTurns } from "../runner/turn-limit.ts";
 import {
   buildModelProvenance,
   describeModelResolution,

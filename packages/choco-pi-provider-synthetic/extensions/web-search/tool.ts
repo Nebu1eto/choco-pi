@@ -7,12 +7,7 @@ import { defineTool, formatSize, keyHint, truncateHead } from "@earendil-works/p
 import { type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { arr, bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
-import {
-  resolveSyntheticClientOptions,
-  SyntheticClient,
-  type SyntheticSearchResponse,
-  type SyntheticSearchResult,
-} from "../../src/client/index.ts";
+import type { SyntheticSearchResponse, SyntheticSearchResult } from "../../src/client/index.ts";
 import { ensureSyntheticConfig } from "../../src/config-state.ts";
 import { hostParams } from "../../src/schema-bridge.ts";
 import { SYNTHETIC_WEB_SEARCH_TOOL } from "./activation.ts";
@@ -20,6 +15,15 @@ import { SYNTHETIC_WEB_SEARCH_TOOL } from "./activation.ts";
 const MAX_INLINE_SEARCH_BYTES = 20_000;
 const MAX_INLINE_SEARCH_RESULT_BYTES = 4_000;
 const MAX_INLINE_SEARCH_RESULT_LINES = 1_000;
+
+let utilityApiModule: Promise<typeof import("../../src/client/utility-api.ts")> | undefined;
+let clientModule: Promise<typeof import("../../src/client/synthetic-client.ts")> | undefined;
+
+function loadClientModules() {
+  utilityApiModule ??= import("../../src/client/utility-api.ts");
+  clientModule ??= import("../../src/client/synthetic-client.ts");
+  return Promise.all([utilityApiModule, clientModule]);
+}
 
 export interface WebSearchResultDetails {
   title: string;
@@ -271,6 +275,7 @@ export const syntheticWebSearchTool = defineTool({
       );
     }
 
+    const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await loadClientModules();
     const clientOptions = await resolveSyntheticClientOptions(config, () =>
       ctx.modelRegistry.getApiKeyForProvider("synthetic"),
     );

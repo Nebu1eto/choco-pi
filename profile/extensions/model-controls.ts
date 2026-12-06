@@ -23,7 +23,6 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { EFFORT_PICKER_FOCUS } from "./lib/native-settings.ts";
-import { openPreferencesPicker } from "./status-commands.ts";
 import {
   applyFastModeRequest,
   createXaiFastPricing,
@@ -64,6 +63,15 @@ const ZENTUI_EDITOR_SYMBOLS = [
   Symbol.for("pi-zentui.editor-base-factory"),
   Symbol.for("pi-zentui.editor-owner"),
 ] as const;
+
+type StatusCommandsModule = typeof import("./status-commands.ts");
+
+let statusCommandsModule: Promise<StatusCommandsModule> | undefined;
+
+function loadStatusCommands(): Promise<StatusCommandsModule> {
+  statusCommandsModule ??= import("./status-commands.ts");
+  return statusCommandsModule;
+}
 
 type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
@@ -480,6 +488,7 @@ async function runEffortCommand(
   }
 
   const labels = levels.map((level) => (level === current ? `${level} (current)` : level));
+  const { openPreferencesPicker } = await loadStatusCommands();
   if (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS)) return;
 
   const selected = await ctx.ui.select("Reasoning effort", labels);

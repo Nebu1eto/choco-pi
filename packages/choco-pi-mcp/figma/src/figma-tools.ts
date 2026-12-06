@@ -4,9 +4,9 @@ import {
   runWithAuthRetry,
   type AuthConfiguratorOptions,
 } from "../common/auth-config.ts";
-import { jsonToolResult, textToolResult, type ToolResult } from "../common/tool-result.ts";
+import { jsonToolResult, textToolResult } from "../common/tool-result.ts";
 import type { FigmaAssetKind, FigmaAssetType, FigmaExtractAssetsResult } from "./figma-assets.ts";
-import { FigmaClient, parseFigmaUrl } from "./figma-client.ts";
+import type { FigmaClient } from "./figma-client.ts";
 import {
   FigmaGetDesignContextParams,
   FigmaComponentImplementationHintsParams,
@@ -68,8 +68,27 @@ function withFigmaAuth<T>(ctx: ExtensionContext, operation: () => Promise<T>): P
   return runWithAuthRetry(ctx, FIGMA_AUTH, operation);
 }
 
+type FigmaClientLoader = () => Promise<FigmaClient>;
+
+let figmaClientModule: Promise<typeof import("./figma-client.ts")> | undefined;
+
+function loadFigmaClientModule(): Promise<typeof import("./figma-client.ts")> {
+  figmaClientModule ??= import("./figma-client.ts");
+  return figmaClientModule;
+}
+
+function createFigmaClientLoader(): FigmaClientLoader {
+  let client: FigmaClient | undefined;
+  return async () => {
+    if (client) return client;
+    const { FigmaClient: FigmaClientClass } = await loadFigmaClientModule();
+    client ??= new FigmaClientClass();
+    return client;
+  };
+}
+
 export function registerFigmaTools(pi: ExtensionAPI): void {
-  const client = new FigmaClient();
+  const client = createFigmaClientLoader();
   registerAuthConfigurator(pi, FIGMA_AUTH);
   registerFigmaNavigationTools(pi, client);
   registerFigmaNodeInsightTools(pi, client);
@@ -79,17 +98,16 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
   registerFigmaCodeConnectTools(pi, client);
 }
 
-function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_parse_url",
     label: "Parse Figma URL",
     description: "Parse a Figma URL into file_key and node_id values for the other figma_* tools.",
     promptSnippet: "Parse Figma URLs into file key and node ID.",
     parameters: hostParams(FigmaParseUrlParams),
-    execute(_toolCallId, params) {
-      return new Promise<ToolResult>((resolve) => {
-        resolve(jsonToolResult(toFigmaOutput(parseFigmaUrl(params.url))));
-      });
+    async execute(_toolCallId, params) {
+      const { parseFigmaUrl } = await loadFigmaClientModule();
+      return jsonToolResult(toFigmaOutput(parseFigmaUrl(params.url)));
     },
   });
 
@@ -108,8 +126,8 @@ function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): vo
     ],
     parameters: hostParams(FigmaGetDesignContextParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.getDesignContext(params.file_key, params.node_id),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getDesignContext(params.file_key, params.node_id),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -125,8 +143,8 @@ function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): vo
     promptSnippet: "Find Figma nodes/layers by name before choosing a target frame.",
     parameters: hostParams(FigmaFindNodesParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.findNodesByName(params.file_key, findOptions(params)),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).findNodesByName(params.file_key, findOptions(params)),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -142,8 +160,8 @@ function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): vo
     promptSnippet: "Find Figma nodes by visible text.",
     parameters: hostParams(FigmaFindNodesParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.findNodesByText(params.file_key, findOptions(params)),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).findNodesByText(params.file_key, findOptions(params)),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -152,7 +170,7 @@ function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): vo
   });
 }
 
-function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_get_node_summary",
     label: "Get Figma node summary",
@@ -161,8 +179,8 @@ function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): v
     promptSnippet: "Get LLM-ready structured summaries of Figma frames/components.",
     parameters: hostParams(FigmaProcessedNodeParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.getNodeSummary(params.file_key, params.node_id, processedOptions(params)),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getNodeSummary(params.file_key, params.node_id, processedOptions(params)),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -178,8 +196,8 @@ function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): v
     promptSnippet: "Extract visible text from Figma designs.",
     parameters: hostParams(FigmaProcessedNodeParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.extractText(params.file_key, params.node_id, processedOptions(params)),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).extractText(params.file_key, params.node_id, processedOptions(params)),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -198,8 +216,8 @@ function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): v
       const assets = params.render_image
         ? await withFigmaAuth(ctx, () => renderAssets(client, ctx, params.node_id, params))
         : undefined;
-      const result = await withFigmaAuth(ctx, () =>
-        client.explainNode(params.file_key, params.node_id, {
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).explainNode(params.file_key, params.node_id, {
           ...processedOptions(params),
           assets,
         }),
@@ -222,8 +240,8 @@ function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): v
       const assets = params.render_image
         ? await withFigmaAuth(ctx, () => renderAssets(client, ctx, params.node_id, params))
         : undefined;
-      const result = await withFigmaAuth(ctx, () =>
-        client.getImplementationContext(params.file_key, params.node_id, {
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getImplementationContext(params.file_key, params.node_id, {
           ...processedOptions(params),
           assets,
           ...implementationOptions(params),
@@ -236,7 +254,7 @@ function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): v
   });
 }
 
-function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_get_file",
     label: "Get Figma file",
@@ -245,7 +263,9 @@ function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch raw Figma file JSON for debugging.",
     parameters: hostParams(FigmaGetFileParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () => client.getFile(params.file_key, params.depth));
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getFile(params.file_key, params.depth),
+      );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_RAW_MAX_CHARS,
       });
@@ -260,8 +280,8 @@ function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch raw Figma node JSON for debugging.",
     parameters: hostParams(FigmaGetNodesParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.getNodes(params.file_key, params.node_ids),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getNodes(params.file_key, params.node_ids),
       );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_RAW_MAX_CHARS,
@@ -276,8 +296,8 @@ function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch compact Figma node metadata.",
     parameters: hostParams(FigmaGetNodesParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.getNodeMetadata(params.file_key, params.node_ids),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getNodeMetadata(params.file_key, params.node_ids),
       );
       return jsonToolResult(toFigmaOutput(result), {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -286,7 +306,7 @@ function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void 
   });
 }
 
-function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_get_styles",
     label: "Get Figma styles",
@@ -295,7 +315,9 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch named Figma styles.",
     parameters: hostParams(FigmaSingleFileParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () => client.getStyles(params.file_key));
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getStyles(params.file_key),
+      );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
       });
@@ -309,7 +331,9 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch Figma variables and design tokens.",
     parameters: hostParams(FigmaSingleFileParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () => client.getVariables(params.file_key));
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getVariables(params.file_key),
+      );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
       });
@@ -323,7 +347,9 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch Figma component metadata.",
     parameters: hostParams(FigmaSingleFileParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () => client.getComponents(params.file_key));
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getComponents(params.file_key),
+      );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
       });
@@ -337,7 +363,9 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Fetch Figma component-set metadata.",
     parameters: hostParams(FigmaSingleFileParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () => client.getComponentSets(params.file_key));
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getComponentSets(params.file_key),
+      );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
       });
@@ -351,8 +379,8 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
     promptSnippet: "Search Figma components.",
     parameters: hostParams(FigmaSearchComponentsParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.searchComponents(params.file_key, params.query),
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).searchComponents(params.file_key, params.query),
       );
       return jsonToolResult(result, {
         maxChars: params.max_response_chars ?? DEFAULT_PROCESSED_MAX_CHARS,
@@ -361,7 +389,7 @@ function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void 
   });
 }
 
-function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_render_nodes",
     label: "Render Figma nodes",
@@ -370,8 +398,8 @@ function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClient): void {
     promptSnippet: "Render Figma nodes to images.",
     parameters: hostParams(FigmaRenderNodesParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.renderNodes(params.file_key, params.node_ids, {
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).renderNodes(params.file_key, params.node_ids, {
           cwd: ctx.cwd,
           outputDir: params.output_dir,
           format: params.format,
@@ -393,8 +421,8 @@ function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClient): void {
     promptSnippet: "Extract a Figma asset manifest.",
     parameters: hostParams(FigmaExtractAssetsParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.extractAssets(params.file_key, params.node_id, {
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).extractAssets(params.file_key, params.node_id, {
           depth: params.depth,
           assetTypes: params.asset_types?.map(toAssetType),
           outputDir: params.output_dir,
@@ -410,7 +438,7 @@ function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClient): void {
   });
 }
 
-function registerFigmaCodeConnectTools(pi: ExtensionAPI, client: FigmaClient): void {
+function registerFigmaCodeConnectTools(pi: ExtensionAPI, client: FigmaClientLoader): void {
   pi.registerTool({
     name: "figma_find_code_connect_mapping",
     label: "Find Figma Code Connect mapping",
@@ -419,7 +447,9 @@ function registerFigmaCodeConnectTools(pi: ExtensionAPI, client: FigmaClient): v
     promptSnippet: "Find local Figma component mappings.",
     parameters: hostParams(FigmaFindCodeConnectMappingParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await client.findCodeConnectMapping({
+      const result = await (
+        await client()
+      ).findCodeConnectMapping({
         fileKey: params.file_key,
         nodeId: params.node_id,
         componentKey: params.component_key,
@@ -441,8 +471,8 @@ function registerFigmaCodeConnectTools(pi: ExtensionAPI, client: FigmaClient): v
     promptSnippet: "Get Figma component implementation hints.",
     parameters: hostParams(FigmaComponentImplementationHintsParams),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await withFigmaAuth(ctx, () =>
-        client.getComponentImplementationHints(params.file_key, params.node_id, {
+      const result = await withFigmaAuth(ctx, async () =>
+        (await client()).getComponentImplementationHints(params.file_key, params.node_id, {
           ...processedOptions(params),
           framework: params.framework,
           styling: params.styling,
@@ -522,12 +552,14 @@ export function toExtractAssetsOutput(result: FigmaExtractAssetsResult): FigmaVa
 }
 
 async function renderAssets(
-  client: FigmaClient,
+  client: FigmaClientLoader,
   ctx: ExtensionContext,
   nodeId: string,
   params: ToolNodeParams,
 ): Promise<Array<{ nodeId: string; url?: string | null; path?: string }>> {
-  const rendered = await client.renderNodes(params.file_key, [nodeId], {
+  const rendered = await (
+    await client()
+  ).renderNodes(params.file_key, [nodeId], {
     cwd: ctx.cwd,
     outputDir: params.output_dir,
     format: params.format,

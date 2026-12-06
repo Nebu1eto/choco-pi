@@ -21,7 +21,6 @@ import type { DiffLimits } from "../lib/changes/git/limits.ts";
 import type { DiffSource } from "../lib/changes/git/model.ts";
 import { readRecords, summarizeFindings } from "../lib/changes/findings.ts";
 import { isSensitiveFile } from "../lib/changes/sensitive.ts";
-import { normalizeFindingPath } from "../lib/changes/view/changes-view.ts";
 import { SCRATCH_DIR_ENV, scratchDirForSession } from "../lib/scratch-path.ts";
 import {
   sanitizeTerminalLines,
@@ -61,20 +60,53 @@ import type {
   ReviewTarget,
   SessionCheckpointProvider,
 } from "./core/types.ts";
-import { presentHeadlessReview } from "./headless.ts";
-import {
-  openReviewView,
-  type OpenReviewViewOptions,
-  type RevealedFile,
-  type RevealFile,
-  type ReviewFindings,
-  type ReviewViewResult,
+import type {
+  OpenReviewViewOptions,
+  RevealedFile,
+  RevealFile,
+  ReviewFindings,
+  ReviewViewResult,
 } from "./ui/review-view.ts";
-import { chooseReviewTarget } from "./ui/target-choice.ts";
 import { describeReviewTarget, pickReviewRecord } from "./ui/target-picker.ts";
 import { installToolDiffRendering } from "./ui/tool-diff.ts";
 
 export const REVIEW_ASSIST_COMMAND = "review-assist";
+
+type ReviewViewModule = typeof import("./ui/review-view.ts");
+type OpenReviewView = ReviewViewModule["openReviewView"];
+type HeadlessModule = typeof import("./headless.ts");
+type TargetChoiceModule = typeof import("./ui/target-choice.ts");
+type ChangesViewModule = typeof import("../lib/changes/view/changes-view.ts");
+
+let reviewViewModule: Promise<ReviewViewModule> | undefined;
+let headlessModule: Promise<HeadlessModule> | undefined;
+let targetChoiceModule: Promise<TargetChoiceModule> | undefined;
+let changesViewModule: Promise<ChangesViewModule> | undefined;
+
+function loadReviewView(): Promise<ReviewViewModule> {
+  reviewViewModule ??= import("./ui/review-view.ts");
+  return reviewViewModule;
+}
+
+function loadHeadless(): Promise<HeadlessModule> {
+  headlessModule ??= import("./headless.ts");
+  return headlessModule;
+}
+
+function loadTargetChoice(): Promise<TargetChoiceModule> {
+  targetChoiceModule ??= import("./ui/target-choice.ts");
+  return targetChoiceModule;
+}
+
+function loadChangesView(): Promise<ChangesViewModule> {
+  changesViewModule ??= import("../lib/changes/view/changes-view.ts");
+  return changesViewModule;
+}
+
+const openReviewView: OpenReviewView = async (options) => {
+  const reviewView = await loadReviewView();
+  return reviewView.openReviewView(options);
+};
 
 function safeLines(text: string): string {
   return sanitizeTerminalLines(text, "picture");
@@ -173,7 +205,7 @@ export type ReviewExtensionDependencies = {
   runner?: ExecRunner;
   store?: ReviewStore;
   loadConfig?: typeof loadReviewConfig;
-  openView?: typeof openReviewView;
+  openView?: OpenReviewView;
   reviewDirectory?: string;
   now?: () => string;
   stopRecordCleanup?: () => void;
@@ -375,6 +407,7 @@ async function readFindings(
     errors: [`Cannot read the review records: ${errorMessage(cause)}`],
   }));
   const recorded = summarizeFindings(listing);
+  const { normalizeFindingPath } = await loadChangesView();
   const listed = new Set(paths);
   const changeTimes = new Map<string, number | null>();
   for (const finding of recorded.findings) {
@@ -685,7 +718,7 @@ type ReviewServices = {
   readTargetDiff: TargetDiffReader;
   store: ReviewStore;
   readConfig: typeof loadReviewConfig;
-  showView: typeof openReviewView;
+  showView: OpenReviewView;
   now: () => string;
   useConfig: (config: ResolvedReviewConfig) => void;
 };
@@ -719,6 +752,7 @@ async function presentHeadless(
   request: Exclude<ParsedReviewCommand, { ok: false }>,
 ): Promise<void> {
   const { services, ctx } = command;
+  const { presentHeadlessReview } = await loadHeadless();
   await presentHeadlessReview({
     request,
     cwd: ctx.cwd,
@@ -745,6 +779,7 @@ async function chooseTuiTarget(
   const { services, ctx, isCurrent } = command;
   if (request.action === "review") return { target: request.target, preferred: undefined };
   if (request.action === "pick") {
+    const { chooseReviewTarget } = await loadTargetChoice();
     const target = await chooseReviewTarget(
       { cwd: ctx.cwd, sessionId: currentSessionId(ctx), ui: ctx.ui },
       provider,

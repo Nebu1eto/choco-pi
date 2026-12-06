@@ -25,10 +25,10 @@ import {
   loadConfigForExtensionInit,
   normalizeQueryList,
   normalizeRecencyFilter,
+  requestedQueries,
   resolveRequestedProvider,
   toProviderLabel,
   type DetailObject,
-  type WebSearchParams,
 } from "../extension-config.ts";
 import {
   canonicalRequestForQuery,
@@ -90,11 +90,6 @@ export function isDirectSearchAction(params: CanonicalSearchParams): boolean {
     params.find !== undefined ||
     params.reference !== undefined
   );
-}
-
-export function requestedQueries(params: Pick<WebSearchParams, "query" | "queries">): unknown[] {
-  if (Array.isArray(params.queries)) return params.queries;
-  return params.query === undefined ? [] : [params.query];
 }
 
 function directActionText(

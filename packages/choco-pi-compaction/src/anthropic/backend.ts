@@ -28,14 +28,8 @@ import {
   type WireMessage,
 } from "./capture.ts";
 import { ANTHROPIC_STRATEGY, type AnthropicDetails, isAnthropicDetails } from "./details.ts";
-import {
-  buildLanePayload,
-  instructionLength,
-  type LaneFailure,
-  type LaneStream,
-  MAX_COMPACTION_INSTRUCTIONS,
-  runLaneRequest,
-} from "./lane-client.ts";
+import type { LaneFailure, LaneStream } from "./lane-client.ts";
+import { lazyModule } from "../lazy-module.ts";
 import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
 
 export const ANTHROPIC_BACKEND_ID = "anthropic-native";
@@ -342,13 +336,22 @@ function firstKeptEntryOf(
   return listedSuccessor ?? projectedSuccessor;
 }
 
-function exceedsInstructionLimit(instructions: string | undefined): boolean {
+type LaneClient = typeof import("./lane-client.ts");
+
+const loadLaneClient = lazyModule(() => import("./lane-client.ts"));
+
+function exceedsInstructionLimit(
+  laneClient: LaneClient,
+  instructions: string | undefined,
+): boolean {
   return (
-    instructions !== undefined && instructionLength(instructions) > MAX_COMPACTION_INSTRUCTIONS
+    instructions !== undefined &&
+    laneClient.instructionLength(instructions) > laneClient.MAX_COMPACTION_INSTRUCTIONS
   );
 }
 
 function resolveNativeRequest(
+  laneClient: LaneClient,
   deps: AnthropicBackendDeps,
   request: NativeCompactionRequest,
   now: () => number,
@@ -368,13 +371,18 @@ function resolveNativeRequest(
   if (firstKeptEntryId === undefined || firstKeptEntryId === cutEntryId) {
     return prepareFailure("no-legal-cut", true, undefined, "no-retained-entry");
   }
-  if (exceedsInstructionLimit(request.instructions)) return prepareFailure("oversized", false);
+  if (exceedsInstructionLimit(laneClient, request.instructions)) {
+    return prepareFailure("oversized", false);
+  }
   if (request.budget.deadlineMs <= now()) return prepareFailure("timeout", true);
   return { scope: { ...scope, authMode }, capture, cut, firstKeptEntryId };
 }
 
 type AnthropicAuth = Awaited<ReturnType<AnthropicBackendDeps["resolveAuth"]>>;
-type LaneSuccess = Extract<Awaited<ReturnType<typeof runLaneRequest>>, { readonly ok: true }>;
+type LaneSuccess = Extract<
+  Awaited<ReturnType<LaneClient["runLaneRequest"]>>,
+  { readonly ok: true }
+>;
 
 interface LaneTarget {
   readonly model: Model<"anthropic-messages">;
@@ -459,14 +467,15 @@ export async function runNativeCompaction(
   deps: AnthropicBackendDeps,
   request: NativeCompactionRequest,
 ): Promise<NativeCompactionOutcome> {
+  const laneClient = await loadLaneClient();
   const now = deps.now ?? Date.now;
   const { signal, budget } = request;
-  const resolved = resolveNativeRequest(deps, request, now);
+  const resolved = resolveNativeRequest(laneClient, deps, request, now);
   if ("ok" in resolved) return failed(resolved);
   const { scope, capture, cut } = resolved;
   const found = capturedModel(deps, scope, capture);
   if (found === undefined) return failed(prepareFailure("unsupported", false));
-  const lane = buildLanePayload(capture.body, cut.prefixLength, {
+  const lane = laneClient.buildLanePayload(capture.body, cut.prefixLength, {
     betas: capture.betas,
     maxOutputTokens: laneOutputLimit(found, budget),
     instructions: request.instructions,
@@ -477,7 +486,7 @@ export async function runNativeCompaction(
   const target = await resolveLaneTarget(deps, found, resolved, signal);
   if ("ok" in target) return failed(target);
   const { model, auth } = target;
-  const result = await runLaneRequest({
+  const result = await laneClient.runLaneRequest({
     model,
     auth: { apiKey: auth.apiKey, headers: auth.headers, env: auth.env },
     payload: lane.payload,

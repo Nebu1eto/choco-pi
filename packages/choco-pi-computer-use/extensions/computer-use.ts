@@ -8,22 +8,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Properties } from "@earendil-works/pi-schema";
 import { arr, int, lit, num, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
+import { beginComputerUseSession } from "../src/bridge/session-restore.ts";
 import {
+  endComputerUseSession,
   ensureComputerUseSetup,
-  executeAct,
-  executeEvaluateBrowser,
-  executeExpandUi,
-  executeInspectUi,
-  executeLaunchBrowser,
-  executeFind,
-  executeNavigateBrowser,
-  executeObserve,
-  executeReadText,
-  executeSearchUi,
-  executeWaitFor,
-} from "../src/bridge.ts";
-import { beginComputerUseSession } from "../src/bridge/session-lifecycle.ts";
-import { endComputerUseSession, runtimeState, sessionKeyOf } from "../src/bridge/state-store.ts";
+  runtimeState,
+  sessionKeyOf,
+} from "../src/bridge/state-store.ts";
 import { appPolicyStatusLines, ensureAppPolicyReady } from "../src/app-policy.ts";
 import {
   BACKGROUND_DELIVERY_ENV,
@@ -48,17 +39,31 @@ import {
 } from "../src/grant-prompt.ts";
 import { hostParams } from "../src/schema-bridge.ts";
 import { runInSessionScope, sessionScopeFor, type SessionScope } from "../src/runtime.ts";
-import {
-  toActParams,
-  toEvaluateBrowserParams,
-  toExpandUiParams,
-  toFindParams,
-  toInspectUiParams,
-  toNavigateBrowserParams,
-  toReadTextParams,
-  toSearchUiParams,
-  toWaitForParams,
-} from "../src/tool-params.ts";
+
+interface ToolRuntime {
+  bridge: typeof import("../src/bridge.ts");
+  convert: typeof import("../src/tool-params.ts");
+}
+
+let toolRuntime: Promise<ToolRuntime> | undefined;
+
+async function importToolRuntime(): Promise<ToolRuntime> {
+  const [bridge, convert] = await Promise.all([
+    import("../src/bridge.ts"),
+    import("../src/tool-params.ts"),
+  ]);
+  return { bridge, convert };
+}
+
+function loadToolRuntime(): Promise<ToolRuntime> {
+  if (toolRuntime) return toolRuntime;
+  const pending = importToolRuntime();
+  toolRuntime = pending;
+  pending.catch(() => {
+    if (toolRuntime === pending) toolRuntime = undefined;
+  });
+  return pending;
+}
 
 const object = <const P extends Properties>(properties: P) => obj(properties);
 const toolParams = <const P extends Properties>(properties: P) => hostParams(object(properties));
@@ -182,8 +187,10 @@ const findTool = defineTool({
       }),
     ),
   }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeFind(id, toFindParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeFind(id, convert.toFindParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const observeTool = defineTool({
@@ -205,7 +212,8 @@ const observeTool = defineTool({
       }),
     ),
   }),
-  execute: executeObserve,
+  execute: async (id, params, signal, onUpdate, ctx) =>
+    (await loadToolRuntime()).bridge.executeObserve(id, params, signal, onUpdate, ctx),
 });
 
 const searchUiTool = defineTool({
@@ -226,8 +234,10 @@ const searchUiTool = defineTool({
     ),
     state_id: optionalInspectionStateId,
   }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeSearchUi(id, toSearchUiParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeSearchUi(id, convert.toSearchUiParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const expandUiTool = defineTool({
@@ -241,8 +251,10 @@ const expandUiTool = defineTool({
     depth: opt(num({ minimum: 1, maximum: 8, description: "Subtree depth, default 3" })),
     state_id: optionalInspectionStateId,
   }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeExpandUi(id, toExpandUiParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeExpandUi(id, convert.toExpandUiParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const inspectUiTool = defineTool({
@@ -252,8 +264,10 @@ const inspectUiTool = defineTool({
     "Inspect one exact outline ref, establishing a read-only semantic observation when state_id is omitted.",
   promptSnippet: "Use when a target's evidence or provenance matters.",
   parameters: toolParams({ ref: str(), state_id: optionalInspectionStateId }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeInspectUi(id, toInspectUiParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeInspectUi(id, convert.toInspectUiParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const actTool = defineTool({
@@ -273,8 +287,10 @@ const actTool = defineTool({
     expect: opt(object(conditionProperties)),
     actions: arr(uiAction, { minItems: 1, maxItems: 20 }),
   }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeAct(id, toActParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeAct(id, convert.toActParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const readTextTool = defineTool({
@@ -287,8 +303,10 @@ const readTextTool = defineTool({
     offset: opt(num({ minimum: 0 })),
     state_id: opt(stateId),
   }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeReadText(id, toReadTextParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeReadText(id, convert.toReadTextParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const waitForTool = defineTool({
@@ -297,8 +315,10 @@ const waitForTool = defineTool({
   description: "Wait for one scoped UI condition and return the successor state.",
   promptSnippet: "Use after asynchronous UI changes instead of polling observe_ui.",
   parameters: toolParams({ ...conditionProperties, state_id: stateId }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeWaitFor(id, toWaitForParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeWaitFor(id, convert.toWaitForParams(params), signal, onUpdate, ctx);
+  },
 });
 
 const launchBrowserTool = defineTool({
@@ -309,7 +329,8 @@ const launchBrowserTool = defineTool({
   promptSnippet: "Use for browser work that needs a managed CDP context.",
   promptGuidelines: ["Prefer curl through bash when the page is directly fetchable."],
   parameters: toolParams({ url: opt(str({ maxLength: 8192 })) }),
-  execute: executeLaunchBrowser,
+  execute: async (id, params, signal, onUpdate, ctx) =>
+    (await loadToolRuntime()).bridge.executeLaunchBrowser(id, params, signal, onUpdate, ctx),
 });
 
 const navigateBrowserTool = defineTool({
@@ -318,8 +339,16 @@ const navigateBrowserTool = defineTool({
   description: "Navigate an observed CDP browser-page state to an HTTP(S) URL.",
   promptSnippet: "Native browser windows use act_ui; this tool is CDP-only.",
   parameters: toolParams({ url: str({ maxLength: 8192 }), state_id: stateId }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeNavigateBrowser(id, toNavigateBrowserParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeNavigateBrowser(
+      id,
+      convert.toNavigateBrowserParams(params),
+      signal,
+      onUpdate,
+      ctx,
+    );
+  },
 });
 
 const evaluateBrowserTool = defineTool({
@@ -330,8 +359,16 @@ const evaluateBrowserTool = defineTool({
   promptSnippet:
     "Prefer observe/search/read; return selected fields, aggregates, or bounded slices.",
   parameters: toolParams({ state_id: stateId, expression: str({ maxLength: 65_536 }) }),
-  execute: (id, params, signal, onUpdate, ctx) =>
-    executeEvaluateBrowser(id, toEvaluateBrowserParams(params), signal, onUpdate, ctx),
+  execute: async (id, params, signal, onUpdate, ctx) => {
+    const { bridge, convert } = await loadToolRuntime();
+    return bridge.executeEvaluateBrowser(
+      id,
+      convert.toEvaluateBrowserParams(params),
+      signal,
+      onUpdate,
+      ctx,
+    );
+  },
 });
 
 function helperExtendedDeliveryStatus(fallback: string): string {

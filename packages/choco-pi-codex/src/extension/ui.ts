@@ -1,3 +1,4 @@
+import { memoizedImport } from "@choco-pi/code-mode/memoized-import";
 import { isString } from "@choco-pi/code-mode/value-guards";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text, truncateToWidth } from "@earendil-works/pi-tui";
@@ -14,7 +15,8 @@ import {
   isAdapterRuntime,
   resolveCodexRuntimePlanForState,
 } from "../adapter/activation/runtime-plan.ts";
-import { fetchCodexWeeklyUsageLeft } from "../codex-usage/client.ts";
+
+const loadCodexUsageClient = memoizedImport(() => import("../codex-usage/client.ts"));
 
 export interface CodexUiController {
   invalidateUsageStatus(): void;
@@ -74,6 +76,8 @@ export function registerCodexUi(
       return;
     }
     if (!isAdapterRuntime(resolveCodexRuntimePlanForState(ctx, runtime.state))) return;
+    const { fetchCodexWeeklyUsageLeft } = await loadCodexUsageClient();
+    if (generation !== usageGeneration) return;
     const weeklyUsageLeft = await fetchCodexWeeklyUsageLeft(ctx);
     const plan = resolveCodexRuntimePlanForState(ctx, runtime.state);
     if (generation !== usageGeneration || usageStatusHidden() || !isAdapterRuntime(plan)) return;

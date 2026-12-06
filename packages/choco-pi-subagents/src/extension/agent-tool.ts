@@ -5,7 +5,7 @@ import { opt, str, obj, num, int, bool } from "@earendil-works/pi-schema";
 import { getAvailableTypes, getAgentConfig } from "../agent-types.ts";
 import { describeRoleModel, isolationParam } from "../invocation-config.ts";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { SUBAGENT_TOOL_NAMES } from "../agent-runner.ts";
+import { SUBAGENT_TOOL_NAMES } from "../runner/subagent-tool-names.ts";
 import { hostParams } from "../schema-bridge.ts";
 import {
   WORK_TASK_PATTERN,
@@ -20,16 +20,12 @@ import { hookWorktreePathOf } from "../hook-worktree-path.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isNonEmptyString } from "../value-guards.ts";
-import {
-  isRefusal,
-  planAgentLaunch,
-  type AgentLaunch,
-  type AgentToolCall,
-  type AgentToolOutcome,
-  type ReviewGrant,
+import type {
+  AgentLaunch,
+  AgentToolCall,
+  AgentToolOutcome,
+  ReviewGrant,
 } from "./agent-tool-launch.ts";
-import { resumeFromTool } from "./agent-tool-resume.ts";
-import { spawnInBackground, spawnInForeground } from "./agent-tool-spawn.ts";
 
 function requestedSchedule(params: { readonly schedule?: RuntimeValue }): string | undefined {
   return isNonEmptyString(params.schedule) ? params.schedule : undefined;
@@ -243,6 +239,15 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
 
 async function executeAgentTool(call: AgentToolCall): Promise<AgentToolOutcome> {
   const { rt, params, ctx } = call;
+  const [
+    { isRefusal, planAgentLaunch },
+    { resumeFromTool },
+    { spawnInBackground, spawnInForeground },
+  ] = await Promise.all([
+    import("./agent-tool-launch.ts"),
+    import("./agent-tool-resume.ts"),
+    import("./agent-tool-spawn.ts"),
+  ]);
   if (!(await rt.revival.refreshAgentsForSession())) {
     return textResult("Session changed while agent definitions were loading; nothing was started.");
   }

@@ -372,6 +372,11 @@ export function normalizeQueryList(queryList: unknown[]): string[] {
   return normalized;
 }
 
+export function requestedQueries(params: Pick<WebSearchParams, "query" | "queries">): unknown[] {
+  if (Array.isArray(params.queries)) return params.queries;
+  return params.query === undefined ? [] : [params.query];
+}
+
 export function getSummaryGenerationDeadlineMs(): number {
   const config = loadConfig();
   const value =

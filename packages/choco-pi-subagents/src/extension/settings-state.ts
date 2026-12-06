@@ -1,7 +1,7 @@
 import type { AgentMentionMode, JoinMode } from "../types.ts";
 import { setDefaultsDisabled, setFallbackSubagent } from "../agent-types.ts";
 import { applyAndEmitLoaded } from "../settings.ts";
-import { setDefaultMaxTurns, setGraceTurns, setRememberAgents } from "../agent-runner.ts";
+import { setDefaultMaxTurns, setGraceTurns, setRememberAgents } from "../runner/turn-limit.ts";
 import { setScopeModelsEnabled } from "../model-scope.ts";
 import { setRequireExplicitModel } from "../invocation-config.ts";
 import { setOutputTranscriptDefault } from "../output-file.ts";

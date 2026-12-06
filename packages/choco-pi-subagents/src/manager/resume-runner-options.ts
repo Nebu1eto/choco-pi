@@ -1,5 +1,6 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { resolveAgentMaxTurns, type resumeAgent } from "../agent-runner.ts";
+import type { resumeAgent } from "../agent-runner.ts";
+import { resolveAgentMaxTurns } from "../runner/turn-limit.ts";
 import type { AgentRecord } from "../types.ts";
 import { addUsage } from "../usage.ts";
 import { dependencyCompletionGuard } from "./dependency-guard.ts";

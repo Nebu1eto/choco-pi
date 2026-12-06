@@ -12,7 +12,7 @@ import type { AgentRecord } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
 import { issueExemptTicket } from "../review-rounds.ts";
 import { getOutputTranscriptDefault } from "../output-file.ts";
-import { normalizeMaxTurns, getDefaultMaxTurns } from "../agent-runner.ts";
+import { normalizeMaxTurns, getDefaultMaxTurns } from "../runner/turn-limit.ts";
 import { ResumeModelError } from "../agent-manager.ts";
 import { pathExists } from "../fs-async.ts";
 import { runMentionClone, shouldHandleMentionCloneCompletion } from "../mention-clone.ts";

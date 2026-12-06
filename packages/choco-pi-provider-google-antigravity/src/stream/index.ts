@@ -9,7 +9,7 @@ import type {
   TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, hasApi } from "@earendil-works/pi-ai";
-import { parseAntigravityApiKey } from "../auth/oauth.ts";
+import { parseAntigravityApiKey } from "../auth/credential.ts";
 import { antigravityHeaders, v1InternalUrl } from "../client/http.ts";
 import type { FetchLike } from "../client/http.ts";
 import { DEFAULT_ANTIGRAVITY_ENDPOINT, PROVIDER_ID, SIGN_IN_HINT } from "../config.ts";

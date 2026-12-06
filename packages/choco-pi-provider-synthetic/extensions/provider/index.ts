@@ -5,7 +5,7 @@ import {
   buildSyntheticProviderModelsFromApi,
   buildSyntheticProviderModelsFromStore,
 } from "./models.ts";
-import { createSyntheticRefreshModels } from "./refresh-models.ts";
+import type { FetchSyntheticApiModels } from "./refresh-models.ts";
 import { registerSyntheticCompactionTokenCounter } from "../../src/compaction/token-counter.ts";
 import { bindCompactionTokenCounter } from "@choco-pi/shared/compaction-token-counter-slot";
 
@@ -17,10 +17,39 @@ interface ProviderRuntime {
 }
 
 let runtimePromise: Promise<ProviderRuntime> | undefined;
+let refreshModelsModule: Promise<typeof import("./refresh-models.ts")> | undefined;
 
 function loadRuntime(): Promise<ProviderRuntime> {
   runtimePromise ??= import("./runtime.ts");
   return runtimePromise;
+}
+
+const fetchSyntheticApiModels: FetchSyntheticApiModels = async (apiKey, signal) => {
+  const { SyntheticClient } = await import("../../src/client/synthetic-client.ts");
+  const client = new SyntheticClient({ apiKey });
+  const result = await client.models({ signal });
+  return result.data ?? [];
+};
+
+function createLazyRefreshModels(
+  staticModels: ReturnType<typeof buildSyntheticProviderModels>,
+): NonNullable<ProviderConfig["refreshModels"]> {
+  let refresh:
+    | ReturnType<typeof import("./refresh-models.ts").createSyntheticRefreshModels>
+    | undefined;
+  return async (context) => {
+    if (!refresh) {
+      refreshModelsModule ??= import("./refresh-models.ts");
+      const { createSyntheticRefreshModels } = await refreshModelsModule;
+      refresh ??= createSyntheticRefreshModels(
+        staticModels,
+        fetchSyntheticApiModels,
+        buildSyntheticProviderModelsFromApi,
+        buildSyntheticProviderModelsFromStore,
+      );
+    }
+    return refresh(context);
+  };
 }
 
 export function registerSyntheticProvider(pi: ExtensionAPI): void {
@@ -34,17 +63,7 @@ export function registerSyntheticProvider(pi: ExtensionAPI): void {
       "X-Title": "@choco-pi/provider-synthetic",
     },
     models: staticModels,
-    refreshModels: createSyntheticRefreshModels(
-      staticModels,
-      async (apiKey, signal) => {
-        const { SyntheticClient } = await import("../../src/client/synthetic-client.ts");
-        const client = new SyntheticClient({ apiKey });
-        const result = await client.models({ signal });
-        return result.data ?? [];
-      },
-      buildSyntheticProviderModelsFromApi,
-      buildSyntheticProviderModelsFromStore,
-    ),
+    refreshModels: createLazyRefreshModels(staticModels),
   };
 
   const provider = getApiProvider("openai-completions");

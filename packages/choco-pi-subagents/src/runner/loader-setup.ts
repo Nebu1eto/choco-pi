@@ -11,7 +11,6 @@ import {
   DefaultResourceLoader,
   type ExtensionAPI,
   getAgentDir,
-  SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { scratchDirForSession, scratchPromptLine } from "@choco-pi/shared/scratch-path";
@@ -79,6 +78,9 @@ import {
   predictChildToolSurface,
   READ_ONLY_TOOL_NAMES,
 } from "./tool-scoping.ts";
+import type { MainSessionFork } from "./main-session-fork.ts";
+
+export { captureMainSessionFork, type MainSessionFork } from "./main-session-fork.ts";
 
 export const SUBAGENT_SESSION_MARKER = "choco-pi:subagent";
 export const SUBAGENT_SCRATCH_ENTRY = "choco-pi:scratch";
@@ -86,14 +88,6 @@ export const SUBAGENT_SCRATCH_ENTRY = "choco-pi:scratch";
 export interface ToolActivity {
   type: "start" | "end";
   toolName: string;
-}
-
-export interface MainSessionFork {
-  sessionManager: SessionManager;
-  systemPrompt: string;
-  model: Model<Api> | undefined;
-  thinkingLevel: ThinkingLevel | undefined;
-  capturedAt: number;
 }
 
 export interface RunOptions {
@@ -188,23 +182,6 @@ export function resolveDefaultModel(
   }
 
   return parentModel;
-}
-
-export function captureMainSessionFork(ctx: ExtensionContext): MainSessionFork {
-  const parent = ctx.sessionManager;
-  const fork = SessionManager.inMemory(
-    ctx.cwd,
-    { parentSession: parent.getSessionFile?.() },
-    parent.getBranch(),
-  );
-
-  return {
-    sessionManager: fork,
-    systemPrompt: ctx.getSystemPrompt(),
-    model: ctx.model,
-    thinkingLevel: ctx.thinkingLevel === "off" ? undefined : ctx.thinkingLevel,
-    capturedAt: Date.now(),
-  };
 }
 
 export function buildEffectivePrompt(

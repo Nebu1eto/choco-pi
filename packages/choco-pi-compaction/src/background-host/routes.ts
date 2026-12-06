@@ -10,7 +10,7 @@ import type {
 
 import type { HostCompactionTrigger } from "../background/arbitration.ts";
 import { ANTHROPIC_BACKEND_ID, hasUsableCapture } from "../anthropic/backend.ts";
-import { TEXT_BACKEND_ID } from "../background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../background/text-backend-factory.ts";
 import { REASONS } from "../background/lane-journal.ts";
 import { OPAQUE_GUARD_NOTICE, opaqueLaneOf, opaqueProviderOf } from "../opaque-checkpoint.ts";
 import { type BackgroundAdoptionOwner, readAdoptionIdentity } from "./adoption-signal.ts";

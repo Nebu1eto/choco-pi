@@ -14,13 +14,7 @@ import {
   type WebSearchConfig,
 } from "../extension-config.ts";
 import { renderSearchErrorPlan } from "../search-formatting.ts";
-import {
-  findOptionError,
-  missingStoredResult,
-  retrieveStoredContent,
-  type GetSearchContentParams,
-  type RetrievalContext,
-} from "./stored-content-retrieval.ts";
+import type { GetSearchContentParams, RetrievalContext } from "./stored-content-retrieval.ts";
 import {
   detailNumber,
   detailString,
@@ -28,6 +22,13 @@ import {
   truncateDisplay,
   truncatePreview,
 } from "./result-details.ts";
+
+let storedContentRetrieval: Promise<typeof import("./stored-content-retrieval.ts")> | undefined;
+
+function loadStoredContentRetrieval(): Promise<typeof import("./stored-content-retrieval.ts")> {
+  storedContentRetrieval ??= import("./stored-content-retrieval.ts");
+  return storedContentRetrieval;
+}
 
 const FIND_TEXT_SCHEMA = str({ minLength: 1, maxLength: 500 });
 
@@ -191,6 +192,8 @@ export function registerGetSearchContentTool(
         "findText",
         "findMode",
       ]);
+      const { findOptionError, missingStoredResult, retrieveStoredContent } =
+        await loadStoredContentRetrieval();
       const optionError = findOptionError(params);
       if (optionError) return optionError;
       const ctx: RetrievalContext = {

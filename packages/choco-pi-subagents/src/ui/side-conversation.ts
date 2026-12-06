@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { AgentManager } from "../agent-manager.ts";
-import { captureMainSessionFork } from "../agent-runner.ts";
+import { captureMainSessionFork } from "../runner/main-session-fork.ts";
 import {
   getAgentConfig,
   getAvailableTypes,

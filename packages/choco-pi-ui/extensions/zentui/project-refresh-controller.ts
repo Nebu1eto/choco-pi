@@ -5,7 +5,7 @@ import type { PolishedTuiConfig } from "./config.ts";
 import type { EditorOwnership } from "./editor-ownership.ts";
 import type { FooterOwnership } from "./footer-ownership.ts";
 import { readGitStatus } from "./git.ts";
-import { readPackageVersionResult } from "./package-version.ts";
+import type { PackageVersionReadResult } from "./package-version.ts";
 import {
   createProjectRefreshScheduler,
   type ProjectRefreshRun,
@@ -15,11 +15,24 @@ import {
   startProjectRefreshInterval,
 } from "./project-refresh.ts";
 import { applyProjectRefreshToState } from "./project-state.ts";
-import { readRuntimeInfo } from "./runtime.ts";
+import type { RuntimeReadResult } from "./runtime.ts";
 import type { SessionLifecycle } from "./session-lifecycle.ts";
 import type { FooterState } from "./state.ts";
 
 type ProjectRefreshTarget = { cwd: string; generation: number };
+
+let runtimeModule: Promise<typeof import("./runtime.ts")> | undefined;
+let packageVersionModule: Promise<typeof import("./package-version.ts")> | undefined;
+
+async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
+  runtimeModule ??= import("./runtime.ts");
+  return (await runtimeModule).readRuntimeInfo(cwd);
+}
+
+async function readPackageVersionResult(cwd: string): Promise<PackageVersionReadResult> {
+  packageVersionModule ??= import("./package-version.ts");
+  return (await packageVersionModule).readPackageVersionResult(cwd);
+}
 
 export type ProjectRefreshHost = {
   readonly lifecycle: SessionLifecycle;

@@ -14,28 +14,17 @@ import {
   createToolSearchToolDefinition,
   DISABLED_TOOL_NAMES,
 } from "../../../../profile/extensions/lib/tool-search-tool.ts";
-import { AGENT_MESSAGE_TOOL_NAME } from "../agent-message.ts";
 import { BUILTIN_TOOL_NAMES } from "../agent-types.ts";
 import {
   buildToolGuidance,
   READ_ONLY_SIDE_CONVERSATION_TOOLS,
   type ToolSurface,
 } from "../prompts.ts";
-import { SUBAGENT_STATUS_TOOL_NAME, SUBAGENT_TREE_TOOL_NAME } from "../subagent-tree.ts";
 import { type HostValue, isHostObject, isString } from "../value-guards.ts";
 import { extensionCanonicalNames } from "./extension-selection.ts";
+import { SUBAGENT_TOOL_NAMES } from "./subagent-tool-names.ts";
 
-export const SUBAGENT_TOOL_NAMES = {
-  AGENT: "Agent",
-  GET_RESULT: "get_subagent_result",
-  STOP: "stop_subagent",
-  SET_FAST: "set_subagent_fast_mode",
-  SET_DAYBREAK: "set_subagent_daybreak",
-  MESSAGE: AGENT_MESSAGE_TOOL_NAME,
-  LIMITS: "subagent_limits",
-  TREE: SUBAGENT_TREE_TOOL_NAME,
-  STATUS: SUBAGENT_STATUS_TOOL_NAME,
-} as const;
+export { SUBAGENT_TOOL_NAMES } from "./subagent-tool-names.ts";
 
 const EXCLUDED_TOOL_NAMES: string[] = Object.values(SUBAGENT_TOOL_NAMES);
 

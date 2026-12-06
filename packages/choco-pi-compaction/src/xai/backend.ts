@@ -21,13 +21,12 @@ import {
   type XaiWireCapture,
   type XaiWireItem,
 } from "./capture.ts";
-import {
-  runXaiCompactRequest,
-  type XaiCompactFailure,
-  type XaiCompactRequestBody,
-} from "./compact-client.ts";
+import type { XaiCompactFailure, XaiCompactRequestBody } from "./compact-client.ts";
 import { isXaiDetails, XAI_STRATEGY, type XaiDetails } from "./details.ts";
+import { lazyModule } from "../lazy-module.ts";
 import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
+
+const loadCompactClient = lazyModule(() => import("./compact-client.ts"));
 
 export const MAX_XAI_COMPACTION_INSTRUCTIONS = 16_384;
 export const XAI_BACKEND_ID = "xai-native";
@@ -280,6 +279,7 @@ export async function runXaiCompaction(
   if (estimateTokens(bodyText) > budget.maxInputTokens) {
     return failed(prepareFailure("oversized", false, "input"));
   }
+  const { runXaiCompactRequest } = await loadCompactClient();
   const result = await runXaiCompactRequest({
     baseUrl: capture.baseUrl,
     apiKey: request.auth.apiKey,

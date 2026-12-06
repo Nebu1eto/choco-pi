@@ -1,5 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { openStatusTab } from "./status-commands.ts";
+
+type StatusCommandsModule = typeof import("./status-commands.ts");
+
+let statusCommandsModule: Promise<StatusCommandsModule> | undefined;
+
+function loadStatusCommands(): Promise<StatusCommandsModule> {
+  statusCommandsModule ??= import("./status-commands.ts");
+  return statusCommandsModule;
+}
 
 export default function contextStatus(pi: ExtensionAPI): void {
   pi.registerCommand("context", {
@@ -14,7 +22,9 @@ export default function contextStatus(pi: ExtensionAPI): void {
         ctx.ui.notify("Usage: /context [all]", "warning");
         return;
       }
-      await openStatusTab(ctx, pi.getThinkingLevel(), "context", mode === "all");
+      const thinkingLevel = pi.getThinkingLevel();
+      const { openStatusTab } = await loadStatusCommands();
+      await openStatusTab(ctx, thinkingLevel, "context", mode === "all");
     },
   });
 }

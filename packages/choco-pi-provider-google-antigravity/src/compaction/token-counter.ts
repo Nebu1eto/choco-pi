@@ -1,4 +1,4 @@
-import { readAntigravityApiKey } from "../auth/oauth.ts";
+import { readAntigravityApiKey } from "../auth/credential.ts";
 import { resolveRuntimeModel } from "../catalog/group.ts";
 import { PROVIDER_ID } from "../config.ts";
 import type { CountTokensResult } from "../client/count-tokens.ts";

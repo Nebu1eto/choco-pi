@@ -17,11 +17,19 @@ import {
   startManagedTask,
 } from "./lib/session-bridge/sessions.ts";
 import type { SessionSnapshot } from "./lib/session-bridge/types.ts";
-import { createToolSearchResourceLoader } from "./lib/tool-surface.ts";
 
 export { installLiveSessionBridge } from "./lib/session-bridge/live-bridge.ts";
 export { registerManagedSession } from "./lib/session-bridge/sessions.ts";
 export type { LiveSessionBridgeDependencies } from "./lib/session-bridge/types.ts";
+
+type ToolSurfaceModule = typeof import("./lib/tool-surface.ts");
+
+let toolSurfaceModule: Promise<ToolSurfaceModule> | undefined;
+
+function loadToolSurface(): Promise<ToolSurfaceModule> {
+  toolSurfaceModule ??= import("./lib/tool-surface.ts");
+  return toolSurfaceModule;
+}
 
 async function createIndependentSession(
   ctx: ExtensionContext,
@@ -32,6 +40,7 @@ async function createIndependentSession(
   const model = resolveModel(ctx, input.model);
   const effort = resolveEffort(input.effort, ctx.thinkingLevel);
   const sessionManager = SessionManager.create(ctx.cwd);
+  const { createToolSearchResourceLoader } = await loadToolSurface();
   const resourceLoader = await createToolSearchResourceLoader(ctx.cwd);
   const { session } = await createAgentSession({
     cwd: ctx.cwd,

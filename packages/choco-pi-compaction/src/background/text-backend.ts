@@ -1,5 +1,4 @@
-import type { Api, Model, RetryPolicy, StopReason, Usage } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Usage } from "@earendil-works/pi-ai";
 import { compile, obj } from "@earendil-works/pi-schema";
 
 import { type BackgroundLimits, type ModelBudget, resolveBackgroundLimits } from "../budget.ts";
@@ -18,25 +17,16 @@ import {
   SUMMARY_SECTION_HEADINGS,
 } from "../prompt.ts";
 import { estimateTextTokens, serializeMessages } from "../serialize.ts";
-import {
-  CompactionAbortedError,
-  runSummaryCall,
-  type SessionThinkingLevel,
-  SummaryTruncatedError,
-} from "../summarize.ts";
+import { CompactionAbortedError, SummaryTruncatedError } from "../summarize.ts";
 import type { CompactionMessage, EntryIdRange } from "../types.ts";
 import { combineUsage } from "../usage.ts";
 import type {
-  Backend,
   BackgroundUsage,
-  CapabilityVerdict,
   FailureReason,
   FrozenSnapshot,
-  LegalityVerdict,
   PreparationBudget,
   PreparedCheckpoint,
   PrepareFailure,
-  ProviderScope,
 } from "./contract.ts";
 import {
   type CappedGoverningContent,
@@ -47,8 +37,25 @@ import {
   readFirstKeptEntryId,
   type TaggedMessage,
 } from "./snapshot.ts";
+import {
+  type PromptInput,
+  type PromptInputHook,
+  summarizerScopeCompatible,
+  type TextBackendOptions,
+  type TextSummarizer,
+  type TextSummaryResponse,
+} from "./text-backend-factory.ts";
 
-export const TEXT_BACKEND_ID = "text";
+export {
+  createModelSummarizer,
+  createTextBackend,
+  type PromptInput,
+  TEXT_BACKEND_ID,
+  type TextBackendOptions,
+  type TextSummarizer,
+  type TextSummaryRequest,
+  type TextSummaryResponse,
+} from "./text-backend-factory.ts";
 
 export type OversizedDetail =
   | "prefix-over-budget"
@@ -58,44 +65,6 @@ export type OversizedDetail =
   | "result-bytes";
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
-export interface TextSummaryRequest {
-  readonly pass: 1 | 2;
-  readonly label: string;
-  readonly systemPrompt: string;
-  readonly promptText: string;
-  readonly maxTokens: number;
-  readonly signal: AbortSignal;
-}
-
-export interface TextSummaryResponse {
-  readonly text: string;
-  readonly usage: Usage;
-  readonly stopReason: StopReason;
-  readonly toolCallCount: number;
-}
-
-export interface TextSummarizer {
-  readonly scope: ProviderScope;
-  summarize(request: TextSummaryRequest): Promise<TextSummaryResponse>;
-}
-
-export interface PromptInput {
-  readonly pass: 1 | 2;
-  readonly entryIds: readonly string[];
-  readonly systemPrompt: string;
-  readonly promptText: string;
-}
-
-type PromptInputHook = (input: PromptInput) => void;
-
-export interface TextBackendOptions {
-  readonly summarize: TextSummarizer | undefined;
-  readonly budget: ModelBudget;
-  readonly id?: string;
-  readonly now?: () => number;
-  readonly onPromptInput?: PromptInputHook;
-}
 
 export class PostCutInputError extends Error {
   constructor(message: string) {
@@ -122,19 +91,6 @@ function failure(reason: FailureReason, retryable: boolean): PrepareFailure {
 
 function oversized(detail: OversizedDetail): PrepareFailure {
   return { ok: false, reason: "oversized", retryable: false, detail };
-}
-
-function conflicting(left: string | undefined, right: string | undefined): boolean {
-  return left !== undefined && right !== undefined && left !== right;
-}
-
-function summarizerScopeCompatible(summarizer: ProviderScope, session: ProviderScope): boolean {
-  return (
-    summarizer.provider === session.provider &&
-    !conflicting(summarizer.baseUrl, session.baseUrl) &&
-    !conflicting(summarizer.authMode, session.authMode) &&
-    !conflicting(summarizer.accountScope, session.accountScope)
-  );
 }
 
 export function classifySummarizerError(error: Error): PrepareFailure {
@@ -672,7 +628,7 @@ function buildCheckpoint(
   };
 }
 
-async function prepareTextCheckpoint(
+export async function prepareTextCheckpoint(
   options: TextBackendOptions,
   context: { readonly backendId: string; readonly now: () => number },
   snapshot: FrozenSnapshot,
@@ -694,26 +650,6 @@ async function prepareTextCheckpoint(
   } finally {
     deadline.dispose();
   }
-}
-
-function textCapability(
-  summarizer: TextSummarizer | undefined,
-  scope: ProviderScope,
-): CapabilityVerdict {
-  if (!summarizer) return { supported: false, reason: "unsupported" };
-  if (!summarizerScopeCompatible(summarizer.scope, scope))
-    return { supported: false, reason: "incompatible" };
-  return { supported: true };
-}
-
-export function createTextBackend(options: TextBackendOptions): Backend<TextCheckpointDetails> {
-  const context = { backendId: options.id ?? TEXT_BACKEND_ID, now: options.now ?? Date.now };
-  return {
-    id: context.backendId,
-    capability: (scope) => Promise.resolve(textCapability(options.summarize, scope)),
-    isLegalCut: (snapshot): LegalityVerdict => checkSnapshotLegality(snapshot),
-    prepare: (snapshot, request) => prepareTextCheckpoint(options, context, snapshot, request),
-  };
 }
 
 function validatePass(
@@ -745,38 +681,4 @@ function validatePass(
     return oversized("result-bytes");
   }
   return { text, usage: response.usage };
-}
-
-interface ModelSummarizerDeps {
-  readonly modelRegistry: ExtensionContext["modelRegistry"];
-  readonly model: Model<Api>;
-  readonly thinkingLevel: SessionThinkingLevel | undefined;
-  readonly retry: RetryPolicy | undefined;
-}
-
-export function createModelSummarizer(deps: ModelSummarizerDeps): TextSummarizer {
-  const scope: ProviderScope = {
-    provider: deps.model.provider,
-    model: deps.model.id,
-  };
-  if (deps.model.baseUrl.length > 0) {
-    scope.baseUrl = deps.model.baseUrl;
-  }
-  return {
-    scope,
-    summarize: async (request) => {
-      const result = await runSummaryCall({
-        modelRegistry: deps.modelRegistry,
-        model: deps.model,
-        systemPrompt: request.systemPrompt,
-        promptText: request.promptText,
-        maxTokens: request.maxTokens,
-        signal: request.signal,
-        thinkingLevel: deps.thinkingLevel,
-        retry: deps.retry,
-        label: request.label,
-      });
-      return { text: result.text, usage: result.usage, stopReason: "stop", toolCallCount: 0 };
-    },
-  };
 }
