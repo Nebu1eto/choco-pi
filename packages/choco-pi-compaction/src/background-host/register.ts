@@ -18,7 +18,7 @@ import {
   capturedProviders,
 } from "../anthropic/capability.ts";
 import { capturesFor } from "../anthropic/capture.ts";
-import type { ForegroundCompactionDeps } from "../anthropic/foreground.ts";
+import { createForegroundCompactHandler } from "../anthropic/foreground.ts";
 import { isAnthropicDetails } from "../anthropic/details.ts";
 import {
   AnthropicServerSideSession,
@@ -70,7 +70,7 @@ import { publishBackgroundCompactionPreferences } from "../preferences-section.t
 import { readCodexCompactionSnapshot, type SessionStateReader } from "../session-state.ts";
 import { createXaiCapabilityGate, xaiCapturedProviders } from "../xai/capability.ts";
 import { xaiCapturesFor } from "../xai/capture.ts";
-import type { XaiForegroundDeps } from "../xai/foreground.ts";
+import { createXaiForegroundCompactHandler } from "../xai/foreground.ts";
 import {
   DEFAULT_XAI_COMPACTION_MODE,
   type XaiCompactionMode,
@@ -139,34 +139,22 @@ export interface BackgroundCompaction {
   modes(): CompactionModes;
 }
 
-function lazyForegroundHandler(
-  create: () => Promise<ForegroundCompactHandler>,
-): ForegroundCompactHandler {
-  let handler: ForegroundCompactHandler | undefined;
-  let pending: Promise<ForegroundCompactHandler> | undefined;
-  return async (event, ctx) => {
-    if (handler === undefined) {
-      pending ??= create();
-      try {
-        handler = await pending;
-      } finally {
-        pending = undefined;
-      }
-    }
-    return handler(event, ctx);
-  };
-}
-
 function createForegroundHandlers(
   rt: HostRuntime,
   options: BackgroundCompactionOptions,
 ): readonly ForegroundCompactHandler[] {
   const clock = options.clock;
   const now = clock === undefined ? undefined : () => clock.now();
-  const announceFor: ForegroundCompactionDeps["announce"] = (ctx, record, text, level, policy) => {
+  const announceFor: Parameters<typeof createForegroundCompactHandler>[0]["announce"] = (
+    ctx,
+    record,
+    text,
+    level,
+    policy,
+  ) => {
     announce(rt, ctx, record, text, level, policy);
   };
-  const anthropicDeps: ForegroundCompactionDeps = {
+  const foreground = createForegroundCompactHandler({
     gate: rt.foregroundGate,
     session: rt.serverSide,
     mode: () => rt.anthropicMode,
@@ -177,8 +165,8 @@ function createForegroundHandlers(
     stream: options.anthropic?.stream,
     now,
     announce: announceFor,
-  };
-  const xaiDeps: XaiForegroundDeps = {
+  });
+  const xaiForeground = createXaiForegroundCompactHandler({
     gate: rt.xaiGate,
     session: rt.xaiServerSide,
     mode: () => rt.xaiMode,
@@ -188,14 +176,6 @@ function createForegroundHandlers(
     fetch: options.xai?.fetch,
     now,
     announce: announceFor,
-  };
-  const foreground = lazyForegroundHandler(async () => {
-    const { createForegroundCompactHandler } = await import("../anthropic/foreground.ts");
-    return createForegroundCompactHandler(anthropicDeps);
-  });
-  const xaiForeground = lazyForegroundHandler(async () => {
-    const { createXaiForegroundCompactHandler } = await import("../xai/foreground.ts");
-    return createXaiForegroundCompactHandler(xaiDeps);
   });
   return [foreground, xaiForeground];
 }

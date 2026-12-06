@@ -13,7 +13,6 @@ import { toFiniteNumber } from "../platform/coerce.ts";
 import {
   currentSessionScope,
   runInSessionScope,
-  sessionScopeFor,
   StaleResourceStateError,
   type SessionScope,
 } from "../runtime.ts";
@@ -24,17 +23,17 @@ import { performObserve } from "./observation.ts";
 import {
   AUTO_OBSERVE_TOOLS,
   OBSERVATION_REQUIRED_MUTATIONS,
+  enterToolCall,
   ensureReady,
   observationRefreshRequired,
   operationState,
   persistOperation,
-  registerComputerUseSession,
   resourceScheduler,
   savedStates,
-  sessionKeyOf,
   staleObservation,
   throwIfAborted,
   trimOrUndefined,
+  type ToolCallEntry,
 } from "./state-store.ts";
 import type {
   BrowserObservationDetails,
@@ -107,15 +106,13 @@ export async function performAct(
 
 export async function executeTool<T>(
   tool: string,
+  entry: ToolCallEntry,
   ctx: ExtensionContext,
   params: RuntimeValue,
   signal: AbortSignal | undefined,
   run: () => Promise<T>,
 ): Promise<T> {
-  const sessionKey = sessionKeyOf(ctx);
-  const cwd = ctx.cwd;
-  registerComputerUseSession(sessionKey);
-  const scope = sessionScopeFor(sessionKey);
+  const { cwd, scope } = entry;
   const loaded = await loadComputerUseConfig(cwd);
   if (scope.retired) throw new Error(`${tool}: the Pi session ended before the call started.`);
   return runWithComputerUseConfig(loaded, async () =>
@@ -197,13 +194,15 @@ export function makeToolExecutor<P, D>(
     signal: AbortSignal | undefined,
     _onUpdate: AgentToolUpdateCallback<D> | undefined,
     ctx: ExtensionContext,
+    entry?: ToolCallEntry,
   ): Promise<AgentToolResult<D>> => {
     let owner: SessionScope = currentSessionScope();
     try {
-      owner = sessionScopeFor(sessionKeyOf(ctx));
+      const call = entry ?? enterToolCall(ctx);
+      owner = call.scope;
       return applyOutputEnvelope(
         tool,
-        await executeTool(tool, ctx, params, signal, () => perform(params, signal, ctx)),
+        await executeTool(tool, call, ctx, params, signal, () => perform(params, signal, ctx)),
         owner,
       );
     } catch (error) {

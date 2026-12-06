@@ -20,6 +20,7 @@ import {
   ResourceScheduler,
   retireAllSessionScopes,
   retireSessionScope,
+  sessionScopeFor,
   StaleResourceStateError,
   type SessionScope,
   type StoredState,
@@ -366,6 +367,20 @@ export function registerComputerUseSession(sessionKey: string): void {
   const slot = processSlot();
   slot.sessions.set(sessionKey, INSTANCE_ID);
   slot.releasers.set(INSTANCE_ID, releaseInstanceProcessResources);
+}
+
+export interface ToolCallEntry {
+  readonly cwd: string;
+  readonly scope: SessionScope;
+}
+
+export function enterToolCall(
+  ctx: Pick<ExtensionContext, "sessionManager" | "cwd">,
+): ToolCallEntry {
+  const sessionKey = sessionKeyOf(ctx);
+  const cwd = ctx.cwd;
+  registerComputerUseSession(sessionKey);
+  return { cwd, scope: sessionScopeFor(sessionKey) };
 }
 
 export function hasOtherLiveSession(sessionKey: string): boolean {

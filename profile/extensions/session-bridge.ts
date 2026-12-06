@@ -27,7 +27,10 @@ type ToolSurfaceModule = typeof import("./lib/tool-surface.ts");
 let toolSurfaceModule: Promise<ToolSurfaceModule> | undefined;
 
 function loadToolSurface(): Promise<ToolSurfaceModule> {
-  toolSurfaceModule ??= import("./lib/tool-surface.ts");
+  toolSurfaceModule ??= import("./lib/tool-surface.ts").catch((cause: unknown) => {
+    toolSurfaceModule = undefined;
+    throw cause;
+  });
   return toolSurfaceModule;
 }
 
@@ -39,11 +42,12 @@ async function createIndependentSession(
   if (!initialPrompt) throw new Error("Initial prompt must not be empty.");
   const model = resolveModel(ctx, input.model);
   const effort = resolveEffort(input.effort, ctx.thinkingLevel);
-  const sessionManager = SessionManager.create(ctx.cwd);
+  const cwd = ctx.cwd;
+  const sessionManager = SessionManager.create(cwd);
   const { createToolSearchResourceLoader } = await loadToolSurface();
-  const resourceLoader = await createToolSearchResourceLoader(ctx.cwd);
+  const resourceLoader = await createToolSearchResourceLoader(cwd);
   const { session } = await createAgentSession({
-    cwd: ctx.cwd,
+    cwd,
     model,
     thinkingLevel: effort,
     sessionManager,

@@ -1,11 +1,15 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { runDialogCommand } from "./lib/status-commands/dialog-registry.ts";
 
 type StatusCommandsModule = typeof import("./status-commands.ts");
 
 let statusCommandsModule: Promise<StatusCommandsModule> | undefined;
 
 function loadStatusCommands(): Promise<StatusCommandsModule> {
-  statusCommandsModule ??= import("./status-commands.ts");
+  statusCommandsModule ??= import("./status-commands.ts").catch((cause: unknown) => {
+    statusCommandsModule = undefined;
+    throw cause;
+  });
   return statusCommandsModule;
 }
 
@@ -23,8 +27,10 @@ export default function contextStatus(pi: ExtensionAPI): void {
         return;
       }
       const thinkingLevel = pi.getThinkingLevel();
-      const { openStatusTab } = await loadStatusCommands();
-      await openStatusTab(ctx, thinkingLevel, "context", mode === "all");
+      await runDialogCommand(async (isCurrent) => {
+        const { openStatusTab } = await loadStatusCommands();
+        if (isCurrent()) await openStatusTab(ctx, thinkingLevel, "context", mode === "all");
+      });
     },
   });
 }

@@ -20,6 +20,7 @@ import { hookWorktreePathOf } from "../hook-worktree-path.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isNonEmptyString } from "../value-guards.ts";
+import { loadAgentRunner } from "../manager/state.ts";
 import type {
   AgentLaunch,
   AgentToolCall,
@@ -239,16 +240,20 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
 
 async function executeAgentTool(call: AgentToolCall): Promise<AgentToolOutcome> {
   const { rt, params, ctx } = call;
+  const generation = rt.state.revivalGeneration;
   const [
-    { isRefusal, planAgentLaunch },
-    { resumeFromTool },
-    { spawnInBackground, spawnInForeground },
+    refreshed,
+    [{ isRefusal, planAgentLaunch }, { resumeFromTool }, { spawnInBackground, spawnInForeground }],
   ] = await Promise.all([
-    import("./agent-tool-launch.ts"),
-    import("./agent-tool-resume.ts"),
-    import("./agent-tool-spawn.ts"),
+    rt.revival.refreshAgentsForSession(),
+    Promise.all([
+      import("./agent-tool-launch.ts"),
+      import("./agent-tool-resume.ts"),
+      import("./agent-tool-spawn.ts"),
+      loadAgentRunner(),
+    ]),
   ]);
-  if (!(await rt.revival.refreshAgentsForSession())) {
+  if (!refreshed || generation !== rt.state.revivalGeneration) {
     return textResult("Session changed while agent definitions were loading; nothing was started.");
   }
   const launch = await planAgentLaunch(call);

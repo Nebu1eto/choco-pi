@@ -86,8 +86,10 @@ export function createBeforeCompactHandler(
     try {
       localSummary = await loadLocalSummary();
     } catch (error) {
+      if (run.isStale()) return CANCELLED;
       return failVisibly(ctx, error instanceof Error ? error.message : String(error));
     }
+    if (run.isStale()) return CANCELLED;
     const outcome = await localSummary.summarizeLocally(run);
     if (outcome.kind === "failed") return failVisibly(ctx, outcome.reason);
     if (outcome.kind === "cancelled") return CANCELLED;

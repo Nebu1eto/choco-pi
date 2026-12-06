@@ -23,6 +23,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { EFFORT_PICKER_FOCUS } from "./lib/native-settings.ts";
+import { runDialogCommand } from "./lib/status-commands/dialog-registry.ts";
 import {
   applyFastModeRequest,
   createXaiFastPricing,
@@ -69,7 +70,10 @@ type StatusCommandsModule = typeof import("./status-commands.ts");
 let statusCommandsModule: Promise<StatusCommandsModule> | undefined;
 
 function loadStatusCommands(): Promise<StatusCommandsModule> {
-  statusCommandsModule ??= import("./status-commands.ts");
+  statusCommandsModule ??= import("./status-commands.ts").catch((cause: unknown) => {
+    statusCommandsModule = undefined;
+    throw cause;
+  });
   return statusCommandsModule;
 }
 
@@ -488,8 +492,11 @@ async function runEffortCommand(
   }
 
   const labels = levels.map((level) => (level === current ? `${level} (current)` : level));
-  const { openPreferencesPicker } = await loadStatusCommands();
-  if (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS)) return;
+  const handled = await runDialogCommand(async (isCurrent) => {
+    const { openPreferencesPicker } = await loadStatusCommands();
+    return !isCurrent() || (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS));
+  });
+  if (handled) return;
 
   const selected = await ctx.ui.select("Reasoning effort", labels);
   if (!selected) return;

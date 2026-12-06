@@ -29,6 +29,11 @@ import {
 } from "./capture.ts";
 import { ANTHROPIC_STRATEGY, type AnthropicDetails, isAnthropicDetails } from "./details.ts";
 import type { LaneFailure, LaneStream } from "./lane-client.ts";
+import {
+  buildLanePayload,
+  instructionLength,
+  MAX_COMPACTION_INSTRUCTIONS,
+} from "./lane-payload.ts";
 import { lazyModule } from "../lazy-module.ts";
 import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
 
@@ -340,18 +345,13 @@ type LaneClient = typeof import("./lane-client.ts");
 
 const loadLaneClient = lazyModule(() => import("./lane-client.ts"));
 
-function exceedsInstructionLimit(
-  laneClient: LaneClient,
-  instructions: string | undefined,
-): boolean {
+function exceedsInstructionLimit(instructions: string | undefined): boolean {
   return (
-    instructions !== undefined &&
-    laneClient.instructionLength(instructions) > laneClient.MAX_COMPACTION_INSTRUCTIONS
+    instructions !== undefined && instructionLength(instructions) > MAX_COMPACTION_INSTRUCTIONS
   );
 }
 
 function resolveNativeRequest(
-  laneClient: LaneClient,
   deps: AnthropicBackendDeps,
   request: NativeCompactionRequest,
   now: () => number,
@@ -371,9 +371,7 @@ function resolveNativeRequest(
   if (firstKeptEntryId === undefined || firstKeptEntryId === cutEntryId) {
     return prepareFailure("no-legal-cut", true, undefined, "no-retained-entry");
   }
-  if (exceedsInstructionLimit(laneClient, request.instructions)) {
-    return prepareFailure("oversized", false);
-  }
+  if (exceedsInstructionLimit(request.instructions)) return prepareFailure("oversized", false);
   if (request.budget.deadlineMs <= now()) return prepareFailure("timeout", true);
   return { scope: { ...scope, authMode }, capture, cut, firstKeptEntryId };
 }
@@ -467,15 +465,14 @@ export async function runNativeCompaction(
   deps: AnthropicBackendDeps,
   request: NativeCompactionRequest,
 ): Promise<NativeCompactionOutcome> {
-  const laneClient = await loadLaneClient();
   const now = deps.now ?? Date.now;
   const { signal, budget } = request;
-  const resolved = resolveNativeRequest(laneClient, deps, request, now);
+  const resolved = resolveNativeRequest(deps, request, now);
   if ("ok" in resolved) return failed(resolved);
   const { scope, capture, cut } = resolved;
   const found = capturedModel(deps, scope, capture);
   if (found === undefined) return failed(prepareFailure("unsupported", false));
-  const lane = laneClient.buildLanePayload(capture.body, cut.prefixLength, {
+  const lane = buildLanePayload(capture.body, cut.prefixLength, {
     betas: capture.betas,
     maxOutputTokens: laneOutputLimit(found, budget),
     instructions: request.instructions,
@@ -486,7 +483,8 @@ export async function runNativeCompaction(
   const target = await resolveLaneTarget(deps, found, resolved, signal);
   if ("ok" in target) return failed(target);
   const { model, auth } = target;
-  const result = await laneClient.runLaneRequest({
+  const { runLaneRequest } = await loadLaneClient();
+  const result = await runLaneRequest({
     model,
     auth: { apiKey: auth.apiKey, headers: auth.headers, env: auth.env },
     payload: lane.payload,

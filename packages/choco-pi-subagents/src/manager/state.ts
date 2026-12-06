@@ -71,19 +71,32 @@ export interface AgentManagerRunner {
 
 type AgentRunnerModule = typeof import("../agent-runner.ts");
 
+let agentRunner: AgentRunnerModule | undefined;
 let agentRunnerModule: Promise<AgentRunnerModule> | undefined;
 
-function loadAgentRunner(): Promise<AgentRunnerModule> {
-  agentRunnerModule ??= import("../agent-runner.ts").catch((cause: unknown) => {
-    agentRunnerModule = undefined;
-    throw cause;
-  });
+export function loadAgentRunner(): Promise<AgentRunnerModule> {
+  agentRunnerModule ??= import("../agent-runner.ts").then(
+    (loaded) => {
+      agentRunner = loaded;
+      return loaded;
+    },
+    (cause: unknown) => {
+      agentRunnerModule = undefined;
+      throw cause;
+    },
+  );
   return agentRunnerModule;
 }
 
 export const DEFAULT_AGENT_MANAGER_RUNNER: AgentManagerRunner = {
-  runAgent: async (...args) => (await loadAgentRunner()).runAgent(...args),
-  resumeAgent: async (...args) => (await loadAgentRunner()).resumeAgent(...args),
+  runAgent: (...args) =>
+    agentRunner
+      ? agentRunner.runAgent(...args)
+      : loadAgentRunner().then((loaded) => loaded.runAgent(...args)),
+  resumeAgent: (...args) =>
+    agentRunner
+      ? agentRunner.resumeAgent(...args)
+      : loadAgentRunner().then((loaded) => loaded.resumeAgent(...args)),
 };
 
 export const USAGE_LIMIT_RESET_MARGIN_MS = 30_000;

@@ -84,22 +84,34 @@ let targetChoiceModule: Promise<TargetChoiceModule> | undefined;
 let changesViewModule: Promise<ChangesViewModule> | undefined;
 
 function loadReviewView(): Promise<ReviewViewModule> {
-  reviewViewModule ??= import("./ui/review-view.ts");
+  reviewViewModule ??= import("./ui/review-view.ts").catch((cause: unknown) => {
+    reviewViewModule = undefined;
+    throw cause;
+  });
   return reviewViewModule;
 }
 
 function loadHeadless(): Promise<HeadlessModule> {
-  headlessModule ??= import("./headless.ts");
+  headlessModule ??= import("./headless.ts").catch((cause: unknown) => {
+    headlessModule = undefined;
+    throw cause;
+  });
   return headlessModule;
 }
 
 function loadTargetChoice(): Promise<TargetChoiceModule> {
-  targetChoiceModule ??= import("./ui/target-choice.ts");
+  targetChoiceModule ??= import("./ui/target-choice.ts").catch((cause: unknown) => {
+    targetChoiceModule = undefined;
+    throw cause;
+  });
   return targetChoiceModule;
 }
 
 function loadChangesView(): Promise<ChangesViewModule> {
-  changesViewModule ??= import("../lib/changes/view/changes-view.ts");
+  changesViewModule ??= import("../lib/changes/view/changes-view.ts").catch((cause: unknown) => {
+    changesViewModule = undefined;
+    throw cause;
+  });
   return changesViewModule;
 }
 
@@ -752,18 +764,23 @@ async function presentHeadless(
   request: Exclude<ParsedReviewCommand, { ok: false }>,
 ): Promise<void> {
   const { services, ctx } = command;
+  const cwd = ctx.cwd;
+  const sessionId = currentSessionId(ctx);
+  const ui = ctx.ui;
+  const checkpoints = checkpointProvider(services.pi, ctx);
   const { presentHeadlessReview } = await loadHeadless();
+  if (!command.isCurrent()) return;
   await presentHeadlessReview({
     request,
-    cwd: ctx.cwd,
-    sessionId: currentSessionId(ctx),
-    ui: ctx.ui,
+    cwd,
+    sessionId,
+    ui,
     dependencies: {
       store: services.store,
       runner: services.runner,
       loadConfig: services.readConfig,
       now: services.now,
-      checkpointProvider: checkpointProvider(services.pi, ctx),
+      checkpointProvider: checkpoints,
       readTargetDiff: services.readTargetDiff,
       isCurrent: command.isCurrent,
     },
@@ -779,13 +796,10 @@ async function chooseTuiTarget(
   const { services, ctx, isCurrent } = command;
   if (request.action === "review") return { target: request.target, preferred: undefined };
   if (request.action === "pick") {
+    const host = { cwd: ctx.cwd, sessionId: currentSessionId(ctx), ui: ctx.ui };
     const { chooseReviewTarget } = await loadTargetChoice();
-    const target = await chooseReviewTarget(
-      { cwd: ctx.cwd, sessionId: currentSessionId(ctx), ui: ctx.ui },
-      provider,
-      services.runner,
-      isCurrent,
-    );
+    if (!isCurrent()) return undefined;
+    const target = await chooseReviewTarget(host, provider, services.runner, isCurrent);
     return target && isCurrent() ? { target, preferred: undefined } : undefined;
   }
   const preferred = await pickReviewRecord(ctx.ui, services.store, repository);

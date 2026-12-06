@@ -11,6 +11,8 @@ import { writeGlobalSlot } from "../global-slots.ts";
 import { isFunction, isRuntimeRecord, type RuntimeValue } from "../runtime-values.ts";
 import { sessionsRoots } from "../stats/report.ts";
 
+export { closeOpenDialogs, registerDialogClose } from "./dialog-registry.ts";
+
 export type ToolInventory = Pick<ExtensionAPI, "getAllTools" | "getActiveTools"> &
   Partial<Pick<ExtensionAPI, "getMcpServers" | "getSettings">>;
 
@@ -93,15 +95,4 @@ export function setLatestPromptOptions(source: PromptOptionsSource): void {
 
 export function rememberPromptOptions(ctx: ExtensionCommandContext, sessionId: string): void {
   latestPromptOptions = { sessionId, read: () => ctx.getSystemPromptOptions() };
-}
-
-const openDialogs = new Set<() => void>();
-
-export function registerDialogClose(close: () => void): () => void {
-  openDialogs.add(close);
-  return () => openDialogs.delete(close);
-}
-
-export function closeOpenDialogs(): void {
-  for (const close of openDialogs) close();
 }

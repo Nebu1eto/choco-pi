@@ -263,6 +263,7 @@ export const syntheticWebSearchTool = defineTool({
   parameters: hostParams(SearchParams),
 
   async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    const modelRegistry = ctx.modelRegistry;
     onUpdate?.({
       content: [{ type: "text", text: "Searching..." }],
       details: { query: params.query },
@@ -277,7 +278,7 @@ export const syntheticWebSearchTool = defineTool({
 
     const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await loadClientModules();
     const clientOptions = await resolveSyntheticClientOptions(config, () =>
-      ctx.modelRegistry.getApiKeyForProvider("synthetic"),
+      modelRegistry.getApiKeyForProvider("synthetic"),
     );
     if (!clientOptions) {
       throw new Error(
