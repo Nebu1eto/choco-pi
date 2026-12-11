@@ -99,13 +99,37 @@ function modelValue(model: { provider: string; id: string }): string {
   return `${model.provider}/${model.id}`;
 }
 
-function namingModelValues(ctx: ExtensionCommandContext, configured: string): string[] {
+interface NamingModelChoice {
+  provider: string;
+  id: string;
+  label?: string;
+  rank?: number;
+}
+
+function namingModelChoices(ctx: ExtensionCommandContext, configured: string): NamingModelChoice[] {
   const scoped = new Set(ctx.scopedModels.map(({ model }) => modelValue(model)));
-  const available = ctx.modelRegistry
-    .getAvailable()
-    .map(modelValue)
-    .filter((value) => scoped.size === 0 || scoped.has(value));
-  return [...new Set([configured, ...available])].sort((left, right) => left.localeCompare(right));
+  const byValue = new Map<string, NamingModelChoice>();
+  for (const model of ctx.modelRegistry.getAvailable()) {
+    const value = modelValue(model);
+    if (scoped.size === 0 || scoped.has(value)) {
+      byValue.set(value, {
+        provider: model.provider,
+        id: model.id,
+        label: model.label,
+        rank: model.rank,
+      });
+    }
+  }
+  if (!byValue.has(configured)) {
+    const separator = configured.indexOf("/");
+    byValue.set(configured, {
+      provider: configured.slice(0, separator),
+      id: configured.slice(separator + 1),
+    });
+  }
+  return [...byValue.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, choice]) => choice);
 }
 
 function languageValues(current: string | undefined): string[] {
@@ -475,10 +499,7 @@ function namingModelItem(ctx: ExtensionCommandContext, namingModel: string): Set
     description: `Low-latency model used without reasoning. If unavailable or unsuccessful, ${SESSION_AUTO_NAME_FALLBACK_MODEL} is tried once.`,
     currentValue: namingModel,
     submenu: modelPickerSubmenu({
-      choices: namingModelValues(ctx, namingModel).map((value) => {
-        const separator = value.indexOf("/");
-        return { provider: value.slice(0, separator), id: value.slice(separator + 1) };
-      }),
+      choices: namingModelChoices(ctx, namingModel),
       onPick: (value) => {
         void writeSessionAutoNameModel(ctx, value);
       },

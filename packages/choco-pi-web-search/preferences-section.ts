@@ -47,6 +47,8 @@ export interface WebSearchPreferencesProvider {
 export interface WebSearchModelChoice {
   provider: string;
   id: string;
+  label?: string;
+  rank?: number;
 }
 
 export interface WebSearchPreferencesState {
@@ -697,9 +699,12 @@ export function registerWebSearchPreferencesProvider(
       const state = readWebSearchPreferencesState();
       let availableModels: WebSearchModelChoice[] = [];
       try {
-        availableModels = ctx.modelRegistry
-          .getAvailable()
-          .map((model) => ({ provider: model.provider, id: model.id }));
+        availableModels = ctx.modelRegistry.getAvailable().map((model) => ({
+          provider: model.provider,
+          id: model.id,
+          label: model.label,
+          rank: model.rank,
+        }));
       } catch {
         availableModels = [];
       }

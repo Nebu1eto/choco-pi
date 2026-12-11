@@ -3,6 +3,7 @@ import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import { Input, type SettingItem } from "@earendil-works/pi-tui";
 import { modelPickerSubmenu } from "../../choco-pi-ui/extensions/zentui/model-picker.ts";
+import type { ModelChoice } from "../../choco-pi-ui/extensions/zentui/model-search.ts";
 import { EFFORTS, type AdvisorSettings, writeGlobalAdvisorSettings } from "./settings.ts";
 
 export const ADVISOR_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
@@ -22,6 +23,7 @@ export interface AdvisorPreferencesOptions {
   agentDir: string;
   settings: AdvisorSettings;
   models: string[];
+  modelDetails?: ReadonlyMap<string, { label?: string; rank?: number }>;
   ctx?: { hasUI: boolean; ui: Pick<ExtensionContext["ui"], "notify"> };
   isActive?: () => boolean;
 }
@@ -122,6 +124,20 @@ export async function waitForAdvisorWrites(): Promise<void> {
 
 export { waitForAdvisorWrites as drainWriteQueueForTests };
 
+function pickerChoice(
+  value: string,
+  modelDetails: AdvisorPreferencesOptions["modelDetails"],
+): ModelChoice {
+  const separator = value.indexOf("/");
+  const details = modelDetails?.get(value);
+  return {
+    provider: value.slice(0, separator),
+    id: value.slice(separator + 1),
+    label: details?.label,
+    rank: details?.rank,
+  };
+}
+
 export function buildAdvisorPreferencesSection(
   options: AdvisorPreferencesOptions,
 ): AdvisorPreferencesSection {
@@ -142,10 +158,9 @@ export function buildAdvisorPreferencesSection(
         if (definition.id === "model") {
           item.submenu = (current, done) =>
             modelPickerSubmenu({
-              choices: [settings.model, ...options.models].map((value) => {
-                const separator = value.indexOf("/");
-                return { provider: value.slice(0, separator), id: value.slice(separator + 1) };
-              }),
+              choices: [settings.model, ...options.models].map((value) =>
+                pickerChoice(value, options.modelDetails),
+              ),
               onPick: done,
             })(current, (value) => {
               if (value === undefined) done();
@@ -211,12 +226,21 @@ export function registerAdvisorPreferencesProvider(
       const settings = settingsByCwd.get(ctx.cwd);
       if (settings === undefined) return [];
       surfaceAdvisorWriteError(ctx);
+      const available = ctx.modelRegistry.getAvailable();
       const models = listAdvisorModelChoices(
-        ctx.modelRegistry.getAvailable(),
+        available,
         settings.model,
         ctx.scopedModels.map(({ model }) => model),
       );
-      return [buildAdvisorPreferencesSection({ agentDir, settings, models, ctx, isActive })];
+      const modelDetails = new Map(
+        available.map((model) => [
+          `${model.provider}/${model.id}`,
+          { label: model.label, rank: model.rank },
+        ]),
+      );
+      return [
+        buildAdvisorPreferencesSection({ agentDir, settings, models, modelDetails, ctx, isActive }),
+      ];
     },
   };
   Object.defineProperty(globalThis, ADVISOR_PREFERENCES_PROVIDER_SYMBOL, {
