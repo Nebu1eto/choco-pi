@@ -203,6 +203,7 @@ test("fallbacks and role defaults route OpenAI through openai-codex only", async
   const fallbacks = await readFile(resolve("profile/model-fallbacks.json"), "utf8");
   assert.doesNotMatch(fallbacks, /"openai\//u, "no openai/* fallback defaults");
   for (const id of [
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6-astra",
@@ -218,7 +219,7 @@ test("fallbacks and role defaults route OpenAI through openai-codex only", async
   const expectedOpenAI = new Map([
     ["explore.md", "openai-codex/gpt-6.2-sol"],
     ["handoff.md", "openai-codex/gpt-6.2-sol"],
-    ["reviewer.md", "openai-codex/gpt-6.2-astra"],
+    ["reviewer.md", "openai-codex/gpt-6.3-astra"],
     ["verifier.md", "openai-codex/gpt-6.2-sol"],
   ]);
   for (const file of expectedOpenAI.keys()) assert.ok(files.includes(file), file + " exists");

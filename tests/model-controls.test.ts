@@ -48,19 +48,28 @@ function editorFactory(render: () => string[]): EditorFactory {
   });
 }
 
-test("OpenAI model overrides set only context windows without overriding stock authentication", async () => {
+test("OpenAI overrides and added models keep stock authentication and transport", async () => {
   const models = jsonObjectOf(parseJsonValue(await readFile("profile/models.json", "utf8")));
   const providers = jsonObjectOf(models?.providers);
   assert.ok(providers);
   const openai = jsonObjectOf(providers.openai);
   assert.ok(openai);
-  assert.deepEqual(Object.keys(openai), ["modelOverrides"]);
+  assert.deepEqual(Object.keys(openai), ["modelOverrides", "models"]);
   const modelOverrides = jsonObjectOf(openai.modelOverrides);
   assert.ok(modelOverrides);
   for (const entry of Object.values(modelOverrides)) {
     const override = jsonObjectOf(entry);
     assert.ok(override);
     assert.deepEqual(Object.keys(override), ["contextWindow"]);
+  }
+  assert.ok(Array.isArray(openai.models));
+  for (const entry of openai.models) {
+    const model = jsonObjectOf(entry);
+    assert.ok(model);
+    for (const key of ["apiKey", "baseUrl", "headers", "authHeader", "oauth"]) {
+      assert.equal(Object.hasOwn(model, key), false, key);
+    }
+    assert.equal(model.api, "openai-responses");
   }
   assert.ok(jsonObjectOf(providers["openai-codex"]), "legacy provider stays opt-in");
 });

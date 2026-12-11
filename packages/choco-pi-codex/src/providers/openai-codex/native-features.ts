@@ -35,7 +35,9 @@ const asyncExecValidator = compile(
 export function supportsNativeResponsesModel(modelId: string | undefined): boolean {
   return (
     modelId !== undefined &&
-    /^(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(?:astra|sol))$/.test(modelId)
+    /^(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(?:astra|sol)|gpt-6\.3-astra)$/.test(
+      modelId,
+    )
   );
 }
 

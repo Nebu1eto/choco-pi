@@ -1,6 +1,6 @@
 import { osInfo } from "./node-runtime.ts";
 
-export const CODEX_CLIENT_VERSION = "0.169.0";
+export const CODEX_CLIENT_VERSION = "0.177.1";
 
 export type CodexRequestKind = "turn" | "prewarm";
 

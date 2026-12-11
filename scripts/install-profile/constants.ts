@@ -88,6 +88,7 @@ export const DEFAULT_PROFILE_ENABLED_MODELS: readonly string[] = [
   "anthropic/claude-opus-4-6",
   "anthropic/claude-sonnet-5-5",
   "anthropic/claude-haiku-5-5",
+  "openai-codex/gpt-6.3-astra",
   "openai-codex/gpt-6.2-astra",
   "openai-codex/gpt-6.2-sol",
   "openai-codex/gpt-6-astra",
@@ -141,6 +142,7 @@ export const DEFAULT_PROFILE_MODEL_THINKING_LEVELS = {
   "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017": "high",
   "openai-codex/gpt-6.2-astra": "medium",
   "openai-codex/gpt-6.2-sol": "low",
+  "openai-codex/gpt-6.3-astra": "medium",
 } as const satisfies Readonly<Record<string, string>>;
 
 export const PROFILE_DIRECTORY_NAMES = ["extensions", "skills", "prompts"] as const;

@@ -108,7 +108,14 @@ test("native async decorates only direct GPT-6 exec and excludes hosted PTC", ()
     { type: "function", name: "wait" },
   ]);
   assert.equal(withAsyncCodeMode(input, false), input);
-  for (const model of ["gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"]) {
+  for (const model of [
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6-luna",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.3-astra",
+  ]) {
     assert.deepEqual(withAsyncCodeMode({ ...input, model }, true).tools?.[0], {
       type: "custom",
       name: "exec",
@@ -138,7 +145,7 @@ test("native async decorates only direct GPT-6 exec and excludes hosted PTC", ()
   assert.deepEqual(input.tools?.[0], { type: "custom", name: "exec", format: { type: "text" } });
 });
 
-test("native features target exactly the GPT-6 family, GPT-6.1 Sol, and GPT-6.2 Astra and Sol", () => {
+test("native features target exactly the GPT-6 family, GPT-6.1 Sol, GPT-6.2 Astra and Sol, and GPT-6.3 Astra", () => {
   for (const id of [
     "gpt-6-astra",
     "gpt-6-sol",
@@ -146,6 +153,7 @@ test("native features target exactly the GPT-6 family, GPT-6.1 Sol, and GPT-6.2 
     "gpt-6.1-sol",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
   ]) {
     assert.equal(supportsNativeResponsesModel(id), true, id);
   }
@@ -160,6 +168,8 @@ test("native features target exactly the GPT-6 family, GPT-6.1 Sol, and GPT-6.2 
     "gpt-6.1-sol-mini",
     "gpt-6.2-luna",
     "gpt-6.2-sol-mini",
+    "gpt-6.3-sol",
+    "gpt-6.3-astra-mini",
     "gpt-61-sol",
   ]) {
     assert.equal(supportsNativeResponsesModel(id), false, String(id));

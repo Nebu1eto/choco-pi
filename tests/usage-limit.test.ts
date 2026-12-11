@@ -1093,12 +1093,13 @@ test("the repository fallback table loads and mirrors the model-guidance tiers",
     const table = await loadModelFallbacks(agentDir);
     assert.deepEqual(table.tiers.flagship?.primary, [
       "anthropic/claude-fable-5-2",
-      "openai-codex/gpt-6.2-astra",
+      "openai-codex/gpt-6.3-astra",
     ]);
     assert.deepEqual(table.tiers.flagship?.secondary, [
       "anthropic/claude-mythos-5-2",
       "anthropic/claude-fable-5-1",
       "anthropic/claude-mythos-5-1",
+      "openai-codex/gpt-6.2-astra",
       "openai-codex/gpt-6-astra",
     ]);
     assert.deepEqual(table.tiers.workhorse, {

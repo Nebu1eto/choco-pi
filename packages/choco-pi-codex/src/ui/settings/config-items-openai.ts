@@ -37,7 +37,7 @@ function buildModelBehaviorSettings(config: CodexConversionConfig): ConfigSettin
         id: "midTurnSteering",
         label: "Mid-turn Steering",
         description:
-          "Auto for GPT-6 models (Astra, Sol, Luna), GPT-6.1 Sol, and GPT-6.2 Astra and Sol over Responses WebSocket. Pi queued steering remains the fallback.",
+          "Auto for GPT-6 models (Astra, Sol, Luna), GPT-6.1 Sol, GPT-6.2 Astra and Sol, and GPT-6.3 Astra over Responses WebSocket. Pi queued steering remains the fallback.",
         currentValue: config.openai.midTurnSteering ? "auto" : "off",
         values: ["auto", "off"],
       },
@@ -51,7 +51,7 @@ function buildModelBehaviorSettings(config: CodexConversionConfig): ConfigSettin
         id: "asyncCodeMode",
         label: "Async Code Mode",
         description:
-          "Auto for direct exec on GPT-6 (Astra, Sol, Luna), GPT-6.1 Sol, and GPT-6.2 Astra and Sol Responses WebSocket. Pi preflight and Code Mode yield/wait are retained; hosted programmatic tools are excluded.",
+          "Auto for direct exec on GPT-6 (Astra, Sol, Luna), GPT-6.1 Sol, GPT-6.2 Astra and Sol, and GPT-6.3 Astra Responses WebSocket. Pi preflight and Code Mode yield/wait are retained; hosted programmatic tools are excluded.",
         currentValue: config.openai.asyncCodeMode ? "auto" : "off",
         values: ["auto", "off"],
       },

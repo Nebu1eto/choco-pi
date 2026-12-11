@@ -46,3 +46,23 @@ test("OpenAI Codex catalog exposes the host GPT-6.2 Astra and Sol entries exactl
     assert.equal(compat.supportsMidConvoEffort, true, id);
   }
 });
+
+test("OpenAI Codex catalog adds GPT-6.3 Astra once with Codex limits and long-context pricing", () => {
+  const entries = openAICodexModelsWithDaybreak().filter(({ id }) => id === "gpt-6.3-astra");
+  const model = entries[0];
+  assert.equal(entries.length, 1);
+  assert.ok(model);
+  assert.equal(model.provider, "openai-codex");
+  assert.equal(model.api, "openai-codex-responses");
+  assert.equal(model.contextWindow, 272_000);
+  assert.equal(model.maxTokens, 128_000);
+  assert.deepEqual(model.cost.tiers, [
+    { inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 },
+  ]);
+  assert.equal(model.thinkingLevelMap?.off, null);
+  assert.equal(model.thinkingLevelMap.minimal, "low");
+  assert.equal(model.thinkingLevelMap.max, "max");
+  const compat = model.compat;
+  assert.ok(compat && "supportsMidConvoEffort" in compat);
+  assert.equal(compat.supportsMidConvoEffort, true);
+});
