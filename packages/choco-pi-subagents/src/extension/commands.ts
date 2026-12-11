@@ -3,6 +3,7 @@ import type {
   ExtensionContext,
   ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { isStaleContextError } from "@choco-pi/shared/lifecycle";
 import { resolveBtwType } from "../ui/side-conversation.ts";
 import { type RoundClass, stateUnavailableMessage, continueUsage } from "../review-rounds.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
@@ -91,6 +92,7 @@ function parseRoundCount(roundsText: string | undefined): number {
 }
 
 async function continueRounds(
+  pi: ExtensionAPI,
   rt: SubagentsRuntime,
   roundClass: RoundClass,
   args: string,
@@ -103,13 +105,23 @@ async function continueRounds(
     ctx.ui.notify(stateUnavailableMessage("session unavailable", roundClass), "error");
     return;
   }
+  const generation = rt.state.revivalGeneration;
+  const isCurrent = () => {
+    if (generation !== rt.state.revivalGeneration) return false;
+    try {
+      return ctx.sessionManager.getSessionId() === rootSessionId;
+    } catch (error) {
+      if (isStaleContextError(error)) return false;
+      throw error;
+    }
+  };
   const parts = args
     .trim()
     .split(/\s+/)
     .filter((part) => part !== "");
   if (parts.length === 0) {
     const message = await rt.registry.reviewRounds.summary(rootSessionId, roundClass);
-    ctx.ui.notify(message, "info");
+    if (isCurrent()) ctx.ui.notify(message, "info");
     return;
   }
   const rounds = parseRoundCount(parts[1]);
@@ -118,6 +130,17 @@ async function continueRounds(
     return;
   }
   const result = await rt.registry.reviewRounds.grant(rootSessionId, parts[0], rounds, roundClass);
+  if (!isCurrent()) return;
+  if (result.ok) {
+    pi.sendMessage(
+      {
+        customType: "subagent-round-grant",
+        content: `User authorization: ${result.message} If previously blocked by this limit, you may retry with the same work_task. No agent was started by this grant.`,
+        display: false,
+      },
+      { deliverAs: "steer" },
+    );
+  }
   ctx.ui.notify(result.message, result.ok ? "info" : "warning");
 }
 
@@ -135,14 +158,14 @@ export function installCommands(pi: ExtensionAPI, rt: SubagentsRuntime) {
     description:
       "Review rounds per work task, or authorize more: /review-continue [<work_task> [rounds 1-3]]",
     handler: async (args, ctx) => {
-      await continueRounds(rt, "review", args, ctx);
+      await continueRounds(pi, rt, "review", args, ctx);
     },
   });
   pi.registerCommand("verify-continue", {
     description:
       "Verification rounds per work task, or authorize more: /verify-continue [<work_task> [rounds 1-3]]",
     handler: async (args, ctx) => {
-      await continueRounds(rt, "verification", args, ctx);
+      await continueRounds(pi, rt, "verification", args, ctx);
     },
   });
 

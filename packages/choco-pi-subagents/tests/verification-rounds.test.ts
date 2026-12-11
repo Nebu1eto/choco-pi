@@ -231,8 +231,42 @@ async function topLevel(t: TestContext) {
     await registered.handler(args, { ...base, ui });
     return notices;
   };
-  return { spawns, agent, command };
+  return { spawns, agent, command, session: parent.session };
 }
+
+test("a grant finishing after shutdown cannot notify the next session", async (t) => {
+  const { session, command } = await topLevel(t);
+  const start = session.messages.length;
+  const pending = command("review-continue", "task-a");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.deepEqual(await pending, []);
+  assert.equal(session.messages.length, start);
+});
+
+test("only successful round grants reach the root agent's conversation", async (t) => {
+  const { session, command } = await topLevel(t);
+  const start = session.messages.length;
+  await command("review-continue", "");
+  await command("review-continue", "task-a 4");
+  await command("verify-continue", "bad_task");
+  assert.equal(session.messages.length, start);
+
+  const [review] = await command("review-continue", "task-a 2");
+  const [verification] = await command("verify-continue", "task-a");
+  assert.match(review, /2 more review .*"task-a" .*0\/5; session 0\/11/);
+  assert.match(verification, /1 more verification .*"task-a" .*0\/7; session 0\/19/);
+  const updates = session.messages.slice(start);
+  assert.equal(updates.length, 2);
+  for (const [index, receipt] of [review, verification].entries()) {
+    const update = updates[index];
+    assert.equal(update.role, "custom");
+    assert.equal(update.display, false);
+    assert.equal(
+      update.content,
+      `User authorization: ${receipt} If previously blocked by this limit, you may retry with the same work_task. No agent was started by this grant.`,
+    );
+  }
+});
 
 test(
   "Agent tool: verifier needs work_task, is capped at 6, and /verify-continue grants more",
