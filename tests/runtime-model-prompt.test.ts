@@ -157,3 +157,20 @@ test("mixed-case model IDs such as Kimi K3.1 Pro receive their exact guidance se
   assertOnlySection(prompt, expected);
   assert.ok(prompt.includes("Current model: " + JSON.stringify(kimiKey)));
 });
+
+test("google-ai-ultra Gemini 4 models receive the same section as their google counterparts", () => {
+  for (const name of ["carbon", "neon", "hydrogen"]) {
+    const expected = guidance.models.get("google/gemini-4-" + name);
+    assert.ok(expected, name + " guidance section must parse");
+    const prompt = runtimeResult("Base {{PI_CURRENT_MODEL}}", {
+      provider: "google-ai-ultra",
+      id: "gemini-4-" + name,
+    });
+    assertOnlySection(prompt, expected);
+    assert.equal(guidance.models.get("google-ai-ultra/gemini-4-" + name), expected);
+  }
+  assertOnlySection(
+    runtimeResult("Base", { provider: "google-ai-ultra", id: "gemini-3.5-flash-lite" }),
+    undefined,
+  );
+});

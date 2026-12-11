@@ -158,3 +158,11 @@ Routing provenance only (2026-12-01): a repository owner routing and orchestrati
 
 - Added a **Flagship orchestration** routing rule to `profile/model-guidance.md`: because Fable 5.2/5.1, Mythos 5.2/5.1, and GPT-6.2 Astra are very expensive, a Flagship orchestrator on non-trivial work concentrates on the plan, interfaces and contracts, unit splitting, integration, and high-risk reasoning, delegating multi-area discovery to `explore` and well-scoped multi-file implementation to `implementer`, while keeping single-file micro-edits inline when subagent bootstrap (roughly 15–25k tokens) exceeds the savings.
 - Replaced the "do the work yourself by default" sentence in the GPT-6 Astra section and split it in the shared GPT-6.2 Astra and Sol section, so Astra delegates on non-trivial multi-file work while Sol, Terra, and the other utility and workhorse models keep the solo default.
+
+## 2026-12-10: Gemini 4 sections also keyed to `google-ai-ultra`
+
+Editorial key alias only (2026-12-10): no source guide was re-read and no rule was added or changed; this entry is history, never routing input.
+
+- Pi 1.9.0 adds the built-in `google-ai-ultra` provider with Gemini 4 Hydrogen, Neon, and Carbon (and Gemini 3.5 Flash-Lite, which has no section). The Carbon, Neon, and Hydrogen sections in `profile/model-guidance.md` now also key on `google-ai-ultra/gemini-4-carbon`, `google-ai-ultra/gemini-4-neon`, and `google-ai-ultra/gemini-4-hydrogen`, with unchanged rule text.
+- Gemini 4 Argon has no Ultra model, so its section keeps the single `google/gemini-4-argon` key.
+- The Antigravity provider, which owned the `google` provider id, is disabled; the `google/` keys now apply to Pi's built-in Gemini API-key provider.
