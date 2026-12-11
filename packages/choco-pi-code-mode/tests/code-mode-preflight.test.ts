@@ -417,9 +417,20 @@ test("applier failures add anchored stale-context ranges and exact re-read windo
   }
 });
 
-test("preflight close matches ignore case and separators", () => {
-  const message = messageFromThrown(() => {
+test("preflight accepts a unique case or separator variant and rejects an ambiguous one", () => {
+  assert.doesNotThrow(() => {
     preflightCodeModeSource("await tools.EXEC_COMMAND({cmd: 'ls'});", RESTRICTED);
   });
-  assert.match(message, /Close matches: exec_command[,.]/);
+  assert.doesNotThrow(() => {
+    preflightCodeModeSource("await tools.Observe_UI({});", RESTRICTED);
+  });
+  const message = messageFromThrown(() => {
+    preflightCodeModeSource("await tools.READFILE({});", {
+      ...RESTRICTED,
+      availableToolNames: [...RESTRICTED.availableToolNames, "read_file", "readFile"],
+    });
+  });
+  assert.match(message, /\[ambiguous_tool\] at line 1/);
+  assert.match(message, /Close matches: .*read_file/);
+  assert.match(message, /Close matches: .*readFile/);
 });

@@ -342,6 +342,35 @@ test("live host: searchTools, describeTool, and describeNamespace work inside a 
   });
 });
 
+test("live host: api() answers inside a cell and a case variant calls the canonical tool", async () => {
+  const tools = sampleCatalogTools();
+  const ctx = makeBranchContext([], () => {});
+  const response = await client.execute(
+    [
+      'text(await api("weather"));',
+      'text(await api("MCP_Weather_Forecast"));',
+      'text(JSON.stringify(await tools.MCP_WEATHER_FORECAST({ city: "Seoul" })));',
+    ].join("\n"),
+    ctx,
+    undefined,
+    tools,
+  );
+  assert.equal(response.kind, "result");
+  assert.equal(response.errorText, undefined);
+  const [namespace, tool, called] = textOutputs(response);
+  assert.match(namespace ?? "", /^\/\/ mcp:weather\n\/\/ Always pass an ISO country code/);
+  assert.match(
+    namespace ?? "",
+    /tools\.mcp_weather_forecast\(args: \{ city: string \/\* City name \*\/ \}\)/,
+  );
+  assert.match(tool ?? "", /\/\/ - Prefer metric units\./);
+  assert.equal(called, JSON.stringify({ ok: true, input: { city: "Seoul" } }));
+  assert.deepEqual(
+    (response.traces ?? []).map((trace) => trace.name),
+    ["mcp_weather_forecast"],
+  );
+});
+
 test("live host: image() saves to disk with note and over-budget text spills with fullOutputPath", async () => {
   const artifactDir = await mkdtemp(join(tmpdir(), "choco-pi-parity-artifacts-"));
   try {

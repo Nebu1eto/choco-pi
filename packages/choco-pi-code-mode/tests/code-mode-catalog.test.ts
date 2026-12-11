@@ -7,6 +7,7 @@ import { obj, opt, str } from "@earendil-works/pi-schema";
 import { isJsonObject, type BoundaryValue } from "../src/adapter/runtime-values.ts";
 import { isBoundaryArray } from "../src/tools/boundary.ts";
 import { hostParams } from "../src/schema-bridge.ts";
+import { isString } from "../src/value-guards.ts";
 import {
   CATALOG_TOOL_NAME,
   catalogBridgeToolDefinition,
@@ -68,13 +69,14 @@ test("catalogGlobalPreamble is single-line and delegates to tools.__pi_catalog",
   };
   runInNewContext(preamble, sandbox);
   await runInNewContext(
-    `Promise.all([searchTools("docs", { limit: 3, namespace: "docs" }), describeTool("read"), describeNamespace("docs")])`,
+    `Promise.all([searchTools("docs", { limit: 3, namespace: "docs" }), describeTool("read"), describeNamespace("docs"), api("docs", { query: "x" })])`,
     sandbox,
   );
   assert.deepEqual(structuredClone(calls), [
     { action: "search", query: "docs", limit: 3, namespace: "docs" },
     { action: "describe_tool", name: "read" },
     { action: "describe_namespace", name: "docs" },
+    { action: "api", args: ["docs", { query: "x" }] },
   ]);
 });
 
@@ -212,9 +214,19 @@ test("reachesToolsFromSource returns all for discovery globals, dynamic keys, or
     'await Promise.all([tools.find({}), searchTools("x")]);',
     'text("go");\ndescribeNamespace("demo_mcp");',
     'if (ok) { searchTools("x"); }',
+    'return await api("github");',
+    "await globalThis.api({ query: 'x' });",
+    'await globalThis["api"]("docs");',
   ]) {
     assert.equal(reachesToolsFromSource(source), "all", source);
   }
+});
+
+test("reachesToolsFromSource keeps a non-call api binding and case variants as written", () => {
+  assert.deepEqual(
+    reachesToolsFromSource("const api = { read: 1 }; await tools.MCP__Docs__search({});"),
+    ["MCP__Docs__search"],
+  );
 });
 
 test("computeHiddenDeclarations hides callable non-excluded tools only in only mode", () => {
@@ -260,7 +272,7 @@ test("computeHiddenDeclarations hides callable non-excluded tools only in only m
 });
 
 test("buildCodeModeToolsPrompt excludes deferred tools, budgets round-robin across namespaces, and emits summary", () => {
-  assert.equal(DEFAULT_INLINE_TOKEN_BUDGET, 3000);
+  assert.equal(DEFAULT_INLINE_TOKEN_BUDGET, 0);
   const nsA = { name: "alpha" };
   const nsB = { name: "beta" };
   const deferredNs = { name: "mcp__github" };
@@ -305,8 +317,8 @@ test("buildCodeModeToolsPrompt excludes deferred tools, budgets round-robin acro
   assert.doesNotMatch(prompt, /Code Mode has no read or grep tool/);
   assert.match(prompt, /alpha_one/);
   assert.match(prompt, /beta_one/);
-  assert.match(prompt, /mcp__github \(2\)/);
-  assert.match(prompt, /searchTools\(query, \{ namespace \}\)/);
+  assert.match(prompt, /^- mcp__github$/m);
+  assert.match(prompt, /api\("<namespace>"\) shows its tools/);
   assert.match(prompt, /Use offset\/limit for large files\./);
 });
 
@@ -358,18 +370,137 @@ test("buildCodeModeToolsPrompt emits guidelines for codemode tools in on mode an
   assert.match(budgetedPrompt, /small_tool/);
   assert.doesNotMatch(budgetedPrompt, /heavy_guideline_tool/);
   assert.doesNotMatch(budgetedPrompt, /GGGGGGGG/);
-  assert.match(budgetedPrompt, /beta \(1\)/);
+  assert.match(budgetedPrompt, /^- beta$/m);
 });
 
-test("EXEC_DESCRIPTION documents Pi 1.7.0 globals and model capabilities", () => {
-  assert.match(EXEC_DESCRIPTION, /searchTools/);
-  assert.match(EXEC_DESCRIPTION, /describeTool/);
-  assert.match(EXEC_DESCRIPTION, /describeNamespace/);
-  assert.match(EXEC_DESCRIPTION, /models\.classify/);
-  assert.match(EXEC_DESCRIPTION, /models\.generateImages/);
-  assert.match(EXEC_DESCRIPTION, /console\.\*/);
-  assert.match(EXEC_DESCRIPTION, /top-level return/);
-  assert.match(EXEC_DESCRIPTION, /store\(key, value\) and load\(key\)/);
+test("EXEC_DESCRIPTION stays short and points to api() before first use", () => {
+  assert.ok(EXEC_DESCRIPTION.length < 1300, `description is ${EXEC_DESCRIPTION.length} chars`);
+  assert.match(EXEC_DESCRIPTION, /Before first use, return await api\(/);
+  assert.match(EXEC_DESCRIPTION, /Restricted cells/);
+  assert.match(EXEC_DESCRIPTION, /Notebook cells/);
+  assert.match(EXEC_DESCRIPTION, /<code_mode_tools>/);
+  assert.match(
+    EXEC_DESCRIPTION,
+    /text\(value\) and notify\(value\) EMIT output and return nothing/,
+  );
+  assert.match(EXEC_DESCRIPTION, /store\(key, value\)\/load\(key\)/);
+  assert.match(EXEC_DESCRIPTION, /resume it with wait/);
+  assert.match(EXEC_DESCRIPTION, /models\.classify\(\)\/models\.generateImages\(\)/);
+});
+
+test("buildCodeModeToolsPrompt at budget 0 names tools, lists namespaces, and declares only-mode hidden tools", () => {
+  const docs = { name: "mcp__docs", description: "Documentation   server\nfor guides." };
+  const tools: ProgrammaticCodeModeToolDefinition[] = [
+    makeTool("read", {
+      exposure: "direct",
+      summary: "Read file contents.",
+      promptGuidelines: ["Use offset/limit for large files."],
+    }),
+    makeTool("lsp_navigation", { exposure: "direct", summary: "Navigate code." }),
+    makeTool("module_report", { exposure: "codemode", summary: "Describe a module." }),
+    makeTool("mcp__docs__search", { exposure: "deferred", namespace: docs }),
+    makeTool("loose_deferred", { exposure: "deferred" }),
+  ];
+  const onPrompt = buildCodeModeToolsPrompt(tools, undefined, "", { mode: "on" });
+  assert.match(
+    onPrompt,
+    /^Pi tools callable in exec \(api\("<name>"\) shows signatures\): lsp_navigation, module_report, read$/m,
+  );
+  assert.doesNotMatch(onPrompt, /Use offset\/limit/);
+  assert.match(onPrompt, /^- mcp__docs: Documentation server for guides\.$/m);
+  assert.doesNotMatch(onPrompt, /mcp__docs__search|loose_deferred/);
+  assert.match(onPrompt, /api\(\{ query: "what you want to do" \}\) finds them/);
+
+  const onlyPrompt = buildCodeModeToolsPrompt(tools, undefined, "", {
+    mode: "only",
+    inlineBudget: 0,
+  });
+  assert.match(onlyPrompt, /^lsp_navigation\(\{query, limit\?\}\): Navigate code\.$/m);
+  assert.match(
+    onlyPrompt,
+    /^read\(\{query, limit\?\}\): Read file contents\.\n {2}- Use offset\/limit for large files\.$/m,
+  );
+  assert.match(onlyPrompt, /^Also callable in exec: module_report$/m);
+
+  const explicit = buildCodeModeToolsPrompt(tools, undefined, "", {
+    mode: "on",
+    inlineBudget: 3000,
+  });
+  assert.match(explicit, /^module_report\(\{query, limit\?\}\): Describe a module\.$/m);
+});
+
+test("api() answers namespaces, tools in any spelling, and searches as compact TypeScript", async () => {
+  const github = {
+    name: "mcp__github",
+    aliases: ["github"],
+    description: "GitHub server",
+    instructions: "Prefer the authenticated user.",
+  };
+  const tools: ProgrammaticCodeModeToolDefinition[] = [
+    makeTool("mcp__github__get_me", {
+      description: "Get the authenticated user. Returns profile fields.",
+      namespace: github,
+      exposure: "deferred",
+      inputSchema: { type: "object", properties: {} },
+      outputSchema: {
+        type: "object",
+        properties: { login: { type: "string", description: "Account login." } },
+        required: ["login"],
+      },
+    }),
+    makeTool("mcp__github__list_releases", {
+      description: "List releases of a repository.",
+      namespace: github,
+      exposure: "deferred",
+      promptGuidelines: ["Pass owner and repo."],
+      inputSchema: {
+        type: "object",
+        properties: { owner: { type: "string" }, repo: { type: "string" } },
+        required: ["owner"],
+      },
+    }),
+    makeTool("read", { description: "Read a file from disk.", exposure: "direct" }),
+    makeTool("hidden_internal", { exposure: "hidden" }),
+  ];
+  const catalog = catalogBridgeToolDefinition(() => [...tools, catalog]);
+  const ctx = { cwd: "/tmp" };
+  const signal = new AbortController().signal;
+  const api = async (...args: BoundaryValue[]): Promise<string> => {
+    const answer = await catalog.invoke({ action: "api", args }, ctx, signal);
+    assert.ok(isString(answer));
+    return answer;
+  };
+
+  const namespace = await api("GitHub");
+  assert.match(namespace, /^\/\/ mcp__github\n\/\/ Prefer the authenticated user\./);
+  assert.match(
+    namespace,
+    /tools\.mcp__github__get_me\(args: \{\}\): Promise<\{ login: string \/\* Account login \*\/ \}>;/,
+  );
+  assert.match(
+    namespace,
+    /tools\.mcp__github__list_releases\(args: \{ owner: string; repo\?: string \}\): Promise<unknown>;/,
+  );
+
+  for (const spelling of [
+    "mcp__github__get_me",
+    "github.get_me",
+    "get_me",
+    "MCP__GitHub__Get_Me",
+  ]) {
+    const answer = await api(spelling);
+    assert.match(answer, /\/\/ Get the authenticated user\. Returns profile fields\./, spelling);
+    assert.match(answer, /login: string \/\* Account login \*\//, spelling);
+  }
+  assert.match(await api("list_releases"), /\/\/ - Pass owner and repo\./);
+
+  const search = await api({ query: "releases", namespace: "github" });
+  assert.match(search, /tools\.mcp__github__list_releases/);
+  const broad = await api({ query: "read file disk" });
+  assert.match(broad, /^\/\/ best matches for "read file disk"/);
+  assert.match(broad, /tools\.read\(/);
+  assert.match(await api("hidden_internal"), /no namespace or tool named "hidden_internal"/);
+  assert.match(await api(), /api\(\) takes tool and namespace names/);
 });
 
 test("scopeAllToolsToDeferredCustom uses allTools to exclude hidden and populate direct_only", () => {

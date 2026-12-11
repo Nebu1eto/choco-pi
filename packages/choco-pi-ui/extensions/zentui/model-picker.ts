@@ -5,19 +5,28 @@ import {
   Input,
   SelectList,
   type Focusable,
+  type SelectItem,
   type SettingItem,
 } from "@earendil-works/pi-tui";
+import {
+  filterModelChoices,
+  modelChoiceValue,
+  sortModelChoices,
+  type ModelChoice,
+} from "./model-search.ts";
 
 class ModelPicker extends Container implements Focusable {
   private readonly input = new Input({ prompt: "Filter models: " });
-  private readonly list: SelectList;
+  private list: SelectList;
+  private readonly createList: (filter: string, initial?: boolean) => SelectList;
 
-  constructor(list: SelectList) {
+  constructor(createList: (filter: string, initial?: boolean) => SelectList) {
     super();
-    this.list = list;
+    this.createList = createList;
+    this.list = createList("", true);
     this.input.focused = true;
     this.addChild(this.input);
-    this.addChild(list);
+    this.addChild(this.list);
   }
 
   get focused(): boolean {
@@ -42,37 +51,38 @@ class ModelPicker extends Container implements Focusable {
     const previous = this.input.getValue();
     this.input.handleInput(data);
     const filter = this.input.getValue();
-    if (filter !== previous) this.list.setFilter(filter);
+    if (filter === previous) return;
+    this.removeChild(this.list);
+    this.list = this.createList(filter);
+    this.addChild(this.list);
   }
 }
 
 export function modelPickerSubmenu(args: {
-  choices: readonly { provider: string; id: string }[];
+  choices: readonly ModelChoice[];
   onPick: (value: string) => void;
 }): NonNullable<SettingItem["submenu"]> {
-  const values = [
-    ...new Set(
-      [...args.choices]
-        .sort(
-          (left, right) =>
-            left.provider.localeCompare(right.provider) || left.id.localeCompare(right.id),
-        )
-        .map(({ provider, id }) => `${provider}/${id}`),
-    ),
-  ];
+  return buildSubmenu(args);
+}
+
+function selectItem(choice: ModelChoice): SelectItem {
+  const value = modelChoiceValue(choice);
+  const item: SelectItem = { value, label: value };
+  if (choice.label) item.description = choice.label;
+  return item;
+}
+
+function buildSubmenu(args: {
+  choices: readonly ModelChoice[];
+  onPick: (value: string) => void;
+}): NonNullable<SettingItem["submenu"]> {
+  const choices = sortModelChoices(args.choices);
   return (currentValue, done) => {
-    const items =
-      values.length > 0
-        ? values.map((value) => ({ value, label: value }))
-        : [{ value: "", label: "no models available" }];
     const theme = getSelectListTheme();
-    const list = new SelectList(items, 8, {
+    const listTheme = {
       ...theme,
       noMatch: () => theme.noMatch("  No matching models"),
-    });
-    list.setSelectedIndex(
-      values.findIndex((value) => value.toLowerCase() === currentValue.toLowerCase()),
-    );
+    };
     let settled = false;
     const finish = (value?: string) => {
       if (settled) return;
@@ -80,12 +90,25 @@ export function modelPickerSubmenu(args: {
       if (value !== undefined) args.onPick(value);
       done(value);
     };
-    list.onSelect = (item) => {
-      finish(values.length > 0 ? item.value : undefined);
+    const createList = (filter: string, initial = false): SelectList => {
+      const items =
+        choices.length > 0
+          ? filterModelChoices(choices, filter).map(selectItem)
+          : [{ value: "", label: "no models available" }];
+      const list = new SelectList(items, 8, listTheme);
+      if (initial) {
+        list.setSelectedIndex(
+          items.findIndex((item) => item.value.toLowerCase() === currentValue.toLowerCase()),
+        );
+      }
+      list.onSelect = (item) => {
+        finish(choices.length > 0 ? item.value : undefined);
+      };
+      list.onCancel = () => {
+        finish();
+      };
+      return list;
     };
-    list.onCancel = () => {
-      finish();
-    };
-    return values.length > 0 ? new ModelPicker(list) : list;
+    return choices.length > 0 ? new ModelPicker(createList) : createList("", true);
   };
 }

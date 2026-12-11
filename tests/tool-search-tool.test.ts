@@ -389,6 +389,47 @@ test("normal-mode search activates a direct tool the lean surface withholds, add
   assert.deepEqual(activated, outcome.loaded);
 });
 
+test("normal-mode search loads no tool whose nested schema property name providers reject", () => {
+  const catalog: CatalogItem[] = [
+    ...CATALOG,
+    {
+      name: "mcp__atlas__aggregate",
+      description: "Aggregate atlas pipelines.",
+      exposure: "codemode",
+      parameters: {
+        type: "object",
+        properties: {
+          stage: { type: "object", properties: { $vectorSearch: { type: "object" } } },
+        },
+      },
+    },
+    {
+      name: "atlas_direct_pipeline",
+      description: "Run atlas pipelines directly.",
+      parameters: { type: "object", properties: { "StartTime<": { type: "string" } } },
+    },
+    {
+      name: "mcp__atlas__match",
+      description: "Match atlas pipelines by operator.",
+      exposure: "codemode",
+      parameters: {
+        type: "object",
+        properties: { operator: { type: "string", enum: ["$match"], default: "$match" } },
+      },
+    },
+  ];
+  const fake = host(NORMAL, catalog);
+  const outcome = searchTools({ host: fake }, "atlas pipelines", 8);
+  assert.deepEqual(outcome.loaded, ["mcp__atlas__match"]);
+  assert.ok(!fake.getActiveTools().includes("mcp__atlas__aggregate"));
+  const aggregate = outcome.tools.find((tool) => tool.name === "mcp__atlas__aggregate");
+  assert.match(aggregate?.call ?? "", /^not loaded: .* inside exec$/);
+  assert.ok(
+    !outcome.tools.some((tool) => tool.name === "atlas_direct_pipeline"),
+    "an inactive direct tool exec cannot reach is left out",
+  );
+});
+
 test("an empty result names close tool names, or else the Code Mode way to reach tools", () => {
   const close = searchTools({ host: host(CODE_MODE) }, "symbl_serch", 8);
   assert.deepEqual(close.tools, []);

@@ -1,4 +1,7 @@
-import { selectToolsWithinBudget } from "@choco-pi/shared/tool-search-index";
+import {
+  selectToolsWithinBudget,
+  type ToolSearchNamespace,
+} from "@choco-pi/shared/tool-search-index";
 import type {
   CodeModeToolDefinition,
   CodeModeToolMetadata,
@@ -9,7 +12,7 @@ import { isBoundaryValue } from "../../adapter/runtime-values.ts";
 import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
 import { toolCallSignature } from "./tool-signature.ts";
 
-export const DEFAULT_INLINE_TOKEN_BUDGET = 3000;
+export const DEFAULT_INLINE_TOKEN_BUDGET = 0;
 
 /** Options controlling `<code_mode_tools>` prompt budgeting and loadout mode. */
 export interface BuildCodeModeToolsPromptOptions {
@@ -28,16 +31,10 @@ const CODE_MODE_RUNTIME_CONTRACTS = [
 ].join("\n");
 
 export const EXEC_DESCRIPTION = [
-  "Run JavaScript source only; no JSON/fences",
-  "Follow the <code_mode_tools> system block for routing and composition guidance.",
-  "Code: fresh restricted JS in every cell with console.* and top-level return, and no Deno, imports, Node, filesystem/network, or browser globals. Notebook: persistent shared Deno TypeScript globals with console, imports/npm, Deno, and Web APIs",
-  "Source preflight rejects malformed restricted JavaScript, unsupported restricted globals, and unconditional top-level tools.<name> typos absent from both code mode and direct Pi tools; guarded or real unbridged references run to the runtime guard; command strings and non-zero exec_command exits are not rewritten",
-  'Optional // @exec: {"yield_time_ms":10000,"max_output_tokens":1000}; defaults 30000 ms/10000 tokens; every code-mode wait caps at 300000 ms',
-  "Optional first-line // @description: short intent for the collapsed code call; otherwise the first exec_command description labels it",
-  "Await work; top-level return emits a value and other bare expressions are discarded. Restricted globals: tools, models, console, searchTools, describeTool, describeNamespace, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS; do not declare a local tools variable that shadows the injected namespace. text(value) and notify(value) EMIT output and return nothing — never nest them in an expression, use String()/JSON.stringify() to build one; yield_control() yields",
-  "State & discovery: store(key, value) and load(key) persist JSON across cells on the current session branch; await searchTools(query, { limit?, namespace? }), await describeTool(name), and await describeNamespace(name) discover unlisted or deferred tools",
-  'Models: await models.classify(model, { state, images?, questions }) classifies state; const [model] = await models.getAvailableOfType("image"); const result = await models.generateImages(model, {input: [{type: "text", text: prompt}, ...optional {type: "image", data, mimeType} references]}, {aspectRatio?, size?}); it never throws on provider errors, so check result.stopReason and result.errorMessage, then show each image block of result.output with image(block) or generatedImage(block); at most 4 model calls run at once per cell',
-  CODE_MODE_RUNTIME_CONTRACTS,
+  "Run JavaScript source only (no JSON or fences). Restricted cells: fresh JS per call with console.* and top-level return; no Deno, imports, Node, filesystem/network, or browser globals. Notebook cells: persistent Deno TypeScript with imports and Web APIs.",
+  "await tools.<name>(args) calls your offered tools and those in <code_mode_tools>, which also holds routing guidance. Only exposed tools are callable via tools.<name>; direct-only Pi tools must be called outside exec. Before first use, return await api(...) for TypeScript signatures: a tool in any spelling, a namespace, or { query, namespace? }; ask for all at once.",
+  "Output: return a value or text(value); text(value) and notify(value) EMIT output and return nothing, so never nest them. notify(value) rejects empty or whitespace-only text; guard before calling. Also image(), exit(), ALL_TOOLS, store(key, value)/load(key) across cells on this branch, and models.classify()/models.generateImages() (check stopReason; they do not throw).",
+  'Optional first lines: // @description: short intent; // @exec: {"yield_time_ms":10000,"max_output_tokens":1000} (defaults 30000 ms/10000 tokens). A running cell yields a cell_id; resume it with wait (max 300000 ms per wait).',
 ].join("\n");
 
 export const WAIT_DESCRIPTION =
@@ -47,6 +44,12 @@ const BUNDLED_TOOLS_HEADING = "Tools available in exec:";
 const CUSTOM_TOOLS_HEADING = "Configured custom tools:";
 const DEFERRED_CUSTOM_TOOLS_GUIDANCE = "Deferred custom tools: find by name in ALL_TOOLS";
 const BRIDGED_TOOLS_HEADING = "Pi tools callable in exec";
+const BRIDGED_TOOLS_LOOKUP = 'api("<name>") shows signatures';
+const NAMESPACES_HEADING =
+  'Namespaces of tools callable in exec; a namespace is not a tool, api("<namespace>") shows its tools:';
+const DEFERRED_BRIDGED_TOOLS_GUIDANCE =
+  'More deferred Pi tools are callable in exec; api({ query: "what you want to do" }) finds them.';
+const NAMESPACE_LINES_CHARS = 4096;
 const CUSTOM_TOOL_DOCUMENTATION_MARKER = "To create or edit a custom tool, read";
 const CUSTOM_TOOLS_GUIDANCE = "Prefer custom tools for command-backed capabilities";
 const CODE_MODE_PROMPT_START = "<code_mode_tools>";
@@ -68,7 +71,7 @@ const CODE_MODE_TOOL_SEARCH = "tool_search finds Pi tools callable as tools.<nam
 const CODE_MODE_ROUTING_GUIDANCE = [
   `Composition: ${CODE_MODE_DEFAULT_ROUTING}.`,
   "Parallelize only independent calls; sequence dependent work. Preserve Promise.allSettled failures instead of hiding them.",
-  `${CODE_MODE_DIRECT_EXCEPTIONS}. Inspect one unfamiliar schema in ALL_TOOLS; never dump the catalog.`,
+  `${CODE_MODE_DIRECT_EXCEPTIONS}. Look up unfamiliar tools with api() before first use; never dump ALL_TOOLS.`,
   "UI refs are not file paths. Never repeat writes or keep cells alive only to poll.",
   'For text containing backticks or ${...}, build an array of quoted lines joined by "\\n" instead of String.raw or a template literal.',
   "Long commands: keep the default yield_time_ms, resume the returned session_id with write_stdin, and when progress matters avoid pipes that buffer until exit (`| tail`, `| sort`); bound exec_command size with max_output_tokens or a log file instead. No code-mode wait exceeds 5 minutes; run work expected to take longer through direct-only shell_start and read it with direct-only shell_read (call both natively outside exec, never via tools.*). A shell_start command must keep stdout and stderr unredirected (use `| tee file` for a copy): the manager captures both streams and the Shells viewer shows them live.",
@@ -226,22 +229,63 @@ function renderBridgedToolEntry(
   return `${baseLine}\n${guidelines.map((guideline) => `  - ${guideline}`).join("\n")}`;
 }
 
-function buildDeferredNamespaceSummary(
-  tools: readonly ProgrammaticCodeModeToolDefinition[],
-): string {
-  if (tools.length === 0) return "";
-  const counts = new Map<string, number>();
-  let unnamespaced = 0;
+function namespaceSummary(description: string | undefined, perLine: number): string {
+  const whole = description?.trim().replace(/\s+/g, " ") ?? "";
+  if (whole.length <= perLine) return whole;
+  return perLine > 1 ? `${whole.slice(0, perLine - 1).trimEnd()}…` : "";
+}
+
+function buildNamespaceLines(tools: readonly ProgrammaticCodeModeToolDefinition[]): string[] {
+  const namespaces = new Map<string, ToolSearchNamespace>();
   for (const tool of tools) {
-    const ns = tool.namespace?.name.trim();
-    if (ns) counts.set(ns, (counts.get(ns) ?? 0) + 1);
-    else unnamespaced += 1;
+    if (tool.namespace !== undefined && !namespaces.has(tool.namespace.name))
+      namespaces.set(tool.namespace.name, tool.namespace);
   }
-  const parts = [...counts.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, count]) => `${name} (${count})`);
-  if (unnamespaced > 0) parts.push(`other (${unnamespaced})`);
-  return `Additional tools via searchTools(query, { namespace }), describeTool(name), describeNamespace(name): ${parts.join(", ")}.`;
+  if (namespaces.size === 0) return [];
+  const sorted = [...namespaces.values()].sort((left, right) =>
+    left.name.localeCompare(right.name),
+  );
+  const nameChars = sorted.reduce((chars, namespace) => chars + namespace.name.length + 3, 0);
+  const perLine = Math.floor((NAMESPACE_LINES_CHARS - nameChars) / sorted.length) - 2;
+  return [
+    NAMESPACES_HEADING,
+    ...sorted.map((namespace) => {
+      const summary = namespaceSummary(namespace.description, perLine);
+      return summary === "" ? `- ${namespace.name}` : `- ${namespace.name}: ${summary}`;
+    }),
+  ];
+}
+
+function isHiddenByOnlyMode(
+  tool: ProgrammaticCodeModeToolDefinition,
+  options: BuildCodeModeToolsPromptOptions | undefined,
+): boolean {
+  return options?.mode === "only" && tool.exposure === "direct";
+}
+
+function byToolName(
+  left: ProgrammaticCodeModeToolDefinition,
+  right: ProgrammaticCodeModeToolDefinition,
+): number {
+  return left.name.localeCompare(right.name);
+}
+
+function buildToolListing(
+  declared: readonly ProgrammaticCodeModeToolDefinition[],
+  unlisted: readonly string[],
+  renderEntry: (tool: ProgrammaticCodeModeToolDefinition) => string,
+): string[] {
+  if (declared.length === 0) {
+    return unlisted.length > 0
+      ? [`${BRIDGED_TOOLS_HEADING} (${BRIDGED_TOOLS_LOOKUP}): ${unlisted.join(", ")}`]
+      : [];
+  }
+  const lines = [
+    `${BRIDGED_TOOLS_HEADING} (${BRIDGED_TOOLS_LOOKUP}):`,
+    ...declared.map(renderEntry),
+  ];
+  if (unlisted.length > 0) lines.push(`Also callable in exec: ${unlisted.join(", ")}`);
+  return lines;
 }
 
 function buildInlineGuidelinesSection(
@@ -287,7 +331,7 @@ function buildUsageSection(
     .join("\n")}`;
 }
 
-/** Render the inline bridged-tools listing and compact deferred/omitted namespace summary within token budget. */
+/** Render bridged Pi tools: declarations within the token budget (always for tools `"only"` mode hides), the names of the rest, and one line per namespace. */
 export function buildBridgedToolsLine(
   tools: CodeModeToolDefinition[],
   options?: BuildCodeModeToolsPromptOptions,
@@ -298,19 +342,27 @@ export function buildBridgedToolsLine(
   );
   if (bridgedTools.length === 0) return "";
   const hasAstGrep = tools.some((tool) => !isHiddenTool(tool) && tool.name === "ast_grep_search");
-  const deferredTools = bridgedTools.filter((tool) => tool.exposure === "deferred");
-  const inlineCandidates = bridgedTools.filter((tool) => tool.exposure !== "deferred");
+  const hiddenByOnly = bridgedTools.filter((tool) => isHiddenByOnlyMode(tool, options));
+  const inlineCandidates = bridgedTools.filter(
+    (tool) => tool.exposure !== "deferred" && !isHiddenByOnlyMode(tool, options),
+  );
   const budget = options?.inlineBudget ?? DEFAULT_INLINE_TOKEN_BUDGET;
   const renderEntry = (tool: ProgrammaticCodeModeToolDefinition) =>
     renderBridgedToolEntry(tool, options?.mode, hasAstGrep);
   const { included, omitted } = selectToolsWithinBudget(inlineCandidates, renderEntry, budget);
-  const sortedIncluded = [...included].sort((left, right) => left.name.localeCompare(right.name));
-  const inlineBlock =
-    sortedIncluded.length > 0
-      ? `${BRIDGED_TOOLS_HEADING} (schemas in ALL_TOOLS):\n${sortedIncluded.map(renderEntry).join("\n")}`
-      : "";
-  const summaryLine = buildDeferredNamespaceSummary([...deferredTools, ...omitted]);
-  return [inlineBlock, summaryLine].filter(Boolean).join("\n");
+  const declared = [...hiddenByOnly, ...included].sort(byToolName);
+  const unlisted = omitted
+    .filter((tool) => tool.namespace === undefined)
+    .sort(byToolName)
+    .map((tool) => tool.name);
+  const hasUnnamespacedDeferred = bridgedTools.some(
+    (tool) => tool.exposure === "deferred" && tool.namespace === undefined,
+  );
+  return [
+    ...buildToolListing(declared, unlisted, renderEntry),
+    ...buildNamespaceLines(bridgedTools),
+    ...(hasUnnamespacedDeferred ? [DEFERRED_BRIDGED_TOOLS_GUIDANCE] : []),
+  ].join("\n");
 }
 
 /** Build the `<code_mode_tools>` system prompt section with budget-aware inline listing and deferred-namespace summary. */

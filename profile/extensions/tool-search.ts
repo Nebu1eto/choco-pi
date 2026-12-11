@@ -1,5 +1,6 @@
 import { isPrefixLocked, lockPrefix, publishPrefixLock, unlockPrefix } from "./lib/prefix-lock.ts";
 import { createToolSearchToolDefinition, DISABLED_TOOL_NAMES } from "./lib/tool-search-tool.ts";
+import { isInputSchemaDeclarable } from "./lib/tool-search-declarable.ts";
 import { readChildSessionProbe } from "./lib/usage-limit-contract.ts";
 import {
   ALWAYS_ACTIVE_TOOL_NAMES,
@@ -58,8 +59,12 @@ class LeanToolSurface {
   }
 
   private computeLeanSurface(): string[] {
+    const tools = this.pi.getAllTools();
     const exposures = new Map<string, ToolExposure | undefined>(
-      this.pi.getAllTools().map((tool) => [tool.name, tool.exposure]),
+      tools.map((tool) => [tool.name, tool.exposure]),
+    );
+    const undeclarable = new Set(
+      tools.filter((tool) => !isInputSchemaDeclarable(tool.parameters)).map((tool) => tool.name),
     );
     const available = new Set(this.withoutUnavailableTools([...exposures.keys()]));
     const surface = new Set<string>();
@@ -72,7 +77,8 @@ class LeanToolSurface {
       }
     }
     for (const name of this.pi.getActiveTools()) {
-      if (name === TOOL_SEARCH_TOOL_NAME || !exposures.has(name)) continue;
+      if (name === TOOL_SEARCH_TOOL_NAME || !exposures.has(name) || undeclarable.has(name))
+        continue;
       const exposure = exposures.get(name);
       if (isSearchLoadedExposure(exposure)) include(name);
       else if (this.initialized && isDeclarableExposure(exposure)) include(name);
@@ -122,7 +128,10 @@ class LeanToolSurface {
     const { names, accepts } = this.awaited;
     this.awaited = NOTHING_AWAITED;
     if (names.size === 0) return;
-    const exposures = new Map(this.pi.getAllTools().map((tool) => [tool.name, tool.exposure]));
+    const declarable = this.pi
+      .getAllTools()
+      .filter((tool) => isInputSchemaDeclarable(tool.parameters));
+    const exposures = new Map(declarable.map((tool) => [tool.name, tool.exposure]));
     const active = this.pi.getActiveTools();
     const ready = [...names].filter(
       (name) => exposures.has(name) && !active.includes(name) && accepts(exposures.get(name)),

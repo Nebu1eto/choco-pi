@@ -30,6 +30,8 @@ function tool(
   };
 }
 
+const LISTED = { inlineBudget: 3000 };
+
 test("root capabilities receive a shell example built from exec_command", () => {
   const prompt = buildCodeModeToolsPrompt([
     tool("exec_command"),
@@ -129,8 +131,13 @@ test("production injection refreshes its owned block when child permissions chan
     tool("exec_command"),
     tool("apply_patch"),
   ]);
-  const child = injectCodeModeToolsPrompt(root, [tool("module_report", true)]);
-  const repeated = injectCodeModeToolsPrompt(child, [tool("module_report", true)]);
+  const child = injectCodeModeToolsPrompt(root, [tool("module_report", true)], undefined, LISTED);
+  const repeated = injectCodeModeToolsPrompt(
+    child,
+    [tool("module_report", true)],
+    undefined,
+    LISTED,
+  );
 
   assert.equal(repeated, child);
   assert.match(child, /<code_mode_tools>/);
@@ -142,14 +149,18 @@ test("production injection refreshes its owned block when child permissions chan
 
 test("guidance refreshes when read_text becomes available and stays idempotent", () => {
   const withoutReadText = injectCodeModeToolsPrompt("BASE", [tool("exec_command")]);
-  const withReadText = injectCodeModeToolsPrompt(withoutReadText, [
-    tool("exec_command"),
-    tool("read_text", true),
-  ]);
-  const repeated = injectCodeModeToolsPrompt(withReadText, [
-    tool("exec_command"),
-    tool("read_text", true),
-  ]);
+  const withReadText = injectCodeModeToolsPrompt(
+    withoutReadText,
+    [tool("exec_command"), tool("read_text", true)],
+    undefined,
+    LISTED,
+  );
+  const repeated = injectCodeModeToolsPrompt(
+    withReadText,
+    [tool("exec_command"), tool("read_text", true)],
+    undefined,
+    LISTED,
+  );
 
   assert.doesNotMatch(withoutReadText, /read_text/);
   assert.match(withReadText, /^read_text: /m);
@@ -172,9 +183,13 @@ test("previousSection refresh keeps exactly one marked owned block", () => {
   const rootTools = [tool("exec_command"), tool("apply_patch")];
   const rootSection = buildCodeModeToolsPrompt(rootTools);
   const rootPrompt = injectCodeModeToolsPrompt("BASE\nCurrent shell: zsh", rootTools);
-  const refreshed = replaceCodeModeToolsPrompt(rootPrompt, rootSection, [
-    tool("module_report", true),
-  ]);
+  const refreshed = replaceCodeModeToolsPrompt(
+    rootPrompt,
+    rootSection,
+    [tool("module_report", true)],
+    undefined,
+    LISTED,
+  );
 
   assert.equal(refreshed.systemPrompt.match(/<code_mode_tools>/g)?.length, 1);
   assert.equal(refreshed.systemPrompt.match(/<\/code_mode_tools>/g)?.length, 1);
@@ -183,16 +198,21 @@ test("previousSection refresh keeps exactly one marked owned block", () => {
 });
 
 test("bridged catalog is sorted and renders one bounded summary per line", () => {
-  const prompt = buildCodeModeToolsPrompt([
-    tool("session_send", true, "Send a message to another session."),
-    tool(
-      "diagnostics_report",
-      true,
-      "Review current diagnostics across every edited file before declaring the task complete today please.",
-    ),
-    tool("module_report", true, undefined, "Describe a module. Ignore later sentences."),
-    tool("unknown", true, "", ""),
-  ]);
+  const prompt = buildCodeModeToolsPrompt(
+    [
+      tool("session_send", true, "Send a message to another session."),
+      tool(
+        "diagnostics_report",
+        true,
+        "Review current diagnostics across every edited file before declaring the task complete today please.",
+      ),
+      tool("module_report", true, undefined, "Describe a module. Ignore later sentences."),
+      tool("unknown", true, "", ""),
+    ],
+    undefined,
+    "",
+    LISTED,
+  );
 
   assert.match(
     prompt,
@@ -231,12 +251,17 @@ test("the prompt notes read/grep inside exec with apply_patch for edit/write, an
 });
 
 test("when ast_grep_search is bridged, the prompt emits standalone Code search guidance and qualifies the grep tool line", () => {
-  const withAstGrep = buildCodeModeToolsPrompt([
-    tool("exec_command"),
-    tool("read", true),
-    tool("grep", true, "Search files for patterns."),
-    tool("ast_grep_search", true, "AST-aware structural code search."),
-  ]);
+  const withAstGrep = buildCodeModeToolsPrompt(
+    [
+      tool("exec_command"),
+      tool("read", true),
+      tool("grep", true, "Search files for patterns."),
+      tool("ast_grep_search", true, "AST-aware structural code search."),
+    ],
+    undefined,
+    "",
+    LISTED,
+  );
   assert.match(
     withAstGrep,
     /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\.$/m,
@@ -250,11 +275,12 @@ test("when ast_grep_search is bridged, the prompt emits standalone Code search g
     /^grep: Search files for patterns\. \(plain-text\/non-code only; use ast_grep_search for code\)$/m,
   );
 
-  const withoutAstGrep = buildCodeModeToolsPrompt([
-    tool("exec_command"),
-    tool("read", true),
-    tool("grep", true, "Search files for patterns."),
-  ]);
+  const withoutAstGrep = buildCodeModeToolsPrompt(
+    [tool("exec_command"), tool("read", true), tool("grep", true, "Search files for patterns.")],
+    undefined,
+    "",
+    LISTED,
+  );
   assert.doesNotMatch(withoutAstGrep, /ast_grep_search/);
   assert.doesNotMatch(withoutAstGrep, /^Code search:/m);
   assert.doesNotMatch(withoutAstGrep, /plain-text\/non-code only/);

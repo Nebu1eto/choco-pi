@@ -1,16 +1,23 @@
 import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
-import { compile, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, compile, lit, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import {
   createToolSearchIndex,
   describeIndexedNamespace,
   describeIndexedTool,
   searchToolIndex,
+  type ToolSearchIndex,
+  type ToolSearchNamespace,
   type ToolSearchEntry,
   type ToolSearchOptions,
 } from "@choco-pi/shared/tool-search-index";
-import { conditionalProperties, isBoundaryValue } from "../../adapter/runtime-values.ts";
+import {
+  conditionalProperties,
+  isBoundaryValue,
+  isJsonObject,
+} from "../../adapter/runtime-values.ts";
 import { isString } from "../../value-guards.ts";
 import type { BoundaryValue } from "../boundary.ts";
+import { answerApi, type ApiCatalog, type ApiTool } from "./codemode-api.ts";
 import { BRIDGE_EXCLUDED_TOOLS, UI_TOOL_NAMES } from "./registered-tool-bridge.ts";
 import { maskJavaScriptCommentsAndStrings } from "./tool-source.ts";
 import type {
@@ -19,15 +26,17 @@ import type {
   ProgrammaticCodeModeToolDefinition,
 } from "./types.ts";
 
-/** Internal hidden delegate tool name backing `searchTools`, `describeTool`, and `describeNamespace`. */
+/** Internal hidden delegate tool name backing `api`, `searchTools`, `describeTool`, and `describeNamespace`. */
 export const CATALOG_TOOL_NAME = "__pi_catalog";
 
 const DISCOVERY_GLOBALS: ReadonlySet<string> = new Set([
+  "api",
   "searchTools",
   "describeTool",
   "describeNamespace",
   "ALL_TOOLS",
 ]);
+const CALLED_DISCOVERY_GLOBALS: ReadonlySet<string> = new Set(["api"]);
 const ALWAYS_DECLARED_TOOLS: ReadonlySet<string> = new Set(["exec", "wait", "tool_search"]);
 const EDIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["edit", "write"]);
 const TOKEN_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*|\?\.|\.\.\.|[()[\]{}.,:;=?]/g;
@@ -48,6 +57,10 @@ const CatalogRequestSchema = union([
     action: lit("describe_namespace"),
     name: str(),
   }),
+  obj({
+    action: lit("api"),
+    args: arr(unknown()),
+  }),
 ]);
 
 const catalogRequestValidator = compile(CatalogRequestSchema);
@@ -62,11 +75,15 @@ function isCustomTool(tool: CodeModeToolDefinition): tool is CustomToolDefinitio
   return "command" in tool;
 }
 
+function isDiscoverableTool(tool: CodeModeToolDefinition): boolean {
+  if (tool.name === CATALOG_TOOL_NAME) return false;
+  return isCustomTool(tool) || tool.exposure !== "hidden";
+}
+
 function toSearchEntries(tools: readonly CodeModeToolDefinition[]): ToolSearchEntry[] {
   const entries: ToolSearchEntry[] = [];
   for (const tool of tools) {
-    if (tool.name === CATALOG_TOOL_NAME) continue;
-    if (!isCustomTool(tool) && tool.exposure === "hidden") continue;
+    if (!isDiscoverableTool(tool)) continue;
     const base = {
       name: tool.name,
       description: tool.description ?? tool.summary ?? "",
@@ -94,13 +111,52 @@ function toSearchEntries(tools: readonly CodeModeToolDefinition[]): ToolSearchEn
   return entries;
 }
 
-/** Single-line preamble exposing `searchTools`, `describeTool`, and `describeNamespace` via `tools["__pi_catalog"]`. */
-export function catalogGlobalPreamble(): string {
-  const key = JSON.stringify(CATALOG_TOOL_NAME);
-  return `globalThis.searchTools=(query,options)=>globalThis.tools[${key}]({action:"search",query,limit:options?.limit,namespace:options?.namespace});globalThis.describeTool=(name)=>globalThis.tools[${key}]({action:"describe_tool",name});globalThis.describeNamespace=(name)=>globalThis.tools[${key}]({action:"describe_namespace",name});`;
+function toApiTool(tool: CodeModeToolDefinition): ApiTool {
+  const description = tool.description ?? tool.summary ?? "";
+  if (isCustomTool(tool)) {
+    const output = tool.output?.trim() ?? "";
+    return {
+      name: tool.name,
+      description: output === "" ? description : `${description.trim()}\n\nOutput: ${output}`,
+      usage: tool.usage,
+    };
+  }
+  const guidelines = (tool.promptGuidelines ?? [])
+    .map((guideline) => guideline.trim())
+    .filter((guideline) => guideline !== "")
+    .map((guideline) => `- ${guideline}`);
+  return {
+    name: tool.name,
+    description:
+      guidelines.length > 0 ? `${description.trim()}\n\n${guidelines.join("\n")}` : description,
+    usage: tool.usage,
+    inputSchema:
+      tool.kind === "function" && isJsonObject(tool.inputSchema) ? tool.inputSchema : undefined,
+    outputSchema: tool.outputSchema,
+    namespace: tool.namespace,
+  };
 }
 
-/** Build the hidden `__pi_catalog` delegate tool serving BM25 search and tool/namespace descriptions. */
+function toApiCatalog(
+  tools: readonly CodeModeToolDefinition[],
+  index: ToolSearchIndex,
+): ApiCatalog {
+  const discoverable = tools.filter(isDiscoverableTool).map(toApiTool);
+  const namespaces = new Map<string, ToolSearchNamespace>();
+  for (const tool of discoverable) {
+    if (tool.namespace !== undefined && !namespaces.has(tool.namespace.name))
+      namespaces.set(tool.namespace.name, tool.namespace);
+  }
+  return { tools: discoverable, namespaces: [...namespaces.values()], index };
+}
+
+/** Single-line preamble exposing `api`, `searchTools`, `describeTool`, and `describeNamespace` via `tools["__pi_catalog"]`. */
+export function catalogGlobalPreamble(): string {
+  const key = JSON.stringify(CATALOG_TOOL_NAME);
+  return `globalThis.api=(...args)=>globalThis.tools[${key}]({action:"api",args});globalThis.searchTools=(query,options)=>globalThis.tools[${key}]({action:"search",query,limit:options?.limit,namespace:options?.namespace});globalThis.describeTool=(name)=>globalThis.tools[${key}]({action:"describe_tool",name});globalThis.describeNamespace=(name)=>globalThis.tools[${key}]({action:"describe_namespace",name});`;
+}
+
+/** Build the hidden `__pi_catalog` delegate tool serving `api()`, BM25 search, and tool/namespace descriptions. */
 export function catalogBridgeToolDefinition(
   getTools: () => readonly CodeModeToolDefinition[],
 ): ProgrammaticCodeModeToolDefinition {
@@ -109,7 +165,7 @@ export function catalogBridgeToolDefinition(
     label: CATALOG_TOOL_NAME,
     usage: `await tools[${JSON.stringify(CATALOG_TOOL_NAME)}](request)`,
     description:
-      "Internal catalog discovery delegate for searchTools, describeTool, and describeNamespace.",
+      "Internal catalog discovery delegate for api, searchTools, describeTool, and describeNamespace.",
     deferLoading: true,
     exposure: "hidden",
     kind: "function",
@@ -131,7 +187,9 @@ function answerCatalogRequest(
     throw new Error(`Invalid ${CATALOG_TOOL_NAME} request: ${firstError}`);
   }
   const request = input;
-  const index = createToolSearchIndex(toSearchEntries(getTools()));
+  const tools = getTools();
+  const index = createToolSearchIndex(toSearchEntries(tools));
+  if (request.action === "api") return answerApi(toApiCatalog(tools, index), request.args);
   if (request.action === "search") {
     const options: ToolSearchOptions = {
       ...conditionalProperties(request.limit !== undefined, { limit: request.limit }),
@@ -424,6 +482,7 @@ function scanReachingToken(
   code: string,
   add: (name: string) => void,
 ): number | "all" {
+  if (CALLED_DISCOVERY_GLOBALS.has(value)) return tokens[index + 1]?.value === "(" ? "all" : index;
   if (DISCOVERY_GLOBALS.has(value)) return "all";
   if (value === "globalThis") return scanGlobalThisAccess(tokens, index, code, add);
   if (value !== "tools") return index;

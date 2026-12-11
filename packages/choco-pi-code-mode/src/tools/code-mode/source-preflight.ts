@@ -1,6 +1,7 @@
 import { Script } from "node:vm";
 
 import type { CodeModeExecutionKind } from "./shared-runtime.ts";
+import { matchToolName, toolNameKey } from "./tool-name-key.ts";
 import { maskJavaScriptCommentsAndStrings } from "./tool-source.ts";
 
 export interface CodeModeSourcePreflightOptions {
@@ -16,7 +17,7 @@ interface SourceToken {
 }
 
 const RESTRICTED_CAPABILITIES =
-  "Restricted code mode is fresh JavaScript with tools, models, console, searchTools, describeTool, describeNamespace, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
+  "Restricted code mode is fresh JavaScript with tools, api, models, console, searchTools, describeTool, describeNamespace, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
 
 const UNAVAILABLE_GLOBALS = new Map<string, string>([
   [
@@ -148,23 +149,31 @@ function validateToolCalls(
     if (tokens[index]!.value !== "tools" || isPropertyName(tokens, index)) continue;
     if (tokens[index + 1]!.value !== "." && tokens[index + 1]!.value !== "?.") continue;
     const name = tokens[index + 2]!.value;
-    if (
-      !isIdentifier(name) ||
-      available.includes(name) ||
-      outside.has(name) ||
-      !isUnconditionalTopLevelReference(tokens, index)
-    )
-      continue;
+    if (!isIdentifier(name) || !isUnconditionalTopLevelReference(tokens, index)) continue;
+    const match = matchToolName(name, [...available, ...outside]);
+    if (match.kind === "exact" || match.kind === "alias") continue;
+    const line = tokens[index + 2]!.line;
+    if (match.kind === "ambiguous") throw ambiguousToolError(name, line, match.names);
     const suggestions = closeMatches(name, available, outside);
     throw new Error(
       [
-        `Code mode source preflight [unknown_tool] at line ${tokens[index + 2]!.line}: tools.${name} is an unconditional top-level reference, but ${name} is not registered in this cell or as a direct Pi tool.`,
+        `Code mode source preflight [unknown_tool] at line ${line}: tools.${name} is an unconditional top-level reference, but ${name} is not registered in this cell or as a direct Pi tool.`,
         `Close matches: ${suggestions.length > 0 ? suggestions.join(", ") : "(none)"}.`,
         "See ALL_TOOLS for the full catalog.",
         `Outside code mode: no — ${name} is not registered as a direct Pi tool either.`,
       ].join(" "),
     );
   }
+}
+
+function ambiguousToolError(name: string, line: number, candidates: readonly string[]): Error {
+  return new Error(
+    [
+      `Code mode source preflight [ambiguous_tool] at line ${line}: tools.${name} differs only in case or punctuation from several tools.`,
+      `Close matches: ${candidates.join(", ")}.`,
+      "Use the exact name; see ALL_TOOLS for the full catalog.",
+    ].join(" "),
+  );
 }
 
 function tokenizeExecutableSource(source: string): SourceToken[] {
@@ -345,13 +354,9 @@ function isIdentifier(value: string | undefined): value is string {
   return Boolean(value && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value));
 }
 
-function toolKey(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
 function toolRank(requested: string, name: string): number {
-  const wanted = toolKey(requested);
-  const candidate = toolKey(name);
+  const wanted = toolNameKey(requested);
+  const candidate = toolNameKey(name);
   const threshold = Math.max(2, Math.floor(wanted.length / 3));
   const distance = levenshtein(wanted, candidate);
   if (distance <= threshold) return distance;

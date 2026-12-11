@@ -166,9 +166,9 @@ test("the prompt catalogs bridged tools with deterministic summaries", () => {
       makeTool("lsp_diagnostics", obj({ path: opt(str()) }, { open: true })),
     ]),
   );
-  const line = buildBridgedToolsLine(bridged);
+  const line = buildBridgedToolsLine(bridged, { inlineBudget: 3000 });
   assert.match(line, /^Pi tools callable in exec/);
-  assert.match(line, /ALL_TOOLS/);
+  assert.match(line, /api\("<name>"\)/);
   assert.match(
     line,
     /lsp_diagnostics\(\{path\?\}\): lsp_diagnostics description\nsession_send\(\{session_id\}\): session_send description/,

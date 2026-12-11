@@ -12,6 +12,7 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type ExtensionAPI,
   type ExtensionFactory,
   type FileEntry,
   type ToolExposure,
@@ -22,6 +23,7 @@ import {
   fauxText,
   InMemoryCredentialStore,
   InMemoryModelsStore,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
@@ -652,3 +654,157 @@ test("real Pi session: in Code Mode tool_search lists exec-callable tools and lo
     await fixture.close();
   }
 });
+
+const UNDECLARABLE_TOOL = "mcp__atlas__aggregate";
+const DECLARABLE_TOOL = "mcp__atlas__find";
+
+const ToolSearchDetails = compile(
+  obj(
+    {
+      loaded: arr(str()),
+      tools: arr(obj({ name: str(), call: str() }, { open: true })),
+    },
+    { open: true },
+  ),
+);
+
+function registerAtlasTools(pi: ExtensionAPI): void {
+  for (const [name, description, parameters] of [
+    [
+      UNDECLARABLE_TOOL,
+      "Aggregate Atlas documents with a vector search stage",
+      hostParams(obj({ $vectorSearch: str() })),
+    ],
+    [DECLARABLE_TOOL, "Find Atlas documents by query", hostParams(obj({ query: str() }))],
+  ] as const) {
+    pi.registerTool({
+      name,
+      label: name,
+      description,
+      parameters,
+      exposure: "codemode",
+      execute: () => Promise.resolve({ content: [{ type: "text", text: name }], details: {} }),
+    });
+  }
+}
+
+function declaredTools(context: TranscriptContext): string[] {
+  const declared = new Set<string>();
+  for (const message of context.messages) {
+    if (message.role !== "system") continue;
+    for (const tool of message.toolsRemoved ?? []) declared.delete(tool.name);
+    for (const tool of message.toolsAdded ?? []) declared.add(tool.name);
+  }
+  return [...declared];
+}
+
+interface AtlasFixture {
+  session: AgentSession;
+  requests: string[][];
+  registerLate(): void;
+  prompt(text: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+async function atlasFixture(options: {
+  resume?: FileEntry[];
+  registerAtStart: boolean;
+}): Promise<AtlasFixture> {
+  const faux = createFauxCore({
+    provider: "faux-atlas",
+    api: "faux-atlas-api",
+    models: [{ id: "m" }],
+  });
+  let host: ExtensionAPI | undefined;
+  const atlas: ExtensionFactory = (pi) => {
+    host = pi;
+    pi.registerProvider("faux-atlas", {
+      baseUrl: "http://127.0.0.1.invalid",
+      apiKey: "inert",
+      api: faux.api,
+      authHeader: false,
+      models: faux.models.map((model) => ({ ...model, name: model.id })),
+      streamSimple: faux.streamSimple,
+    });
+    if (options.registerAtStart) registerAtlasTools(pi);
+  };
+  const fixture = await sdkSession([toolSearch, atlas], options.resume);
+  const { session, modelRuntime } = fixture;
+  const model = modelRuntime.getModel("faux-atlas", "m");
+  assert.ok(model, "faux model registered");
+  await session.setModel(model);
+  await new Promise((resolve) => setImmediate(resolve));
+  const requests: string[][] = [];
+  return {
+    session,
+    requests,
+    registerLate: () => {
+      assert.ok(host, "fixture extension loaded");
+      registerAtlasTools(host);
+    },
+    prompt: async (text) => {
+      faux.setResponses([
+        (context) => {
+          requests.push(declaredTools(context));
+          return fauxAssistantMessage([fauxText("done")]);
+        },
+      ]);
+      await session.prompt(text);
+    },
+    close: () => fixture.close(),
+  };
+}
+
+test("real Pi session: tool_search never loads a tool whose schema providers reject, and names its exec call", async () => {
+  const fixture = await atlasFixture({ registerAtStart: true });
+  try {
+    const { session } = fixture;
+    const definition = session.getToolDefinition("tool_search");
+    assert.ok(definition);
+    const result = await definition.execute(
+      "search",
+      { query: "atlas documents" },
+      undefined,
+      undefined,
+      defaultExtensionToolContext(),
+    );
+    const details = result.details;
+    assert.ok(ToolSearchDetails.check(details), "tool_search reports its matches");
+    assert.deepEqual(details.loaded, [DECLARABLE_TOOL]);
+    const undeclarable = details.tools.find((tool) => tool.name === UNDECLARABLE_TOOL);
+    assert.ok(undeclarable, "the undeclarable tool is still listed");
+    assert.match(
+      undeclarable.call,
+      /^not loaded: .* call it only as tools\.mcp__atlas__aggregate\(.*\) inside exec$/,
+    );
+    assert.ok(session.getCallableToolNames().includes(UNDECLARABLE_TOOL), "exec can call it");
+    await fixture.prompt("go");
+    const declared = fixture.requests[0];
+    assert.ok(declared, "the request ran");
+    assert.ok(declared.includes(DECLARABLE_TOOL));
+    assert.ok(!declared.includes(UNDECLARABLE_TOOL));
+  } finally {
+    await fixture.close();
+  }
+});
+
+for (const registerAtStart of [true, false]) {
+  const timing = registerAtStart ? "registered at startup" : "registered after resume";
+  test(`real Pi session: a recorded tool whose schema providers reject is not restored when ${timing}`, async () => {
+    const fixture = await atlasFixture({
+      resume: sessionThatRecorded(["read", "tool_search", UNDECLARABLE_TOOL, DECLARABLE_TOOL]),
+      registerAtStart,
+    });
+    try {
+      if (!registerAtStart) fixture.registerLate();
+      await fixture.prompt("go");
+      const declared = fixture.requests[0];
+      assert.ok(declared, "the request ran");
+      assert.ok(declared.includes(DECLARABLE_TOOL), "a declarable recorded tool is restored");
+      assert.ok(!declared.includes(UNDECLARABLE_TOOL), "the undeclarable tool is never declared");
+      assert.ok(!fixture.session.getActiveToolNames().includes(UNDECLARABLE_TOOL));
+    } finally {
+      await fixture.close();
+    }
+  });
+}

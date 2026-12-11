@@ -217,6 +217,43 @@ test("namespace metadata indexing and case-insensitive alias filtering", () => {
   assert.deepEqual(searchToolIndex(index, "styles", { namespace: "unknown" }), []);
 });
 
+test("namespace filter ranks members by their own text, not the shared namespace text", () => {
+  const browserNs: ToolSearchNamespace = {
+    name: "browser",
+    aliases: ["web"],
+    description: "Automate pages and take a screenshot of any viewport",
+    instructions: "Call navigate before a screenshot.",
+  };
+  const index = createToolSearchIndex([
+    { name: "browser_click", description: "Click an element", namespace: browserNs },
+    { name: "browser_navigate", description: "Open a URL", namespace: browserNs },
+    { name: "browser_capture", description: "Capture a screenshot image", namespace: browserNs },
+    { name: "desktop_grab", description: "Grab a desktop region" },
+  ]);
+
+  for (const namespace of ["browser", "WEB"]) {
+    assert.deepEqual(
+      searchToolIndex(index, "screenshot", { namespace }).map((match) => match.name),
+      ["browser_capture"],
+    );
+    assert.deepEqual(searchToolIndex(index, "automate viewport", { namespace }), []);
+  }
+
+  const unfiltered = searchToolIndex(index, "screenshot").map((match) => match.name);
+  assert.equal(unfiltered[0], "browser_capture");
+  assert.deepEqual([...unfiltered].sort(), [
+    "browser_capture",
+    "browser_click",
+    "browser_navigate",
+  ]);
+  assert.deepEqual(
+    searchToolIndex(index, "automate viewport")
+      .map((match) => match.name)
+      .sort(),
+    ["browser_capture", "browser_click", "browser_navigate"],
+  );
+});
+
 test("searchToolIndex handles empty queries, invalid limits, and empty index", () => {
   const emptyIndex = createToolSearchIndex([]);
   assert.deepEqual(searchToolIndex(emptyIndex, "anything"), []);

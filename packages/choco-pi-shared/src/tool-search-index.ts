@@ -535,6 +535,7 @@ interface FieldLengthAverages {
 
 interface ScoringContext {
   readonly queryTerms: ReadonlySet<string>;
+  readonly scoresNamespaceTerms: boolean;
   readonly idf: ReadonlyMap<string, number>;
   readonly fullNameBonus: number;
   readonly exactQuery: string;
@@ -579,24 +580,29 @@ function averageFieldLengths(candidates: readonly IndexedToolDocument[]): FieldL
   };
 }
 
-function documentHasTerm(doc: IndexedToolDocument, term: string): boolean {
+function documentHasTerm(
+  doc: IndexedToolDocument,
+  term: string,
+  scoresNamespaceTerms: boolean,
+): boolean {
   return (
     doc.nameTerms.has(term) ||
     doc.descriptionCounts.has(term) ||
     doc.schemaCounts.has(term) ||
-    doc.namespaceTerms.has(term)
+    (scoresNamespaceTerms && doc.namespaceTerms.has(term))
   );
 }
 
 function inverseDocumentFrequencies(
   queryTerms: ReadonlySet<string>,
   candidates: readonly IndexedToolDocument[],
+  scoresNamespaceTerms: boolean,
 ): Map<string, number> {
   const idf = new Map<string, number>();
   for (const term of queryTerms) {
     let frequency = 0;
     for (const doc of candidates) {
-      if (documentHasTerm(doc, term)) frequency += 1;
+      if (documentHasTerm(doc, term, scoresNamespaceTerms)) frequency += 1;
     }
     idf.set(term, Math.log(1 + (candidates.length - frequency + 0.5) / (frequency + 0.5)));
   }
@@ -616,6 +622,7 @@ function termWeight(
   term: string,
   descriptionNorm: number,
   schemaNorm: number,
+  scoresNamespaceTerms: boolean,
 ): number {
   const descriptionScore = bm25FieldScore(
     DESCRIPTION_WEIGHT,
@@ -626,7 +633,8 @@ function termWeight(
   const nameScore =
     (doc.nameTerms.has(term) ? NAME_WEIGHT : 0) +
     (doc.localNameTerms.includes(term) ? LOCAL_NAME_WEIGHT : 0);
-  const namespaceScore = doc.namespaceTerms.has(term) ? NAMESPACE_WEIGHT : 0;
+  const namespaceScore =
+    scoresNamespaceTerms && doc.namespaceTerms.has(term) ? NAMESPACE_WEIGHT : 0;
   return nameScore + descriptionScore + schemaScore + namespaceScore;
 }
 
@@ -643,7 +651,7 @@ function scoreDocument(
   let score = 0;
   let covered = 0;
   for (const term of context.queryTerms) {
-    const weight = termWeight(doc, term, descriptionNorm, schemaNorm);
+    const weight = termWeight(doc, term, descriptionNorm, schemaNorm, context.scoresNamespaceTerms);
     if (weight > 0) covered += 1;
     score += (context.idf.get(term) ?? 0) * weight;
   }
@@ -676,12 +684,20 @@ function scoringContext(
   query: string,
   queryTerms: ReadonlySet<string>,
   candidates: readonly IndexedToolDocument[],
+  scoresNamespaceTerms: boolean,
 ): ScoringContext {
   const averageLengths = averageFieldLengths(candidates);
-  const idf = inverseDocumentFrequencies(queryTerms, candidates);
+  const idf = inverseDocumentFrequencies(queryTerms, candidates, scoresNamespaceTerms);
   let fullNameBonus = 0;
   for (const value of idf.values()) fullNameBonus += value;
-  return { queryTerms, idf, fullNameBonus, exactQuery: normalizeName(query), averageLengths };
+  return {
+    queryTerms,
+    scoresNamespaceTerms,
+    idf,
+    fullNameBonus,
+    exactQuery: normalizeName(query),
+    averageLengths,
+  };
 }
 
 /** Rank indexed tools for a query using Okapi BM25, field weights, and optional namespace filtering. */
@@ -694,9 +710,11 @@ export function searchToolIndex(
   if (!Number.isFinite(limit) || limit <= 0) return [];
   const queryTerms = new Set(tokenize(query));
   if (queryTerms.size === 0 || index.documents.length === 0) return [];
-  const candidates = namespaceCandidates(index, options?.namespace);
+  const namespaceFilter = options?.namespace;
+  const isNamespaceFiltered = namespaceFilter !== undefined && namespaceFilter.trim().length > 0;
+  const candidates = namespaceCandidates(index, namespaceFilter);
   if (candidates.length === 0) return [];
-  const context = scoringContext(query, queryTerms, candidates);
+  const context = scoringContext(query, queryTerms, candidates, !isNamespaceFiltered);
   const matches: ScoredDocument[] = [];
   for (const doc of candidates) {
     const scored = scoreDocument(doc, context);

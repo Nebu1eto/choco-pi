@@ -10,6 +10,7 @@ import {
 import { hostParams } from "./schema-bridge.ts";
 import { toolCallSignature } from "@choco-pi/code-mode/tool-signature";
 import { isBoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import { isInputSchemaDeclarable } from "./tool-search-declarable.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 export const DEFAULT_TOOL_SEARCH_LIMIT = 8;
@@ -340,31 +341,42 @@ function loadedHeadline(loaded: readonly string[]): string {
   return "Loaded " + toolCount(loaded.length) + ". They are available from your next call:\n";
 }
 
+const EXEC_ONLY_HEADLINE = "No new tools were loaded:\n";
+
+function execOnlyCall(tool: ToolInfoEntry): string {
+  return "not loaded: model providers reject its input schema; call it only as " + execCall(tool);
+}
+
 function normalSearch(options: ToolSearchOptions, pool: SearchPool): ToolSearchOutcome {
   const { query, activeSet } = pool;
-  const candidates = pool.registered.filter(
-    (tool) =>
-      activeSet.has(tool.name) ||
-      tool.exposure === "deferred" ||
-      tool.exposure === "codemode" ||
-      isDeclaredExposure(tool.exposure),
-  );
+  const execOnly = new Set<string>();
+  const candidates = pool.registered.filter((tool) => {
+    if (activeSet.has(tool.name)) return true;
+    const searchLoaded = tool.exposure === "deferred" || tool.exposure === "codemode";
+    if (!searchLoaded && !isDeclaredExposure(tool.exposure)) return false;
+    if (isInputSchemaDeclarable(tool.parameters)) return true;
+    if (searchLoaded) execOnly.add(tool.name);
+    return searchLoaded;
+  });
   const matches = rankCandidates(candidates, query, pool.limit, pool.namespace);
-  const loaded = matches.filter((tool) => !activeSet.has(tool.name)).map((tool) => tool.name);
+  const loaded = matches
+    .filter((tool) => !activeSet.has(tool.name) && !execOnly.has(tool.name))
+    .map((tool) => tool.name);
   if (loaded.length > 0) {
     options.host.setActiveTools([...pool.active, ...loaded]);
     options.onActivate?.(loaded);
   }
   const loadedSet = new Set(loaded);
-  const entries = matches.map((tool) =>
-    toResultEntry(
-      tool,
-      loadedSet.has(tool.name) ? "loaded for your next call" : "already available",
-    ),
-  );
+  const callFor = (tool: ToolInfoEntry): string => {
+    if (execOnly.has(tool.name)) return execOnlyCall(tool);
+    return loadedSet.has(tool.name) ? "loaded for your next call" : "already available";
+  };
+  const entries = matches.map((tool) => toResultEntry(tool, callFor(tool)));
+  const onlyExecOnly = loaded.length === 0 && matches.some((tool) => execOnly.has(tool.name));
+  const headline = onlyExecOnly ? EXEC_ONLY_HEADLINE : loadedHeadline(loaded);
   const output =
     entries.length > 0
-      ? loadedHeadline(loaded) + formatEntries(entries)
+      ? headline + formatEntries(entries)
       : emptyResult(
           query,
           closeToolNames(

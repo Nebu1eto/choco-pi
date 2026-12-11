@@ -9,7 +9,7 @@ import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-sc
 import type { Static } from "@earendil-works/pi-schema";
 import {
   conditionalProperties,
-  isBoundaryValue,
+  isJsonObject,
   type BoundaryValue,
 } from "../../adapter/runtime-values.ts";
 import { toNestedTool } from "../../adapter/code-mode/nested-tool-adapter.ts";
@@ -64,11 +64,10 @@ const PINNED_PI_BUILTIN_LABELS: ReadonlyMap<string, string> = new Map([
 const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FALLBACK_SUMMARY_WORD_LIMIT = 12;
 
-/** Tool catalog entry returned by Pi 1.7.0 `pi.getAllTools()`. */
+/** Tool catalog entry returned by Pi `pi.getAllTools()`. */
 export type ToolCatalogEntry = ToolInfo & {
   readonly label?: string;
   readonly promptSnippet?: string;
-  readonly outputSchema?: BoundaryValue;
 };
 
 /** Read-only tool catalog source matching `Pick<ExtensionAPI, "getAllTools">`. */
@@ -333,13 +332,18 @@ function isBridgeEligible(info: ToolCatalogEntry, eligibility: BridgeEligibility
   return eligibility.hasUI || !UI_TOOL_NAMES.has(info.name);
 }
 
+function serializableOutputSchema<T>(schema: T): (T & BoundaryValue) | undefined {
+  return isJsonObject(schema) ? schema : undefined;
+}
+
 function bridgedOutputSchema(
   info: ToolCatalogEntry,
   backingTool: AgentTool | undefined,
 ): BoundaryValue | undefined {
-  if (info.outputSchema !== undefined) return info.outputSchema;
-  const backingSchema = backingTool?.outputSchema;
-  return backingSchema !== undefined && isBoundaryValue(backingSchema) ? backingSchema : undefined;
+  return (
+    serializableOutputSchema(info.outputSchema) ??
+    serializableOutputSchema(backingTool?.outputSchema)
+  );
 }
 
 function bridgedToolDefinition(
@@ -423,12 +427,10 @@ export function collectBridgedTools(
     if (BRIDGE_EXCLUDED_TOOLS.has(definition.name)) continue;
     if (excludeEditWrite && EDIT_WRITE_TOOLS.has(definition.name)) continue;
     if (!hasUI && UI_TOOL_NAMES.has(definition.name)) continue;
-    const outputSchema =
-      definition.outputSchema !== undefined && isBoundaryValue(definition.outputSchema)
-        ? definition.outputSchema
-        : undefined;
     const label = bridgedToolLabel(definition.name, [definition.label], registered.sourceInfo);
-    bridged.push(wrapBridgedDefinition(definition, label, outputSchema));
+    bridged.push(
+      wrapBridgedDefinition(definition, label, serializableOutputSchema(definition.outputSchema)),
+    );
   }
   return bridged;
 }
