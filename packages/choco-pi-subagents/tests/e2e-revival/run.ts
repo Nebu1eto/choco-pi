@@ -37,9 +37,9 @@ import { promiseFrom } from "../../src/promise-from.ts";
 
 const execFileAsync = promisify(execFile);
 
-const REQUIRED_PI_VERSION = ">=1.8.0 <1.9.0";
+const REQUIRED_PI_VERSION = ">=1.9.0 <1.10.0";
 function supportedPiVersion(version: string | undefined): boolean {
-  return /^1\.7\.(0|[1-9]\d*)$/.test(version ?? "");
+  return /^1\.9\.(0|[1-9]\d*)$/.test(version ?? "");
 }
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAUX_EXTENSION = join(HERE, "faux-extension.ts");
@@ -1526,7 +1526,7 @@ interface ScenarioResult {
 }
 
 const USAGE =
-  "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.8.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n";
+  "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.9.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n";
 
 function parseCli() {
   return parseArgs({
@@ -1589,7 +1589,7 @@ async function resolveRunConfig(values: CliValues): Promise<Resolved<RunConfig>>
   }
   const piPath = values.pi;
   if (piPath === undefined || piPath.trim() === "") {
-    return refused("missing required --pi <path> to a Pi ~1.8.0 launcher\n");
+    return refused("missing required --pi <path> to a Pi ~1.9.0 launcher\n");
   }
   if (REVIVAL_MARKER === "") {
     return refused(

@@ -15,17 +15,17 @@
   "dependencies": {
     "@choco-pi/code-mode": "workspace:*",
     "@choco-pi/shared": "workspace:*",
-    "@earendil-works/pi-coding-agent": "~1.8.0",
-    "@earendil-works/pi-schema": "~1.8.0",
+    "@earendil-works/pi-coding-agent": "~1.9.0",
+    "@earendil-works/pi-schema": "~1.9.0",
     "@logtape/logtape": "2.4.3",
     "@optique/core": "1.4.0",
     "lovely-mermaid": "0.3.3",
     "tsrs": "7.1.0-beta.tsrs9"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "~1.8.0",
-    "@earendil-works/pi-ai": "~1.8.0",
-    "@earendil-works/pi-tui": "~1.8.0",
+    "@earendil-works/pi-agent-core": "~1.9.0",
+    "@earendil-works/pi-ai": "~1.9.0",
+    "@earendil-works/pi-tui": "~1.9.0",
     "@oxlint/plugins": "1.96.0",
     "@types/node": "^26.6.11",
     "fast-check": "4.11.0",

@@ -21,7 +21,7 @@ const PackageManifest = compile(PackageManifestSchema);
 type Manifest = Static<typeof PackageManifestSchema>;
 
 const ROOT = new URL("../", import.meta.url);
-const RANGE = "~1.8.0";
+const RANGE = "~1.9.0";
 const SDK_NAMES = ["pi-ai", "pi-agent-core", "pi-coding-agent", "pi-schema", "pi-tui"];
 const PACKAGE_PATHS = [
   "",

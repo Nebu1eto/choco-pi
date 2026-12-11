@@ -21,9 +21,9 @@
     "@choco-pi/shared": "workspace:*"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "~1.8.0",
-    "@earendil-works/pi-coding-agent": "~1.8.0",
-    "@earendil-works/pi-schema": "~1.8.0",
+    "@earendil-works/pi-ai": "~1.9.0",
+    "@earendil-works/pi-coding-agent": "~1.9.0",
+    "@earendil-works/pi-schema": "~1.9.0",
     "typebox": "*"
   },
   "peerDependenciesMeta": {

@@ -32,7 +32,7 @@
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "~1.8.0",
+    "@earendil-works/pi-schema": "~1.9.0",
     "proper-lockfile": "4.1.2"
   },
   "devDependencies": {

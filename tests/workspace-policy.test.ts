@@ -19,8 +19,56 @@ const ManifestSchema = obj(
 const checkManifest = compile(ManifestSchema).check;
 type Manifest = Static<typeof ManifestSchema>;
 
+const DependencyManifestSchema = obj(
+  {
+    version: opt(str()),
+    dependencies: opt(map(str())),
+    devDependencies: opt(map(str())),
+    optionalDependencies: opt(map(str())),
+  },
+  { open: true },
+);
+const checkDependencyManifest = compile(DependencyManifestSchema).check;
+type DependencyManifest = Static<typeof DependencyManifestSchema>;
+
+const PI_PACKAGES = [
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-coding-agent",
+];
+
 async function readText(path: string): Promise<string> {
   return readFile(new URL(path, ROOT), "utf8");
+}
+
+async function readDependencyManifest(path: string): Promise<DependencyManifest> {
+  const parsed: unknown = JSON.parse(await readText(path));
+  assert.ok(checkDependencyManifest(parsed), `${path} is not a package manifest`);
+  return parsed;
+}
+
+function lockSnapshotKeys(lockText: string, name: string, version: string): string[] {
+  const start = lockText.lastIndexOf("\nsnapshots:\n");
+  assert.ok(start >= 0, "pnpm-lock.yaml has a snapshots section");
+  const prefix = `'${name}@${version}`;
+  return lockText
+    .slice(start)
+    .split("\n")
+    .filter((line) => line.startsWith(`  ${prefix}`) && line.endsWith(":"))
+    .map((line) => line.slice(3, -2));
+}
+
+function peerVariantFailures(lockText: string, versions: Map<string, string>): string[] {
+  const failures: string[] = [];
+  for (const [name, version] of versions) {
+    const keys = lockSnapshotKeys(lockText, name, version);
+    if (keys.length !== 1) {
+      failures.push(
+        `${name}@${version} has ${keys.length} peer-resolved lockfile variants (expected 1), which duplicates its module-scoped state; a peer dependency split such as undici is the usual cause: ${keys.join(" | ")}`,
+      );
+    }
+  }
+  return failures;
 }
 
 async function readManifest(path: string): Promise<Manifest> {
@@ -342,4 +390,38 @@ test("no tracked file remains under .pi/", async () => {
     cwd: fileURLToPath(ROOT),
   });
   assert.equal(stdout, "");
+});
+
+test("the lockfile resolves one peer variant of each Pi runtime package", async () => {
+  const versions = new Map<string, string>();
+  for (const name of PI_PACKAGES) {
+    const manifest = await readDependencyManifest(`node_modules/${name}/package.json`);
+    assert.ok(manifest.version, `${name} has an installed version`);
+    versions.set(name, manifest.version);
+  }
+  const lockText = await readText("pnpm-lock.yaml");
+  assert.deepEqual(peerVariantFailures(lockText, versions), []);
+
+  const [name, version] = [...versions][0] ?? [];
+  assert.ok(name && version);
+  const split = `${lockText}\n  '${name}@${version}(undici@0.0.0)':\n    dependencies: {}\n`;
+  assert.equal(peerVariantFailures(split, versions).length, 1);
+});
+
+test("every direct undici dependency matches the pin of the Pi coding agent", async () => {
+  const pi = await readDependencyManifest(
+    "node_modules/@earendil-works/pi-coding-agent/package.json",
+  );
+  const pinned = pi.dependencies?.undici;
+  assert.ok(pinned, "pi-coding-agent pins undici");
+  for (const name of await members()) {
+    const manifest = await readDependencyManifest(`packages/${name}/package.json`);
+    for (const group of [
+      manifest.dependencies,
+      manifest.devDependencies,
+      manifest.optionalDependencies,
+    ]) {
+      if (group?.undici !== undefined) assert.equal(group.undici, pinned, name);
+    }
+  }
 });

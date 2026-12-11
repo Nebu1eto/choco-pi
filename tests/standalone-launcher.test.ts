@@ -30,6 +30,7 @@ import {
   PI_SUBCOMMANDS,
   UNSET_PI_VARIABLES,
 } from "../scripts/standalone/contract.ts";
+import { PI_SDK_MINIMUM } from "../profile/extensions/lib/pi-target.ts";
 import { findSystemBun, readRuntimePins } from "../scripts/standalone/provision.ts";
 
 const runFile = promisify(execFile);
@@ -401,7 +402,7 @@ async function fakeBun(directory: string, version: string): Promise<string> {
       "#!/bin/sh",
       `if [ "$1" = --no-env-file ] && [ "$2" = -e ]; then printf '%s\\n%s' '${version}' "$0"; exit 0; fi`,
       `[ "$1" != --version ] || { echo '${version}'; exit 0; }`,
-      'for a; do [ "$a" != --version ] || { echo 1.8.0; exit 0; }; done',
+      `for a; do [ "$a" != --version ] || { echo '${PI_SDK_MINIMUM}'; exit 0; }; done`,
       'printf \'%s\\n\' BUN "NODE=$CHOCO_PI_NODE" "$@"',
       "",
     ].join("\n"),

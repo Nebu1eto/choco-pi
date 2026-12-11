@@ -34,19 +34,19 @@
     "@choco-pi/shared": "workspace:*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "~1.8.0",
-    "@earendil-works/pi-coding-agent": "~1.8.0",
-    "@earendil-works/pi-schema": "~1.8.0",
-    "@earendil-works/pi-tui": "~1.8.0",
+    "@earendil-works/pi-ai": "~1.9.0",
+    "@earendil-works/pi-coding-agent": "~1.9.0",
+    "@earendil-works/pi-schema": "~1.9.0",
+    "@earendil-works/pi-tui": "~1.9.0",
     "@types/node": "^26.6.11",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "~1.8.0",
-    "@earendil-works/pi-coding-agent": "~1.8.0",
-    "@earendil-works/pi-schema": "~1.8.0",
-    "@earendil-works/pi-tui": "~1.8.0"
+    "@earendil-works/pi-ai": "~1.9.0",
+    "@earendil-works/pi-coding-agent": "~1.9.0",
+    "@earendil-works/pi-schema": "~1.9.0",
+    "@earendil-works/pi-tui": "~1.9.0"
   },
   "chocoPi": {
     "supersedes": [

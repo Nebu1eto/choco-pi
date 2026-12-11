@@ -22,7 +22,7 @@ export interface PreflightResult {
 }
 
 function supportedPiVersion(version: string): boolean {
-  return /^1\.8\.(0|[1-9]\d*)$/.test(version);
+  return /^1\.9\.(0|[1-9]\d*)$/.test(version);
 }
 
 export class GateError extends Error {
@@ -206,7 +206,7 @@ export async function preflight(options: PreflightOptions): Promise<PreflightRes
   if (resolve(executable) !== piPath)
     throw new GateError(
       "PI_VERSION_MISMATCH",
-      `${executable} is not the pinned Pi ~1.8.0 launcher`,
+      `${executable} is not the pinned Pi ~1.9.0 launcher`,
     );
   if (!baseline && (requireBaseline || requestedWaivers.size > 0))
     throw new GateError("BASELINE_GATES", "provide --baseline with root gate evidence");
