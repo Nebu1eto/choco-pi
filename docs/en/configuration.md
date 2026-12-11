@@ -44,7 +44,6 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
   "packages": [
     "/path/to/choco-pi/packages/choco-pi-web-search",
     "/path/to/choco-pi/packages/choco-pi-provider-synthetic",
-    "/path/to/choco-pi/packages/choco-pi-provider-google-antigravity",
     "/path/to/choco-pi/packages/choco-pi-ui",
     "/path/to/choco-pi/packages/choco-pi-shells",
     "/path/to/choco-pi/packages/choco-pi-hooks",
@@ -55,6 +54,7 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
     "/path/to/choco-pi/packages/choco-pi-lsp",
     "/path/to/choco-pi/packages/choco-pi-compaction",
     "/path/to/choco-pi/packages/choco-pi-codex",
+    "/path/to/choco-pi/packages/choco-pi-code-mode",
     "/path/to/choco-pi/packages/choco-pi-agents-md",
     "/path/to/choco-pi/packages/choco-pi-agent-browser",
     "/path/to/choco-pi/packages/choco-pi-computer-use",

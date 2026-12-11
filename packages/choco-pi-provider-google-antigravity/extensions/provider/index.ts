@@ -8,8 +8,6 @@ import {
   catalogToProviderModels,
 } from "../../src/catalog/group.ts";
 import { createAntigravityRefreshModels } from "../../src/catalog/refresh.ts";
-import { registerAntigravityCompactionTokenCounter } from "../../src/compaction/token-counter.ts";
-import { bindCompactionTokenCounter } from "@choco-pi/shared/compaction-token-counter-slot";
 import {
   DEFAULT_ANTIGRAVITY_ENDPOINT,
   OAUTH_LOGIN_NAME,
@@ -68,9 +66,4 @@ export function registerGoogleAntigravityProvider(register: RegisterProvider): v
   register(PROVIDER_ID, googleAntigravityProviderConfig());
 }
 
-export default function googleAntigravityProvider(pi: ExtensionAPI): void {
-  registerGoogleAntigravityProvider((name, config) => {
-    pi.registerProvider(name, config);
-  });
-  bindCompactionTokenCounter(pi, registerAntigravityCompactionTokenCounter);
-}
+export default function googleAntigravityProvider(_pi: ExtensionAPI): void {}

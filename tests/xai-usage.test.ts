@@ -284,7 +284,7 @@ test("a Grok OAuth sign-in reads the billing endpoint with its bearer token", as
   assert.equal(grok.usage.plan, undefined);
   assert.equal(grok.usage.windows[0]?.label, "Weekly");
   assert.equal(grok.usage.windows[0]?.percent, 2);
-  assert.deepEqual(report.absent, ["Claude", "ChatGPT", "Google", "Synthetic"]);
+  assert.deepEqual(report.absent, ["Claude", "ChatGPT", "Synthetic"]);
   assert.ok(hasUsageWindows(report));
   const text = formatUsageReport(report);
   assert.match(text, /^Grok\n {2}Weekly\n/);
@@ -473,7 +473,7 @@ test("an absent xai credential is neither fetched nor shown as a row", async (t)
   assert.equal(await grokUsage(ctx, createUsageCache()), undefined);
   const report = await grokReading(ctx);
   assert.deepEqual(report.providers, []);
-  assert.deepEqual(report.absent, ["Claude", "ChatGPT", "Google", "Grok", "Synthetic"]);
+  assert.deepEqual(report.absent, ["Claude", "ChatGPT", "Grok", "Synthetic"]);
   assert.equal(formatUsageReport(report), "");
   assert.deepEqual(calls, []);
   assert.deepEqual(tokenRequests, []);
@@ -505,7 +505,7 @@ test("absent providers: none, one, and three", async (t) => {
       google: "oauth",
     }).ctx,
   );
-  assert.deepEqual(names(none), ["Claude", "ChatGPT", "Google", "Grok", "Synthetic"]);
+  assert.deepEqual(names(none), ["Claude", "ChatGPT", "Grok", "Synthetic"]);
   assert.deepEqual(none.absent, []);
   assert.doesNotMatch(formatUsageReport(none), /Not signed in/);
   const style = {
@@ -517,13 +517,13 @@ test("absent providers: none, one, and three", async (t) => {
     registry({ anthropic: "oauth", openai: "oauth", synthetic: "api_key" }).ctx,
   );
   assert.deepEqual(names(one), ["Claude", "ChatGPT", "Synthetic"]);
-  assert.deepEqual(one.absent, ["Google", "Grok"]);
+  assert.deepEqual(one.absent, ["Grok"]);
   assert.doesNotMatch(formatUsageReport(one), /Not signed in/);
   assert.doesNotMatch(formatUsageReport(one, style), /Not signed in/);
 
   const three = await grokReading(registry({ xai: "oauth" }).ctx);
   assert.deepEqual(names(three), ["Grok"]);
-  assert.deepEqual(three.absent, ["Claude", "ChatGPT", "Google", "Synthetic"]);
+  assert.deepEqual(three.absent, ["Claude", "ChatGPT", "Synthetic"]);
   const text = formatUsageReport(three);
   assert.doesNotMatch(text, /Not signed in/);
   assert.doesNotMatch(text, /not connected/);

@@ -14,6 +14,7 @@ import {
   BUILTIN_SEARCH_PROVIDER_FAMILIES,
   formatSearchRouteTarget,
   parseSearchRouteTarget,
+  retiredSearchFamilyReason,
   type SearchScope,
 } from "./index.ts";
 import {
@@ -65,13 +66,7 @@ export interface WebSearchPreferencesOptions {
   isActive?: () => boolean;
 }
 
-const SEARCH_MODEL_PROVIDERS = new Set([
-  "openai",
-  "openai-codex",
-  "google",
-  "google-antigravity",
-  "xai",
-]);
+const SEARCH_MODEL_PROVIDERS = new Set(["openai", "openai-codex", "xai"]);
 
 const PRIORITY_RESET_TOKEN = "__AUTO__";
 const SUMMARY_MODEL_AUTO = "auto";
@@ -124,7 +119,9 @@ export function buildPriorityChoices(
   };
 
   for (const entry of currentPriority) add(entry);
-  for (const family of BUILTIN_SEARCH_PROVIDER_FAMILIES) add(family);
+  for (const family of BUILTIN_SEARCH_PROVIDER_FAMILIES) {
+    if (retiredSearchFamilyReason(family) === undefined) add(family);
+  }
   add("openai-codex");
   for (const adapter of scope?.adapters.values() ?? []) add(adapter.family);
 
@@ -135,11 +132,7 @@ export function buildPriorityChoices(
         ? left.id.localeCompare(right.id)
         : left.provider.localeCompare(right.provider),
     );
-  for (const model of sortedModels) {
-    const prefix =
-      model.provider.toLowerCase() === "google-antigravity" ? "google" : model.provider;
-    add(`${prefix}/${model.id}`);
-  }
+  for (const model of sortedModels) add(`${model.provider}/${model.id}`);
   return choices;
 }
 

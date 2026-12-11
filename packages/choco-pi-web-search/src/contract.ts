@@ -60,6 +60,14 @@ export type SearchCapability =
 
 const SEARCH_PROVIDER_FAMILY_PATTERN = /^[a-z][a-z0-9-]*$/;
 
+const RETIRED_SEARCH_PROVIDER_FAMILIES: ReadonlyMap<SearchProviderFamily, string> = new Map([
+  ["google", "Google Antigravity is disabled in choco-pi"],
+]);
+
+export function retiredSearchFamilyReason(family: SearchProviderFamily): string | undefined {
+  return RETIRED_SEARCH_PROVIDER_FAMILIES.get(family);
+}
+
 export function isValidSearchProviderFamily<Value>(
   value: Value,
 ): value is Value & SearchProviderFamily {

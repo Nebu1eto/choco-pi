@@ -83,7 +83,7 @@ test("a core without a confirmed canonical frontend still registers nothing", as
   assert.equal(getSearchScope(bus).adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
 });
 
-test("after the full handshake the adapter follows the sign-in state without reading credentials", async () => {
+test("the retired extension registers no handlers or adapter even after the full handshake", async () => {
   const { bus, loaded } = await load([
     unifiedSearchCore,
     registeredCanonicalSearchFrontend,
@@ -92,61 +92,45 @@ test("after the full handshake the adapter follows the sign-in state without rea
   const extension = loaded[2];
   assert.ok(extension);
   assert.equal(extension.tools.size, 0);
-  const scope: SearchScope = getSearchScope(bus);
-  const state: RegistryState = { configured: false, reads: 0 };
-  const ctx = registryWith(state);
-  const emit = async (event: string) => {
-    for (const handler of extension.handlers.get(event) ?? []) await handler({ type: event }, ctx);
-  };
+  assert.equal(extension.handlers.size, 0);
+  await syncSignedIn(extension);
+  assert.equal(getSearchScope(bus).adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
+});
 
-  await emit("session_start");
+test("the dormant gate follows the sign-in state without reading credentials", async () => {
+  const { bus } = await load([unifiedSearchCore, registeredCanonicalSearchFrontend]);
+  const scope: SearchScope = getSearchScope(bus);
+  const gate = createGoogleSearchRegistrationGate(scope);
+  const state: RegistryState = { configured: false, reads: 0 };
+  const sync = () => gate.sync(registryWith(state).modelRegistry);
+
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
   state.configured = true;
-  await emit("model_select");
+  sync();
   const adapter = scope.adapters.get(GOOGLE_SEARCH_ADAPTER_ID);
   assert.equal(adapter?.family, "google");
   assert.equal(adapter?.explicitOnly, true);
-  await emit("session_tree");
+  sync();
   assert.equal(scope.adapters.get(GOOGLE_SEARCH_ADAPTER_ID), adapter);
   state.configured = false;
-  await emit("session_tree");
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
   state.configured = true;
-  await emit("session_start");
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), true);
   state.signIn = "stored_api_key";
-  await emit("model_select");
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
   state.signIn = "env_api_key";
-  await emit("session_tree");
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
   state.signIn = "oauth";
-  await emit("session_start");
+  sync();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), true);
-  await emit("session_shutdown");
+  gate.dispose();
   assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
   assert.equal(state.reads, 0);
-});
-
-test("loaded before the frontend confirms web_search, the adapter still appears at session start", async () => {
-  const { bus, loaded } = await load([
-    unifiedSearchCore,
-    googleAntigravityWebSearch,
-    registeredCanonicalSearchFrontend,
-  ]);
-  const extension = loaded[1];
-  assert.ok(extension);
-  assert.equal(extension.tools.size, 0);
-  const scope: SearchScope = getSearchScope(bus);
-  const ctx = registryWith({ configured: true, reads: 0 });
-  for (const handler of extension.handlers.get("session_start") ?? []) {
-    await handler({ type: "session_start" }, ctx);
-  }
-  assert.equal(scope.adapters.get(GOOGLE_SEARCH_ADAPTER_ID)?.family, "google");
-  for (const handler of extension.handlers.get("session_shutdown") ?? []) {
-    await handler({ type: "session_shutdown" }, ctx);
-  }
-  assert.equal(scope.adapters.has(GOOGLE_SEARCH_ADAPTER_ID), false);
 });
 
 test("the gate treats a missing or throwing registry as signed out", async () => {

@@ -819,7 +819,7 @@ test("signed-in openai reports no quota window and never resolves a token", asyn
     ),
     [["ChatGPT", "signed in; quota window not available on api.openai.com"]],
   );
-  assert.deepEqual(report.absent, ["Claude", "Google", "Grok", "Synthetic"]);
+  assert.deepEqual(report.absent, ["Claude", "Grok", "Synthetic"]);
   assert.match(
     formatUsageReport(report),
     /^ChatGPT — signed in; quota window not available on api\.openai\.com$/m,
@@ -871,7 +871,7 @@ test("a Codex sign-in without an account id falls back to the openai state", asy
     openaiContext(undefined, "not-a-jwt", { provider: "openai-codex", id: "gpt-6-sol" }).ctx,
   );
   assert.deepEqual(signedOut.providers, []);
-  assert.deepEqual(signedOut.absent, ["Claude", "ChatGPT", "Google", "Grok", "Synthetic"]);
+  assert.deepEqual(signedOut.absent, ["Claude", "ChatGPT", "Grok", "Synthetic"]);
 });
 
 test("an active openai model leaves a configured Codex credential unresolved", async (t) => {

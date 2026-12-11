@@ -2,7 +2,6 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { claudeUsageProviderAdapter } from "./lib/provider-usage/claude.ts";
 import { chatgptUsageProviderAdapter } from "./lib/provider-usage/codex.ts";
 import { formatUsageReport, usageFailureMessage } from "./lib/provider-usage/format.ts";
-import { googleAntigravityUsageProviderAdapter } from "./lib/provider-usage/google-antigravity.ts";
 import { usageCache } from "./lib/provider-usage/helpers.ts";
 import {
   findUsageProviderAdapter,
@@ -52,14 +51,6 @@ export {
   resetCodexUsage,
 } from "./lib/provider-usage/codex.ts";
 export {
-  GOOGLE_ANTIGRAVITY_NO_QUOTA_STATUS,
-  GOOGLE_ANTIGRAVITY_USAGE_NAME,
-  googleAntigravityPlan,
-  googleAntigravityUsage,
-  normalizeGoogleAntigravityUsage,
-  type GoogleAntigravityPlan,
-} from "./lib/provider-usage/google-antigravity.ts";
-export {
   GROK_API_KEY_STATUS,
   GROK_USAGE_NAME,
   grokPeriodLabel,
@@ -86,7 +77,6 @@ export {
 const BUILTIN_ADAPTERS = [
   claudeUsageProviderAdapter,
   chatgptUsageProviderAdapter,
-  googleAntigravityUsageProviderAdapter,
   xaiUsageProviderAdapter,
   syntheticUsageProviderAdapter,
 ] as const;

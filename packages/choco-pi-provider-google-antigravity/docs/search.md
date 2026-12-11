@@ -1,5 +1,7 @@
 # Google search through Antigravity
 
+> Disabled: choco-pi no longer registers this adapter, and explicit `google` searches fail. This document is historical reference; see [the package README](../README.md#status-disabled).
+
 This package adds the `google` family to choco-pi's unified `web_search` tool. The adapter
 `google-antigravity.grounding` sends one Cloud Code Assist `v1internal:generateContent` request
 with the `googleSearch` tool and turns the response's grounding metadata into an answer, a

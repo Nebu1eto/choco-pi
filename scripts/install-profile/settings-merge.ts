@@ -17,6 +17,7 @@ import {
   DEFAULT_PROFILE_PACKAGE_NAMES,
   PRE_RECORD_BUNDLED_PACKAGE_NAMES,
   PROFILE_DIRECTORY_NAMES,
+  RETIRED_PROFILE_PACKAGES,
 } from "./constants.ts";
 import { exists } from "./fs-linking.ts";
 
@@ -122,10 +123,10 @@ export async function previouslyOfferedPackageNames(
   try {
     parsed = JSON.parse(await readFile(profileMarkerPath(agentDir), "utf8"));
   } catch {
-    return new Set(PRE_RECORD_BUNDLED_PACKAGE_NAMES);
+    return new Set([...PRE_RECORD_BUNDLED_PACKAGE_NAMES, ...RETIRED_PROFILE_PACKAGES]);
   }
   const recorded = isOfferRecord(parsed) ? parsed.bundledPackages : undefined;
-  return new Set(recorded ?? PRE_RECORD_BUNDLED_PACKAGE_NAMES);
+  return new Set([...(recorded ?? PRE_RECORD_BUNDLED_PACKAGE_NAMES), ...RETIRED_PROFILE_PACKAGES]);
 }
 
 function withNewlyBundledPackages(
@@ -222,6 +223,19 @@ function identityName(identity: string): string {
   return separator === -1 ? identity : identity.slice(separator + 1);
 }
 
+function namesPackage(spec: string, root: string, names: ReadonlySet<string>): boolean {
+  if (names.has(identityName(packageIdentity(spec, root)))) return true;
+  if (path.isAbsolute(spec) && path.basename(path.dirname(path.resolve(spec))) === "packages") {
+    return names.has(path.basename(path.resolve(spec)));
+  }
+  return false;
+}
+
+export function retiredPackageEntries(packages: readonly string[], root: string): string[] {
+  const retired = new Set(RETIRED_PROFILE_PACKAGES);
+  return packages.filter((spec) => namesPackage(spec, root, retired));
+}
+
 function isForeignProfileDirectory(
   entry: string,
   root: string,
@@ -290,14 +304,8 @@ export function buildGlobalSettings(
     spec.startsWith("./") ? path.resolve(root, spec) : spec,
   );
   const rooted = (name: string) => path.resolve(root, "profile", name);
-  const superseded = new Set(supersededNames);
-  const isSuperseded = (spec: string): boolean => {
-    if (superseded.has(identityName(packageIdentity(spec, root)))) return true;
-    if (path.isAbsolute(spec) && path.basename(path.dirname(path.resolve(spec))) === "packages") {
-      return superseded.has(path.basename(path.resolve(spec)));
-    }
-    return false;
-  };
+  const superseded = new Set([...supersededNames, ...RETIRED_PROFILE_PACKAGES]);
+  const isSuperseded = (spec: string): boolean => namesPackage(spec, root, superseded);
   const activeCanonicalPackages = canonicalPackages.filter((spec) => !isSuperseded(spec));
   const retainedPackages = (existingSettings.packages ?? []).filter((spec) => !isSuperseded(spec));
   const profileDirectories = (name: "extensions" | "skills" | "prompts") => [
@@ -369,9 +377,11 @@ export async function readProfileSettings(
   }
   const bundled = path.join(root, "packages");
   const legacyBundled = path.join(root, ".pi", "packages");
+  const retired = new Set(RETIRED_PROFILE_PACKAGES);
   const packages: string[] = [];
   for (const spec of existingSettings.packages ?? []) {
     if (!path.isAbsolute(spec)) continue;
+    if (retired.has(path.basename(path.resolve(spec)))) continue;
     if (path.dirname(spec) === bundled) {
       if (await exists(path.join(spec, "package.json"))) packages.push(spec);
     } else if (path.dirname(path.resolve(spec)) === legacyBundled) {

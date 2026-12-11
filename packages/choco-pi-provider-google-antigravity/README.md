@@ -1,5 +1,45 @@
 # @choco-pi/provider-google-antigravity
 
+## Status: disabled
+
+choco-pi no longer loads this package. Google has not officially opened Antigravity to
+third-party harnesses, and using it through one puts the Google account at risk of suspension.
+The source stays here, inactive, until Google allows such harnesses. Everything below this
+section describes the provider as it worked before it was disabled and is kept as historical
+reference.
+
+What is turned off:
+
+- Provider registration. `extensions/provider/index.ts` registers nothing, so `google` is again
+  Pi's built-in Gemini API-key provider, and the background compaction prompt counter is not
+  registered.
+- Web search. `extensions/web-search/index.ts` registers no adapter. The unified search treats
+  `google` as a retired family: `auto` and `all` skip it, `searchRouting.providers` moves on, and
+  an explicit `google` request fails with
+  `google search is unavailable: Google Antigravity is disabled in choco-pi`.
+- Usage meter. `/usage` has no Google row, and the usage-limit policy no longer classifies
+  Antigravity quota errors.
+- Installation. The package is not among the profile defaults. Reinstalling
+  (`pnpm install:profile`, `choco-pi self setup` or `choco-pi self update`) removes it from
+  `packages` in `settings.json`, including an entry you added yourself, and prints
+  `removed retired package: <path>`.
+
+What to do if you signed in with Google Antigravity:
+
+1. Run `/logout` and select Google. The leftover OAuth credential for `google` blocks Pi's
+   Gemini API-key provider, and until it is removed choco-pi warns when a session starts.
+2. For Gemini models on a Google AI Ultra plan, use Pi 1.9's built-in sign-in:
+   `/login google-ai-ultra` (provider `google-ai-ultra`). For a Gemini API key, run
+   `/login google` with the key or set `GEMINI_API_KEY`. See
+   [Authentication](../../docs/en/authentication.md#google-ai-ultra-plan).
+3. Delete `<agentDir>/google-antigravity.json` and the `CHOCO_PI_ANTIGRAVITY_*` environment
+   variables if you set them; nothing reads them now.
+
+Re-enabling is on hold until Google officially permits third-party harnesses to use
+Antigravity. It would mean restoring the two extension entry points, the usage meter and usage
+classifier, and the installer default, and removing the package from the installer's retired
+list.
+
 Pi provider `google` (display name "Google"): Google Antigravity models (Gemini, Claude and
 GPT-OSS through Cloud Code Assist `v1internal`) on a consumer Google AI subscription, signed in
 with OAuth. Model refs are `google/<base model id>`.

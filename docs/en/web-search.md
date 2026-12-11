@@ -27,7 +27,7 @@ The OpenAI Codex and OpenAI Responses routes are separate transports within the 
 
 ## Provider selection and precedence
 
-A request's `provider` field takes precedence over all other routing. It accepts `auto`, `all`, one family, or a non-empty list of families. The public families are `openai`, `exa`, `kagi`, `synthetic`, `brave`, `google`, and `xai`. An explicit list of families and `all` fan out: they query every listed provider. `searchRouting.providers`, by contrast, is an ordered fallback sequence and does not fan out.
+A request's `provider` field takes precedence over all other routing. It accepts `auto`, `all`, one family, or a non-empty list of families. The public families are `openai`, `exa`, `kagi`, `synthetic`, `brave`, and `xai`; `google` is still accepted but [disabled](#google-search-disabled). An explicit list of families and `all` fan out: they query every listed provider. `searchRouting.providers`, by contrast, is an ordered fallback sequence and does not fan out.
 
 When a request does not override the provider, the web search settings can set either a fixed `searchProvider` (the legacy `provider` key is also accepted) or `searchRouting`. Setting both is an error. This check is a deliberate breaking change: if your configuration contains both `searchProvider`/`provider` and `searchRouting`, remove `searchRouting` to keep the old fixed provider, or remove the fixed provider key to use ordered routing.
 
@@ -67,11 +67,15 @@ The `xai` family is explicit-only: automatic routing and `all` never use it. It 
 
 Its adapter is registered only while Pi's model registry reports configured `xai` credentials, from `/login xai` (OAuth) or `XAI_API_KEY`. If you sign in during a session, the adapter is picked up at the next session start, tree navigation, or model selection. Each search sends one Responses request with the `web_search` tool to `grok-4.3` at the `xai` provider's base URL and returns the cited sources. Domain filters accept up to five allowed domains or up to five excluded domains, never both in one request.
 
-## Google search (Antigravity)
+## Google search (disabled)
 
-The `google` family is explicit-only, like `xai`: automatic routing and `all` never use it, and it runs only when a request's `provider` or `searchRouting.providers` names `google`. Each call spends your Google Antigravity subscription quota, which is subject to Google's Antigravity terms of service, so it is never chosen automatically.
+The `google` family came from the Google Antigravity provider, which is [disabled](authentication.md#google-antigravity-disabled), and no bundled package registers a `google` search adapter. Automatic routing and `all` skip the family without recording a failure, and `searchRouting.providers` moves on to its next entry. A request whose `provider` names `google` fails with this error:
 
-Its adapter is registered only inside the canonical unified search and only while Pi reports a stored Google Antigravity sign-in for the `google` provider (`/login google`, then choose Google Antigravity); a Gemini API key, stored or from `GEMINI_API_KEY`, does not count. Sign-in during a session is picked up at the next session start, tree navigation, or model selection. Each search sends one Cloud Code Assist `generateContent` request with the Google Search tool on the catalog's web-search model (`gemini-3.5-flash-lite` when the catalog names none) and returns the answer with numbered citations and the grounding source links as Google returns them. Allowed and excluded domains and recency filters are supported; URL opening is not. Details and unverified assumptions: `packages/choco-pi-provider-google-antigravity/docs/search.md`.
+```text
+google search is unavailable: Google Antigravity is disabled in choco-pi
+```
+
+Settings that still name the `google-antigravity` alias keep loading, and `/preferences` no longer offers `google` as a priority choice.
 
 ## Fallback, errors, and billing
 
@@ -87,7 +91,7 @@ Error messages list the backends that were tried and never include credentials. 
 
 Queries and the filters you enable are sent to the selected backend. Page extraction may then contact the result URLs. A direct page fetch connects only to DNS addresses that passed the private-network check, and each redirect is checked again. Review each provider's privacy and billing terms before you enable it, and keep secrets out of queries.
 
-Search results are stored in the current Pi session with both the generated summary and full raw query results, so `get_search_content` and `source_check` can retrieve full answers, snippets, or diagnostics on demand. Provider results stored in the legacy format remain readable. Search references belong to their session and are not accepted in another one. Provider and model priority (`priority`, e.g. `["google/gemini-3.5-flash-lite", "openai-codex/gpt-6.1-terra", "exa"]`) is configured in `chocoPi.webSearch` or under `/preferences` → Tools → Web search, with automatic fallback across timeout, transient, network, quota, auth, entitlement, and billing boundaries within the configured priority list.
+Search results are stored in the current Pi session with both the generated summary and full raw query results, so `get_search_content` and `source_check` can retrieve full answers, snippets, or diagnostics on demand. Provider results stored in the legacy format remain readable. Search references belong to their session and are not accepted in another one. Provider and model priority (`priority`, e.g. `["openai-codex/gpt-6.1-terra", "exa"]`) is configured in `chocoPi.webSearch` or under `/preferences` → Tools → Web search, with automatic fallback across timeout, transient, network, quota, auth, entitlement, and billing boundaries within the configured priority list.
 
 ## Standalone compatibility
 

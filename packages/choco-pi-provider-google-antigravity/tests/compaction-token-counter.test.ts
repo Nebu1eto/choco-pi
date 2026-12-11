@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createEventBus, createExtensionRuntime } from "@earendil-works/pi-coding-agent";
+import {
+  createEventBus,
+  createExtensionRuntime,
+  type ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
+import { bindCompactionTokenCounter } from "@choco-pi/shared/compaction-token-counter-slot";
 import { loadExtensionFromFactory } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js";
 import googleAntigravityProvider from "../extensions/provider/index.ts";
 import {
   ANTIGRAVITY_COUNT_TOKENS_ENV,
   antigravityCompactionTokenCounter,
+  registerAntigravityCompactionTokenCounter,
 } from "../src/compaction/token-counter.ts";
 
 const SLOT = Symbol.for("choco-pi:compaction-token-counters/v1");
@@ -17,14 +23,28 @@ function isRegistered(): boolean {
   return Array.isArray(counters) && counters.includes(antigravityCompactionTokenCounter);
 }
 
-test("activation registers the compaction counter; shutdown removes it and session_start restores it", async () => {
-  const extension = await loadExtensionFromFactory(
-    googleAntigravityProvider,
+async function load(factory: ExtensionFactory) {
+  return loadExtensionFromFactory(
+    factory,
     "/tmp/choco-pi-antigravity-token-counter",
     createEventBus(),
     createExtensionRuntime(),
     "<inline:antigravity-provider>",
   );
+}
+
+test("the retired provider extension never binds the compaction counter", async () => {
+  const extension = await load(googleAntigravityProvider);
+  for (const handler of extension.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start" }, {});
+  }
+  assert.equal(isRegistered(), false);
+});
+
+test("a bound dormant counter registers; shutdown removes it and session_start restores it", async () => {
+  const extension = await load((pi) => {
+    bindCompactionTokenCounter(pi, registerAntigravityCompactionTokenCounter);
+  });
   const emit = async (event: string) => {
     for (const handler of extension.handlers.get(event) ?? []) await handler({ type: event }, {});
   };

@@ -44,6 +44,7 @@ import {
   MIGRATED_SIDECARS,
   PROFILE_LINKS,
   RETIRED_PROFILE_FILES,
+  RETIRED_PROFILE_PACKAGES,
 } from "../scripts/install-profile.ts";
 import { profileMarkerPath, readProfileMarker } from "../profile/extensions/lib/profile-marker.ts";
 import { jsonObjectOf } from "@choco-pi/shared/json";
@@ -99,7 +100,6 @@ async function assertUiSeeded(agentDir: string): Promise<void> {
 const BUNDLED_PACKAGES = [
   "choco-pi-web-search",
   "choco-pi-provider-synthetic",
-  "choco-pi-provider-google-antigravity",
   "choco-pi-ui",
   "choco-pi-shells",
   "choco-pi-hooks",
@@ -302,7 +302,8 @@ test("without project settings, global settings supply the profile and lose supe
   assert.deepEqual(settings.packages, [...BUNDLED_PACKAGES, "npm:user-package@2.0.0"]);
 });
 
-const GOOGLE_PACKAGE = path.resolve("packages", "choco-pi-provider-google-antigravity");
+const NEWLY_BUNDLED_PACKAGE = path.resolve("packages", "choco-pi-code-mode");
+const RETIRED_PACKAGE = path.resolve("packages", "choco-pi-provider-google-antigravity");
 
 async function seedProfileMarker(agentDir: string, bundledPackages?: string[]) {
   const target = profileMarkerPath(agentDir);
@@ -330,7 +331,7 @@ test("a reinstall from before the offer record adds packages bundled since, in d
   context.after(() => rm(agentDir, { recursive: true, force: true }));
   await seedProfileSettings(agentDir, {
     packages: [
-      ...BUNDLED_PACKAGES.filter((spec) => spec !== GOOGLE_PACKAGE),
+      ...BUNDLED_PACKAGES.filter((spec) => spec !== NEWLY_BUNDLED_PACKAGE),
       "npm:user-package@2.0.0",
     ],
   });
@@ -340,7 +341,37 @@ test("a reinstall from before the offer record adds packages bundled since, in d
 
   const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, [...BUNDLED_PACKAGES, "npm:user-package@2.0.0"]);
-  assert.deepEqual(result.addedPackages, [GOOGLE_PACKAGE]);
+  assert.deepEqual(result.addedPackages, [NEWLY_BUNDLED_PACKAGE]);
+});
+
+test("a reinstall drops a retired bundled package entry and never re-adds it", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-retired-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  await seedProfileSettings(agentDir, {
+    packages: [...BUNDLED_PACKAGES.slice(0, 2), RETIRED_PACKAGE, ...BUNDLED_PACKAGES.slice(2)],
+  });
+  await seedProfileMarker(agentDir, [
+    ...BUNDLED_PACKAGES.map((spec) => path.basename(spec)),
+    path.basename(RETIRED_PACKAGE),
+  ]);
+
+  const first = await installProfile({ root: process.cwd(), agentDir });
+
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
+  assert.deepEqual(settings.packages, BUNDLED_PACKAGES);
+  assert.deepEqual(first.retiredPackages, [RETIRED_PACKAGE]);
+  assert.deepEqual(first.addedPackages, []);
+  const observation = await readProfileMarker(agentDir);
+  assert.ok(observation.status === "valid");
+  assert.ok(observation.marker.bundledPackages?.includes(path.basename(RETIRED_PACKAGE)));
+
+  await rm(profileMarkerPath(agentDir));
+  const second = await installProfile({ root: process.cwd(), agentDir });
+
+  const reinstalled = await readJsonRecord(path.join(agentDir, "settings.json"));
+  assert.deepEqual(reinstalled.packages, BUNDLED_PACKAGES);
+  assert.deepEqual(second.retiredPackages, []);
+  assert.deepEqual(second.addedPackages, []);
 });
 
 test("a reinstall keeps out a bundled package the user removed before the offer record", async (context) => {
@@ -348,7 +379,7 @@ test("a reinstall keeps out a bundled package the user removed before the offer 
   context.after(() => rm(agentDir, { recursive: true, force: true }));
   const mcp = path.resolve("packages", "choco-pi-mcp");
   await seedProfileSettings(agentDir, {
-    packages: BUNDLED_PACKAGES.filter((spec) => spec !== GOOGLE_PACKAGE && spec !== mcp),
+    packages: BUNDLED_PACKAGES.filter((spec) => spec !== NEWLY_BUNDLED_PACKAGE && spec !== mcp),
   });
 
   await installProfile({ root: process.cwd(), agentDir });
@@ -363,7 +394,7 @@ test("a reinstall keeps out a bundled package the user removed before the offer 
 test("a reinstall keeps out a recorded bundled package the user removed", async (context) => {
   const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-removed-recorded-"));
   context.after(() => rm(agentDir, { recursive: true, force: true }));
-  const remaining = BUNDLED_PACKAGES.filter((spec) => spec !== GOOGLE_PACKAGE);
+  const remaining = BUNDLED_PACKAGES.filter((spec) => spec !== NEWLY_BUNDLED_PACKAGE);
   await seedProfileSettings(agentDir, { packages: remaining });
   await seedProfileMarker(
     agentDir,
@@ -386,10 +417,10 @@ test("an install records the bundled packages it offered in the profile marker",
   const observation = await readProfileMarker(agentDir);
   assert.equal(observation.status, "valid");
   assert.ok(observation.status === "valid");
-  assert.deepEqual(
-    observation.marker.bundledPackages,
-    DEFAULT_PROFILE_PACKAGES.map((spec) => path.basename(spec)),
-  );
+  assert.deepEqual(observation.marker.bundledPackages, [
+    ...DEFAULT_PROFILE_PACKAGES.map((spec) => path.basename(spec)),
+    ...RETIRED_PROFILE_PACKAGES,
+  ]);
 });
 
 test("a clean machine with no settings at all bootstraps the bundled profile", async (context) => {
@@ -463,7 +494,8 @@ test("the clean-install defaults list every bundled package Pi loads", async () 
     );
     if (manifest.pi !== undefined) loaded.push(`./packages/${entry.name}`);
   }
-  assert.deepEqual([...DEFAULT_PROFILE_PACKAGES].sort(), loaded.sort());
+  const active = loaded.filter((spec) => !RETIRED_PROFILE_PACKAGES.includes(path.basename(spec)));
+  assert.deepEqual([...DEFAULT_PROFILE_PACKAGES].sort(), active.sort());
 });
 
 test("the profile removes stale built-in exclusions and preserves unrelated settings", () => {

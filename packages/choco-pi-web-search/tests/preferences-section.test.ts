@@ -27,7 +27,7 @@ after(async () => {
   await rm(agentDir, { recursive: true, force: true });
 });
 
-test("buildPriorityChoices merges built-ins, aliases, custom families, and search models", () => {
+test("buildPriorityChoices merges built-ins, aliases, custom families, and search models but no retired family", () => {
   const scope = createSearchScope();
   registerSearchAdapter(scope, {
     id: "custom.searx",
@@ -41,6 +41,7 @@ test("buildPriorityChoices merges built-ins, aliases, custom families, and searc
     scope,
     [
       { provider: "google-antigravity", id: "gemini-3.5-flash-lite" },
+      { provider: "google", id: "gemini-3.6-flash" },
       { provider: "openai-codex", id: "gpt-6.1-terra" },
       { provider: "xai", id: "grok-4.3" },
       { provider: "anthropic", id: "claude-opus-5-5" },
@@ -54,6 +55,8 @@ test("buildPriorityChoices merges built-ins, aliases, custom families, and searc
   assert.ok(choices.includes("exa"));
   assert.ok(!choices.some((choice) => choice.startsWith("anthropic/")));
   assert.equal(choices.filter((choice) => choice === "google/gemini-3.5-flash-lite").length, 1);
+  assert.ok(!choices.includes("google"));
+  assert.ok(!choices.includes("google/gemini-3.6-flash"));
 });
 
 test("web search preferences section edits and persists priority, summary, model, timeout, and billing", async () => {

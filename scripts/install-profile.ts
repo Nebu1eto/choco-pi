@@ -16,6 +16,7 @@ import {
   PROFILE_LINKS,
   PROFILE_SEEDS,
   RETIRED_PROFILE_FILES,
+  RETIRED_PROFILE_PACKAGES,
 } from "./install-profile/constants.ts";
 import {
   classifyLink,
@@ -34,6 +35,7 @@ import {
   previouslyOfferedPackageNames,
   readJson,
   readProfileSettings,
+  retiredPackageEntries,
   supersededPackageNames,
   installerOwnedSettingKeys,
   writeOwnedSettings,
@@ -56,6 +58,7 @@ export {
   PROFILE_LINKS,
   PROFILE_SEEDS,
   RETIRED_PROFILE_FILES,
+  RETIRED_PROFILE_PACKAGES,
   type InstallLinkResult,
   type InstallSeedResult,
   type SidecarMigrationResult,
@@ -139,16 +142,21 @@ export async function installProfile({
   }
   const superseded = await supersededPackageNames(root, project);
   const foreignCheckouts = await confirmedForeignCheckouts(existingSettings, root);
-  await writeOwnedSettings(agentDir, installerOwnedSettingKeys(project), (current) =>
-    buildGlobalSettings(project, current, root, superseded, foreignCheckouts),
-  );
+  let retiredPackages: string[] = [];
+  await writeOwnedSettings(agentDir, installerOwnedSettingKeys(project), (current) => {
+    retiredPackages = retiredPackageEntries(current.packages ?? [], root);
+    return buildGlobalSettings(project, current, root, superseded, foreignCheckouts);
+  });
   const warnings: string[] = [];
   const seeds: InstallSeedResult[] = [];
   for (const seed of sectionSeeds) {
     seeds.push(await installSectionSeed(root, agentDir, seed, warnings));
   }
   const pi = await resolvePiLauncher(piLauncher);
-  const markerPath = await writeProfileMarker(agentDir, root, pi, DEFAULT_PROFILE_PACKAGE_NAMES);
+  const markerPath = await writeProfileMarker(agentDir, root, pi, [
+    ...DEFAULT_PROFILE_PACKAGE_NAMES,
+    ...RETIRED_PROFILE_PACKAGES,
+  ]);
   const migrations = [await migrateBackgroundCompactionSidecar(agentDir, warnings)];
   const removed = await removeRetiredProfileFiles(agentDir, warnings);
   const launcherWarning = piLauncherWarning(pi);
@@ -162,6 +170,7 @@ export async function installProfile({
     seeds,
     migrations,
     addedPackages,
+    retiredPackages,
     removed,
   };
 }
@@ -203,6 +212,7 @@ if (await isMainModule(process.argv[1])) {
     }
     console.log(`updated: ${result.settingsPath}`);
     for (const spec of result.addedPackages) console.log(`added package: ${spec}`);
+    for (const spec of result.retiredPackages) console.log(`removed retired package: ${spec}`);
     console.log(`updated: ${result.markerPath}`);
     for (const migration of result.migrations) {
       console.log(`${migration.action}: ${migration.target}`);

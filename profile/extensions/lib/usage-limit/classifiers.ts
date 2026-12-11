@@ -1,5 +1,3 @@
-import { parseAntigravityErrorMessage } from "../../../../packages/choco-pi-provider-google-antigravity/src/errors.ts";
-import type { AntigravityErrorFields } from "../../../../packages/choco-pi-provider-google-antigravity/src/errors.ts";
 import type { UsageLimitClassification, UsageLimitClassifyInput } from "../usage-limit-contract.ts";
 import {
   getUsageLimitClassifiers,
@@ -88,30 +86,6 @@ function classifyOpenAI(
     : null;
 }
 
-type InferredLimitKind = "billing" | "transient";
-
-const ANTIGRAVITY_INFERRED_LIMITS = new Map<AntigravityErrorFields["kind"], InferredLimitKind>([
-  ["credits_exhausted", "billing"],
-  ["capacity", "transient"],
-  ["rate_limited", "transient"],
-  ["server", "transient"],
-  ["network", "transient"],
-]);
-
-function classifyGoogleAntigravity(
-  base: { provider: string; modelId: string },
-  fields: AntigravityErrorFields,
-): UsageLimitClassification | null {
-  if (fields.kind === "quota_exhausted") {
-    const resetAt = parseTime(fields.resetsAt);
-    return resetAt === undefined
-      ? { ...base, kind: "quota", confidence: "inferred" }
-      : { ...base, kind: "quota", confidence: "parsed", resetAt };
-  }
-  const kind = ANTIGRAVITY_INFERRED_LIMITS.get(fields.kind);
-  return kind === undefined ? null : { ...base, kind, confidence: "inferred" };
-}
-
 const BUILTIN_CLASSIFIERS: readonly UsageLimitClassifier[] = [
   {
     id: "openai",
@@ -120,17 +94,6 @@ const BUILTIN_CLASSIFIERS: readonly UsageLimitClassifier[] = [
     beforeBilling: true,
     classify: ({ provider, modelId, errorMessage }) =>
       classifyOpenAI({ provider, modelId }, errorMessage),
-  },
-  {
-    id: "google-antigravity",
-    providers: ["google"],
-    priority: 20,
-    beforeBilling: true,
-    classify: ({ provider, modelId, errorMessage }) => {
-      const fields = parseAntigravityErrorMessage(errorMessage);
-      if (fields === undefined) return undefined;
-      return classifyGoogleAntigravity({ provider, modelId }, fields);
-    },
   },
   {
     id: "openai-codex",

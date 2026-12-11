@@ -4,6 +4,7 @@ export {
   formatSearchRouteTarget,
   isValidSearchProviderFamily,
   parseSearchRouteTarget,
+  retiredSearchFamilyReason,
   searchProviderFamilies,
   searchProviderSelections,
   type BuiltinSearchProviderFamily,

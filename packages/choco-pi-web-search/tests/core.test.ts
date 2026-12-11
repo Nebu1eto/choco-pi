@@ -1693,6 +1693,29 @@ test("google sits before xai and both explicit-only families stay out of auto an
   assert.deepEqual(calls, ["google"]);
 });
 
+test("without a google adapter the retired family fails explicitly and stays out of auto, all, and routing", async () => {
+  const { scope } = setup();
+  registerSearchAdapter(scope, adapter("brave-fixture", "brave"));
+
+  await assert.rejects(search({ query: "fixture", provider: "google" }, { scope }), {
+    name: "SearchError",
+    family: "google",
+    message: "google search is unavailable: Google Antigravity is disabled in choco-pi",
+  });
+
+  const all = await search({ query: "fixture", provider: "all" }, { scope });
+  assert.equal(
+    all.providerErrors?.some(({ provider }) => provider === "google"),
+    false,
+  );
+
+  const routed = await search(
+    { query: "fixture" },
+    { scope, routing: { providers: ["google", "brave"] } },
+  );
+  assert.equal(routed.provider, "brave");
+});
+
 test("parseSearchRouteTarget parses provider, provider/model, and aliases cleanly", () => {
   assert.deepEqual(parseSearchRouteTarget("exa"), { family: "exa" });
   assert.deepEqual(parseSearchRouteTarget("google/gemini-3.5-flash-lite"), {

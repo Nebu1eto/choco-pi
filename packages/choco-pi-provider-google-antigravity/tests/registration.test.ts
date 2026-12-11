@@ -1,13 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import {
+  createEventBus,
+  createExtensionRuntime,
+  type ProviderConfig,
+} from "@earendil-works/pi-coding-agent";
+import { loadExtensionFromFactory } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js";
+import googleAntigravityProvider, {
   googleAntigravityProviderConfig,
   registerGoogleAntigravityProvider,
 } from "../extensions/provider/index.ts";
 import { buildAntigravityUserAgent } from "../src/config.ts";
 import { parseAntigravityErrorMessage } from "../src/errors.ts";
 import { collect, testModel, transcript } from "./fixtures/stream/harness.ts";
+
+test("the retired provider extension registers no provider and no handlers", async () => {
+  const runtime = createExtensionRuntime();
+  const extension = await loadExtensionFromFactory(
+    googleAntigravityProvider,
+    "/tmp/choco-pi-google-provider-registration",
+    createEventBus(),
+    runtime,
+    "<inline:google-antigravity>",
+  );
+  assert.deepEqual(runtime.pendingProviderRegistrations, []);
+  assert.deepEqual(runtime.pendingNativeProviderRegistrations, []);
+  assert.equal(extension.handlers.size, 0);
+  assert.equal(extension.tools.size, 0);
+  assert.equal(extension.commands.size, 0);
+});
 
 test("the provider registers as google with oauth, fallback models and its own transport", () => {
   const registered: [string, ProviderConfig][] = [];

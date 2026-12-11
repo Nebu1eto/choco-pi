@@ -507,6 +507,9 @@ function reportProfileInstall(result: ProfileInstallResult): void {
   for (const seed of result.seeds ?? []) log.info("{action}: {target}", seed);
   log.info("updated: {path}", { path: result.settingsPath });
   for (const spec of result.addedPackages) log.info("added package: {path}", { path: spec });
+  for (const spec of result.retiredPackages ?? []) {
+    log.info("removed retired package: {path}", { path: spec });
+  }
   log.info("updated: {path}", { path: result.markerPath });
   for (const target of result.removed) log.info("removed: {target}", { target });
   for (const warning of result.warnings) log.warn("{warning}", { warning });

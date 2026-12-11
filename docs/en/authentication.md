@@ -10,11 +10,12 @@ Sign in to a model provider from a Pi session with `/login`:
 /login synthetic
 /login xai
 /login google
+/login google-ai-ultra
 ```
 
 Pi stores credentials outside the repository. Do not copy credential files into Git.
 
-Pi has built-in logins for Anthropic, OpenAI, and xAI. choco-pi adds a Synthetic provider, a [Google Antigravity](#google-antigravity) provider, and discovers Callstack Apex models from [`apex-provider.json`](../../profile/extensions/apex-provider.json).
+Pi has built-in logins for Anthropic, OpenAI, xAI, and Google, including the [Google AI Ultra plan](#google-ai-ultra-plan). choco-pi adds a Synthetic provider and discovers Callstack Apex models from [`apex-provider.json`](../../profile/extensions/apex-provider.json). Its Google Antigravity provider is [disabled](#google-antigravity-disabled).
 
 `/login openai` is Pi's "Sign in with ChatGPT" for the provider `openai` (api.openai.com). The legacy `openai-codex` provider, which uses the chatgpt.com backend, is still available if you opt in with `/login openai-codex`. With an `openai` sign-in:
 
@@ -26,33 +27,31 @@ Pi has built-in logins for Anthropic, OpenAI, and xAI. choco-pi adds a Synthetic
 
 Pi's built-in `xai` provider (Grok) signs in with `/login xai`, using a SuperGrok or X Premium subscription, or reads the `XAI_API_KEY` environment variable. Fast mode applies only to `xai/grok-4.7` on api.x.ai.
 
-## Google Antigravity
+## Google AI Ultra plan
 
-The `google` provider from [`@choco-pi/provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity) serves Google Antigravity models (Gemini, Claude, and GPT-OSS through Cloud Code Assist) on a consumer Google AI subscription. Sign in with the following command and choose **Google Antigravity**:
+Pi 1.9 has a built-in sign-in for the Google AI Ultra plan, served by the `google-ai-ultra` provider. Run `/login google-ai-ultra`, or run `/login` and choose **Sign in with an account**, then **Google AI Ultra plan**. Continue in the browser with the Google account that has the plan, allow access, and pick a model with `/model`.
 
-```text
-/login google
-```
+- Models: Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite (`google-ai-ultra/gemini-4-hydrogen`, `google-ai-ultra/gemini-4-neon`, `google-ai-ultra/gemini-4-carbon`, and `google-ai-ultra/gemini-3.5-flash-lite`).
+- The plan includes a monthly allowance for Gemini models in Pi, shared by all four models. When it is used up, Pi stops and shows Google's message, with the reset time when Google sends one.
+- Google ends the sign-in after 7 days. Pi then asks you to run `/login` again.
+- Requests on the plan follow Google's [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services): Google may log and review prompts and responses.
+- choco-pi's Gemini 4 model guidance applies to Hydrogen, Neon, and Carbon on both `google-ai-ultra` and `google`.
 
-**It replaces Pi's built-in `google` provider.** While this package is loaded, `google/<model>` names a Google Antigravity model and Pi's built-in Gemini API-key `google` provider and its models are gone. `GEMINI_API_KEY` is not used. `/login google` may still list Pi's API-key method next to Google Antigravity, but this provider accepts only the Google Antigravity OAuth sign-in: a stored API key, or `GEMINI_API_KEY` when nothing is stored, makes each request fail at once with an authentication error that names `/login google`, before any network request and without showing the key. `/usage`, Google search, and background token counting treat such a key as not signed in. A stored Google Antigravity sign-in always wins over `GEMINI_API_KEY`. To use a Gemini API key instead, remove this package from `packages` and restart.
+To use a Gemini API key instead, choose **Google** under API keys in `/login` (or run `/login google`), or set `GEMINI_API_KEY`. Those requests go through Pi's built-in `google` provider and are billed to the key.
 
-A new install loads this package by default. Reinstalling (`pnpm install:profile`, `choco-pi self setup`, or `choco-pi self update`) adds it to an existing install and prints `added package:` with its path; restart choco-pi afterwards. A bundled package an earlier install already offered and you removed from `packages` in `settings.json` stays removed, so remove this one the same way to keep Pi's built-in provider.
+## Google Antigravity (disabled)
 
-**Terms and account risk.** Google's Antigravity terms restrict third-party clients on consumer OAuth access, and Google has suspended accounts used this way. choco-pi is a third-party client, and its requests identify as the official agy CLI. The Google Antigravity login shows this warning above the sign-in instructions and, like agy, asks nothing; signing in means you accept it. Use the provider only if you accept that risk for your account.
+choco-pi no longer loads its Google Antigravity provider. Google has not officially opened Antigravity to third-party harnesses, and using it through one puts the Google account at risk of suspension. The source stays in [`packages/choco-pi-provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity), inactive, until Google allows such harnesses.
 
-The repository ships no OAuth client id or secret. Login takes one from the first of these sources that is set:
+Without it, `google` is again Pi's built-in Gemini API-key provider, the `google` web search family is [disabled](web-search.md#google-search-disabled), and `/usage` no longer shows a Google row. Reinstalling (`pnpm install:profile`, `choco-pi self setup`, or `choco-pi self update`) removes the package from `packages` in `settings.json` and prints `removed retired package:` with its path. Restart choco-pi afterwards.
 
-1. The `CHOCO_PI_ANTIGRAVITY_CLIENT_ID` and `CHOCO_PI_ANTIGRAVITY_CLIENT_SECRET` environment variables.
-2. `client_id` and `client_secret` in `<agent directory>/google-antigravity.json`. The same file can also set `project_id` (your own Cloud project) and `agy_path`.
-3. Only when neither is set: a local scan of an installed agy binary (`CHOCO_PI_ANTIGRAVITY_AGY_PATH`, then `agy_path`, then `agy` on `PATH`). Login picks agy's consumer client by itself and asks nothing, as agy does.
+If you signed in with Google Antigravity:
 
-The browser step works like the official agy CLI's login. choco-pi opens a Google sign-in page; after you allow access, Google sends the browser to `https://antigravity.google/oauth-callback`, and that page shows an authorization code. Copy it and paste it at the prompt in choco-pi (the full address of that page works too). Nothing listens on your machine, and the code is never logged or shown. The login asks for these scopes: `cloud-platform`, `userinfo.email`, `userinfo.profile`, `cclog`, `experimentsandconfigs`, and `aicode` (each under `https://www.googleapis.com/auth/`), plus `openid`. After sign-in, choco-pi reads your account email so that per-account data such as `/usage` stays keyed to the same account; the email is stored only in the credential and used only in hashed form. Credentials go only to Pi's credential store, and secrets from the environment or the config file are never copied there. Google assigns the Cloud Code Assist project; login fails with a message instead of inventing one.
+1. Run `/logout` and select **Google**. The old sign-in is still stored for the `google` provider and blocks Pi's Gemini API-key provider. Until you remove it, choco-pi shows this warning when a session starts:
 
-With a Google Antigravity sign-in on `google`:
+   ```text
+   Google Antigravity is disabled in choco-pi. Its leftover Google sign-in blocks the Gemini API provider: run /logout and select Google, then set GEMINI_API_KEY or run /login google with an API key.
+   ```
 
-- `/usage` shows a Google row with the plan name, the AI credit balance when Google reports one, and a weekly and a 5-hour window for each model group (for example "Gemini Models weekly" and "Claude and GPT models 5h"), each with its used share and reset time. Google names both consumer Ultra plans "Google AI Ultra", so the row adds the size from the tier id: "Google AI Ultra (5x)" or "Google AI Ultra (20x)". A plan without a quota summary shows only a status line. Without that sign-in, including when only a Gemini API key is configured, Google is listed under "Not signed in".
-- An exhausted quota stops the turn as a usage limit. Because usage data for this provider is not read back, the limit covers only the failed model, lasts until the reset Google reported (or 30 minutes when it reported none), and auto-resume stays off; switch with `/model`.
-- Web search can use the `google` family, which is explicit-only: automatic routing never picks it because each search spends subscription quota. See [Google search (Antigravity)](web-search.md#google-search-antigravity).
-- Background compaction keeps its token estimate. Set `CHOCO_PI_ANTIGRAVITY_COUNT_TOKENS=1` before starting choco-pi to count the summarization prompt with Cloud Code Assist `countTokens` instead; a session reads it when its compaction starts, so changing it later affects only new sessions.
-
-Not supported yet: image generation, reading URLs through Antigravity, more than one signed-in account, enterprise (Workspace) routing, a toggle for spending AI credits once the quota is exhausted, entries for this provider in the model fallback table, and a quota indicator in the status bar.
+2. Sign in with the [Google AI Ultra plan](#google-ai-ultra-plan), or set up a Gemini API key as described above.
+3. If you set `<agent directory>/google-antigravity.json` or the `CHOCO_PI_ANTIGRAVITY_*` environment variables, delete them. choco-pi no longer reads them.

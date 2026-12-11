@@ -1,5 +1,7 @@
 # Google Antigravity transport
 
+> Disabled: choco-pi no longer registers this provider. This document is historical reference; see [the package README](../README.md#status-disabled).
+
 `src/stream/` implements the provider-level `streamSimple`. Pi 1.6 routes both `stream()` and
 `streamSimple()` calls for this provider through it, so it accepts both option shapes:
 `reasoning` (simple) and the Gemini adapter's `thinking` / `toolChoice` (read through a schema, not a

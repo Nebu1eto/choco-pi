@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   defaultSearchFamilyOrder,
   isValidSearchProviderFamily,
+  retiredSearchFamilyReason,
   type SearchAdapterResponse,
   type SearchAttemptDiagnostic,
   type SearchAvailability,
@@ -793,7 +794,8 @@ function implicitFamilies(
   }
   return families.filter((family) => {
     const adapters = registered.filter((adapter) => adapter.family === family);
-    return adapters.length === 0 || adapters.some((adapter) => !adapter.explicitOnly);
+    if (adapters.length === 0) return retiredSearchFamilyReason(family) === undefined;
+    return adapters.some((adapter) => !adapter.explicitOnly);
   });
 }
 
@@ -805,8 +807,15 @@ async function searchFamily(
   const { family, configuredPriority } = route;
   const { invocation } = run;
   const familyCandidates = candidates(invocation.scope, [family], run.implicit);
-  if (familyCandidates.length === 0)
-    throw new SearchRouteMiss(family, `No ${family} search adapter is registered`);
+  if (familyCandidates.length === 0) {
+    const retired = retiredSearchFamilyReason(family);
+    throw new SearchRouteMiss(
+      family,
+      retired === undefined
+        ? `No ${family} search adapter is registered`
+        : `${family} search is unavailable: ${retired}`,
+    );
+  }
   const allowed = retryKinds(run.options, configuredPriority);
   let lastError: SearchError | undefined;
   for (const adapter of familyCandidates) {

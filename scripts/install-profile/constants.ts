@@ -28,10 +28,11 @@ export const MIGRATED_SIDECARS: readonly string[] = ["extensions/background-comp
 
 export const RETIRED_PROFILE_FILES: readonly string[] = ["extensions/context-cap.json"];
 
+export const RETIRED_PROFILE_PACKAGES: readonly string[] = ["choco-pi-provider-google-antigravity"];
+
 export const DEFAULT_PROFILE_PACKAGES: readonly string[] = [
   "./packages/choco-pi-web-search",
   "./packages/choco-pi-provider-synthetic",
-  "./packages/choco-pi-provider-google-antigravity",
   "./packages/choco-pi-ui",
   "./packages/choco-pi-shells",
   "./packages/choco-pi-hooks",

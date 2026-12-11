@@ -4,7 +4,7 @@ Unified package combining the session-scoped search router (`index.ts` + `src/`)
 
 ## Hard constraints
 
-- Keep `index.ts` and `src/` lightweight and provider-neutral: external adapters (`codex`, `google-antigravity`, `synthetic`, `agent-browser`, `xai-search`, `tool-search`) import `index.ts` and must never pull in content extraction dependencies (`unpdf`, `linkedom`, `turndown`) or top-level I/O.
+- Keep `index.ts` and `src/` lightweight and provider-neutral: external adapters (`codex`, `synthetic`, `agent-browser`, `xai-search`, `tool-search`) import `index.ts` and must never pull in content extraction dependencies (`unpdf`, `linkedom`, `turndown`) or top-level I/O.
 - Keep the public core API in `index.ts` and document signature changes in `CONTRACT.md` before consumers adopt them.
 - Implement only OpenAI, Exa, and Kagi search transports in this package; no Synthetic, Brave, Google, or xAI transport or credential code belongs here.
 - Keep the OpenAI Codex-subscription credential path through Pi's model registry and `CODEX_RESPONSES_URL`; `OPENAI_API_KEY` remains fallback. Default OpenAI search provider order is `["openai", "openai-codex"]`.

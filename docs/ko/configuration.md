@@ -44,7 +44,6 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
   "packages": [
     "/path/to/choco-pi/packages/choco-pi-web-search",
     "/path/to/choco-pi/packages/choco-pi-provider-synthetic",
-    "/path/to/choco-pi/packages/choco-pi-provider-google-antigravity",
     "/path/to/choco-pi/packages/choco-pi-ui",
     "/path/to/choco-pi/packages/choco-pi-shells",
     "/path/to/choco-pi/packages/choco-pi-hooks",
@@ -55,6 +54,7 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
     "/path/to/choco-pi/packages/choco-pi-lsp",
     "/path/to/choco-pi/packages/choco-pi-compaction",
     "/path/to/choco-pi/packages/choco-pi-codex",
+    "/path/to/choco-pi/packages/choco-pi-code-mode",
     "/path/to/choco-pi/packages/choco-pi-agents-md",
     "/path/to/choco-pi/packages/choco-pi-agent-browser",
     "/path/to/choco-pi/packages/choco-pi-computer-use",
