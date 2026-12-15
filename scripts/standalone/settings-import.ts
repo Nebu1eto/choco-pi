@@ -164,6 +164,7 @@ export const IMPORTABLE_SETTINGS = {
 export const EXCLUDED_SETTINGS = {
   $schema: "a schema reference, not a preference",
   lastChangelogVersion: "a changelog marker",
+  radiusIntroShown: "a startup intro marker",
   extensionChangelogVersions: "a changelog marker",
   packages: "installer-owned paths",
   extensions: "installer-owned paths",

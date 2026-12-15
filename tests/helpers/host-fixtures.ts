@@ -455,6 +455,8 @@ export function defaultExtensionAPI(): ExtensionAPI {
       Promise.resolve({ stdout: "", stderr: "", code: 0, killed: false, truncated: false }),
     getActiveTools: () => [],
     getAllTools: () => [],
+    registerPendingNamespace: () => undefined,
+    getPendingNamespaces: () => [],
     getSettings: () => settings,
     setActiveTools: () => undefined,
     getCommands: () => [],
