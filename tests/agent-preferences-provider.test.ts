@@ -144,7 +144,7 @@ function assertDefaultAgentItems(items: AgentSectionItem[]): void {
   assert.equal(items[1].currentValue, "Default (balanced)");
   assert.equal(
     items[1].description,
-    "Concise final answers; brief status updates during long work",
+    "Self-contained concise final answers; brief status updates during long work",
     "an unset style must describe the default style it resolves to",
   );
   assert.ok(items[1].values?.includes("balanced"), "the default style must stay choosable");

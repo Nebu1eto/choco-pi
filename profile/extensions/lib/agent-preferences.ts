@@ -580,6 +580,12 @@ export function resolveAgentStyle(
   return discoverAgentStyles(agentDir, presetDir).find((style) => style.name === name);
 }
 
+const KOREAN_LANGUAGE_PATTERN = /^(?:korean|한국어|한글|ko(?:-[a-z]+)?)$/i;
+
+export function isKoreanLanguage(language: string): boolean {
+  return KOREAN_LANGUAGE_PATTERN.test(language.trim());
+}
+
 export function buildAgentPreferencesBlock(
   preferences: AgentPreferences,
   resolveStyle: (name: string) => AgentStyle | undefined,
@@ -587,12 +593,16 @@ export function buildAgentPreferencesBlock(
   const blocks: string[] = [];
   if (preferences.language) {
     const language = preferences.language;
-    blocks.push(
-      [
-        renderPreferredLanguageLine(language),
-        `Governs responses, plans, reports, and generated prose, overriding the default of matching the user's language. A message written in another language is not a request to switch; only an explicit instruction naming a language is. Example: a message in another language with no such instruction still gets a reply in ${language}. Code, identifiers, and paths are unaffected. Commit messages follow the language established by the repository's own history and policy, not this setting.`,
-      ].join("\n"),
-    );
+    const lines = [
+      renderPreferredLanguageLine(language),
+      `Governs responses, plans, reports, and generated prose, overriding the default of matching the user's language. A message written in another language is not a request to switch; only an explicit instruction naming a language is. Example: a message in another language with no such instruction still gets a reply in ${language}. Code, identifiers, and paths are unaffected. Commit messages follow the language established by the repository's own history and policy, not this setting.`,
+    ];
+    if (isKoreanLanguage(language)) {
+      lines.push(
+        "In Korean polite output (존댓말), consistently use formal polite endings (-습니다/-ㅂ니다, such as ~입니다 and ~했습니다) and actively avoid -아/어요 endings (~에요, ~예요, ~했어요, ~해요, ~네요, ~거든요), even when the user writes in -아/어요 style, unless casual Korean (반말) is requested.",
+      );
+    }
+    blocks.push(lines.join("\n"));
   }
   const style = resolveStyle(effectiveStyleName(preferences.style));
   if (style) {

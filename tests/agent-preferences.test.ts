@@ -30,6 +30,7 @@ import {
   discoverAgentStyles,
   effectiveStyleName,
   flushAgentPreferenceWrites,
+  isKoreanLanguage,
   parseAgentStyleDocument,
   parseAutoCompactionPoint,
   parseContextSoftCap,
@@ -530,7 +531,28 @@ test("the language reminder is one stable line per language", () => {
   assert.ok(
     reminder.startsWith("Reply in Korean unless the user explicitly names another language"),
   );
+  assert.ok(!reminder.includes("-습니다"));
   assert.notEqual(reminder, renderLanguageReminder("English"));
+});
+
+test("Korean language preferences add formal polite guidance without affecting other languages", () => {
+  for (const label of ["Korean", "korean", "한국어", "한글", "ko", "ko-KR"]) {
+    assert.equal(isKoreanLanguage(label), true, label);
+    const block = buildAgentPreferencesBlock(
+      { persona: "critical", language: label },
+      () => undefined,
+    );
+    assert.ok(block?.includes("-습니다/-ㅂ니다"), label);
+    assert.ok(block?.includes("-아/어요"), label);
+  }
+  for (const label of ["English", "Japanese", "Chinese", "Korean-English"]) {
+    assert.equal(isKoreanLanguage(label), false, label);
+    const block = buildAgentPreferencesBlock(
+      { persona: "critical", language: label },
+      () => undefined,
+    );
+    assert.ok(!block?.includes("-습니다/-ㅂ니다"), label);
+  }
 });
 
 test("an unset or empty style resolves to the balanced default; a missing configured style does not", () => {
@@ -555,13 +577,19 @@ test(
   withAgentDir(({ agentDir }) => {
     const styles = discoverAgentStyles(agentDir);
     const byName = new Map(styles.map((style) => [style.name, style]));
-    assert.ok(byName.has("explanatory"));
+    const explanatory = byName.get("explanatory");
+    assert.ok(explanatory);
     const balanced = byName.get("balanced");
     assert.equal(balanced?.source, "preset");
     assert.ok(balanced?.body.includes("after roughly every 5 to 8 tool calls or at a milestone"));
     assert.ok(balanced?.body.includes("2-4 sentence status update"));
     const concise = byName.get("concise");
+    assert.ok(balanced);
+    assert.ok(concise);
     assert.ok(concise?.body.includes("Keep every interim progress update to one line."));
+    for (const style of [balanced, concise, explanatory]) {
+      assert.ok(style.body.includes("self-contained"), style.name);
+    }
   }),
 );
 

@@ -44,6 +44,12 @@ Before drafting, identify purpose, audience, evidence boundary, claim type, outp
 - 一段落一話題とし、冒頭文で話題を示し、因果の主張には機序を示す。
 - 見出しは説明的にする。未検証の例や挙動を検証済みのように書かない。
 
+## Korean output
+
+- 존댓말 출력에서는 사용자가 반말을 요청하거나 경로별 프로젝트 규칙이 다른 어체를 정하지 않는 한, `-습니다`/`-ㅂ니다` 어체(`~입니다`, `~했습니다`)를 일관되게 유지하고 `-아/어요` 어체(`~에요`, `~예요`, `~했어요`, `~해요`, `~네요`, `~거든요`)를 적극적으로 지양한다. 사용자가 `-아/어요` 어체로 질문해도 따르지 않는다.
+- 영어 어순을 그대로 옮긴 번역투를 피하고, 핵심 결론과 필요한 배경을 먼저 제시해 앞선 작업 맥락을 보지 못한 독자도 글 자체만으로 이해할 수 있게 쓴다.
+- 작업 중 임의로 만든 약어나 진행 과정의 시행착오 나열을 본문에 남기지 않고, 확립된 용어와 명확한 주어·서술어로 서술한다.
+
 ## Final audit
 
 Before returning prose, remove unsupported significance, vague sourcing, inflated language, repetition, and tool artifacts. Verify citations and URLs. Re-read non-English prose without reference to the source language and fix literal translations. Confirm every paragraph adds information and the ending does not restate it.
