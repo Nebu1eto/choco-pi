@@ -681,6 +681,14 @@ function freezeBranch(branch: readonly SessionEntry[]): PrefixSnapshot {
   return snapshot;
 }
 
+test("canonical snapshots prevent replacement of file operation sets", () => {
+  const snapshot = freezeBranch(projectionBranch());
+  assert.throws(() => {
+    snapshot.fileOps.read = new Set(["unexpected.ts"]);
+  }, TypeError);
+  assert.equal(Object.isFrozen(snapshot.fileOps), true);
+});
+
 test("mixed web results retain only webRun in the snapshot and fingerprint", () => {
   const branch = projectionBranch();
   const details = { webRun: { encrypted_output: "sealed" }, traces: "t".repeat(10_000) };

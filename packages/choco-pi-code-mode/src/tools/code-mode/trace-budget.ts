@@ -1,5 +1,5 @@
 import type { BoundaryValue } from "../boundary.ts";
-import { isObjectValue, isStringValue, stringifyJson } from "../boundary.ts";
+import { isBoundaryArray, isObjectValue, isStringValue, stringifyJson } from "../boundary.ts";
 import { numericSessionId } from "./trace-sessions.ts";
 import { sanitizeTraceInput } from "./trace-values.ts";
 import type { RuntimeToolResult, RuntimeToolTrace } from "./types.ts";
@@ -34,7 +34,11 @@ export function budgetPersistedTraces(
   const sizes = compacted.map(serializedLength);
   let total = serializedArrayLength(sizes);
   for (const compaction of COMPACTIONS) {
-    for (const [index, current] of compacted.entries()) {
+    if (total <= maxChars) break;
+    const largestFirst = [...compacted.entries()].sort(
+      ([a], [b]) => (sizes[b] ?? 0) - (sizes[a] ?? 0) || a - b,
+    );
+    for (const [index, current] of largestFirst) {
       if (total <= maxChars) break;
       const currentSize = sizes[index] ?? 0;
       const next = compaction(current);
@@ -47,8 +51,14 @@ export function budgetPersistedTraces(
   }
   let droppedTraceCount = 0;
   while (total > maxChars && compacted.length > 0) {
-    compacted.shift();
-    const removedSize = sizes.shift() ?? 0;
+    const index = Math.max(
+      0,
+      compacted.findIndex(
+        ({ name }) => name !== "apply_patch" && name !== "edit" && name !== "write",
+      ),
+    );
+    compacted.splice(index, 1);
+    const [removedSize = 0] = sizes.splice(index, 1);
     total -= removedSize + (compacted.length > 0 ? 1 : 0);
     droppedTraceCount += 1;
   }
@@ -84,16 +94,38 @@ function omittedValue(original: BoundaryValue, marker: string): BoundaryValue {
   return sessionId === undefined ? marker : { session_id: sessionId, omitted: marker };
 }
 
-function withSessionId(compacted: BoundaryValue, original: BoundaryValue): BoundaryValue {
+function withInputContext(compacted: BoundaryValue, original: BoundaryValue): BoundaryValue {
+  if (!isObjectValue(original)) return compacted;
+  const fields: Record<string, string | number> = {};
   const sessionId = numericSessionId(original);
-  if (sessionId === undefined) return compacted;
-  if (isObjectValue(compacted)) return { ...compacted, session_id: sessionId };
-  return { session_id: sessionId };
+  if (sessionId !== undefined) fields.session_id = sessionId;
+  for (const key of ["path", "workdir", "cwd", "working_directory"]) {
+    const value = original[key];
+    if (isStringValue(value) && value.length <= COMPACT_INPUT_CHARS) fields[key] = value;
+  }
+  if (Object.keys(fields).length === 0) return compacted;
+  return isObjectValue(compacted) ? { ...compacted, ...fields } : { ...fields, omitted: compacted };
 }
 
 function omitDetails(trace: RuntimeToolTrace): RuntimeToolTrace {
   const result = trace.result;
   if (result?.details === undefined) return trace;
+  const { details } = result;
+  if (
+    trace.name === "apply_patch" &&
+    isObjectValue(details) &&
+    details.status === "success" &&
+    isObjectValue(details.result)
+  ) {
+    const files: Record<string, string[]> = {};
+    for (const key of ["changedFiles", "createdFiles"]) {
+      const value = details.result[key];
+      if (!isBoundaryArray(value)) continue;
+      const paths = [...value].filter(isStringValue);
+      if (paths.length > 0) files[key] = paths;
+    }
+    return { ...trace, result: { ...result, details: { status: "success", result: files } } };
+  }
   return {
     ...trace,
     result: { ...result, details: omittedValue(result.details, TRACE_DETAILS_OMITTED) },
@@ -125,14 +157,14 @@ function truncateContent(trace: RuntimeToolTrace): RuntimeToolTrace {
 }
 
 function shrinkInput(trace: RuntimeToolTrace): RuntimeToolTrace {
-  const input = withSessionId(sanitizeTraceInput(trace.input, COMPACT_INPUT_CHARS), trace.input);
+  const input = withInputContext(sanitizeTraceInput(trace.input, COMPACT_INPUT_CHARS), trace.input);
   if (isStringValue(input)) return { ...trace, input: compactText(input, COMPACT_INPUT_CHARS) };
   if ((stringifyJson(input)?.length ?? 0) > COMPACT_INPUT_CHARS) return omitInput(trace);
   return { ...trace, input };
 }
 
 function omitInput(trace: RuntimeToolTrace): RuntimeToolTrace {
-  return { ...trace, input: omittedValue(trace.input, TRACE_INPUT_OMITTED) };
+  return { ...trace, input: withInputContext(TRACE_INPUT_OMITTED, trace.input) };
 }
 
 function truncateError(trace: RuntimeToolTrace): RuntimeToolTrace {

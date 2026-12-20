@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Container } from "@earendil-works/pi-tui";
 import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
+import { isObjectValue } from "../src/tools/boundary.ts";
 import { toCodeModeToolResult } from "../src/tools/code-mode/tool-result.ts";
 import {
   budgetPersistedTraces,
@@ -198,6 +199,78 @@ test("escaped inputs and errors retain a prefix instead of forcing omission or e
     ?.error;
   assert.ok(error?.startsWith("prefix"));
   assert.ok(JSON.stringify(error).length <= 2_048);
+});
+
+test("large commands compact before a smaller command naming a nested directory", () => {
+  const cmd = "ls" + " ".repeat(600) + "sub";
+  const { traces, droppedTraceCount } = budgetPersistedTraces([
+    { id: "ls", name: "exec_command", status: "done", input: { cmd } },
+    ...Array.from({ length: 17 }, (_, index): RuntimeToolTrace => ({
+      id: String(index),
+      name: "exec_command",
+      status: "done",
+      input: { cmd: ": " + "x".repeat(15_500) },
+    })),
+  ]);
+  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.equal(droppedTraceCount, 0);
+  assert.deepEqual(traces[0]?.input, { cmd });
+});
+
+test("compacting large inputs preserves file and working directory context", () => {
+  const paths = { path: "src/foo.ts", workdir: "src", cwd: "sub", working_directory: "lib" };
+  const { traces } = budgetPersistedTraces([
+    {
+      id: "write",
+      name: "write",
+      status: "done",
+      input: { content: "x".repeat(300_000), ...paths },
+    },
+  ]);
+  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  const input = traces[0]?.input;
+  assert.ok(isObjectValue(input));
+  for (const [field, value] of Object.entries(paths)) assert.equal(input[field], value);
+});
+
+test("compacted patch results retain only successful file mutations for LSP dispatch", () => {
+  const files = { changedFiles: ["src/example.ts"], createdFiles: ["src/new.ts"] };
+  const { traces } = budgetPersistedTraces([
+    {
+      id: "patch",
+      name: "apply_patch",
+      status: "done",
+      input: {},
+      result: {
+        content: [],
+        details: { status: "success", result: { ...files, extraBlob: "x".repeat(10_000) } },
+      },
+    },
+    ...Array.from({ length: 11 }, (_, index): RuntimeToolTrace => ({
+      id: String(index),
+      name: "read",
+      status: "done",
+      input: {},
+      result: { content: [{ type: "text", text: "x".repeat(25_000) }] },
+    })),
+  ]);
+  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.equal(traces[0]?.name, "apply_patch");
+  assert.deepEqual(traces[0].result?.details, { status: "success", result: files });
+});
+
+test("eviction discards non-mutations before older mutations", () => {
+  const traces = ["apply_patch", "read", "edit", "write"].map((name): RuntimeToolTrace => ({
+    id: name,
+    name,
+    status: "done",
+    input: {},
+  }));
+  const mutations = traces.filter((trace) => trace.name !== "read");
+  assert.deepEqual(budgetPersistedTraces(traces, JSON.stringify(mutations).length), {
+    traces: mutations,
+    droppedTraceCount: 1,
+  });
 });
 
 test("running session guidance survives FIFO eviction of the exec trace", () => {

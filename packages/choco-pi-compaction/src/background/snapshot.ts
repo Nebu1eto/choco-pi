@@ -685,11 +685,11 @@ export function planSnapshotAt(
 }
 
 function immutableFileOps(fileOps: CompactionFileOperations): CompactionFileOperations {
-  return {
+  return Object.freeze({
     read: immutableSet(fileOps.read),
     written: immutableSet(fileOps.written),
     edited: immutableSet(fileOps.edited),
-  };
+  });
 }
 
 function cheapPromptChars(range: readonly TaggedMessage[], previousSummary: string): number {
