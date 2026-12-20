@@ -1,6 +1,7 @@
 import type { BoundaryValue } from "../boundary.ts";
-import { isNumberValue, isObjectValue, stringifyJson } from "../boundary.ts";
-import { sanitizeTraceInput, truncateTraceText } from "./trace-values.ts";
+import { isObjectValue, isStringValue, stringifyJson } from "../boundary.ts";
+import { numericSessionId } from "./trace-sessions.ts";
+import { sanitizeTraceInput } from "./trace-values.ts";
 import type { RuntimeToolResult, RuntimeToolTrace } from "./types.ts";
 
 export const MAX_PERSISTED_TRACE_CHARS = 256_000;
@@ -63,9 +64,19 @@ function serializedArrayLength(sizes: readonly number[]): number {
   return sizes.reduce((total, size) => total + size, 2 + separators);
 }
 
-function numericSessionId(value: BoundaryValue): number | undefined {
-  if (isObjectValue(value) && isNumberValue(value.session_id)) return value.session_id;
-  return undefined;
+function compactText(text: string, maxChars: number): string {
+  if (maxChars <= 2) return "";
+  if (text.length <= maxChars && JSON.stringify(text).length <= maxChars) return text;
+  const marker = "\n[Trace output truncated]";
+  let remaining = maxChars - JSON.stringify(marker).length;
+  if (remaining < 0) return "";
+  let end = 0;
+  for (const character of text) {
+    remaining -= JSON.stringify(character).length - 2;
+    if (remaining < 0) break;
+    end += character.length;
+  }
+  return text.slice(0, end) + marker;
 }
 
 function omittedValue(original: BoundaryValue, marker: string): BoundaryValue {
@@ -100,8 +111,8 @@ function truncateContent(trace: RuntimeToolTrace): RuntimeToolTrace {
       omittedImages += 1;
       continue;
     }
-    const text = truncateTraceText(item.text, remaining);
-    remaining = Math.max(0, remaining - text.length);
+    const text = compactText(item.text, remaining);
+    remaining -= JSON.stringify(text).length;
     if (text) content.push({ type: "text", text });
   }
   if (omittedImages > 0) {
@@ -114,8 +125,10 @@ function truncateContent(trace: RuntimeToolTrace): RuntimeToolTrace {
 }
 
 function shrinkInput(trace: RuntimeToolTrace): RuntimeToolTrace {
-  const input = sanitizeTraceInput(trace.input, COMPACT_INPUT_CHARS);
-  return { ...trace, input: withSessionId(input, trace.input) };
+  const input = withSessionId(sanitizeTraceInput(trace.input, COMPACT_INPUT_CHARS), trace.input);
+  if (isStringValue(input)) return { ...trace, input: compactText(input, COMPACT_INPUT_CHARS) };
+  if ((stringifyJson(input)?.length ?? 0) > COMPACT_INPUT_CHARS) return omitInput(trace);
+  return { ...trace, input };
 }
 
 function omitInput(trace: RuntimeToolTrace): RuntimeToolTrace {
@@ -123,6 +136,6 @@ function omitInput(trace: RuntimeToolTrace): RuntimeToolTrace {
 }
 
 function truncateError(trace: RuntimeToolTrace): RuntimeToolTrace {
-  if (trace.error === undefined || trace.error.length <= COMPACT_ERROR_CHARS) return trace;
-  return { ...trace, error: truncateTraceText(trace.error, COMPACT_ERROR_CHARS) };
+  if (trace.error === undefined) return trace;
+  return { ...trace, error: compactText(trace.error, COMPACT_ERROR_CHARS) };
 }

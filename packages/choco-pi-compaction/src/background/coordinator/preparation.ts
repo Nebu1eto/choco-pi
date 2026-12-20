@@ -269,7 +269,6 @@ async function prepare(
   if (!(await preflight(state, current, backend))) return;
   const snapshot = selectSnapshot(state, current, participantEntryIds);
   if (!snapshot || !admitSnapshot(state, current, snapshot)) return;
-  let dispatchedImmediately = false;
   const scheduled = processPreparationLimiter.submit({
     ownerKey: state.ownerKey,
     cap: state.settings.maxConcurrent,
@@ -277,9 +276,8 @@ async function prepare(
     headroom: state.deps.headroom?.() ?? 0,
     clock: state.clock,
     signal: current.abort.signal,
-    run: () => runPreparation(state, current, backend, snapshot, !dispatchedImmediately),
+    run: () => runPreparation(state, current, backend, snapshot),
   });
-  dispatchedImmediately = scheduled.started;
   if (!scheduled.accepted) {
     failAndCool(state, current, "quota");
     return;
@@ -303,10 +301,8 @@ async function runPreparation(
   current: Candidate,
   backend: Backend,
   snapshot: FrozenSnapshot,
-  queued: boolean,
 ): Promise<void> {
-  const fresh = queued ? validate(state, current) : active(state, current);
-  if (!fresh || refuseWhileCooling(state, current)) return;
+  if (!validate(state, current) || refuseWhileCooling(state, current)) return;
   current.machine.transition("preparing");
   current.startedAt = state.clock.now();
   const legality = backend.isLegalCut(snapshot);

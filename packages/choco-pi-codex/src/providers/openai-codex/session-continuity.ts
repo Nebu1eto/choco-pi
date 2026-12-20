@@ -38,6 +38,11 @@ function refreshRecency<V>(entries: Map<string, V>, sessionId: string): void {
   entries.set(sessionId, value);
 }
 
+function touchCanonicalSession(sessionId: string): void {
+  refreshRecency(canonicalSessions, sessionId);
+  refreshRecency(canonicalSessionLanes, sessionId);
+}
+
 function evictOldest(entries: ReadonlyMap<string, unknown>): void {
   while (entries.size > MAX_CANONICAL_SESSIONS) {
     const oldest = entries.keys().next();
@@ -174,6 +179,7 @@ export function validateCanonicalSessionRequest(
     return "identity_mismatch";
   }
 
+  touchCanonicalSession(sessionId);
   const replay = replayCanonicalInput(state, preparedBody.input);
   return replay.decision;
 }
@@ -198,6 +204,7 @@ export function preflightCanonicalCompactionState(
   if (state.requestBody.model !== model) return "model_mismatch";
   if (state.url !== identity.url || state.accountId !== identity.accountId)
     return "identity_mismatch";
+  touchCanonicalSession(sessionId);
   return undefined;
 }
 
@@ -217,6 +224,7 @@ export function resolveCanonicalCompactionPromptInput(
   if (state.requestBody.model !== model) return { decision: "model_mismatch" };
   if (identity && (state.url !== identity.url || state.accountId !== identity.accountId))
     return { decision: "identity_mismatch" };
+  touchCanonicalSession(sessionId);
   if (!reconstructedInput)
     return { input: structuredClone(materializedInput(state)), decision: "validated" };
   const replay = replayCanonicalInput(
@@ -273,6 +281,7 @@ export function resolveCanonicalCompactionPrefixInput(
   if (state.requestBody.model !== model) return { decision: "model_mismatch" };
   if (state.url !== identity.url || state.accountId !== identity.accountId)
     return { decision: "identity_mismatch" };
+  touchCanonicalSession(sessionId);
   if (reconstructedInput.length === 0) return { decision: "empty_cut" };
   const requestPrefixLength = responsesLiteRequestPrefixLength(state.reconstructedRequestInput);
   const baselineLength =
@@ -294,6 +303,7 @@ export function canonicalCompactionRequestBody(
 ): ResponsesBody | undefined {
   const state = canonicalSessions.get(sessionId);
   if (!state || !matchesLane(state, identity.url, identity.accountId, model)) return undefined;
+  touchCanonicalSession(sessionId);
   const body = structuredClone({ ...state.requestBody, input: [] });
   delete body.previous_response_id;
   return body;

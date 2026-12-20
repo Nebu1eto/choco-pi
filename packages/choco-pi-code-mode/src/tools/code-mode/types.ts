@@ -163,6 +163,7 @@ export type RuntimeResponse = (
   maxOutputTokens?: number | undefined;
   missingCell?: true | undefined;
   traces?: RuntimeToolTrace[] | undefined;
+  runningExecSessionIds?: readonly number[] | undefined;
   droppedTraceCount?: number | undefined;
   notebookMemory?: NotebookMemoryUsage | undefined;
   usage?: Usage | undefined;

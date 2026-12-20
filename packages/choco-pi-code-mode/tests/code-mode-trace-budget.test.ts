@@ -4,6 +4,7 @@ import { Container } from "@earendil-works/pi-tui";
 import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
 import { toCodeModeToolResult } from "../src/tools/code-mode/tool-result.ts";
 import {
+  budgetPersistedTraces,
   MAX_PERSISTED_TRACE_CHARS,
   TRACE_DETAILS_OMITTED,
 } from "../src/tools/code-mode/trace-budget.ts";
@@ -153,6 +154,66 @@ test("yielded attach returns a bounded copy and keeps live traces intact", () =>
   const final = store.attach({ kind: "result", cellId: "cell", contentItems: [] });
   assert.ok(JSON.stringify(final.traces).length <= MAX_PERSISTED_TRACE_CHARS);
   assert.deepEqual((final.traces ?? []).map(identity), before.map(identity));
+});
+
+function storeWithRunningSession(): CodeModeTraceStore {
+  const store = new CodeModeTraceStore();
+  const exec = store.start("cell", "exec", "exec_command", {});
+  exec.result = store.captureResult("cell", exec, { content: [], details: { session_id: 7 } });
+  exec.status = "done";
+  return store;
+}
+
+function assertRunningSession(attached: RuntimeResponse): void {
+  assert.ok(JSON.stringify(attached.traces ?? []).length <= MAX_PERSISTED_TRACE_CHARS);
+  const result = toCodeModeToolResult(attached);
+  assert.match(JSON.stringify(result.content), /Session 7 still running/);
+  assert.ok(!("runningExecSessionIds" in result.details));
+}
+
+test("JSON-escaped text compacts without evicting the running session trace", () => {
+  const store = storeWithRunningSession();
+  for (let index = 0; index < 49; index++) {
+    const trace = store.start("cell", String(index), "custom_tool", {});
+    trace.result = store.captureResult("cell", trace, {
+      content: [{ type: "text", text: "\u0000".repeat(1_024) }],
+    });
+    trace.status = "done";
+  }
+  for (const kind of ["yielded", "result"] as const) {
+    const attached = store.attach({ kind, cellId: "cell", contentItems: [] });
+    assertRunningSession(attached);
+    assert.equal(attached.traces?.length, 50);
+    assert.equal(attached.droppedTraceCount, undefined);
+  }
+});
+
+test("escaped inputs and errors retain a prefix instead of forcing omission or eviction", () => {
+  const escaped = "prefix" + "\u0000".repeat(1_024);
+  const trace: RuntimeToolTrace = { id: "1", name: "custom_tool", status: "error", input: escaped };
+  const input = budgetPersistedTraces([trace], 700).traces[0]?.input;
+  assert.match(JSON.stringify(input), /prefix/);
+  assert.ok(JSON.stringify(input).length <= 512);
+  const error = budgetPersistedTraces([{ ...trace, input: {}, error: escaped }], 2_200).traces[0]
+    ?.error;
+  assert.ok(error?.startsWith("prefix"));
+  assert.ok(JSON.stringify(error).length <= 2_048);
+});
+
+test("running session guidance survives FIFO eviction of the exec trace", () => {
+  const store = storeWithRunningSession();
+  store.start("cell", "large", "custom_tool", {}, "x".repeat(MAX_PERSISTED_TRACE_CHARS)).status =
+    "done";
+  store.start("cell", "last", "custom_tool", {}).status = "done";
+  for (const kind of ["yielded", "result"] as const) {
+    const attached = store.attach({ kind, cellId: "cell", contentItems: [] });
+    assert.equal(attached.droppedTraceCount, 2);
+    assert.deepEqual(
+      attached.traces?.map((trace) => trace.id),
+      ["last"],
+    );
+    assertRunningSession(attached);
+  }
 });
 
 test("worst-case cell with maxed traces and huge errors stays within the persisted budget", () => {

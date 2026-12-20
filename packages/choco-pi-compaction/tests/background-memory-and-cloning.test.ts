@@ -369,10 +369,12 @@ test("a refused cut costs at most one prefix clone; capability and preflight ref
   }
 });
 
-test("revalidation after a preparation await clones no branch", async () => {
-  const backend = new FakeBackend({ controlled: true });
-  const entries: SessionEntry[] = seededToolPairs(1, 1);
-  const coordinator = createCoordinator({
+function prefixCoordinator(
+  backend: FakeBackend,
+  entries: SessionEntry[],
+  options?: { afterFreeze: () => void; countTokens: () => Promise<number> },
+) {
+  return createCoordinator({
     ownerKey: "clone-owner",
     ownerGeneration: 1,
     isOwnerCurrent: () => true,
@@ -388,7 +390,8 @@ test("revalidation after a preparation await clones no branch", async () => {
     },
     backends: new Map([[backend.id, backend]]),
     appendRecord: () => {},
-    settings: { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, countTokens: false },
+    settings: { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, countTokens: options !== undefined },
+    tokenCounter: options && { model: CODEX, counter: { countTokens: options.countTokens } },
     createCandidateId: () => "candidate-1",
     freezeSnapshot: (context) => {
       const selected = freezeSnapshot(context.entries, {
@@ -398,9 +401,42 @@ test("revalidation after a preparation await clones no branch", async () => {
         capturedAt: context.capturedAt,
         keepRecentTokens: 0,
       });
-      return isSnapshotRefusal(selected) ? { refused: true, detail: selected.detail } : selected;
+      if (isSnapshotRefusal(selected)) return { refused: true, detail: selected.detail };
+      if (options) queueMicrotask(options.afterFreeze);
+      return selected;
     },
   });
+}
+
+test("immediate dispatch rejects a mutated prefix before counting tokens", async () => {
+  const entries = seededToolPairs(1, 1);
+  const first = entries[0];
+  assert.ok(first?.type === "message" && first.message.role === "user");
+  const user = first.message;
+  let calls = 0;
+  const coordinator = prefixCoordinator(new FakeBackend(), entries, {
+    afterFreeze: () => {
+      user.content = "changed after snapshot";
+    },
+    countTokens: () => {
+      calls += 1;
+      return Promise.resolve(1);
+    },
+  });
+  try {
+    await coordinator.requestPreparation();
+    await coordinator.waitForPreparation();
+    const status = coordinator.status();
+    assert.deepEqual([status.state, status.reason], ["discarded-stale", "stale-prefix"]);
+    assert.equal(calls, 0);
+  } finally {
+    coordinator.dispose();
+  }
+});
+
+test("revalidation after a preparation await clones no branch", async () => {
+  const backend = new FakeBackend({ controlled: true });
+  const coordinator = prefixCoordinator(backend, seededToolPairs(1, 1));
   try {
     const started = deferred<void>();
     const capability = backend.capability.bind(backend);
@@ -631,7 +667,7 @@ test("every Codex capture refusal journals as its own reason; unknown codes stay
   assert.equal(ownedReasonOf("unknown_vendor_code"), "provider-error");
 });
 
-test("consecutive cut refusals back off exponentially and reset once usage recovers", async () => {
+async function backoffRig() {
   const clock = manualClock();
   const cooldownMs = 60_000;
   const lane = new RefusingLane();
@@ -657,6 +693,31 @@ test("consecutive cut refusals back off exponentially and reset once usage recov
     );
     core.observeUsage(HIGH_USAGE);
   };
+  return { core, lane, cooldownMs, expectWait };
+}
+
+test("a timeout breaks a cut-refusal streak on the same lane", async () => {
+  const { core, lane, cooldownMs, expectWait } = await backoffRig();
+  try {
+    await threshold(core);
+    assert.equal(core.coordinator.status().reason, "no-legal-cut");
+    core.observeUsage(HIGH_USAGE);
+    const refusal = lane.legality;
+    lane.legality = { legal: true };
+    lane.prepare = () => Promise.resolve({ ok: false, reason: "timeout", retryable: false });
+    await expectWait(cooldownMs, "first refusal");
+    assert.equal(core.coordinator.status().reason, "timeout");
+    lane.legality = refusal;
+    await expectWait(cooldownMs, "timeout");
+    assert.equal(core.coordinator.status().reason, "no-legal-cut");
+    await expectWait(cooldownMs, "first refusal after timeout");
+  } finally {
+    core.dispose();
+  }
+});
+
+test("consecutive cut refusals back off exponentially and reset once usage recovers", async () => {
+  const { core, lane, cooldownMs, expectWait } = await backoffRig();
   try {
     await threshold(core);
     assert.equal(lane.capabilityCalls, 1);

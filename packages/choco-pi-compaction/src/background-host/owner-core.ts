@@ -526,6 +526,12 @@ function refusedCut(
   return { ok: false, reason: "no-legal-cut", retryable, detail };
 }
 
+function resetCutRefusals(state: OwnerCoreState): void {
+  state.consecutiveCutRefusals = 0;
+  state.lastCutRefusalLane = undefined;
+  state.lastCutRefusalCheckpoint = undefined;
+}
+
 function recordUsage(state: OwnerCoreState, contextWindow: number, tokens: number): number {
   const settings = state.spec.settings;
   const trigger = Math.max(1, contextWindow - settings.reserveTokens);
@@ -533,7 +539,7 @@ function recordUsage(state: OwnerCoreState, contextWindow: number, tokens: numbe
   const ratio = tokens / trigger;
   if (ratio < settings.prepareAt - settings.hysteresis) {
     state.armed = true;
-    state.consecutiveCutRefusals = 0;
+    resetCutRefusals(state);
   }
   return ratio;
 }
@@ -567,7 +573,7 @@ function observeUsage(
   if (usage.tokens === null) return;
   const ratio = recordUsage(state, usage.contextWindow, usage.tokens);
   const status = coordinator.status();
-  if (PROGRESS_STATES.has(status.state)) state.consecutiveCutRefusals = 0;
+  if (PROGRESS_STATES.has(status.state)) resetCutRefusals(state);
   rearmAfterFailure(state, status);
   if (!readyForThreshold(state, status, ratio)) return;
   const anthropicDisabled = state.spec.anthropicDisabled();
@@ -678,6 +684,7 @@ function rearmAfterFailure(state: OwnerCoreState, status: DetailedCoordinatorSta
   const retryAfterMs = failed ? (status.retryAfterMs ?? 0) : 0;
   const cutRefused =
     failed && status.reason !== undefined && CUT_REFUSAL_REASONS.has(status.reason);
+  if (!cutRefused) resetCutRefusals(state);
   const cooldownMs = cutRefused
     ? cutRefusalCooldown(state, status.backendId)
     : state.spec.settings.cooldownMs;

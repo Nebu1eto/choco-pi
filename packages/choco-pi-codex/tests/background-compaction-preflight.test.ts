@@ -15,10 +15,12 @@ import {
 } from "../../choco-pi-compaction/src/background/snapshot.ts";
 import {
   MAX_CANONICAL_SESSIONS,
+  canonicalCompactionRequestBody,
   captureCanonicalSessionToken,
   clearCanonicalSessions,
   preflightCanonicalCompactionState,
   recordCanonicalSessionResponse,
+  resolveCanonicalCompactionPromptInput,
 } from "../src/providers/openai-codex/session-continuity.ts";
 import { resolveCodexWebSocketUrl } from "../src/providers/openai-codex/headers.ts";
 import type { ResponsesBody } from "../src/providers/openai-codex/types.ts";
@@ -200,6 +202,23 @@ test("canonical continuity keeps at most MAX_CANONICAL_SESSIONS sessions and lan
   );
   assert.equal(captureCanonicalSessionToken(id(0))?.requestSequence, 1, "no orphan lane survives");
 });
+
+for (const read of [resolveCanonicalCompactionPromptInput, canonicalCompactionRequestBody]) {
+  for (const insert of [record, captureCanonicalSessionToken]) {
+    test(`${read.name} protects the active session from eviction by ${insert.name}`, () => {
+      for (let index = 0; index < MAX_CANONICAL_SESSIONS; index++) {
+        captureCanonicalSessionToken(String(index));
+        record(String(index));
+      }
+      assert.ok(read("0", model.id, identity));
+      read("1", "other-model", identity);
+      insert(String(MAX_CANONICAL_SESSIONS));
+      assert.equal(preflightCanonicalCompactionState("1", model.id, identity), "no_state");
+      assert.equal(preflightCanonicalCompactionState("0", model.id, identity), undefined);
+      assert.deepEqual(canonicalCompactionRequestBody("0", model.id, identity), body([]));
+    });
+  }
+}
 
 test("captured backend preflight refuses with kebab-case details without cloning", async () => {
   const manager = SessionManager.inMemory();

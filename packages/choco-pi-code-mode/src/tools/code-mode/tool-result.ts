@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BoundaryValue } from "../boundary.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
+import { isStringValue } from "../boundary.ts";
+import { runningExecSessionIds } from "./trace-sessions.ts";
 import { DEFAULT_CODE_MODE_OUTPUT_TOKENS, MAX_CODE_MODE_OUTPUT_TOKENS } from "./host-protocol.ts";
 import type {
   NotebookMemoryUsage,
@@ -147,7 +147,7 @@ export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: numb
     })
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
   output.unshift(
-    ...runningExecSessionGuidance(response.traces ?? []).map((text) => ({
+    ...runningExecSessionGuidance(response).map((text) => ({
       type: "text" as const,
       text,
     })),
@@ -180,7 +180,7 @@ function orderResponseContent(response: RuntimeResponse): OrderedResponseContent
     content.textSegments.push(text);
   };
   if (response.notebookMemory) pushText(formatNotebookMemory(response.notebookMemory));
-  for (const guidance of runningExecSessionGuidance(response.traces ?? [])) pushText(guidance);
+  for (const guidance of runningExecSessionGuidance(response)) pushText(guidance);
   for (const item of response.contentItems) {
     const piContent = toPiContent(item);
     if (!piContent) continue;
@@ -366,33 +366,13 @@ function formatBinaryBytes(bytes: number): string {
   return `${gib.toFixed(gib < 10 ? 1 : 0)} GiB`;
 }
 
-function runningExecSessionGuidance(traces: NonNullable<RuntimeResponse["traces"]>): string[] {
-  const sessionIds = new Set<number>();
-  for (const trace of traces) {
-    if (trace.status !== "done") continue;
-    const details = trace.result?.details;
-    const resultSessionId = numericSessionId(details);
-    if (trace.name === "exec_command" && resultSessionId !== undefined) {
-      sessionIds.add(resultSessionId);
-      continue;
-    }
-    if (trace.name !== "write_stdin") continue;
-    const inputSessionId = numericSessionId(trace.input);
-    if (inputSessionId === undefined) continue;
-    if (resultSessionId === undefined) sessionIds.delete(inputSessionId);
-    else sessionIds.add(resultSessionId);
-  }
-  return [...sessionIds].map(formatRunningExecSessionGuidance);
+function runningExecSessionGuidance(response: RuntimeResponse): string[] {
+  const ids = response.runningExecSessionIds ?? runningExecSessionIds(response.traces ?? []);
+  return ids.map(formatRunningExecSessionGuidance);
 }
 
 export function formatRunningExecSessionGuidance(sessionId: number): string {
   return `Session ${sessionId} still running. Resume near completion with tools.write_stdin and an appropriate yield_time_ms; do not use wait`;
-}
-
-function numericSessionId(value: BoundaryValue): number | undefined {
-  if (value && isObjectValue(value) && "session_id" in value && isNumberValue(value.session_id))
-    return value.session_id;
-  return undefined;
 }
 
 function toPiContent(
