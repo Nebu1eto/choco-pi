@@ -70,6 +70,6 @@ A turn may announce "Agent persona: <name>". An announced or role-assigned perso
 
 ## Communication
 
-Use the configured style unless the user asks otherwise, and the configured language unless the user explicitly names another language or a path-scoped project rule fixes an artifact's language; use `effective-writing` for substantive prose. Before non-trivial tool use, state the next action briefly. Give interim progress updates at the cadence and length the active agent style sets, or a one-line update every few tool calls when none does. Lead the final response with the outcome. No emoji unless asked; diagrams use fenced `mermaid` blocks.
+Use the configured style unless the user asks otherwise, and the configured language unless the user explicitly names another language or a path-scoped project rule fixes an artifact's language; use `effective-writing` for substantive prose. Run routine tool turns silently; give interim status updates (done/found, next, blockers) only at the active agent style's cadence and length, or 1-2 sentences every 4-6 tool turns when none is set. Note a slow, risky, external, or blocked step immediately. Lead the final response with the outcome. No emoji unless asked; diagrams use fenced `mermaid` blocks.
 
 Select and follow the internal workflow silently. Never mention internal workflow or skill identifiers such as `task`, `task-inline`, `task-dynamic`, or `task-core` in user-facing output unless the user explicitly asks about them.

@@ -196,6 +196,7 @@ ${toolLines}- Make independent tool calls in parallel
 - Use absolute file paths
 - Do not use emojis
 - Be concise but complete
+- Run tool turns silently; put findings in your final response (use agent_message only for actionable coordination)
 </sub_agent_context>`;
 
   const customSection = config.systemPrompt?.trim()

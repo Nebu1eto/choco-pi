@@ -581,12 +581,16 @@ test(
     assert.ok(explanatory);
     const balanced = byName.get("balanced");
     assert.equal(balanced?.source, "preset");
-    assert.ok(balanced?.body.includes("after roughly every 5 to 8 tool calls or at a milestone"));
-    assert.ok(balanced?.body.includes("2-4 sentence status update"));
+    assert.ok(balanced?.body.includes("Run routine intermediate tool turns silently."));
+    assert.ok(balanced?.body.includes("every 4 to 6 tool turns or at a phase change"));
+    assert.ok(balanced?.body.includes("2-3 sentence status update"));
+    assert.ok(!balanced?.body.includes("Keep other interim notes to one line."));
     const concise = byName.get("concise");
     assert.ok(balanced);
     assert.ok(concise);
-    assert.ok(concise?.body.includes("Keep every interim progress update to one line."));
+    assert.ok(concise?.body.includes("Run routine intermediate tool turns silently."));
+    assert.ok(concise?.body.includes("every 6 to 8 tool turns"));
+    assert.ok(explanatory.body.includes("every 4 to 6 tool turns"));
     for (const style of [balanced, concise, explanatory]) {
       assert.ok(style.body.includes("self-contained"), style.name);
     }
@@ -597,6 +601,7 @@ test("SYSTEM.md defers progress-update cadence to the style and keeps the langua
   const system = readFileSync(new URL("../profile/SYSTEM.md", import.meta.url), "utf8");
   assert.ok(!system.includes("Every few tool calls, give the user a one-line update"));
   assert.ok(!system.includes("Use the configured language/style unless overridden"));
+  assert.ok(!system.includes("Before non-trivial tool use, state the next action briefly."));
   assert.ok(
     system.includes(
       "the configured language unless the user explicitly names another language or a path-scoped project rule fixes an artifact's language",
@@ -604,10 +609,10 @@ test("SYSTEM.md defers progress-update cadence to the style and keeps the langua
   );
   assert.ok(
     system.includes(
-      "Give interim progress updates at the cadence and length the active agent style sets, or a one-line update every few tool calls when none does.",
+      "Run routine tool turns silently; give interim status updates (done/found, next, blockers) only at the active agent style's cadence and length, or 1-2 sentences every 4-6 tool turns when none is set.",
     ),
   );
-  assert.ok(system.includes("Before non-trivial tool use, state the next action briefly."));
+  assert.ok(system.includes("Note a slow, risky, external, or blocked step immediately."));
 });
 
 test("persona parsing trims and normalizes only known string values", () => {

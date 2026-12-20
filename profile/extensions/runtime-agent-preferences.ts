@@ -1,12 +1,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   AGENT_PREFERENCES_MARKER,
+  AGENT_STYLE_KEY,
   DAYBREAK_DEFAULT_KEY,
   DEFAULT_PERSONA,
   LANGUAGE_MESSAGE_TYPE,
   PERSONA_MESSAGE_TYPE,
   appendPersonaDefinitions,
   buildAgentPreferencesBlock,
+  effectiveStyleName,
   onAgentPreferenceChange,
   parseDaybreakPreference,
   readAgentPreferences,
@@ -18,6 +20,7 @@ import {
   type DaybreakPreference,
 } from "./lib/agent-preferences.ts";
 import { getDaybreakBridge } from "./lib/daybreak-state.ts";
+import { isSubagentSystemPrompt, StatusCadenceTracker } from "./lib/status-cadence.ts";
 
 export function reseedDaybreakDefault(sessionId: string, value: DaybreakPreference): void {
   const controller = getDaybreakBridge().get(sessionId);
@@ -26,8 +29,49 @@ export function reseedDaybreakDefault(sessionId: string, value: DaybreakPreferen
   controller.set(value, "default");
 }
 
+function registerStatusCadenceHooks(pi: ExtensionAPI, tracker: StatusCadenceTracker): void {
+  const reset = () => {
+    tracker.reset();
+  };
+  pi.on("session_compact", reset);
+  pi.on("session_tree", reset);
+  pi.on("agent_end", reset);
+  pi.on("message_end", (event) => {
+    tracker.observeMessageEnd(event.message);
+  });
+  pi.on("tool_result", (event) => {
+    const nudge = tracker.takeToolResultNudge({
+      toolCallId: event.toolCallId,
+      parentToolCallId: event.parentToolCallId,
+    });
+    if (nudge === undefined) return undefined;
+    const content = [...event.content, { type: "text" as const, text: `\n${nudge}` }];
+    return event.structuredContent !== undefined
+      ? { content, structuredContent: event.structuredContent }
+      : { content };
+  });
+}
+
+function registerLanguageReminderHook(
+  pi: ExtensionAPI,
+  readPreferences: () => Partial<AgentPreferences>,
+): void {
+  pi.on("before_agent_start", () => {
+    const language = readPreferences().language;
+    if (!language) return undefined;
+    return {
+      message: {
+        customType: LANGUAGE_MESSAGE_TYPE,
+        content: renderLanguageReminder(language),
+        display: false,
+      },
+    };
+  });
+}
+
 export default function runtimeAgentPreferences(pi: ExtensionAPI): void {
   let unsubscribeDaybreak: (() => void) | undefined;
+  const cadenceTracker = new StatusCadenceTracker();
   const readPreferences = (): Partial<AgentPreferences> => {
     try {
       return readAgentPreferences();
@@ -38,8 +82,13 @@ export default function runtimeAgentPreferences(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     unsubscribeDaybreak?.();
+    cadenceTracker.reset();
     const sessionId = ctx.sessionManager.getSessionId();
     unsubscribeDaybreak = onAgentPreferenceChange((change) => {
+      if (change.key === AGENT_STYLE_KEY) {
+        cadenceTracker.setStyle(effectiveStyleName(readPreferences().style));
+        return;
+      }
       if (change.key !== DAYBREAK_DEFAULT_KEY) return;
       const value = parseDaybreakPreference(change.value);
       if (value !== undefined) reseedDaybreakDefault(sessionId, value);
@@ -58,10 +107,15 @@ export default function runtimeAgentPreferences(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     unsubscribeDaybreak?.();
     unsubscribeDaybreak = undefined;
+    cadenceTracker.reset();
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     const preferences = readPreferences();
+    cadenceTracker.beginAgentRun({
+      styleName: effectiveStyleName(preferences.style),
+      isSubagent: isSubagentSystemPrompt(event.systemPrompt),
+    });
     const configured = preferences.persona ?? DEFAULT_PERSONA;
     const resolved =
       event.messageType === "user"
@@ -95,15 +149,6 @@ export default function runtimeAgentPreferences(pi: ExtensionAPI): void {
     return message ? { systemPrompt, message } : { systemPrompt };
   });
 
-  pi.on("before_agent_start", () => {
-    const language = readPreferences().language;
-    if (!language) return undefined;
-    return {
-      message: {
-        customType: LANGUAGE_MESSAGE_TYPE,
-        content: renderLanguageReminder(language),
-        display: false,
-      },
-    };
-  });
+  registerLanguageReminderHook(pi, readPreferences);
+  registerStatusCadenceHooks(pi, cadenceTracker);
 }
