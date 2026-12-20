@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { parseTextCheckpointDetails } from "../details.ts";
-import { isNonEmptyString } from "../guards.ts";
+import { hasProperty, isNonEmptyString } from "../guards.ts";
 import { BACKGROUND_COMPACTION_SYSTEM_PROMPT, buildFrozenPrefixPrompt } from "../prompt.ts";
 import { estimateTextTokens } from "../serialize.ts";
 import type { CompactionFileOperations, CompactionMessage, EntryIdRange } from "../types.ts";
@@ -22,7 +22,7 @@ import type {
   ProviderScope,
   ReasonCode,
 } from "./contract.ts";
-import { estimatePromptTokens, usageCalibration } from "./token-estimate.ts";
+import { estimatePromptTokens, messageChars, usageCalibration } from "./token-estimate.ts";
 
 const GOVERNING_REQUEST_MAX_CHARS = 8000;
 
@@ -33,9 +33,12 @@ export interface FreezeOptions {
   readonly keepRecentTokens: number;
   readonly maxKeepTokens?: number;
   readonly capturedAt: number;
+  readonly computePromptEstimate?: boolean;
 }
 
 export type ExactFreezeOptions = Omit<FreezeOptions, "keepRecentTokens" | "maxKeepTokens">;
+
+export type CutOptions = Pick<FreezeOptions, "keepRecentTokens" | "maxKeepTokens">;
 
 export interface PrefixSnapshot extends FrozenSnapshot {
   readonly firstKeptEntryId: string;
@@ -164,12 +167,29 @@ function visibleMessages(
   return visible;
 }
 
+export function projectEntryForCompaction(entry: SessionEntry): SessionEntry {
+  if (entry.type === "custom") {
+    if (!("data" in entry)) return entry;
+    return {
+      type: "custom",
+      id: entry.id,
+      parentId: entry.parentId,
+      timestamp: entry.timestamp,
+      customType: entry.customType,
+    };
+  }
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
+  if (!("details" in entry.message) || hasProperty(entry.message.details, "webRun")) return entry;
+  const { details: _details, ...message } = entry.message;
+  return { ...entry, message };
+}
+
 export function fingerprintEntries(entries: readonly SessionEntry[]): string {
   const hash = createHash("sha256");
   for (const entry of entries) {
     hash.update(entry.id);
     hash.update("\u0000");
-    hash.update(JSON.stringify(entry));
+    hash.update(JSON.stringify(projectEntryForCompaction(entry)));
     hash.update("\u0001");
   }
   return `sha256:${hash.digest("hex")}`;
@@ -194,6 +214,25 @@ function deepFreeze<T>(value: T): T {
     }
   }
   return value;
+}
+
+export function immutableSet(source: ReadonlySet<string>): Set<string> {
+  const values = new Set(source);
+  const refuseMutation = (): never => {
+    throw new Error("Frozen compaction file operations cannot be mutated");
+  };
+  Object.defineProperties(values, {
+    add: { value: refuseMutation },
+    delete: { value: refuseMutation },
+    clear: { value: refuseMutation },
+  });
+  return Object.freeze(values);
+}
+
+const canonicalSnapshots = new WeakSet<FrozenSnapshot>();
+
+export function isCanonicalSnapshot(snapshot: FrozenSnapshot): boolean {
+  return canonicalSnapshots.has(snapshot);
 }
 
 function addFileOp(
@@ -238,7 +277,7 @@ function toolCallIds(message: CompactionMessage): string[] {
   return message.content.flatMap((part) => (part.type === "toolCall" ? [part.id] : []));
 }
 
-interface PrefixReferences {
+export interface PrefixReferences {
   readonly entryIds: ReadonlySet<string>;
   readonly toolCallIds: ReadonlySet<string>;
 }
@@ -507,10 +546,43 @@ function resolveGoverningRequest(
   return governingFromDetails(entries[analysis.compactionIndex]);
 }
 
+export interface CutPlan {
+  readonly cutEntryId: string;
+  readonly entries: readonly SessionEntry[];
+  readonly analysis: BranchAnalysis;
+  readonly chosen: CutCandidate;
+  readonly governing: GoverningRequest | null;
+}
+
+function planOf(
+  entries: readonly SessionEntry[],
+  analysis: BranchAnalysis,
+  chosen: CutCandidate,
+  governing: GoverningRequest | null,
+): CutPlan | SnapshotRefusal {
+  const cutEntry = entries[chosen.cut];
+  if (!cutEntry || !entries[chosen.cut + 1]) {
+    return refuse("no-legal-cut", "no-legal-cut");
+  }
+  return { cutEntryId: cutEntry.id, entries, analysis, chosen, governing };
+}
+
+export function isCutRefusal(result: CutPlan | SnapshotRefusal): result is SnapshotRefusal {
+  return "ok" in result;
+}
+
 export function freezeSnapshot(
   entries: readonly SessionEntry[],
   options: FreezeOptions,
 ): PrefixSnapshot | SnapshotRefusal {
+  const plan = planSnapshot(entries, options);
+  return isCutRefusal(plan) ? plan : buildPlannedSnapshot(plan, options);
+}
+
+export function planSnapshot(
+  entries: readonly SessionEntry[],
+  options: CutOptions,
+): CutPlan | SnapshotRefusal {
   if (entries.length === 0) {
     return refuse("no-legal-cut", "empty-branch");
   }
@@ -556,7 +628,7 @@ export function freezeSnapshot(
       chosen = boundary;
     }
   }
-  return buildSnapshot(entries, analysis, chosen, governing, options);
+  return planOf(entries, analysis, chosen, governing);
 }
 
 export function freezeSnapshotAt(
@@ -564,10 +636,20 @@ export function freezeSnapshotAt(
   cutEntryId: string,
   options: ExactFreezeOptions,
 ): PrefixSnapshot | SnapshotRefusal {
+  const plan = planSnapshotAt(entries, cutEntryId);
+  return isCutRefusal(plan) ? plan : buildPlannedSnapshot(plan, options);
+}
+
+export function planSnapshotAt(
+  entries: readonly SessionEntry[],
+  cutEntryId: string,
+  reuse?: CutPlan,
+): CutPlan | SnapshotRefusal {
   if (entries.length === 0) {
     return refuse("no-legal-cut", "empty-branch");
   }
-  const chain = chainProblem(entries);
+  const reused = reuse?.entries === entries ? reuse : undefined;
+  const chain = reused === undefined ? chainProblem(entries) : undefined;
   if (chain) {
     return refuse("malformed", chain);
   }
@@ -575,7 +657,7 @@ export function freezeSnapshotAt(
   if (index < 0) {
     return refuse("no-legal-cut", "cut-not-on-branch");
   }
-  const analysis = analyzeBranch(entries);
+  const analysis = reused?.analysis ?? analyzeBranch(entries);
   const chosen = legalCutAt(entries, analysis, index);
   if (!chosen) {
     return refuse("no-legal-cut", "no-legal-cut");
@@ -587,22 +669,49 @@ export function freezeSnapshotAt(
       return refuse("no-legal-cut", "split-turn-without-governing-request");
     }
   }
-  return buildSnapshot(entries, analysis, chosen, governing, options);
+  return planOf(entries, analysis, chosen, governing);
 }
 
-function buildSnapshot(
-  entries: readonly SessionEntry[],
-  analysis: BranchAnalysis,
-  chosen: CutCandidate,
-  governing: GoverningRequest | null,
+function immutableFileOps(fileOps: CompactionFileOperations): CompactionFileOperations {
+  return {
+    read: immutableSet(fileOps.read),
+    written: immutableSet(fileOps.written),
+    edited: immutableSet(fileOps.edited),
+  };
+}
+
+function cheapPromptChars(range: readonly TaggedMessage[], previousSummary: string): number {
+  const rangeChars = range.reduce(
+    (sum, tagged) => sum + messageChars(tagged.message),
+    previousSummary.length,
+  );
+  return BACKGROUND_COMPACTION_SYSTEM_PROMPT.length + rangeChars;
+}
+
+function promptCharsOf(
+  base: FrozenSnapshot,
+  range: readonly TaggedMessage[],
+  previousSummary: string,
+  computePromptEstimate: boolean | undefined,
+): number {
+  if (computePromptEstimate === false) return cheapPromptChars(range, previousSummary);
+  const prompt = renderFrozenPrefixPrompt(base);
+  return prompt.system.length + prompt.promptText.length;
+}
+
+export function buildPlannedSnapshot(
+  plan: CutPlan,
   options: ExactFreezeOptions,
 ): PrefixSnapshot | SnapshotRefusal {
+  const { entries, analysis, chosen, governing } = plan;
   const cutEntry = entries[chosen.cut];
   const firstKept = entries[chosen.cut + 1];
   if (!cutEntry || !firstKept) {
     return refuse("no-legal-cut", "no-legal-cut");
   }
-  const prefix = deepFreeze(structuredClone(entries.slice(0, chosen.cut + 1)));
+  const prefix = deepFreeze(
+    structuredClone(entries.slice(0, chosen.cut + 1).map(projectEntryForCompaction)),
+  );
   const range = collectRange(prefix, analysis.keptStart, analysis.visible);
   const previous = prefix[analysis.compactionIndex];
   const previousTokens = previous?.type === "compaction" ? estimateTextTokens(previous.summary) : 0;
@@ -619,18 +728,14 @@ function buildSnapshot(
     entries: prefix,
     splitTurn: !chosen.turnBoundary,
     governingUserRequest: chosen.turnBoundary || !governing ? null : deepFreeze({ ...governing }),
-    fileOps: collectFileOps(range.map((tagged) => tagged.message)),
+    fileOps: immutableFileOps(collectFileOps(range.map((tagged) => tagged.message))),
     tokenEstimate: messageTokens(range.map((tagged) => tagged.message)) + previousTokens,
     capturedAt: options.capturedAt,
   };
-  const prompt = renderFrozenPrefixPrompt(base);
+  const previousSummary = previous?.type === "compaction" ? previous.summary : "";
   const estimate = estimatePromptTokens(
-    prompt.system.length + prompt.promptText.length,
-    usageCalibration({
-      entries: prefix,
-      range,
-      baseChars: previous?.type === "compaction" ? previous.summary.length : 0,
-    }),
+    promptCharsOf(base, range, previousSummary, options.computePromptEstimate),
+    usageCalibration({ entries: prefix, range, baseChars: previousSummary.length }),
   );
   const snapshot: PrefixSnapshot = {
     ...base,
@@ -638,7 +743,9 @@ function buildSnapshot(
     estimateSource: estimate.source,
     estimateRatio: estimate.ratio,
   };
-  return Object.freeze(snapshot);
+  Object.freeze(snapshot);
+  canonicalSnapshots.add(snapshot);
+  return snapshot;
 }
 
 export interface RenderedPrefixPrompt {
@@ -769,21 +876,46 @@ export function checkSnapshotLegality(snapshot: FrozenSnapshot): LegalityVerdict
   return { legal: true };
 }
 
+export interface PrefixVetDigest {
+  readonly cutEntryId: string;
+  readonly prefixLength: number;
+  readonly prefixFingerprint: string;
+  readonly firstKeptEntryId: string | undefined;
+  readonly references: PrefixReferences;
+}
+
+export function createPrefixVetDigest(snapshot: FrozenSnapshot): PrefixVetDigest {
+  return Object.freeze({
+    cutEntryId: snapshot.cutEntryId,
+    prefixLength: snapshot.entries.length,
+    prefixFingerprint: snapshot.prefixFingerprint,
+    firstKeptEntryId: readFirstKeptEntryId(snapshot),
+    references: prefixReferences(snapshot.entries),
+  });
+}
+
 export function findPrefixInvalidation(
   snapshot: FrozenSnapshot,
   branch: readonly SessionEntry[],
 ): ReasonCode | null {
-  const cutIndex = branch.findIndex((entry) => entry.id === snapshot.cutEntryId);
-  if (cutIndex !== snapshot.entries.length - 1) {
+  return findPrefixInvalidationForDigest(createPrefixVetDigest(snapshot), branch);
+}
+
+export function findPrefixInvalidationForDigest(
+  digest: PrefixVetDigest,
+  branch: readonly SessionEntry[],
+): ReasonCode | null {
+  const cutIndex = branch.findIndex((entry) => entry.id === digest.cutEntryId);
+  if (cutIndex !== digest.prefixLength - 1) {
     return "stale-prefix";
   }
-  if (fingerprintEntries(branch.slice(0, cutIndex + 1)) !== snapshot.prefixFingerprint) {
+  if (fingerprintEntries(branch.slice(0, cutIndex + 1)) !== digest.prefixFingerprint) {
     return "stale-prefix";
   }
-  if (branch[cutIndex + 1]?.id !== readFirstKeptEntryId(snapshot)) {
+  if (branch[cutIndex + 1]?.id !== digest.firstKeptEntryId) {
     return "stale-prefix";
   }
-  const touchesPrefix = prefixTouchScan(prefixReferences(snapshot.entries));
+  const touchesPrefix = prefixTouchScan(digest.references);
   for (const entry of branch.slice(cutIndex + 1)) {
     if (entry.type === "compaction") return "checkpoint-changed";
     if (touchesPrefix(entry)) return "stale-prefix";

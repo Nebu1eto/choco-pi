@@ -15,6 +15,7 @@ import {
   freezeSnapshotAt,
   isSnapshotRefusal,
   listLegalCuts,
+  projectEntryForCompaction,
   type FreezeOptions,
   type PrefixSnapshot,
 } from "../src/background/snapshot.ts";
@@ -263,7 +264,10 @@ test("representative transcript: every chosen cut is legal, exact on replay, and
     const cutIndex = branch.entries.findIndex((entry) => entry.id === result.cutEntryId);
     assert.equal(result.entries.length, cutIndex + 1);
     assert.equal(branch.entries[cutIndex + 1]?.id, result.firstKeptEntryId);
-    assert.deepEqual(result.entries, branch.entries.slice(0, cutIndex + 1));
+    assert.deepEqual(
+      result.entries,
+      branch.entries.slice(0, cutIndex + 1).map(projectEntryForCompaction),
+    );
     expectNoSplitToolGroup(branch.entries, cutIndex);
     assertExactReplay(branch.entries, result);
     assert.deepEqual(checkSnapshotLegality(result), { legal: true }, `keep ${keep}`);

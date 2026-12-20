@@ -13,8 +13,13 @@ import type {
   ReasonCode,
 } from "../contract.ts";
 import { resolveBackgroundLimits } from "../../budget.ts";
-import { cutFingerprint, renderFrozenPrefixPrompt } from "../snapshot.ts";
-import { buildRecord, fingerprintPrefix } from "../candidate-record.ts";
+import {
+  cutFingerprint,
+  isCanonicalSnapshot,
+  projectEntryForCompaction,
+  renderFrozenPrefixPrompt,
+} from "../snapshot.ts";
+import { buildRecord, fingerprintPrefix, scopesStrictlyEqual } from "../candidate-record.ts";
 import { CandidateMachine, isOutstanding } from "../state-machine.ts";
 import { processPreparationLimiter, waitUntil, type WorkSettlement } from "../scheduler.ts";
 import type {
@@ -29,6 +34,7 @@ import {
   RATE_LIMIT_REASONS,
   active,
   backendEnabled,
+  bindSnapshot,
   captureContext,
   cool,
   cooldownUntil,
@@ -38,6 +44,7 @@ import {
   frozenCopy,
   isStaleCause,
   ownerCurrent,
+  readProviderScope,
   refuseWhileCooling,
   remember,
   suppressed,
@@ -88,6 +95,29 @@ export function entriesThrough(
   return entries.slice(0, entries.findIndex((entry) => entry.id === cutEntryId) + 1);
 }
 
+export function projectedEntriesThrough(
+  entries: readonly SessionEntry[],
+  cutEntryId: string,
+): SessionEntry[] {
+  return entriesThrough(entries, cutEntryId).map(projectEntryForCompaction);
+}
+
+function reusableSelection(
+  state: CoordinatorState,
+  captured: SnapshotContext,
+  selected: FrozenSnapshot,
+): boolean {
+  return (
+    isCanonicalSnapshot(selected) &&
+    selected.ownerKey === state.ownerKey &&
+    selected.ownerGeneration === state.ownerGeneration &&
+    scopesStrictlyEqual(selected.providerScope, captured.providerScope) &&
+    selected.priorCheckpointId === (captured.latestCheckpoint?.id ?? null) &&
+    selected.priorCheckpointVersion === (captured.latestCheckpoint?.version ?? null) &&
+    selected.capturedAt === captured.capturedAt
+  );
+}
+
 function selectSnapshot(
   state: CoordinatorState,
   current: Candidate,
@@ -95,6 +125,10 @@ function selectSnapshot(
 ): FrozenSnapshot | undefined {
   const captured = { ...captureContext(state, current.backendId), participantEntryIds };
   current.branchKey = state.deps.port.getBranchKey();
+  if (current.scope !== undefined && !scopesStrictlyEqual(current.scope, captured.providerScope)) {
+    finish(state, current, "discarded-stale", "incompatible");
+    return undefined;
+  }
   const selected = state.deps.freezeSnapshot(captured);
   if (isRefused(selected)) {
     fail(state, current, { reason: "no-legal-cut", detail: selected.detail, cool: false });
@@ -105,18 +139,42 @@ function selectSnapshot(
     fail(state, current, { reason: failure, detail: "prefix-mismatch", cool: false });
     return undefined;
   }
-  const snapshot = frozenCopy({
-    ...selected,
-    entries: entriesThrough(captured.entries, selected.cutEntryId),
-    ownerKey: state.ownerKey,
-    ownerGeneration: state.ownerGeneration,
-    providerScope: captured.providerScope,
-    priorCheckpointId: captured.latestCheckpoint?.id ?? null,
-    priorCheckpointVersion: captured.latestCheckpoint?.version ?? null,
-    capturedAt: captured.capturedAt,
-  });
-  current.snapshot = snapshot;
+  const snapshot = reusableSelection(state, captured, selected)
+    ? selected
+    : frozenCopy({
+        ...selected,
+        entries: projectedEntriesThrough(captured.entries, selected.cutEntryId),
+        ownerKey: state.ownerKey,
+        ownerGeneration: state.ownerGeneration,
+        providerScope: captured.providerScope,
+        priorCheckpointId: captured.latestCheckpoint?.id ?? null,
+        priorCheckpointVersion: captured.latestCheckpoint?.version ?? null,
+        capturedAt: captured.capturedAt,
+      });
+  bindSnapshot(current, snapshot);
   return snapshot;
+}
+
+async function preflight(
+  state: CoordinatorState,
+  current: Candidate,
+  backend: Backend,
+): Promise<boolean> {
+  const scope = readProviderScope(state);
+  current.scope = scope;
+  if (refuseWhileCooling(state, current)) return false;
+  const capability = await backend.capability(scope);
+  if (!active(state, current)) return false;
+  if (!capability.supported) {
+    failAndCool(state, current, capability.reason);
+    return false;
+  }
+  const verdict = backend.preflight?.(scope);
+  if (verdict !== undefined && !verdict.legal) {
+    fail(state, current, { reason: verdict.reason, detail: verdict.detail, cool: false });
+    return false;
+  }
+  return true;
 }
 
 function effectiveLimits(state: CoordinatorState): {
@@ -196,7 +254,7 @@ function admitSnapshot(
   current: Candidate,
   snapshot: FrozenSnapshot,
 ): boolean {
-  if (!validate(state, current) || refuseWhileCooling(state, current)) return false;
+  if (!active(state, current) || refuseWhileCooling(state, current)) return false;
   return counterActive(state) || admitTokens(state, current, snapshot, { counted: undefined });
 }
 
@@ -208,8 +266,10 @@ async function prepare(
   if (!active(state, current)) return;
   const participantEntryIds = await runParticipants(state, current);
   if (!participantEntryIds) return;
+  if (!(await preflight(state, current, backend))) return;
   const snapshot = selectSnapshot(state, current, participantEntryIds);
   if (!snapshot || !admitSnapshot(state, current, snapshot)) return;
+  let dispatchedImmediately = false;
   const scheduled = processPreparationLimiter.submit({
     ownerKey: state.ownerKey,
     cap: state.settings.maxConcurrent,
@@ -217,8 +277,9 @@ async function prepare(
     headroom: state.deps.headroom?.() ?? 0,
     clock: state.clock,
     signal: current.abort.signal,
-    run: () => runPreparation(state, current, backend, snapshot),
+    run: () => runPreparation(state, current, backend, snapshot, !dispatchedImmediately),
   });
+  dispatchedImmediately = scheduled.started;
   if (!scheduled.accepted) {
     failAndCool(state, current, "quota");
     return;
@@ -242,16 +303,12 @@ async function runPreparation(
   current: Candidate,
   backend: Backend,
   snapshot: FrozenSnapshot,
+  queued: boolean,
 ): Promise<void> {
-  if (!validate(state, current) || refuseWhileCooling(state, current)) return;
+  const fresh = queued ? validate(state, current) : active(state, current);
+  if (!fresh || refuseWhileCooling(state, current)) return;
   current.machine.transition("preparing");
   current.startedAt = state.clock.now();
-  const capability = await backend.capability(snapshot.providerScope);
-  if (!validate(state, current)) return;
-  if (!capability.supported) {
-    failAndCool(state, current, capability.reason);
-    return;
-  }
   const legality = backend.isLegalCut(snapshot);
   if (!legality.legal) {
     fail(state, current, { reason: legality.reason, detail: legality.detail, cool: false });

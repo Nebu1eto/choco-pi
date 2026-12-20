@@ -32,6 +32,7 @@ interface Job {
 
 interface ScheduledWork {
   readonly accepted: boolean;
+  readonly started: boolean;
   readonly completed: Promise<WorkSettlement>;
 }
 
@@ -53,10 +54,10 @@ export class PreparationLimiter {
       this.active.has(options.ownerKey) ||
       this.queued.some((job) => job.ownerKey === options.ownerKey)
     ) {
-      return { accepted: false, completed: Promise.resolve({ ok: true }) };
+      return { accepted: false, started: false, completed: Promise.resolve({ ok: true }) };
     }
     if (options.signal.aborted || this.queued.length >= options.maxQueued) {
-      return { accepted: false, completed: Promise.resolve({ ok: true }) };
+      return { accepted: false, started: false, completed: Promise.resolve({ ok: true }) };
     }
     let finish: (result: WorkSettlement) => void = () => {};
     const completed = new Promise<WorkSettlement>((resolve) => {
@@ -87,7 +88,7 @@ export class PreparationLimiter {
     options.signal.addEventListener("abort", abort, { once: true });
     this.queued.push(job);
     this.pump();
-    return { accepted: true, completed };
+    return { accepted: true, started: this.active.get(options.ownerKey) === job, completed };
   }
 
   private pump(): void {

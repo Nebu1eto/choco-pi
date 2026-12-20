@@ -320,12 +320,12 @@ test("cut capture is detached and reused after foreground lineage disappears", a
   assert.deepEqual(backend.isLegalCut(unseen), {
     legal: false,
     reason: "no-legal-cut",
-    detail: "no_state",
+    detail: "no-state",
   });
   assert.deepEqual(await backend.prepare(unseen, setup.request()), {
     ok: false,
     reason: "no-legal-cut",
-    detail: "no_state",
+    detail: "no-state",
     retryable: false,
   });
   assert.equal(setup.fetchCalls(), 1);
@@ -337,11 +337,11 @@ test("incomplete canonical lineage fails closed before paid transport", async ()
   assert.deepEqual(backend.isLegalCut(setup.snapshot), {
     legal: false,
     reason: "no-legal-cut",
-    detail: "no_state",
+    detail: "no-state",
   });
   assert.deepEqual(await backend.prepare(setup.snapshot, setup.request()), {
     ok: false,
-    detail: "no_state",
+    detail: "no-state",
     reason: "no-legal-cut",
     retryable: false,
   });
@@ -691,9 +691,15 @@ test("lazy factory binds after construction; consumer attaches once and duplicat
   const factory = getRegistry().backendFactories.get("codex-native-v2");
   assert.ok(factory);
   const backend = await factory(setup.context);
+  const preflight = () => backend.preflight?.(setup.context.providerScope);
   assert.deepEqual(await backend.capability(setup.context.providerScope), {
     supported: false,
     reason: "unsupported",
+  });
+  assert.deepEqual(preflight(), {
+    legal: false,
+    reason: "no-legal-cut",
+    detail: "owner-changed",
   });
   const consumers = new Set<AdoptionConsumer>();
   const participants = new Set<PreSnapshotParticipant>();
@@ -731,6 +737,13 @@ test("lazy factory binds after construction; consumer attaches once and duplicat
   controller.begin(setup.binding.ctx);
   await controller.refresh(setup.binding.ctx);
   assert.deepEqual(await backend.capability(setup.context.providerScope), { supported: true });
+  assert.deepEqual(preflight(), {
+    legal: false,
+    reason: "no-legal-cut",
+    detail: "no-state",
+  });
+  await setup.seed();
+  assert.equal(preflight(), undefined);
   await backend.capability(setup.context.providerScope);
   assert.equal(consumers.size, 1);
   assert.equal(participants.size, 0);

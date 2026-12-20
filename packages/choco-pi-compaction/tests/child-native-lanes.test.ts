@@ -400,7 +400,7 @@ test("a Codex child whose Codex lane refuses the cut never prepares on the text 
       assert.equal(status.state, "failed", `attempt ${attempt}`);
       assert.equal(status.backendId, CODEX_BACKEND_SETTING_ID, `attempt ${attempt} stays on Codex`);
       assert.equal(status.reason, "no-legal-cut");
-      assert.equal(status.detail, "no_state", "the capture refuses before any provider response");
+      assert.equal(status.detail, "no-state", "the capture refuses before any provider response");
       candidates.add(status.candidateId);
     }
     assert.equal(candidates.size, 2, "the second attempt is a new Codex candidate");

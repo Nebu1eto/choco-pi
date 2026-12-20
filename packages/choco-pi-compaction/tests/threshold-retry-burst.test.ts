@@ -300,8 +300,8 @@ test("a refused cut is not retried at the same context position, even with no co
     assert.equal(lane.capabilityCalls, 1, "exactly one candidate for the burst");
     assert.deepEqual(
       records.map(({ route, reason, detail }) => ({ route, reason, detail })),
-      [{ route: "threshold", reason: "no-legal-cut", detail: "provider-error" }],
-      "the unowned refusal code is journaled as provider-error, once",
+      [{ route: "threshold", reason: "no-legal-cut", detail: "no-state" }],
+      "the Codex refusal code is journaled as its owned kebab-case reason, once",
     );
 
     appendAssistant(session, "BURST-D", 4);

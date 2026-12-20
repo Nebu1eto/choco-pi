@@ -172,17 +172,36 @@ export class StagedStoreManager {
     state.totalBytes = nextTotalBytes;
   }
 
-  /** Consumes and returns staged entries for `cellId`, or `undefined` if none were staged. */
-  takeCommitted(cellId: string): CodemodeStoreEntryData | undefined {
+  /** Reports whether `cellId` has staged writes or deletes awaiting commit. */
+  hasStaged(cellId: string): boolean {
+    const state = this.cells.get(cellId);
+    return state !== undefined && (state.sets.size > 0 || state.deletes.size > 0);
+  }
+
+  /**
+   * Consumes staged entries for `cellId`. When `existingStore` is given, writes that match its
+   * serialized value and deletes of absent keys are dropped. Returns `undefined` when nothing remains.
+   */
+  takeCommitted(
+    cellId: string,
+    existingStore?: Readonly<BoundaryRecord>,
+  ): CodemodeStoreEntryData | undefined {
     const state = this.cells.get(cellId);
     this.cells.delete(cellId);
-    if (!state || (state.sets.size === 0 && state.deletes.size === 0)) return undefined;
+    if (!state) return undefined;
     const set: BoundaryRecord = {};
+    let setCount = 0;
     for (const [key, entry] of state.sets) {
+      if (existingStore && isStoredUnchanged(existingStore, key, entry.serialized)) continue;
       const parsed: unknown = JSON.parse(entry.serialized);
       defineOwnProperty(set, key, parsed);
+      setCount += 1;
     }
-    return { set, delete: [...state.deletes] };
+    const deletes = [...state.deletes].filter(
+      (key) => !existingStore || Object.hasOwn(existingStore, key),
+    );
+    if (setCount === 0 && deletes.length === 0) return undefined;
+    return { set, delete: deletes };
   }
 
   /** Discards any staged writes for `cellId`. */
@@ -193,6 +212,19 @@ export class StagedStoreManager {
   /** Clears staged writes for all cells. */
   clear(): void {
     this.cells.clear();
+  }
+}
+
+function isStoredUnchanged(
+  existingStore: Readonly<BoundaryRecord>,
+  key: string,
+  serialized: string,
+): boolean {
+  if (!Object.hasOwn(existingStore, key)) return false;
+  try {
+    return stringifyJson(existingStore[key]) === serialized;
+  } catch {
+    return false;
   }
 }
 

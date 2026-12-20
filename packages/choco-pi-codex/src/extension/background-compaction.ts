@@ -43,6 +43,7 @@ import type {
   BackendFactoryContext,
   CoordinatorApi,
   FrozenSnapshot,
+  LegalityVerdict,
   ProviderScope,
 } from "../../../choco-pi-compaction/src/background/contract.ts";
 import {
@@ -52,6 +53,8 @@ import {
 } from "../../../choco-pi-compaction/src/background/registry.ts";
 import {
   buildCodexBackgroundReplay,
+  formatCodexRefusalDetail,
+  preflightCodexBackgroundCapture,
   resolveCodexBackgroundCapture,
   CODEX_BACKGROUND_BACKEND_ID,
   codexBackgroundAccountScope,
@@ -73,6 +76,13 @@ import { withLiveCtx } from "./live-context.ts";
 import { contextModel } from "../context-model.ts";
 
 export const codexBackgroundOwnerKey = ownerKeyFor;
+
+const OWNER_CHANGED = "owner-changed";
+const STALE_BINDING_VERDICT: LegalityVerdict = {
+  legal: false,
+  reason: "no-legal-cut",
+  detail: OWNER_CHANGED,
+};
 
 function isAdoptionSignal<T>(source: T): source is T & {
   readonly willAdopt: (sessionId: string, event: SessionBeforeCompactEvent) => Promise<boolean>;
@@ -311,6 +321,10 @@ export function registerCodexBackgroundFactory(enabled: boolean): boolean {
         Promise.resolve({ supported: false, reason: "unsupported" }),
       isLegalCut: (snapshot) =>
         resolve()?.isLegalCut(snapshot) ?? { legal: false, reason: "no-legal-cut" },
+      preflight: (scope) => {
+        const resolved = resolve();
+        return resolved === undefined ? STALE_BINDING_VERDICT : resolved.preflight?.(scope);
+      },
       prepare: (snapshot, request) =>
         resolve()?.prepare(snapshot, request) ??
         Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
@@ -389,7 +403,7 @@ function captureFrozenCut(
     snapshot.ownerKey !== context.ownerKey ||
     snapshot.ownerGeneration !== context.ownerGeneration
   )
-    return { refusal: "owner-changed" };
+    return { refusal: OWNER_CHANGED };
   const input = serializeActiveSessionToResponsesInput({
     model: binding.model,
     entries: [...snapshot.entries],
@@ -438,10 +452,25 @@ export function createCapturedCodexBackend(
       attachAdoptionConsumer(slot, context, binding);
       return native.capability(scope);
     },
+    preflight: (scope) => {
+      if (!binding.isCurrent()) return STALE_BINDING_VERDICT;
+      const refusal = preflightCodexBackgroundCapture({
+        sessionId: binding.sessionId,
+        providerScope: scope,
+        accountId: binding.accountId,
+      });
+      return refusal === undefined
+        ? undefined
+        : { legal: false, reason: "no-legal-cut", detail: formatCodexRefusalDetail(refusal) };
+    },
     isLegalCut: (snapshot) => {
       const augmented = capture(snapshot);
       return "refusal" in augmented
-        ? { legal: false, reason: "no-legal-cut", detail: augmented.refusal }
+        ? {
+            legal: false,
+            reason: "no-legal-cut",
+            detail: formatCodexRefusalDetail(augmented.refusal),
+          }
         : native.isLegalCut(augmented.snapshot);
     },
     prepare: (snapshot, request) => {
@@ -451,7 +480,7 @@ export function createCapturedCodexBackend(
             ok: false,
             reason: "no-legal-cut",
             retryable: false,
-            detail: augmented.refusal,
+            detail: formatCodexRefusalDetail(augmented.refusal),
           })
         : native.prepare(augmented.snapshot, request);
     },

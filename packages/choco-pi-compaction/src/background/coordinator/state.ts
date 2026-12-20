@@ -3,10 +3,13 @@ import type {
   CandidateFailure,
   FrozenSnapshot,
   PreparationRequest,
+  ProviderScope,
   ReasonCode,
+  SnapshotIdentity,
 } from "../contract.ts";
 import { isRuntimeRecord, isRuntimeArray, type RuntimeValue } from "../../guards.ts";
-import { revalidateIdentity } from "../candidate-record.ts";
+import { type IdentityComparison, revalidateIdentity } from "../candidate-record.ts";
+import { immutableSet } from "../snapshot.ts";
 import { isOutstanding } from "../state-machine.ts";
 import { type SchedulerClock } from "../scheduler.ts";
 import type {
@@ -46,19 +49,6 @@ function deepFreeze(value: RuntimeValue): void {
   for (const child of Object.values(value)) deepFreeze(child);
 }
 
-function immutableSet(source: ReadonlySet<string>): Set<string> {
-  const values = new Set(source);
-  const refuseMutation = (): never => {
-    throw new Error("Frozen compaction file operations cannot be mutated");
-  };
-  Object.defineProperties(values, {
-    add: { value: refuseMutation },
-    delete: { value: refuseMutation },
-    clear: { value: refuseMutation },
-  });
-  return Object.freeze(values);
-}
-
 export function frozenCopy(source: FrozenSnapshot): FrozenSnapshot {
   const copy: FrozenSnapshot = structuredClone({
     ...source,
@@ -78,6 +68,21 @@ export function frozenCopy(source: FrozenSnapshot): FrozenSnapshot {
   };
   deepFreeze(snapshot);
   return snapshot;
+}
+
+export function bindSnapshot(current: Candidate, snapshot: FrozenSnapshot): void {
+  const identity: SnapshotIdentity = {
+    cutEntryId: snapshot.cutEntryId,
+    prefixFingerprint: snapshot.prefixFingerprint,
+    priorCheckpointId: snapshot.priorCheckpointId,
+    priorCheckpointVersion: snapshot.priorCheckpointVersion,
+    ownerKey: snapshot.ownerKey,
+    ownerGeneration: snapshot.ownerGeneration,
+    providerScope: snapshot.providerScope,
+  };
+  current.identity = Object.freeze(identity);
+  current.tokenEstimate = snapshot.tokenEstimate;
+  current.scope = snapshot.providerScope;
 }
 
 export const PROCEED: CoordinatorArbitrationResult = { action: "proceed" };
@@ -290,7 +295,7 @@ export async function containStaleOwner<T>(
 export function captureContext(state: CoordinatorState, backendId: string): SnapshotContext {
   const { port } = state.deps;
   requireOwner(state);
-  const entries = structuredClone(port.getBranch());
+  const entries = [...port.getBranch()];
   requireOwner(state);
   const providerScope = structuredClone(port.getProviderScope());
   requireOwner(state);
@@ -308,13 +313,38 @@ export function captureContext(state: CoordinatorState, backendId: string): Snap
   };
 }
 
+export function readProviderScope(state: CoordinatorState): ProviderScope {
+  requireOwner(state);
+  const scope = structuredClone(state.deps.port.getProviderScope());
+  requireOwner(state);
+  return scope;
+}
+
+export function readIdentityComparison(state: CoordinatorState): IdentityComparison {
+  const { port } = state.deps;
+  requireOwner(state);
+  const entries = port.getBranch();
+  requireOwner(state);
+  const providerScope = port.getProviderScope();
+  requireOwner(state);
+  const latestCheckpoint = port.getLatestCompactionEntry();
+  requireOwner(state);
+  return {
+    ownerKey: state.ownerKey,
+    ownerGeneration: state.ownerGeneration,
+    entries,
+    providerScope,
+    latestCheckpoint,
+  };
+}
+
 export function validate(state: CoordinatorState, current: Candidate): boolean {
-  if (!active(state, current) || !current.snapshot) return false;
+  if (!active(state, current) || !current.identity) return false;
   if (state.deps.port.getBranchKey() !== current.branchKey) {
     finish(state, current, "discarded-stale", "stale-prefix");
     return false;
   }
-  const reason = revalidateIdentity(current.snapshot, captureContext(state, current.backendId));
+  const reason = revalidateIdentity(current.identity, readIdentityComparison(state));
   if (!reason) return true;
   finish(state, current, "discarded-stale", reason);
   return false;
@@ -325,7 +355,7 @@ export function backendEnabled(state: CoordinatorState, id: string): boolean {
 }
 
 function coolingKey(current: Candidate): string {
-  const scope = current.snapshot?.providerScope;
+  const scope = current.identity?.providerScope ?? current.scope;
   if (scope === undefined) return `${keyPart(current.backendId)}|no-scope`;
   return [
     keyPart(current.backendId),

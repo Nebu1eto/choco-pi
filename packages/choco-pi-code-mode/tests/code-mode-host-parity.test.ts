@@ -718,6 +718,61 @@ test("live host: deleting a persisted key across 3 cells and on exit() replays i
   assert.deepEqual(textOutputs(cell5), ["true"]);
 });
 
+test("live host: skips branch store replay without store() and commits only changed keys", async () => {
+  const branch: SessionEntry[] = [];
+  const committed: CodemodeStoreEntryData[] = [];
+  let branchReads = 0;
+  const context = (): ToolExecutionContext => ({
+    cwd: process.cwd(),
+    extensionContext: makeExtensionToolContext({
+      cwd: process.cwd(),
+      hasUI: false,
+      sessionManager: makeReadonlySessionManager({
+        getSessionId: () => "replay-session",
+        getBranch: () => {
+          branchReads += 1;
+          return [...branch];
+        },
+        getLeafId: () => (branch.length > 0 ? branch[branch.length - 1]!.id : null),
+      }),
+    }),
+    commitStoreEntries: (delta) => {
+      committed.push(delta);
+      appendStoreEntry(branch, delta);
+    },
+  });
+
+  const seeded = await client.execute(
+    ['store("k", { v: 1 });', 'store("j", 2);', 'return "seeded";'].join("\n"),
+    context(),
+  );
+  assert.equal(seeded.kind, "result");
+  assert.deepEqual(committed, [{ set: { k: { v: 1 }, j: 2 }, delete: [] }]);
+
+  branchReads = 0;
+  const plain = await client.execute("return 1 + 1;", context());
+  assert.equal(plain.kind, "result");
+  assert.equal(branchReads, 1);
+
+  branchReads = 0;
+  const unchanged = await client.execute(
+    ['store("k", { v: 1 });', 'store("missing", undefined);', 'return "same";'].join("\n"),
+    context(),
+  );
+  assert.equal(unchanged.kind, "result");
+  assert.equal(unchanged.errorText, undefined);
+  assert.equal(branchReads, 2);
+  assert.equal(committed.length, 1);
+
+  const changed = await client.execute(
+    ['store("k", { v: 1 });', 'store("j", 3);', 'store("k2", undefined);', "exit();"].join("\n"),
+    context(),
+  );
+  assert.equal(changed.kind, "result");
+  assert.deepEqual(committed.slice(1), [{ set: { j: 3 }, delete: [] }]);
+  assert.deepEqual(readCodemodeStore(branch), { k: { v: 1 }, j: 3 });
+});
+
 function customLeafEntry(id: string, parentId: string | null): SessionEntry {
   return {
     type: "custom",

@@ -29,6 +29,29 @@ type CanonicalSessionState = {
 const canonicalSessions = new Map<string, CanonicalSessionState>();
 const canonicalSessionLanes = new Map<string, CanonicalSessionLane>();
 
+export const MAX_CANONICAL_SESSIONS = 64;
+
+function refreshRecency<V>(entries: Map<string, V>, sessionId: string): void {
+  const value = entries.get(sessionId);
+  if (value === undefined) return;
+  entries.delete(sessionId);
+  entries.set(sessionId, value);
+}
+
+function evictOldest(entries: ReadonlyMap<string, unknown>): void {
+  while (entries.size > MAX_CANONICAL_SESSIONS) {
+    const oldest = entries.keys().next();
+    if (oldest.done === true) return;
+    canonicalSessions.delete(oldest.value);
+    canonicalSessionLanes.delete(oldest.value);
+  }
+}
+
+function evictBeyondCapacity(): void {
+  evictOldest(canonicalSessions);
+  evictOldest(canonicalSessionLanes);
+}
+
 function matchesLane(
   state: CanonicalSessionState,
   url: string,
@@ -99,6 +122,7 @@ export function recordCanonicalSessionResponse(args: {
 }): void {
   if (!args.sessionId) return;
   if (args.token && !canonicalSessionTokenMatches(args.sessionId, args.token)) return;
+  canonicalSessions.delete(args.sessionId);
   canonicalSessions.set(args.sessionId, {
     accountId: args.accountId,
     url: args.url,
@@ -108,6 +132,8 @@ export function recordCanonicalSessionResponse(args: {
     ),
     responseItems: structuredClone(args.responseItems),
   });
+  refreshRecency(canonicalSessionLanes, args.sessionId);
+  evictBeyondCapacity();
 }
 
 export function captureCanonicalSessionToken(
@@ -115,10 +141,14 @@ export function captureCanonicalSessionToken(
 ): CanonicalSessionToken | undefined {
   if (!sessionId) return undefined;
   let lane = canonicalSessionLanes.get(sessionId);
-  if (!lane) {
+  if (lane) {
+    refreshRecency(canonicalSessionLanes, sessionId);
+  } else {
     lane = { identity: Symbol(), requestSequence: 0 };
     canonicalSessionLanes.set(sessionId, lane);
   }
+  refreshRecency(canonicalSessions, sessionId);
+  evictBeyondCapacity();
   lane.requestSequence++;
   return {
     laneIdentity: lane.identity,
@@ -156,6 +186,19 @@ export function canonicalCompactionPromptInput(
 ): ProtocolValue[] | undefined {
   return resolveCanonicalCompactionPromptInput(sessionId, model, identity, reconstructedInput)
     .input;
+}
+
+export function preflightCanonicalCompactionState(
+  sessionId: string,
+  model: string,
+  identity: { readonly url: string; readonly accountId: string },
+): "no_state" | "model_mismatch" | "identity_mismatch" | undefined {
+  const state = canonicalSessions.get(sessionId);
+  if (!state) return "no_state";
+  if (state.requestBody.model !== model) return "model_mismatch";
+  if (state.url !== identity.url || state.accountId !== identity.accountId)
+    return "identity_mismatch";
+  return undefined;
 }
 
 interface CanonicalCompactionPromptResult {

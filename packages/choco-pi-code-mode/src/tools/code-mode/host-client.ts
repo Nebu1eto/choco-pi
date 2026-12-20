@@ -221,7 +221,14 @@ export class CodeModeHostClient {
           this.stagedStore.stage(cleaned.cellId, key, value);
         }
       }
-      const committed = this.stagedStore.takeCommitted(cleaned.cellId);
+      if (!this.stagedStore.hasStaged(cleaned.cellId)) {
+        this.stagedStore.discard(cleaned.cellId);
+        return cleaned;
+      }
+      const committed = this.stagedStore.takeCommitted(
+        cleaned.cellId,
+        readCurrentBranchStore(context),
+      );
       if (committed) context.commitStoreEntries?.(committed);
     } else {
       this.stagedStore.discard(cleaned.cellId);
@@ -322,6 +329,10 @@ function isStoreOwnerValid(
 }
 
 function readInitialBranchStore(context: ToolExecutionContext): BoundaryRecord {
+  return readCurrentBranchStore(context) ?? {};
+}
+
+function readCurrentBranchStore(context: ToolExecutionContext): BoundaryRecord | undefined {
   const branch = readBranchEntries(context);
-  return branch ? readBranchStore(branch) : {};
+  return branch ? readBranchStore(branch) : undefined;
 }

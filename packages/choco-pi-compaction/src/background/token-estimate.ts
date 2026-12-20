@@ -28,7 +28,7 @@ function promptTokens(usage: Usage): number {
   return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
-function messageChars(message: CompactionMessage): number {
+export function messageChars(message: CompactionMessage): number {
   return estimateTokens(message) * CHARS_PER_TOKEN;
 }
 

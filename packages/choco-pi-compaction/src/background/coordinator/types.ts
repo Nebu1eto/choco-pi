@@ -20,6 +20,7 @@ import type {
   PreSnapshotParticipant,
   ProviderScope,
   ReasonCode,
+  SnapshotIdentity,
   TokenCounter,
 } from "../contract.ts";
 import { type ModelBudget } from "../../budget.ts";
@@ -37,6 +38,7 @@ export interface SnapshotContext {
   readonly capturedAt: number;
   readonly participantEntryIds: readonly string[];
   readonly recoveryRecord?: CandidateRecord;
+  readonly recoveryEntries?: readonly SessionEntry[];
   readonly backendId: string;
 }
 
@@ -141,7 +143,9 @@ export interface Candidate {
   cutFingerprint?: string;
   attempt?: number;
   tokensAtTrigger?: number;
-  snapshot?: FrozenSnapshot;
+  identity?: SnapshotIdentity;
+  tokenEstimate?: number;
+  scope?: ProviderScope;
   branchKey?: string;
   checkpoint?: CandidateRecord["checkpoint"];
   startedAt?: number;

@@ -41,6 +41,7 @@ import type { ResponsesInputItem } from "./serializer.ts";
 import { isCanonicalCodexBaseUrl } from "../prompt/codex-model.ts";
 import {
   canonicalCompactionRequestBody,
+  preflightCanonicalCompactionState,
   resolveCanonicalCompactionPrefixInput,
 } from "../../providers/openai-codex/session-continuity.ts";
 import {
@@ -109,9 +110,8 @@ export function resolveCodexBackgroundCapture(args: {
 }): CodexCaptureResult {
   const { sessionId, providerScope, accountId, reconstructedInput } = args;
   if (!providerScope.baseUrl) return { ok: false, refusal: "no-base-url" };
-  if (!supportedScope(providerScope)) return { ok: false, refusal: "unsupported-scope" };
-  if (codexBackgroundAccountScope(accountId) !== providerScope.accountScope)
-    return { ok: false, refusal: "account-scope-mismatch" };
+  const scopeRefusal = scopeCaptureRefusal(providerScope, accountId);
+  if (scopeRefusal !== undefined) return { ok: false, refusal: scopeRefusal };
   const identity = { url: resolveCodexWebSocketUrl(providerScope.baseUrl), accountId };
   const resolved = resolveCanonicalCompactionPrefixInput(
     sessionId,
@@ -130,6 +130,35 @@ export function resolveCodexBackgroundCapture(args: {
   return isCodexBackgroundCapture(detached)
     ? { ok: true, capture: detached }
     : { ok: false, refusal: "capture-shape" };
+}
+
+function scopeCaptureRefusal(
+  providerScope: ProviderScope,
+  accountId: string,
+): CodexCaptureRefusal | undefined {
+  if (!supportedScope(providerScope)) return "unsupported-scope";
+  if (codexBackgroundAccountScope(accountId) !== providerScope.accountScope)
+    return "account-scope-mismatch";
+  return undefined;
+}
+
+export function preflightCodexBackgroundCapture(args: {
+  sessionId: string;
+  providerScope: ProviderScope;
+  accountId: string;
+}): CodexCaptureRefusal | undefined {
+  const { sessionId, providerScope, accountId } = args;
+  if (!providerScope.baseUrl) return "no-base-url";
+  const scopeRefusal = scopeCaptureRefusal(providerScope, accountId);
+  if (scopeRefusal !== undefined) return scopeRefusal;
+  return preflightCanonicalCompactionState(sessionId, providerScope.model, {
+    url: resolveCodexWebSocketUrl(providerScope.baseUrl),
+    accountId,
+  });
+}
+
+export function formatCodexRefusalDetail(refusal: string): string {
+  return refusal.replaceAll("_", "-");
 }
 
 export interface CodexBackgroundBackendOptions {

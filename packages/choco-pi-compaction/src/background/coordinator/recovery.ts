@@ -1,12 +1,14 @@
 import type { Backend, CandidateRecord, FrozenSnapshot, ReasonCode } from "../contract.ts";
 import { type CommittedCandidate } from "../adoption.ts";
-import { parseRecord, revalidateIdentity } from "../candidate-record.ts";
+import { parseRecord, revalidateIdentity, scopesStrictlyEqual } from "../candidate-record.ts";
+import { isCanonicalSnapshot } from "../snapshot.ts";
 import { isOutstanding } from "../state-machine.ts";
 import type { Candidate, CoordinatorState, SnapshotContext } from "./types.ts";
-import { entriesThrough, isRefused, newCandidate } from "./preparation.ts";
+import { entriesThrough, isRefused, newCandidate, projectedEntriesThrough } from "./preparation.ts";
 import {
   active,
   backendEnabled,
+  bindSnapshot,
   captureContext,
   finish,
   frozenCopy,
@@ -63,16 +65,39 @@ function recoveryContext(
   return { state, record, backend, captured, committed };
 }
 
+function matchesRecord(
+  state: CoordinatorState,
+  record: CandidateRecord,
+  selected: FrozenSnapshot,
+): boolean {
+  const { identity } = record;
+  return (
+    isCanonicalSnapshot(selected) &&
+    selected.prefixFingerprint === identity.prefixFingerprint &&
+    selected.priorCheckpointId === identity.priorCheckpointId &&
+    selected.priorCheckpointVersion === identity.priorCheckpointVersion &&
+    selected.ownerKey === identity.ownerKey &&
+    selected.ownerGeneration === state.ownerGeneration &&
+    scopesStrictlyEqual(selected.providerScope, identity.providerScope)
+  );
+}
+
 function recoverySnapshot(context: RecoveryContext): FrozenSnapshot | undefined {
   const { state, record, captured } = context;
   const entries = entriesThrough(captured.entries, record.identity.cutEntryId);
-  const selected = state.deps.freezeSnapshot({ ...captured, entries, recoveryRecord: record });
+  const selected = state.deps.freezeSnapshot({
+    ...captured,
+    entries,
+    recoveryRecord: record,
+    recoveryEntries: captured.entries,
+  });
   if (isRefused(selected) || selected.cutEntryId !== record.identity.cutEntryId) return undefined;
+  if (matchesRecord(state, record, selected)) return selected;
   return frozenCopy({
     ...selected,
     ...record.identity,
     ownerGeneration: state.ownerGeneration,
-    entries,
+    entries: projectedEntriesThrough(captured.entries, record.identity.cutEntryId),
   });
 }
 
@@ -118,7 +143,7 @@ async function recoverUncommitted(context: RecoveryContext): Promise<RecoverySte
     return "next";
   }
   const current = recoveredCandidate(context);
-  current.snapshot = snapshot;
+  bindSnapshot(current, snapshot);
   const capability = await context.backend.capability(snapshot.providerScope);
   if (!active(state, current) || !validate(state, current)) return "refused";
   if (!capability.supported) {

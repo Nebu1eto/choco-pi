@@ -1,4 +1,3 @@
-import type { FrozenSnapshot } from "../contract.ts";
 import { adoptionDraft, firstRetainedEntry, type CommittedCandidate } from "../adoption.ts";
 import { arbitrationIntent, type HostCompactionTrigger } from "../arbitration.ts";
 import { type WorkSettlement } from "../scheduler.ts";
@@ -73,7 +72,7 @@ export async function installCommitted(
 async function observeCommit(state: CoordinatorState, draftFinished: boolean): Promise<void> {
   const current = state.candidate;
   if (current?.machine.state !== "adopting" || !ownerCurrent(state)) return;
-  const fingerprint = current.snapshot?.prefixFingerprint;
+  const fingerprint = current.identity?.prefixFingerprint;
   if (!fingerprint) return;
   const committed = findCommit(state, current.id, fingerprint);
   if (!ownerCurrent(state)) return;
@@ -109,14 +108,14 @@ async function arbitrateAdopting(
 async function retainedEntryAfterCut(
   state: CoordinatorState,
   current: Candidate,
-  snapshot: FrozenSnapshot,
+  cutEntryId: string,
 ): Promise<string | undefined> {
   const { port } = state.deps;
-  let first = firstRetainedEntry(port.getBranch(), snapshot.cutEntryId);
+  let first = firstRetainedEntry(port.getBranch(), cutEntryId);
   if (!first) {
     await port.appendAnchor();
     if (!validate(state, current)) return undefined;
-    first = firstRetainedEntry(port.getBranch(), snapshot.cutEntryId);
+    first = firstRetainedEntry(port.getBranch(), cutEntryId);
   }
   if (first && port.getBranch().some((entry) => entry.id === first)) return first;
   finish(state, current, "discarded-stale", "stale-prefix");
@@ -129,15 +128,15 @@ async function proposeAdoption(
 ): Promise<CoordinatorArbitrationResult> {
   const checkpoint = current.checkpoint;
   if (!checkpoint || !validate(state, current)) return PROCEED;
-  const snapshot = current.snapshot;
-  if (!snapshot) return PROCEED;
-  const first = await retainedEntryAfterCut(state, current, snapshot);
+  const { identity, tokenEstimate } = current;
+  if (!identity || tokenEstimate === undefined) return PROCEED;
+  const first = await retainedEntryAfterCut(state, current, identity.cutEntryId);
   if (!first) return PROCEED;
   const draft = adoptionDraft(checkpoint, {
     firstKeptEntryId: first,
-    fingerprint: snapshot.prefixFingerprint,
+    fingerprint: identity.prefixFingerprint,
     ownerKey: state.ownerKey,
-    tokensBefore: snapshot.tokenEstimate,
+    tokensBefore: tokenEstimate,
   });
   current.machine.transition("adopting");
   state.deps.port.proposeDraft(draft);

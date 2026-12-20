@@ -21,7 +21,7 @@ export function fingerprintPrefix(
   return fingerprintEntries(entries.slice(0, cut + 1));
 }
 
-function scopesStrictlyEqual(left: ProviderScope, right: ProviderScope): boolean {
+export function scopesStrictlyEqual(left: ProviderScope, right: ProviderScope): boolean {
   return (
     left.provider === right.provider &&
     left.model === right.model &&
@@ -79,7 +79,7 @@ export function parseRecord(value: RuntimeValue): CandidateRecord | undefined {
   return isCandidateRecord(value) ? structuredClone(value) : undefined;
 }
 
-interface IdentityComparison {
+export interface IdentityComparison {
   readonly ownerKey: string;
   readonly ownerGeneration: number;
   readonly providerScope: ProviderScope;

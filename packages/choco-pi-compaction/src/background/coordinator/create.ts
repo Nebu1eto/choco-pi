@@ -45,8 +45,8 @@ function status(state: CoordinatorState): DetailedCoordinatorStatus {
     attempts: current.attempts,
     usage: current.checkpoint ? { ...current.checkpoint.usage } : undefined,
     estimatedReductionTokens:
-      current.checkpoint && current.snapshot
-        ? Math.max(0, current.snapshot.tokenEstimate - current.checkpoint.usage.output)
+      current.checkpoint && current.tokenEstimate !== undefined
+        ? Math.max(0, current.tokenEstimate - current.checkpoint.usage.output)
         : undefined,
     committedEntryId: current.committedEntryId,
     admission: current.admission,

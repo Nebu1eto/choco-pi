@@ -6,6 +6,7 @@ import type {
   ToolExecutionContext,
 } from "./types.ts";
 import { boundRuntimeToolResult, cloneTrace, sanitizeTraceInput } from "./trace-values.ts";
+import { budgetPersistedTraces } from "./trace-budget.ts";
 
 const MAX_TRACE_COUNT = 50;
 const MAX_TRACE_INPUT_CHARS = 16_384;
@@ -85,12 +86,14 @@ export class CodeModeTraceStore {
   }
 
   attach(response: RuntimeResponse): RuntimeResponse {
-    const traces = this.traces.get(response.cellId)?.map(cloneTrace);
-    const droppedTraceCount = this.droppedCounts.get(response.cellId) ?? 0;
+    const snapshot = this.traces.get(response.cellId)?.map(cloneTrace) ?? [];
+    const storedDroppedCount = this.droppedCounts.get(response.cellId) ?? 0;
     if (response.kind !== "yielded") this.delete(response.cellId);
-    if ((!traces || traces.length === 0) && droppedTraceCount === 0) return response;
+    const { traces, droppedTraceCount: budgetDroppedCount } = budgetPersistedTraces(snapshot);
+    const droppedTraceCount = storedDroppedCount + budgetDroppedCount;
+    if (traces.length === 0 && droppedTraceCount === 0) return response;
     const attached: RuntimeResponse = { ...response };
-    if (traces && traces.length > 0) attached.traces = traces;
+    if (traces.length > 0) attached.traces = traces;
     if (droppedTraceCount > 0) attached.droppedTraceCount = droppedTraceCount;
     return attached;
   }

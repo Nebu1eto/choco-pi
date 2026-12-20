@@ -123,6 +123,48 @@ test("StagedStoreManager stages per cell, commits, discards, and enforces limits
   }, /JSON-serializable/);
 });
 
+test("takeCommitted omits writes and deletes that would not change the existing branch store", () => {
+  const manager = new StagedStoreManager();
+  const existing = readBranchStore([
+    customEntry("s1", CODEMODE_STORE_ENTRY_TYPE, {
+      set: { same: { nested: [1, 2] }, other: "old", ["__proto__"]: 1 },
+      delete: [],
+    }),
+  ]);
+
+  assert.equal(manager.hasStaged("unchanged"), false);
+  manager.stage("unchanged", "same", { nested: [1, 2] });
+  manager.stage("unchanged", "__proto__", 1);
+  assert.equal(manager.hasStaged("unchanged"), true);
+  assert.equal(manager.takeCommitted("unchanged", existing), undefined);
+  assert.equal(manager.hasStaged("unchanged"), false);
+
+  manager.stage("absent-delete", "missing", undefined);
+  manager.stage("absent-delete", "toString", undefined);
+  assert.equal(manager.takeCommitted("absent-delete", existing), undefined);
+
+  manager.stage("one-changed", "same", { nested: [1, 2] });
+  manager.stage("one-changed", "other", "new");
+  assert.deepEqual(manager.takeCommitted("one-changed", existing), {
+    set: { other: "new" },
+    delete: [],
+  });
+
+  manager.stage("real-delete", "other", undefined);
+  manager.stage("real-delete", "missing", undefined);
+  assert.deepEqual(manager.takeCommitted("real-delete", existing), {
+    set: {},
+    delete: ["other"],
+  });
+
+  manager.stage("no-existing", "same", { nested: [1, 2] });
+  manager.stage("no-existing", "missing", undefined);
+  assert.deepEqual(manager.takeCommitted("no-existing"), {
+    set: { same: { nested: [1, 2] } },
+    delete: ["missing"],
+  });
+});
+
 test("storeBridgeToolDefinition validates input and stages into manager", async () => {
   const manager = new StagedStoreManager();
   const tool = storeBridgeToolDefinition(manager);

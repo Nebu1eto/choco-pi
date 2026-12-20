@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Container } from "@earendil-works/pi-tui";
+import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
+import { toCodeModeToolResult } from "../src/tools/code-mode/tool-result.ts";
+import {
+  MAX_PERSISTED_TRACE_CHARS,
+  TRACE_DETAILS_OMITTED,
+} from "../src/tools/code-mode/trace-budget.ts";
+import { renderTraceAndOutput } from "../src/tools/code-mode/trace-rendering.ts";
+import { CodeModeTraceStore } from "../src/tools/code-mode/trace-store.ts";
+import { cloneTrace } from "../src/tools/code-mode/trace-values.ts";
+import type { RuntimeResponse, RuntimeToolTrace } from "../src/tools/code-mode/types.ts";
+
+interface TraceSeed {
+  name: string;
+  input: unknown;
+  details: unknown;
+  status: "done" | "error";
+  error?: string;
+}
+
+function seedTraces(
+  store: CodeModeTraceStore,
+  cellId: string,
+  seeds: readonly TraceSeed[],
+): RuntimeToolTrace[] {
+  const started: RuntimeToolTrace[] = [];
+  for (const [index, seed] of seeds.entries()) {
+    const trace = store.start(cellId, `call-${index}`, seed.name, seed.input, `Label ${index}`);
+    trace.result = store.captureResult(cellId, trace, {
+      content: [
+        { type: "text", text: `${index}:`.padEnd(40_000, "t") },
+        { type: "image", data: "A".repeat(50_000), mimeType: "image/png" },
+      ],
+      details: seed.details,
+    });
+    trace.status = seed.status;
+    if (seed.error !== undefined) trace.error = seed.error;
+    started.push(trace);
+  }
+  return started;
+}
+
+function liveUpdateDetails(store: CodeModeTraceStore, cellId: string): string {
+  let details = "";
+  store.emitUpdate(cellId, {
+    cwd: "/tmp",
+    onUpdate: (update) => {
+      details = JSON.stringify(update.details);
+    },
+  });
+  return details;
+}
+
+function identity(trace: RuntimeToolTrace) {
+  return {
+    id: trace.id,
+    name: trace.name,
+    label: trace.label,
+    status: trace.status,
+    error: trace.error,
+  };
+}
+
+function renderTraces(traces: RuntimeToolTrace[]): string {
+  return renderTraceAndOutput(
+    traces,
+    0,
+    [],
+    new Container(),
+    false,
+    { expanded: true, isPartial: false },
+    plainTheme(),
+    { showImages: false },
+    new Map(),
+  )
+    .render(240)
+    .join("\n");
+}
+
+function largeSeeds(count: number): TraceSeed[] {
+  const seeds: TraceSeed[] = [
+    {
+      name: "exec_command",
+      input: { cmd: "c".repeat(20_000), description: "run server" },
+      details: { session_id: 7, output: "o".repeat(70_000) },
+      status: "done",
+    },
+    {
+      name: "write_stdin",
+      input: { session_id: 7, chars: "s".repeat(20_000) },
+      details: { session_id: 7, output: "w".repeat(70_000) },
+      status: "done",
+    },
+  ];
+  for (let index = seeds.length; index < count; index += 1) {
+    const failed = index % 3 === 0;
+    const seed: TraceSeed = {
+      name: `custom_tool_${index}`,
+      input: { query: "q".repeat(20_000) },
+      details: {
+        items: Array.from({ length: 200 }, (_, item) => ({ item, text: "d".repeat(500) })),
+      },
+      status: failed ? "error" : "done",
+    };
+    if (failed) seed.error = `failure ${index}`;
+    seeds.push(seed);
+  }
+  return seeds;
+}
+
+test("final attach bounds persisted traces while preserving identity, guidance, and content", () => {
+  const store = new CodeModeTraceStore();
+  const full = seedTraces(store, "cell", largeSeeds(20)).map(cloneTrace);
+  assert.ok(JSON.stringify(full).length > MAX_PERSISTED_TRACE_CHARS * 4);
+  const response: RuntimeResponse = {
+    kind: "result",
+    cellId: "cell",
+    contentItems: [{ type: "input_text", text: "model visible" }],
+  };
+  const attached = store.attach(response);
+  const traces = attached.traces ?? [];
+  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.equal(attached.droppedTraceCount, undefined);
+  assert.deepEqual(traces.map(identity), full.map(identity));
+  assert.equal(attached.contentItems, response.contentItems);
+  assert.deepEqual(traces[0]?.result?.details, { session_id: 7, omitted: TRACE_DETAILS_OMITTED });
+  assert.deepEqual(
+    toCodeModeToolResult(attached).content,
+    toCodeModeToolResult({ ...response, traces: full }).content,
+  );
+  assert.equal(toCodeModeToolResult(attached).content.length, 3);
+  const rendered = renderTraces(traces);
+  assert.match(rendered, /Label 19/);
+  assert.match(rendered, /failure 3/);
+  assert.doesNotMatch(rendered, /\[object Object\]/);
+  assert.equal(
+    store.attach({ kind: "result", cellId: "cell", contentItems: [] }).traces,
+    undefined,
+  );
+});
+
+test("yielded attach returns a bounded copy and keeps live traces intact", () => {
+  const store = new CodeModeTraceStore();
+  const before = seedTraces(store, "cell", largeSeeds(12)).map(cloneTrace);
+  const liveBefore = liveUpdateDetails(store, "cell");
+  assert.ok(liveBefore.length > MAX_PERSISTED_TRACE_CHARS * 2);
+  const yielded = store.attach({ kind: "yielded", cellId: "cell", contentItems: [] });
+  assert.ok(JSON.stringify(yielded.traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.deepEqual((yielded.traces ?? []).map(identity), before.map(identity));
+  assert.deepEqual(liveUpdateDetails(store, "cell"), liveBefore);
+  const final = store.attach({ kind: "result", cellId: "cell", contentItems: [] });
+  assert.ok(JSON.stringify(final.traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.deepEqual((final.traces ?? []).map(identity), before.map(identity));
+});
+
+test("worst-case cell with maxed traces and huge errors stays within the persisted budget", () => {
+  const store = new CodeModeTraceStore();
+  const seeds = Array.from({ length: 60 }, (_, index): TraceSeed => ({
+    name: `custom_tool_${index}`,
+    input: { query: "q".repeat(20_000), extra: Array.from({ length: 300 }, (_, item) => item) },
+    details: { text: "d".repeat(70_000) },
+    status: "error",
+    error: `error ${index} `.padEnd(100_000, "e"),
+  }));
+  const full = seedTraces(store, "cell", seeds).slice(-50).map(cloneTrace);
+  const attached = store.attach({ kind: "result", cellId: "cell", contentItems: [] });
+  const traces = attached.traces ?? [];
+  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+  assert.equal(traces.length, 50);
+  assert.equal(attached.droppedTraceCount, 10);
+  assert.deepEqual(
+    traces.map((trace) => [trace.id, trace.name, trace.label, trace.status]),
+    full.map((trace) => [trace.id, trace.name, trace.label, trace.status]),
+  );
+  for (const [index, trace] of traces.entries()) {
+    assert.ok(trace.error?.startsWith(`error ${index + 10} `));
+  }
+  assert.doesNotMatch(renderTraces(traces), /\[object Object\]/);
+});

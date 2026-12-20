@@ -142,6 +142,21 @@ export const REASONS = {
   sameRole: "same-role",
   openToolCall: "open-tool-call",
   outOfRange: "out-of-range",
+
+  noState: "no-state",
+  emptyCut: "empty-cut",
+  modelMismatch: "model-mismatch",
+  identityMismatch: "identity-mismatch",
+  inputShorterThanBaseline: "input-shorter-than-baseline",
+  requestPrefixMismatch: "request-prefix-mismatch",
+  responsePrefixMismatch: "response-prefix-mismatch",
+  notApplicable: "not-applicable",
+  noBaseUrl: "no-base-url",
+  unsupportedScope: "unsupported-scope",
+  accountScopeMismatch: "account-scope-mismatch",
+  noCanonicalBody: "no-canonical-body",
+  captureMalformed: "capture-shape",
+  illegalInputItem: "illegal-input-item",
 } as const;
 
 export type LaneReason = (typeof REASONS)[keyof typeof REASONS];
@@ -154,7 +169,9 @@ export function isOwnedReason(candidate: string): candidate is LaneReason {
 }
 
 export function ownedReasonOf(candidate: string): LaneReason {
-  return isOwnedReason(candidate) ? candidate : REASONS.providerError;
+  if (isOwnedReason(candidate)) return candidate;
+  const kebab = candidate.replaceAll("_", "-");
+  return isOwnedReason(kebab) ? kebab : REASONS.providerError;
 }
 
 const LaneReasonSchema = oneOf(OWNED_REASONS);

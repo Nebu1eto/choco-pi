@@ -43,12 +43,16 @@ import { isCompactionBackendEnabled } from "./backend-registry.ts";
 import { TEXT_BACKEND_ID } from "../background/text-backend-factory.ts";
 import { deliveredAdoptionsFor } from "../background/registry.ts";
 import {
+  buildPlannedSnapshot,
+  createPrefixVetDigest,
+  type CutPlan,
   type ExactFreezeOptions,
-  findPrefixInvalidation,
-  freezeSnapshot,
-  freezeSnapshotAt,
+  findPrefixInvalidationForDigest,
+  isCutRefusal,
   isSnapshotRefusal,
-  type PrefixSnapshot,
+  planSnapshot,
+  planSnapshotAt,
+  type PrefixVetDigest,
   type SnapshotRefusal,
 } from "../background/snapshot.ts";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
@@ -74,6 +78,12 @@ import type { BackgroundCompactionOptions, OwnerSpec } from "./owner-spec.ts";
 const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 
 const MAX_NATIVE_CUT_ATTEMPTS = 16;
+
+const MAX_CUT_REFUSAL_BACKOFF_MS = 15 * 60_000;
+
+const CUT_REFUSAL_REASONS: ReadonlySet<string> = new Set(["no-legal-cut", "incompatible"]);
+
+const PROGRESS_STATES: ReadonlySet<CandidateState> = new Set(["ready", "adopting", "installed"]);
 
 const OUTSTANDING: ReadonlySet<CandidateState> = new Set([
   "queued",
@@ -117,7 +127,10 @@ interface OwnerCoreState {
   readonly options: BackgroundCompactionOptions;
   readonly backendId: string | undefined;
   readonly backendIds: readonly string[];
-  readonly snapshots: Map<string, PrefixSnapshot>;
+  digest: PrefixVetDigest | undefined;
+  consecutiveCutRefusals: number;
+  lastCutRefusalLane: string | undefined;
+  lastCutRefusalCheckpoint: string | undefined;
   branchEpoch: number;
   lastLeaf: string | undefined;
   headroom: number;
@@ -147,7 +160,10 @@ export async function createOwnerCore(
     options,
     backendId,
     backendIds: [...backends.keys()],
-    snapshots: new Map(),
+    digest: undefined,
+    consecutiveCutRefusals: 0,
+    lastCutRefusalLane: undefined,
+    lastCutRefusalCheckpoint: undefined,
     branchEpoch: 0,
     lastLeaf: undefined,
     headroom: 0,
@@ -176,6 +192,7 @@ export async function createOwnerCore(
     modelBudget: ownerModelBudget(spec),
     tokenCounter: ownerTokenCounter(spec, options),
     onCandidateFailure: (failure) => {
+      state.digest = undefined;
       journalCandidateFailure(state, failure);
     },
     cutSalt: (backendId) => cutSaltOf(state, backendId),
@@ -317,6 +334,7 @@ function assembleCore(
   backendIds: readonly string[],
 ): OwnerCore {
   const spec = state.spec;
+  const proposals = new Map<string, AdoptionRoute>();
   return {
     ownerKey: spec.ownerKey,
     sessionId: spec.sessionId,
@@ -327,7 +345,7 @@ function assembleCore(
     anthropicDisabled: () => spec.anthropicDisabled(),
     opaqueBlock: (backendId) =>
       opaqueBlockFor(spec.sessionId, spec.sessionManager.getBranch(), backendId),
-    proposals: new Map(),
+    proposals,
     bumpBranch: () => {
       state.branchEpoch += 1;
     },
@@ -339,7 +357,8 @@ function assembleCore(
     dispose: () => {
       coordinator.invalidate("disposed");
       coordinator.dispose();
-      state.snapshots.clear();
+      state.digest = undefined;
+      proposals.clear();
     },
   };
 }
@@ -383,47 +402,40 @@ function exactFreezeOptions(state: OwnerCoreState, context: SnapshotContext): Ex
     ownerGeneration: state.spec.ownerGeneration,
     providerScope: context.providerScope,
     capturedAt: context.capturedAt,
+    computePromptEstimate: context.backendId === TEXT_BACKEND_ID,
   };
 }
 
-function freezeAt(
-  state: OwnerCoreState,
+function planAt(
   entries: readonly SessionEntry[],
   cutEntryId: string,
-  context: SnapshotContext,
-): PrefixSnapshot | undefined {
-  const result = freezeSnapshotAt(entries, cutEntryId, exactFreezeOptions(state, context));
-  return isSnapshotRefusal(result) || result.cutEntryId !== cutEntryId ? undefined : result;
+  reuse?: CutPlan,
+): CutPlan | undefined {
+  const result = planSnapshotAt(entries, cutEntryId, reuse);
+  return isCutRefusal(result) || result.cutEntryId !== cutEntryId ? undefined : result;
 }
 
 function freeze(state: OwnerCoreState, context: SnapshotContext): FrozenSnapshot | SnapshotRefused {
   if (opaqueBlockFor(state.spec.sessionId, context.entries, context.backendId) !== undefined) {
     return { refused: true, detail: REASONS.opaqueCheckpoint };
   }
+  state.digest = undefined;
   const record = context.recoveryRecord;
-  const selected =
+  const plan =
     record === undefined
-      ? freezeFresh(state, context)
-      : (freezeAt(
-          state,
-          state.spec.sessionManager.getBranch(),
-          record.identity.cutEntryId,
-          context,
-        ) ?? refusedCut("no-legal-cut", false));
+      ? planFresh(state, context)
+      : (planAt(context.recoveryEntries ?? context.entries, record.identity.cutEntryId) ??
+        refusedCut("no-legal-cut", false));
+  if (isCutRefusal(plan)) return { refused: true, detail: plan.detail };
+  const selected = buildPlannedSnapshot(plan, exactFreezeOptions(state, context));
   if (isSnapshotRefusal(selected)) return { refused: true, detail: selected.detail };
-  state.snapshots.set(selected.prefixFingerprint, selected);
+  state.digest = createPrefixVetDigest(selected);
   return selected;
 }
 
-function freezeFresh(
-  state: OwnerCoreState,
-  context: SnapshotContext,
-): PrefixSnapshot | SnapshotRefusal {
-  const base = freezeSnapshot(context.entries, {
-    ...exactFreezeOptions(state, context),
-    keepRecentTokens: keepRecentTokens(state.spec),
-  });
-  if (isSnapshotRefusal(base)) return base;
+function planFresh(state: OwnerCoreState, context: SnapshotContext): CutPlan | SnapshotRefusal {
+  const base = planSnapshot(context.entries, { keepRecentTokens: keepRecentTokens(state.spec) });
+  if (isCutRefusal(base)) return base;
   if (context.backendId === ANTHROPIC_BACKEND_ID) return legalAnthropicCut(state, base, context);
   if (context.backendId === XAI_BACKEND_ID) return legalXaiCut(state, base, context);
   return base;
@@ -431,9 +443,9 @@ function freezeFresh(
 
 function legalAnthropicCut(
   state: OwnerCoreState,
-  base: PrefixSnapshot,
+  base: CutPlan,
   context: SnapshotContext,
-): PrefixSnapshot | SnapshotRefusal {
+): CutPlan | SnapshotRefusal {
   const capture = selectCapture(
     capturesFor(state.spec.sessionId),
     base.cutEntryId,
@@ -446,7 +458,7 @@ function legalAnthropicCut(
   let attempts = 0;
   for (const legal of legalCuts) {
     if (legal === base.cutEntryId) return base;
-    const exact = freezeAt(state, context.entries, legal, context);
+    const exact = planAt(context.entries, legal, base);
     if (exact !== undefined) return exact;
     attempts += 1;
     if (attempts >= MAX_NATIVE_CUT_ATTEMPTS) break;
@@ -488,9 +500,9 @@ function newestLegalXaiCutEntry(
 
 function legalXaiCut(
   state: OwnerCoreState,
-  base: PrefixSnapshot,
+  base: CutPlan,
   context: SnapshotContext,
-): PrefixSnapshot | SnapshotRefusal {
+): CutPlan | SnapshotRefusal {
   const capture = selectXaiCapture(
     xaiCapturesFor(state.spec.sessionId),
     base.cutEntryId,
@@ -502,7 +514,7 @@ function legalXaiCut(
   });
   if (legal === "defer") return refusedCut("no-legal-cut", true);
   if (legal === base.cutEntryId) return base;
-  const exact = freezeAt(state, context.entries, legal, context);
+  const exact = planAt(context.entries, legal, base);
   if (exact !== undefined) return exact;
   return refusedCut("cut-not-reproducible", true);
 }
@@ -519,7 +531,10 @@ function recordUsage(state: OwnerCoreState, contextWindow: number, tokens: numbe
   const trigger = Math.max(1, contextWindow - settings.reserveTokens);
   state.headroom = Math.max(0, trigger - tokens);
   const ratio = tokens / trigger;
-  if (ratio < settings.prepareAt - settings.hysteresis) state.armed = true;
+  if (ratio < settings.prepareAt - settings.hysteresis) {
+    state.armed = true;
+    state.consecutiveCutRefusals = 0;
+  }
   return ratio;
 }
 
@@ -552,6 +567,7 @@ function observeUsage(
   if (usage.tokens === null) return;
   const ratio = recordUsage(state, usage.contextWindow, usage.tokens);
   const status = coordinator.status();
+  if (PROGRESS_STATES.has(status.state)) state.consecutiveCutRefusals = 0;
   rearmAfterFailure(state, status);
   if (!readyForThreshold(state, status, ratio)) return;
   const anthropicDisabled = state.spec.anthropicDisabled();
@@ -660,8 +676,27 @@ function rearmAfterFailure(state: OwnerCoreState, status: DetailedCoordinatorSta
   state.lastRequested = undefined;
   const failed = status.state === "failed";
   const retryAfterMs = failed ? (status.retryAfterMs ?? 0) : 0;
-  state.retryAfter = now(state) + Math.max(state.spec.settings.cooldownMs, retryAfterMs);
+  const cutRefused =
+    failed && status.reason !== undefined && CUT_REFUSAL_REASONS.has(status.reason);
+  const cooldownMs = cutRefused
+    ? cutRefusalCooldown(state, status.backendId)
+    : state.spec.settings.cooldownMs;
+  state.retryAfter = now(state) + Math.max(cooldownMs, retryAfterMs);
   if (failed) barRequestedLane(state, ownerInvariantUnsupported(status));
+}
+
+function cutRefusalCooldown(state: OwnerCoreState, lane: string | undefined): number {
+  const checkpoint = latestCompactionOf(state.spec.sessionManager.getBranch())?.id;
+  if (state.lastCutRefusalLane !== lane || state.lastCutRefusalCheckpoint !== checkpoint) {
+    state.consecutiveCutRefusals = 0;
+  }
+  state.lastCutRefusalLane = lane;
+  state.lastCutRefusalCheckpoint = checkpoint;
+  state.consecutiveCutRefusals += 1;
+  const base = state.spec.settings.cooldownMs;
+  const refusals = state.consecutiveCutRefusals;
+  if (refusals <= 1) return base;
+  return Math.max(base, Math.min(base * 2 ** (refusals - 1), MAX_CUT_REFUSAL_BACKOFF_MS));
 }
 
 function ownerInvariantUnsupported(status: DetailedCoordinatorStatus): boolean {
@@ -751,8 +786,9 @@ function vetDraft(
 ): boolean {
   const identity = readAdoptionIdentity(draft);
   if (identity === undefined || identity.ownerKey !== state.spec.ownerKey) return false;
-  const snapshot = state.snapshots.get(identity.prefixFingerprint);
-  if (snapshot === undefined || findPrefixInvalidation(snapshot, branch) !== null) return false;
+  const digest = state.digest;
+  if (digest === undefined || digest.prefixFingerprint !== identity.prefixFingerprint) return false;
+  if (findPrefixInvalidationForDigest(digest, branch) !== null) return false;
   const first = draft.firstKeptEntryId;
   return first !== null && branch.some((entry) => entry.id === first);
 }
