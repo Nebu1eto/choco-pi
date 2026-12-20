@@ -190,7 +190,12 @@ function effectiveLimits(state: CoordinatorState): {
 }
 
 function counterActive(state: CoordinatorState): boolean {
-  return state.settings.countTokens && state.deps.tokenCounter !== undefined;
+  const hook = state.deps.tokenCounter;
+  return (
+    state.settings.countTokens &&
+    hook !== undefined &&
+    (hook.counter.canCount?.(hook.model) ?? true)
+  );
 }
 
 interface PromptCount {
@@ -265,8 +270,9 @@ async function prepare(
 ): Promise<void> {
   if (!active(state, current)) return;
   const participantEntryIds = await runParticipants(state, current);
-  if (!participantEntryIds) return;
+  if (!active(state, current) || !participantEntryIds) return;
   if (!(await preflight(state, current, backend))) return;
+  if (!active(state, current)) return;
   const snapshot = selectSnapshot(state, current, participantEntryIds);
   if (!snapshot || !admitSnapshot(state, current, snapshot)) return;
   const scheduled = processPreparationLimiter.submit({
@@ -310,7 +316,7 @@ async function runPreparation(
     fail(state, current, { reason: legality.reason, detail: legality.detail, cool: false });
     return;
   }
-  if (counterActive(state)) {
+  if (current.admission === undefined) {
     const count = await countPromptTokens(state, current, snapshot);
     if (!validate(state, current)) return;
     if (!admitTokens(state, current, snapshot, count)) return;

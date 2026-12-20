@@ -163,6 +163,7 @@ test("synthetic: a count is returned from the Anthropic-compatible endpoint", as
   const stub = stubFetch(json({ input_tokens: 117_875 }));
   const counter = createProviderTokenCounter({ registry: registry("syn-key"), fetch: stub.fetch });
   const notes: string[] = [];
+  assert.equal(counter.canCount?.(SYNTHETIC), true);
   assert.equal(await counter.countTokens(input(SYNTHETIC, notes)), 117_875);
   assert.deepEqual(notes, []);
   assert.equal(stub.calls.length, 1);
@@ -236,6 +237,7 @@ test("anthropic: counts with x-api-key and anthropic-version", async () => {
     fetch: stub.fetch,
   });
   const notes: string[] = [];
+  assert.equal(counter.canCount?.(ANTHROPIC), true);
   assert.equal(await counter.countTokens(input(ANTHROPIC, notes)), 9_001);
   const call = stub.calls[0];
   assert.equal(call?.url, "https://api.anthropic.com/v1/messages/count_tokens");
@@ -281,6 +283,7 @@ test("google (Antigravity): counting is off unless the env flag is 1 at creation
     const off = createProviderTokenCounter({ registry: auth, fetch: stub.fetch });
     const notes: string[] = [];
     process.env[ANTIGRAVITY_COUNT_TOKENS_ENV] = "1";
+    assert.equal(off.canCount?.(ANTIGRAVITY), false);
     assert.equal(await off.countTokens(input(ANTIGRAVITY, notes)), undefined);
     assert.equal(stub.calls.length, 0);
     assert.equal(auth.calls, 0, "no credential is resolved while off");
@@ -293,6 +296,7 @@ test("google (Antigravity): counting is off unless the env flag is 1 at creation
 
     process.env[ANTIGRAVITY_COUNT_TOKENS_ENV] = "1";
     const on = createProviderTokenCounter({ registry: auth, fetch: stub.fetch });
+    assert.equal(on.canCount?.(ANTIGRAVITY), true);
     assert.equal(await on.countTokens(input(ANTIGRAVITY, [])), 1);
     assert.equal(stub.calls.length, 1);
   } finally {

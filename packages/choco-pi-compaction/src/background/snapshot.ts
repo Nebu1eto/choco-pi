@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import type { JsonValue } from "@earendil-works/pi-ai";
 import {
   buildSessionProjection,
   type CompactionEntry,
@@ -167,6 +168,10 @@ function visibleMessages(
   return visible;
 }
 
+function hasWebRun(details: JsonValue | undefined): details is { readonly webRun: JsonValue } {
+  return hasProperty(details, "webRun");
+}
+
 export function projectEntryForCompaction(entry: SessionEntry): SessionEntry {
   if (entry.type === "custom") {
     if (!("data" in entry)) return entry;
@@ -179,7 +184,14 @@ export function projectEntryForCompaction(entry: SessionEntry): SessionEntry {
     };
   }
   if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
-  if (!("details" in entry.message) || hasProperty(entry.message.details, "webRun")) return entry;
+  if (!("details" in entry.message)) return entry;
+  const details = entry.message.details;
+  if (hasWebRun(details)) {
+    return {
+      ...entry,
+      message: { ...entry.message, details: { webRun: details.webRun } },
+    };
+  }
   const { details: _details, ...message } = entry.message;
   return { ...entry, message };
 }

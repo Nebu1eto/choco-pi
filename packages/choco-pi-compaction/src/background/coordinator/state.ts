@@ -164,6 +164,7 @@ export function fail(
     readonly retryAfterMs?: number;
   },
 ): void {
+  if (!isOutstanding(current.machine.state)) return;
   current.detail = failure.detail;
   current.retryAfterMs = failure.retryAfterMs;
   if (failure.reason === "no-legal-cut" && failure.retryAfterMs === undefined)

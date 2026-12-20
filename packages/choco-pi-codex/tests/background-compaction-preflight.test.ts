@@ -381,7 +381,6 @@ test("snapshot payload stripping keeps the Codex canonical prefix identical", as
   assert.equal(results.length, 2, "the cut covers both tool results");
   assert.equal("details" in (results[0] ?? {}), false, "trace-only details are stripped");
   assert.deepEqual(results[1]?.details, {
-    traces: "w".repeat(10_000),
     webRun: { encrypted_output: "SYNTHETIC-SEALED-OUTPUT" },
   });
   const store = snapshot.entries.find((entry) => entry.type === "custom");

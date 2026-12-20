@@ -13,12 +13,14 @@ import {
 
 import type { ChildCoordinatorContext } from "../../choco-pi-subagents/src/child-compaction-bridge.ts";
 import {
+  type AppendRecord,
   type Backend,
   type CapabilityVerdict,
   DEFAULT_BACKGROUND_COMPACTION_SETTINGS,
   type FrozenSnapshot,
   type LegalityVerdict,
   type ProviderScope,
+  type TokenCounter,
 } from "../src/background/contract.ts";
 import { createCoordinator } from "../src/background/coordinator.ts";
 import { ownedReasonOf } from "../src/background/lane-journal.ts";
@@ -32,8 +34,8 @@ import {
   freezeSnapshot,
   isSnapshotRefusal,
   type PrefixSnapshot,
-  projectEntryForCompaction,
 } from "../src/background/snapshot.ts";
+import { ownerTokenCounter } from "../src/background-host/backends.ts";
 import { childOwnerSpec, type ChildSpecRuntime } from "../src/background-host/child-provider.ts";
 import { createOwnerCore, type OwnerCore } from "../src/background-host/owner-core.ts";
 import type { CompactionSessionState } from "../src/session-state.ts";
@@ -370,9 +372,14 @@ test("a refused cut costs at most one prefix clone; capability and preflight ref
 });
 
 function prefixCoordinator(
-  backend: FakeBackend,
+  backend: Backend,
   entries: SessionEntry[],
-  options?: { afterFreeze: () => void; countTokens: () => Promise<number> },
+  options?: {
+    afterFreeze?: () => void;
+    refuseCut?: () => void;
+    counter?: TokenCounter;
+    appendRecord?: AppendRecord;
+  },
 ) {
   return createCoordinator({
     ownerKey: "clone-owner",
@@ -389,11 +396,18 @@ function prefixCoordinator(
       findCommittedCandidate: () => undefined,
     },
     backends: new Map([[backend.id, backend]]),
-    appendRecord: () => {},
-    settings: { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, countTokens: options !== undefined },
-    tokenCounter: options && { model: CODEX, counter: { countTokens: options.countTokens } },
+    appendRecord: options?.appendRecord ?? (() => {}),
+    settings: {
+      ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS,
+      countTokens: options?.counter !== undefined,
+    },
+    tokenCounter: options?.counter && { model: CODEX, counter: options.counter },
     createCandidateId: () => "candidate-1",
     freezeSnapshot: (context) => {
+      if (options?.refuseCut) {
+        options.refuseCut();
+        return { refused: true, detail: "no-legal-cut" };
+      }
       const selected = freezeSnapshot(context.entries, {
         ownerKey: context.ownerKey,
         ownerGeneration: context.ownerGeneration,
@@ -402,11 +416,82 @@ function prefixCoordinator(
         keepRecentTokens: 0,
       });
       if (isSnapshotRefusal(selected)) return { refused: true, detail: selected.detail };
-      if (options) queueMicrotask(options.afterFreeze);
+      if (options?.afterFreeze) queueMicrotask(options.afterFreeze);
       return selected;
     },
   });
 }
+
+for (const phase of ["preflight", "freeze"]) {
+  test(`cancel during ${phase} leaves the unchanged branch eligible for retry`, async () => {
+    let freezes = 0;
+    class CancelingBackend extends FakeBackend {
+      preflight(): LegalityVerdict {
+        if (phase === "preflight") {
+          queueMicrotask(() => {
+            coordinator.cancel();
+          });
+        }
+        return { legal: true };
+      }
+    }
+    const coordinator = prefixCoordinator(new CancelingBackend(), seededToolPairs(1, 1), {
+      refuseCut: () => {
+        freezes++;
+        if (phase === "freeze") coordinator.cancel();
+      },
+    });
+    try {
+      const request = { trigger: "threshold" } as const;
+      assert.equal((await coordinator.requestPreparation(request)).accepted, true);
+      await coordinator.waitForPreparation();
+      await settleJobs();
+      assert.equal(coordinator.status().state, "canceled");
+      assert.equal(freezes, phase === "preflight" ? 0 : 1);
+      assert.equal(coordinator.status().recentFailures?.length ?? 0, 0);
+      assert.equal((await coordinator.requestPreparation(request)).accepted, true);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+}
+
+test("Codex skips prompt counting unless the owner injects a counter", async (t) => {
+  const spec = {
+    model: CODEX,
+    modelRegistry: {
+      getApiKeyAndHeaders: () => {
+        throw new Error("unexpected auth lookup");
+      },
+    },
+    settings: { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, countTokens: true },
+  };
+  for (const injected of [false, true]) {
+    const hook = ownerTokenCounter(
+      spec,
+      injected ? { tokenCounter: { countTokens: () => Promise.resolve(42) } } : {},
+    );
+    assert.ok(hook);
+    const count = t.mock.method(hook.counter, "countTokens");
+    const backend = new FakeBackend({ id: CODEX_BACKEND_SETTING_ID });
+    const sources: string[] = [];
+    const coordinator = prefixCoordinator(backend, seededToolPairs(1, 1), {
+      counter: hook.counter,
+      appendRecord: (record) => {
+        if (record.admission) sources.push(record.admission.source);
+      },
+    });
+    try {
+      await coordinator.requestPreparation();
+      await coordinator.waitForPreparation();
+      assert.equal(coordinator.status().state, "ready");
+      assert.equal(count.mock.callCount(), injected ? 1 : 0);
+      assert.deepEqual(sources, [injected ? "counted" : "chars"]);
+    } finally {
+      coordinator.dispose();
+    }
+  }
+});
 
 test("immediate dispatch rejects a mutated prefix before counting tokens", async () => {
   const entries = seededToolPairs(1, 1);
@@ -418,9 +503,11 @@ test("immediate dispatch rejects a mutated prefix before counting tokens", async
     afterFreeze: () => {
       user.content = "changed after snapshot";
     },
-    countTokens: () => {
-      calls += 1;
-      return Promise.resolve(1);
+    counter: {
+      countTokens: () => {
+        calls += 1;
+        return Promise.resolve(1);
+      },
     },
   });
   try {
@@ -594,6 +681,20 @@ function freezeBranch(branch: readonly SessionEntry[]): PrefixSnapshot {
   return snapshot;
 }
 
+test("mixed web results retain only webRun in the snapshot and fingerprint", () => {
+  const branch = projectionBranch();
+  const details = { webRun: { encrypted_output: "sealed" }, traces: "t".repeat(10_000) };
+  branch[3] = toolResultEntry(details);
+  const snapshot = freezeBranch(branch);
+  const result = snapshot.entries.find((entry) => entry.id === "t3");
+  assert.ok(result?.type === "message" && result.message.role === "toolResult");
+  assert.deepEqual(result.message.details, { webRun: details.webRun });
+  details.traces = "different";
+  assert.equal(freezeBranch(branch).prefixFingerprint, snapshot.prefixFingerprint);
+  details.webRun.encrypted_output = "changed";
+  assert.notEqual(freezeBranch(branch).prefixFingerprint, snapshot.prefixFingerprint);
+});
+
 test("snapshots strip non-context payloads but keep compaction details, nested calls and fingerprints", () => {
   const branch = projectionBranch();
   const snapshot = freezeBranch(branch);
@@ -619,8 +720,6 @@ test("snapshots strip non-context payloads but keep compaction details, nested c
     calls: [{ id: "nested-1", name: "edit", arguments: { path: "b.ts" }, status: "ok" }],
     complete: true,
   });
-  const webRun = toolResultEntry({ traces: "kept", webRun: { encrypted_output: "sealed" } });
-  assert.equal(projectEntryForCompaction(webRun), webRun, "wire-relevant web-run details are kept");
   assert.ok(snapshot.fileOps.edited.has("b.ts"), "nested calls still feed file operations");
   const compaction = snapshot.entries[0];
   assert.ok(compaction?.type === "compaction");

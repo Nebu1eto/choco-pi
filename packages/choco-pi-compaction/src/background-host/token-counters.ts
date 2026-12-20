@@ -156,12 +156,18 @@ function counterFor(provider: string): CompactionTokenCounter | undefined {
   return provider === ANTHROPIC_PROVIDER ? anthropicTokenCounter : registeredTokenCounter(provider);
 }
 
+function enabledCounter(
+  context: CountContext,
+  provider: string,
+): CompactionTokenCounter | undefined {
+  const counter = counterFor(provider);
+  if (counter?.optInEnv !== undefined && !context.optedIn(counter.optInEnv)) return undefined;
+  return counter;
+}
+
 async function countFor(context: CountContext, input: CountInput): Promise<CountOutcome> {
-  const counter = counterFor(input.model.provider);
+  const counter = enabledCounter(context, input.model.provider);
   if (counter === undefined) return { skipped: true };
-  if (counter.optInEnv !== undefined && !context.optedIn(counter.optInEnv)) {
-    return { skipped: true };
-  }
   const auth = await context.registry.getApiKeyAndHeaders(input.model);
   if (!auth.ok) return { detail: "count-tokens: auth-unresolved", cache: false };
   const apiKey = auth.apiKey?.trim() ?? "";
@@ -211,6 +217,9 @@ export function createProviderTokenCounter(options: ProviderTokenCounterOptions)
     optedIn: optInReader(options),
   };
   return {
+    canCount(model) {
+      return enabledCounter(context, model.provider) !== undefined;
+    },
     async countTokens(input) {
       const report = (detail: string): void => {
         try {

@@ -145,6 +145,7 @@ export interface PreparationBudget {
 export type EstimateSource = "usage-calibrated" | "chars" | "counted";
 export type ModelRef = Model<Api>;
 export interface TokenCounter {
+  canCount?(model: ModelRef): boolean;
   countTokens(input: {
     readonly system: string;
     readonly promptText: string;
