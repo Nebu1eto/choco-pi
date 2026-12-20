@@ -10,6 +10,7 @@ import {
   filterEvents,
   filterRecords,
   type Period,
+  type ModelPrices,
   type PriceLookup,
   type Scope,
   type StatsReport,
@@ -320,14 +321,25 @@ export function registryModelNames(registry: StatsModelRegistry): ModelNameLooku
   };
 }
 
+type RegistryModelCost = NonNullable<ReturnType<StatsModelRegistry["find"]>>["cost"];
+
+function positivePrices(cost: RegistryModelCost): ModelPrices | undefined {
+  const { input, output, cacheRead, cacheWrite, tiers } = cost;
+  if (input + output + cacheRead + cacheWrite <= 0) return undefined;
+  return tiers === undefined
+    ? { input, output, cacheRead, cacheWrite }
+    : { input, output, cacheRead, cacheWrite, tiers: tiers.map((tier) => ({ ...tier })) };
+}
+
 export function registryPriceLookup(registry: StatsModelRegistry): PriceLookup {
   return (provider, model) => {
     const found = findRegistryModel(registry, provider, model);
-    if (!found) return undefined;
-    const { input, output, cacheRead, cacheWrite, tiers } = found.cost;
-    if (input + output + cacheRead + cacheWrite <= 0) return undefined;
-    return tiers === undefined
-      ? { input, output, cacheRead, cacheWrite }
-      : { input, output, cacheRead, cacheWrite, tiers: tiers.map((tier) => ({ ...tier })) };
+    const direct = found ? positivePrices(found.cost) : undefined;
+    if (direct !== undefined) return direct;
+    if (provider === "google-ai-ultra") {
+      const fallback = findRegistryModel(registry, "google", model);
+      if (fallback) return positivePrices(fallback.cost);
+    }
+    return undefined;
   };
 }

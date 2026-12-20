@@ -42,6 +42,7 @@ const GOOGLE_COSTS: ReadonlyMap<string, Readonly<ModelCost>> = new Map([
   ["gemini-4-carbon", GEMINI_4_STANDARD_COST],
   ["gemini-4-argon", GEMINI_4_STANDARD_COST],
   ["gemini-4-hydrogen", { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }],
+  ["gemini-helium", { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }],
   ["gemini-3.8-flash", GEMINI_3_8_FLASH_COST],
   ["gemini-3.7-flash", GEMINI_3_8_FLASH_COST],
   ["gemini-3.6-flash", GEMINI_3_8_FLASH_COST],

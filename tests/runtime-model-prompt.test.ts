@@ -169,6 +169,12 @@ test("google-ai-ultra Gemini 4 models receive the same section as their google c
     assertOnlySection(prompt, expected);
     assert.equal(guidance.models.get("google-ai-ultra/gemini-4-" + name), expected);
   }
+  const hydrogenSection = guidance.models.get("google/gemini-4-hydrogen");
+  for (const provider of ["google", "google-ai-ultra"]) {
+    const prompt = runtimeResult("Base {{PI_CURRENT_MODEL}}", { provider, id: "gemini-helium" });
+    assertOnlySection(prompt, hydrogenSection);
+    assert.equal(guidance.models.get(`${provider}/gemini-helium`), hydrogenSection);
+  }
   assertOnlySection(
     runtimeResult("Base", { provider: "google-ai-ultra", id: "gemini-3.5-flash-lite" }),
     undefined,

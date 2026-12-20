@@ -538,3 +538,56 @@ test("Synthetic Fast splits speed rows without doubling cost, infinite: is not u
   assert.equal(infRow?.calls, 1);
   assert.equal(infRow?.fast, undefined, "infinite: model gets no Fast tag");
 });
+
+test("registryPriceLookup falls back from unpriced or missing google-ai-ultra models to google list prices", async () => {
+  const { registryPriceLookup } = await import("../profile/extensions/lib/stats/report.ts");
+  const registry = {
+    find(provider: string, modelId: string) {
+      if (provider === "google-ai-ultra" && modelId === "gemini-helium")
+        return {
+          name: "Gemini Helium",
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        };
+      if (provider === "google" && modelId === "gemini-helium")
+        return {
+          name: "Gemini Helium",
+          cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+        };
+      if (provider === "google" && modelId === "gemini-4-neon")
+        return {
+          name: "Gemini 4 Neon",
+          cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+        };
+      return undefined;
+    },
+  };
+  const priceLookup = registryPriceLookup(registry);
+  assert.deepEqual(priceLookup("google-ai-ultra", "gemini-helium"), {
+    input: 1.5,
+    output: 7.5,
+    cacheRead: 0.075,
+    cacheWrite: 0,
+  });
+  assert.deepEqual(priceLookup("google-ai-ultra", "gemini-4-neon"), {
+    input: 3,
+    output: 15,
+    cacheRead: 0.15,
+    cacheWrite: 0,
+  });
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  const report = aggregateStats(
+    [
+      record({
+        key: "ultra-helium",
+        provider: "google-ai-ultra",
+        model: "gemini-helium",
+        tokens: { input: 1_000_000, output: 200_000, cacheRead: 1_000_000, cacheWrite: 0 },
+        cost: zero,
+      }),
+    ],
+    { priceLookup },
+  );
+  assert.equal(report.unpricedCalls, 0);
+  assert.equal(report.estimatedCalls, 1);
+  assert.ok(Math.abs(report.estimatedCost - 3.075) < 1e-9);
+});
