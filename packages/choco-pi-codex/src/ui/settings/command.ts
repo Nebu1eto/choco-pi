@@ -11,7 +11,6 @@ import {
   readEffectiveCodexConversionConfig,
   readLayeredCodexConversionConfig,
   refreshCodexConversionConfig,
-  setProjectCodexCacheKeepalive,
   type CodexConversionConfigCommit,
   type CodexConversionConfigScope,
   type CodexConversionConfigUpdate,
@@ -208,17 +207,9 @@ function readSelectedConfig(
   ctx: ExtensionContext,
   selection: ConfigScopeSelection,
 ): CodexConversionConfig {
-  const selected =
-    selection.scope === "folder"
-      ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
-      : readCodexConversionConfig();
-  return {
-    ...selected,
-    openai: {
-      ...selected.openai,
-      cacheKeepalive: effectiveConfig(ctx).openai.cacheKeepalive,
-    },
-  };
+  return selection.scope === "folder"
+    ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
+    : readCodexConversionConfig();
 }
 
 function buildSettingsScreenOptions(
@@ -232,7 +223,6 @@ function buildSettingsScreenOptions(
     initialConfig: readSelectedConfig(ctx, selection),
     initialTab: tab,
     onChange: (update) => saveAndApply(host, ctx, selection.scope, update),
-    onProjectCacheKeepalive: (enabled) => saveProjectCacheKeepalive(host, ctx, selection, enabled),
     onExternalEdit: () => applyExternalEdit(host, owner, selection),
     configScope: {
       current: () => selection.scope,
@@ -242,23 +232,6 @@ function buildSettingsScreenOptions(
       set: (scope) => switchConfigScope(host, ctx, selection, scope),
     },
   };
-}
-
-async function saveProjectCacheKeepalive(
-  host: CodexCommandHost,
-  ctx: ExtensionContext,
-  selection: ConfigScopeSelection,
-  enabled: boolean,
-): Promise<CodexConversionConfig | undefined> {
-  const owner = captureSessionOwner(ctx);
-  const result = await setProjectCodexCacheKeepalive(ctx.cwd, ctx.isProjectTrusted(), enabled);
-  if (!ownsSession(owner)) return undefined;
-  if (!result.ok) {
-    ctx.ui.notify(`Failed to save project cache keepalive: ${result.error}`, "error");
-    return undefined;
-  }
-  applyEffectiveConfig(host, ctx, host.state.config);
-  return readSelectedConfig(ctx, selection);
 }
 
 function applyExternalEdit(

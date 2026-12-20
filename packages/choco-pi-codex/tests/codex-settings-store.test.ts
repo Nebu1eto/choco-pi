@@ -70,9 +70,7 @@ test("the legacy global document moves to chocoPi.codex once and never overwrite
   await primeCodexConversionConfig(agentDir);
 
   const normalized = normalizeCodexConversionConfig(LEGACY_DOCUMENT);
-  const expected: unknown = JSON.parse(
-    JSON.stringify({ ...normalized, openai: { ...normalized.openai, cacheKeepalive: undefined } }),
-  );
+  const expected: unknown = JSON.parse(JSON.stringify(normalized));
   const migrated = await readSettings(agentDir);
   assert.deepEqual(migrated.codex, expected);
   assert.equal(migrated.theme, "dark");
@@ -80,7 +78,7 @@ test("the legacy global document moves to chocoPi.codex once and never overwrite
   assert.equal(await exists(`${legacyPath}.migrated`), true);
   assert.equal(readCodexConversionConfig(agentDir).executionMode, "code");
   assert.equal(readCodexConversionConfig(agentDir).ui.statusLine, false);
-  assert.equal(readCodexConversionConfig(agentDir).openai.cacheKeepalive, false);
+  assert.equal(readCodexConversionConfig(agentDir).openai.cacheKeepalive, true);
 
   await primeCodexConversionConfig(agentDir);
   assert.equal((await readSettings(agentDir)).text, migrated.text);
@@ -108,19 +106,22 @@ test("the synchronous getter sees a committed write and a later refresh", async 
   const agentDir = await temporaryAgentDir(t);
   await primeCodexConversionConfig(agentDir);
   assert.equal(readCodexConversionConfig(agentDir).openai.fast, false);
+  assert.equal(readCodexConversionConfig(agentDir).openai.cacheKeepalive, true);
 
   const commit = await updateGlobalCodexConversionConfig(
-    (config) => ({ ...config, openai: { ...config.openai, fast: true, cacheKeepalive: true } }),
+    (config) => ({ ...config, openai: { ...config.openai, fast: true, cacheKeepalive: false } }),
     agentDir,
   );
   assert.ok(commit.ok);
   assert.equal(commit.config.openai.fast, true);
+  assert.equal(commit.config.openai.cacheKeepalive, false);
   assert.equal(readCodexConversionConfig(agentDir).openai.fast, true);
+  assert.equal(readCodexConversionConfig(agentDir).openai.cacheKeepalive, false);
 
   const stored = await readSettings(agentDir);
   const storedConfig = normalizeCodexConversionConfig(stored.codex);
   assert.equal(storedConfig.openai.fast, true);
-  assert.equal(stored.text.includes("cacheKeepalive"), false);
+  assert.equal(storedConfig.openai.cacheKeepalive, false);
 
   await writeFile(
     join(agentDir, "settings.json"),

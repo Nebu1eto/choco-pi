@@ -94,7 +94,7 @@ export const DEFAULT_CODEX_CONVERSION_CONFIG: CodexConversionConfig = {
   openai: {
     fast: false,
     verbosity: "low",
-    cacheKeepalive: false,
+    cacheKeepalive: true,
     proxyResponsesLite: false,
     forceCachedWebSockets: true,
     midTurnSteering: true,

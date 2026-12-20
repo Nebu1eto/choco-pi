@@ -6,7 +6,7 @@ import {
   normalizeV2UserMessageRetention,
   V2_USER_MESSAGE_RETENTION_OPTIONS,
 } from "../../adapter/activation/config.ts";
-import { type ConfigSetting, projectToggle, setting, toggle } from "./config-items-shared.ts";
+import { type ConfigSetting, setting, toggle } from "./config-items-shared.ts";
 
 type CacheDiagnostics = CodexConversionConfig["openai"]["cacheDiagnostics"];
 
@@ -64,7 +64,15 @@ function buildModelBehaviorSettings(config: CodexConversionConfig): ConfigSettin
       ...current,
       openai: { ...current.openai, fast: enabled },
     })),
-    projectToggle("cacheKeepalive", "Experimental cache keepalive", config.openai.cacheKeepalive),
+    toggle(
+      "cacheKeepalive",
+      "Cache keepalive",
+      config.openai.cacheKeepalive,
+      (enabled, current) => ({
+        ...current,
+        openai: { ...current.openai, cacheKeepalive: enabled },
+      }),
+    ),
     setting(
       {
         id: "verbosity",

@@ -1,4 +1,3 @@
-import { isBoolean } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { errorMessage } from "@choco-pi/shared/value-guards";
@@ -138,27 +137,10 @@ function serializeProjectConfigWrite<T>(configPath: string, write: () => Promise
   return result;
 }
 
-function withoutProjectOnlyConfig(config: CodexConversionConfig): CodexConversionConfig {
-  return {
-    ...config,
-    openai: { ...config.openai, cacheKeepalive: false },
-  };
-}
-
-function withoutProjectOnlyDocument(document: JsonObject): JsonObject {
-  const openai = isRecord(document.openai) ? { ...document.openai } : undefined;
-  if (!openai) return document;
-  delete openai.cacheKeepalive;
-  const next = { ...document };
-  if (Object.keys(openai).length > 0) next.openai = openai;
-  else delete next.openai;
-  return next;
-}
-
 function configFromGlobalSection(section: BoundaryValue | undefined): CodexConversionConfig {
   if (section === undefined) return structuredClone(DEFAULT_CODEX_CONVERSION_CONFIG);
   const migration = migrateCodexConversionConfigIfNeeded(section);
-  return withoutProjectOnlyConfig(normalizeCodexConversionConfig(migration.config));
+  return normalizeCodexConversionConfig(migration.config);
 }
 
 function ownedGlobalDocument(config: CodexConversionConfig): JsonObject {
@@ -166,12 +148,12 @@ function ownedGlobalDocument(config: CodexConversionConfig): JsonObject {
   if (!isJsonObject(normalizedConfig)) {
     throw new Error("Normalized Codex configuration is not JSON-serializable");
   }
-  return withoutProjectOnlyDocument(normalizedConfig);
+  return normalizedConfig;
 }
 
 function mergedGlobalSection(base: SettingsValue | undefined, owned: JsonObject): SettingsValue {
   const merged = isRecord(base) ? mergeConfigDocument(base, owned) : owned;
-  const document = { ...withoutProjectOnlyDocument(merged) };
+  const document = { ...merged };
   for (const key of LEGACY_OWNED_CONFIG_KEYS) delete document[key];
   if (!isJsonData(document)) throw new Error("Codex configuration is not JSON-serializable");
   return document;
@@ -343,7 +325,7 @@ export function readCodexConversionConfigFile(configPath: string): CodexConversi
   const parsed = readConfigDocument(configPath, "trusted project");
   if (parsed === undefined) return structuredClone(DEFAULT_CODEX_CONVERSION_CONFIG);
   const migration = migrateCodexConversionConfigIfNeeded(parsed);
-  return withoutProjectOnlyConfig(normalizeCodexConversionConfig(migration.config));
+  return normalizeCodexConversionConfig(migration.config);
 }
 
 function projectDocumentOf(parsed: BoundaryValue | undefined): JsonObject | undefined {
@@ -378,11 +360,7 @@ export function hasFolderCodexConversionConfig(cwd: string, projectTrusted: bool
   const project = readProjectCodexConversionDocument(cwd, projectTrusted);
   if (!project) return false;
   return [...OWNED_CONFIG_KEYS, ...LEGACY_OWNED_CONFIG_KEYS, ...RETIRED_OWNED_CONFIG_KEYS].some(
-    (key) => {
-      if (key !== "openai") return key in project;
-      const openai = isRecord(project.openai) ? project.openai : undefined;
-      return !!openai && Object.keys(openai).some((option) => option !== "cacheKeepalive");
-    },
+    (key) => key in project,
   );
 }
 
@@ -432,44 +410,9 @@ async function loadLayeredCodexConversionConfig(
   );
 }
 
-function withProjectCacheKeepalive(document: JsonObject, enabled: boolean): JsonObject {
-  const openai = isRecord(document.openai) ? { ...document.openai } : {};
-  if (enabled) openai.cacheKeepalive = true;
-  else delete openai.cacheKeepalive;
-  const next = { ...document };
-  if (Object.keys(openai).length > 0) next.openai = openai;
-  else delete next.openai;
-  return next;
-}
-
 async function writeOrRemoveProjectDocument(path: string, document: JsonObject): Promise<void> {
   if (Object.keys(document).length === 0) await rm(path, { force: true });
   else await writeConfigDocumentAtomic(path, document);
-}
-
-export async function setProjectCodexCacheKeepalive(
-  cwd: string,
-  projectTrusted: boolean,
-  enabled: boolean,
-): Promise<CodexConversionConfigWriteResult> {
-  if (!projectTrusted)
-    return { ok: false, error: "Trust this folder before changing project cache keepalive" };
-  const path = getProjectCodexConversionConfigPath(cwd);
-  return serializeProjectConfigWrite(path, async () => {
-    try {
-      const existing = await loadConfigDocument(path);
-      if (existing !== undefined && !isRecord(existing))
-        return { ok: false, error: "Project config is not a JSON object" };
-      await writeOrRemoveProjectDocument(path, withProjectCacheKeepalive(existing ?? {}, enabled));
-      return { ok: true };
-    } catch (error) {
-      const message = errorMessage(error);
-      console.warn(
-        `[pi-codex-conversion] Failed to write project cache keepalive ${path}: ${message}`,
-      );
-      return { ok: false, error: message };
-    }
-  });
 }
 
 async function writeFolderConfig(
@@ -479,7 +422,6 @@ async function writeFolderConfig(
   const result = await writeCodexConversionConfigFile(
     config,
     getProjectCodexConversionConfigPath(cwd),
-    true,
   );
   return result.ok ? { ok: true, config } : result;
 }
@@ -527,8 +469,6 @@ function withoutOwnedFolderKeys(project: JsonObject): JsonObject {
   ]) {
     delete next[key];
   }
-  const keepalive = isRecord(project.openai) ? project.openai.cacheKeepalive : undefined;
-  if (isBoolean(keepalive)) next.openai = { cacheKeepalive: keepalive };
   return next;
 }
 
@@ -569,13 +509,11 @@ export async function writeProjectCodexConversionText(
 export async function writeCodexConversionConfigFile(
   config: CodexConversionConfig,
   configPath: string,
-  preserveProjectCacheKeepalive = false,
 ): Promise<CodexConversionConfigWriteResult> {
   try {
     const normalized = ownedGlobalDocument(config);
     const base = await loadMergeBase(configPath);
-    let document = base ? mergeConfigDocument(base, normalized) : normalized;
-    if (!preserveProjectCacheKeepalive) document = withoutProjectOnlyDocument(document);
+    const document = base ? mergeConfigDocument(base, normalized) : normalized;
     for (const key of LEGACY_OWNED_CONFIG_KEYS) delete document[key];
     await writeConfigDocumentAtomic(configPath, document);
     return { ok: true };

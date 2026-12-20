@@ -20,7 +20,6 @@ import { createUsageTab, type UsageTabOptions } from "./usage-tab.ts";
 export interface CodexSettingsScreenOptions extends UsageTabOptions {
   initialConfig: CodexConversionConfig;
   onChange: (update: CodexConversionConfigUpdate) => Promise<boolean>;
-  onProjectCacheKeepalive: (enabled: boolean) => Promise<CodexConversionConfig | undefined>;
   onExternalEdit: () => CodexConversionConfig | undefined;
   initialTab?: SettingsTab | undefined;
   configScope: {
@@ -181,10 +180,6 @@ class CodexSettingsScreen {
       void this.#runEditConfig();
       return;
     }
-    if (definition?.action === "project-cache-keepalive") {
-      this.#applyProjectCacheKeepalive(list, definition, value === "on");
-      return;
-    }
     if (id === "configScope") {
       this.#applyConfigScope(list, id, value);
       return;
@@ -214,19 +209,6 @@ class CodexSettingsScreen {
 
   #revertRow(list: SettingsList, id: string, previousValue: string): void {
     if (list === this.#settingsList) list.updateValue(id, previousValue);
-  }
-
-  #applyProjectCacheKeepalive(list: SettingsList, definition: ConfigSetting, enabled: boolean) {
-    const { id, currentValue } = definition.item;
-    this.#afterCommit(this.#options.onProjectCacheKeepalive(enabled), (nextDraft) => {
-      if (!nextDraft) {
-        this.#revertRow(list, id, currentValue);
-        return;
-      }
-      this.#draft = nextDraft;
-      this.#refreshValues(this.#settingsList);
-    });
-    this.#tui.requestRender();
   }
 
   #applyConfigScope(list: SettingsList, id: string, value: string): void {

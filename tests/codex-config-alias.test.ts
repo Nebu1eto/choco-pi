@@ -78,7 +78,7 @@ test("folder-settings operations leave an aliased global profile alone", async (
   );
 });
 
-test("a real folder config still clears down to project-only settings", async (context) => {
+test("a real folder config clears owned keys and keeps unowned keys", async (context) => {
   const root = await scratch(context, "codex-folder-");
   const cwd = path.join(root, "project");
   const agentDir = path.join(root, "agent");
@@ -88,7 +88,7 @@ test("a real folder config still clears down to project-only settings", async (c
   await writeFile(path.join(agentDir, CONFIG_BASENAME), PROFILE_CONFIG);
   await writeFile(
     projectConfigPath,
-    `${JSON.stringify({ ui: { statusLine: true }, openai: { fast: true, cacheKeepalive: true } })}\n`,
+    `${JSON.stringify({ ui: { statusLine: true }, openai: { fast: true, cacheKeepalive: true }, customNote: "kept" })}\n`,
   );
   useAgentDir(context, agentDir);
 
@@ -97,7 +97,7 @@ test("a real folder config still clears down to project-only settings", async (c
   assert.equal(cleared.ok, true);
   assert.deepEqual(
     parseJsonValue(await readFile(projectConfigPath, "utf-8")),
-    { openai: { cacheKeepalive: true } },
-    "owned keys go, the project-only keepalive stays",
+    { customNote: "kept" },
+    "owned keys go, unowned keys stay",
   );
 });

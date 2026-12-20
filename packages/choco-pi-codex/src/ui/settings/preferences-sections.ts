@@ -17,7 +17,6 @@ import {
   readLayeredCodexConversionConfig,
   refreshCodexConversionConfig,
   replaceGlobalCodexConversionSection,
-  setProjectCodexCacheKeepalive,
   writeProjectCodexConversionText,
   type CodexConversionConfigScope,
   type CodexConversionConfigUpdate,
@@ -93,40 +92,11 @@ function preferencesScope(ctx: ExtensionContext): CodexConversionConfigScope {
 
 function readScopeDraft(
   ctx: ExtensionContext,
-  deps: CodexPreferencesDeps,
   scope: CodexConversionConfigScope,
 ): CodexConversionConfig {
-  const selected =
-    scope === "folder"
-      ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
-      : readCodexConversionConfig();
-  return {
-    ...selected,
-    openai: {
-      ...selected.openai,
-      cacheKeepalive: deps.effectiveConfig(ctx).openai.cacheKeepalive,
-    },
-  };
-}
-
-function withCacheKeepalive(enabled: boolean): CodexConversionConfigUpdate {
-  return (config) => ({ ...config, openai: { ...config.openai, cacheKeepalive: enabled } });
-}
-
-async function saveProjectCacheKeepalive(
-  ctx: ExtensionContext,
-  deps: CodexPreferencesDeps,
-  enabled: boolean,
-): Promise<boolean> {
-  const owner = captureSessionOwner(ctx);
-  const result = await setProjectCodexCacheKeepalive(ctx.cwd, ctx.isProjectTrusted(), enabled);
-  if (!ownsSession(owner)) return false;
-  if (!result.ok) {
-    ctx.ui.notify(`Failed to save project cache keepalive: ${result.error}`, "error");
-    return false;
-  }
-  deps.applyEffectiveConfig(ctx, deps.getRunningConfig());
-  return true;
+  return scope === "folder"
+    ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
+    : readCodexConversionConfig();
 }
 
 function reportUnsavedChange(ctx: ExtensionContext, message: string): void {
@@ -149,7 +119,7 @@ export function buildCodexPreferencesSections(
       : describeGlobalCodexConversionSettings();
 
   const readDraft = (): CodexConversionConfig =>
-    [...pending].reduce((config, update) => update(config), readScopeDraft(ctx, deps, scope));
+    [...pending].reduce((config, update) => update(config), readScopeDraft(ctx, scope));
 
   const trackPending = (update: CodexConversionConfigUpdate, saved: Promise<boolean>): void => {
     pending.add(update);
@@ -179,11 +149,6 @@ export function buildCodexPreferencesSections(
     const definition = buildSettings(readDraft()).find(({ item }) => item.id === id);
     if (definition?.action === "edit-config") {
       return { kind: "outcome", outcome: CODEX_EDIT_CONFIG_OUTCOME };
-    }
-    if (definition?.action === "project-cache-keepalive") {
-      const enabled = newValue === "on";
-      trackPending(withCacheKeepalive(enabled), saveProjectCacheKeepalive(ctx, deps, enabled));
-      return { kind: "rebuild" };
     }
     const apply = definition?.update;
     if (!apply) return { kind: "update" };
