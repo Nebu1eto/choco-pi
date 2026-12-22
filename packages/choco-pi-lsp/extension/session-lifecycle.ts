@@ -199,6 +199,7 @@ async function runSessionStartHandler(
     handlerEnteredAt,
     bootstrapClientsStartedAt,
     bootstrapClientsDurationMs,
+    automaticWorkEnabled: activation.activationState.lensEnabled,
     getFlag: (name: string) => getLensFlag(name),
     notify: (msg, level) => {
       if (start.isOwner()) notifyUi(ctx, msg, level);
@@ -346,9 +347,11 @@ async function startPrimarySession(
     );
   }
 
-  await configureWarmAttach(start.cwd);
-  if (!start.isOwner()) return;
-  startCrossProcessHousekeeping(start.cwd);
+  if (activation.activationState.lensEnabled) {
+    await configureWarmAttach(start.cwd);
+    if (!start.isOwner()) return;
+    startCrossProcessHousekeeping(start.cwd);
+  }
   activation.updateRuntimeIdentityFromCtx(ctx);
   await runSessionStartHandler(activation, ctx, start);
   if (!start.isOwner()) return;
@@ -383,8 +386,10 @@ async function startSession(
   const { runtime } = activation;
   resumeIdleEvictionTimers();
   activation.contextInjectionHistory.clear(getStableSessionId(ctx));
-  warmDispatchAtSessionStart();
-  startBackgroundWarmups();
+  if (activation.activationState.lensEnabled) {
+    warmDispatchAtSessionStart();
+    startBackgroundWarmups();
+  }
   activation.rememberOwnEventCtx(ctx);
   activation.refreshCtxDerivedPlumbing();
   const sessionStartFiredAt = Date.now();

@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
   createEditToolDefinition,
@@ -131,7 +143,12 @@ async function createProject(t: TestContext): Promise<Project> {
   return { cwd, ran };
 }
 
-async function createRunner(t: TestContext, cwd: string, lsp: boolean) {
+async function createRunner(
+  t: TestContext,
+  cwd: string,
+  lsp: boolean,
+  flags: Readonly<Record<string, boolean>> = {},
+) {
   const settingsManager = SettingsManager.inMemory();
   const agentDir = await mkdtemp(join(await realpath(tmpdir()), "lsp-trust-agent-"));
   t.after(() => rm(agentDir, { recursive: true, force: true }));
@@ -151,6 +168,7 @@ async function createRunner(t: TestContext, cwd: string, lsp: boolean) {
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors, []);
   if (!lsp) loaded.runtime.flagValues.set("no-lsp", true);
+  for (const [name, value] of Object.entries(flags)) loaded.runtime.flagValues.set(name, value);
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsPath: null,
@@ -267,9 +285,15 @@ async function runTurn(runner: SessionRunner["runner"], edit: () => Promise<void
   await runner.emit({ type: "agent_settled", aborted: false });
 }
 
-async function openSession(t: TestContext, cwd: string, initialTrust: TrustReading, lsp = false) {
+async function openSession(
+  t: TestContext,
+  cwd: string,
+  initialTrust: TrustReading,
+  lsp = false,
+  flags: Readonly<Record<string, boolean>> = {},
+) {
   let trust = initialTrust;
-  const session = await createRunner(t, cwd, lsp);
+  const session = await createRunner(t, cwd, lsp, flags);
   const { runner } = session;
   const errors: string[] = [];
   runner.onError((failure) => {
@@ -348,6 +372,55 @@ test(
     await session.close();
   },
 );
+
+function countStartedProcesses(t: TestContext): () => number {
+  let started = 0;
+  const count = () => {
+    started += 1;
+  };
+  subscribe("child_process", count);
+  t.after(() => unsubscribe("child_process", count));
+  return () => started;
+}
+
+for (const [source, flags, config] of [
+  ["--no-lens", { "no-lens": true }, "{}"],
+  ["lens.enabled=false", {}, '{"lens":{"enabled":false}}'],
+] as const) {
+  test(`${source} starts nothing automatically in a trusted project`, posixOnly, async (t) => {
+    const { cwd, ran } = await createProject(t);
+    const home = await mkdtemp(join(await realpath(tmpdir()), "lsp-no-lens-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const configPath = join(home, "config.json");
+    await writeFile(configPath, config);
+    withEnv(t, {
+      CHOCO_PI_LSP_COLD_START_QUICK: "1",
+      CHOCO_PI_LSP_CONFIG_PATH: configPath,
+      CHOCO_PI_LSP_HOME: home,
+      CHOCO_PI_LSP_WARMUP_DELAY_MS: "0",
+    });
+    const startedProcesses = countStartedProcesses(t);
+    const session = await openSession(t, cwd, true, true, flags);
+    for (const mode of ["quick", "full"]) {
+      process.env.CHOCO_PI_LSP_STARTUP_MODE = mode;
+      globalThis.__piLensScheduledWarmup = undefined;
+      await session.runner.emit({ type: "session_start", reason: "startup" });
+      assert.ok(!globalThis.__piLensScheduledWarmup, `${mode} scheduled a warmup`);
+      await session.turn();
+      await session.runner.emit({ type: "agent_end", messages: [] });
+      await once(new Worker("", { eval: true }), "exit");
+    }
+    assert.equal(startedProcesses(), 0);
+    assert.deepEqual(await ran(), []);
+    assert.deepEqual(await readdir(join(cwd, ".choco-pi-lsp")), ["lsp.json"]);
+    assert.deepEqual(session.errors, []);
+
+    await session.runTool("lsp_diagnostics", { path: join(cwd, "notes.repo") });
+    await waitFor(ran, /^repo-server /);
+    await session.close();
+    assert.deepEqual(session.errors, []);
+  });
+}
 
 test("a host context without a trust accessor counts as not trusted", () => {
   assert.equal(
