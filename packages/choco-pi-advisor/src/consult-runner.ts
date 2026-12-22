@@ -2,8 +2,19 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveModel } from "../../choco-pi-subagents/src/model-resolver.ts";
 import { buildAdvisorPrompt } from "./consult.ts";
-import { buildAdvisorExcerpt, countAdvisorCallsThisTurn } from "./excerpt.ts";
+import {
+  adoptRecordedConsults,
+  type ConsultLedger,
+  countConsultsThisTurn,
+  recordConsultStart,
+} from "./consult-ledger.ts";
+import {
+  buildAdvisorExcerpt,
+  type RecordedAdvisorCalls,
+  recordedAdvisorCallsThisTurn,
+} from "./excerpt.ts";
 import { resolveAdvisorManager } from "./manager-slot.ts";
+import { isSameModelDisabledMessage } from "./model-gate.ts";
 import { loadFlagshipPrimaries, loadPreferredVariants } from "./flagship-models.ts";
 import { surfaceAdvisorWriteError, waitForAdvisorWrites } from "./preferences-section.ts";
 import { selectAdvisorModel } from "./select-model.ts";
@@ -28,6 +39,7 @@ export type AdvisorState = {
   agentDir: string;
   migration: ReturnType<typeof migrateLegacyAdvisorSettings>;
   settingsByCwd: Map<string, AdvisorSettings>;
+  consults: ConsultLedger;
   active: boolean;
   generation: number;
   migrationWarningsShown: boolean;
@@ -35,6 +47,7 @@ export type AdvisorState = {
 
 export type ConsultRequest = {
   state: AdvisorState;
+  callId: string;
   ctx: ExtensionContext;
   cwd: string;
   question: string;
@@ -46,13 +59,14 @@ export type ConsultRequest = {
 
 type AdvisorManager = NonNullable<ReturnType<typeof resolveAdvisorManager>>;
 
-type ConsultPlan = {
+type ModelChoice = { model: Model<Api>; switchNotice: string | undefined };
+
+type ConsultPlan = ModelChoice & {
   manager: AdvisorManager;
   settings: AdvisorSettings;
-  model: Model<Api>;
-  switchNotice: string | undefined;
   entries: SessionEntry[];
 };
+
 async function loadConsultSettings(request: ConsultRequest): Promise<Outcome<AdvisorSettings>> {
   const { state, ctx, current } = request;
   if (!current()) return fail(SESSION_ENDED);
@@ -69,16 +83,20 @@ async function loadConsultSettings(request: ConsultRequest): Promise<Outcome<Adv
   return { ok: true, value: loaded.settings };
 }
 
-function perTurnCapMessage(settings: AdvisorSettings, entries: SessionEntry[]): string | undefined {
+function perTurnCapMessage(
+  settings: AdvisorSettings,
+  ledger: ConsultLedger,
+  recorded: RecordedAdvisorCalls,
+): string | undefined {
   if (settings.maxUses === undefined) return undefined;
-  if (countAdvisorCallsThisTurn(entries) < settings.maxUses) return undefined;
+  if (countConsultsThisTurn(ledger, recorded) < settings.maxUses) return undefined;
   return `advisor per-turn cap reached (maxUses=${settings.maxUses}); continue without a consult or raise it in /preferences`;
 }
 
 async function selectConsultModel(
   request: ConsultRequest,
   settings: AdvisorSettings,
-): Promise<Outcome<{ model: Model<Api>; switchNotice: string | undefined }>> {
+): Promise<Outcome<ModelChoice>> {
   const { ctx } = request;
   const unavailable = `advisor model not available: ${settings.model}`;
   const resolution = resolveModel(settings.model, ctx.modelRegistry);
@@ -95,6 +113,27 @@ async function selectConsultModel(
   const model = ctx.modelRegistry.find(selection.model.provider, selection.model.id);
   if (!model) return fail(unavailable);
   return { ok: true, value: { model, switchNotice: selection.notice } };
+}
+
+async function admitConsult(
+  request: ConsultRequest,
+  settings: AdvisorSettings,
+  recorded: RecordedAdvisorCalls,
+): Promise<Outcome<ModelChoice>> {
+  const { callId, current } = request;
+  const ledger = request.state.consults;
+  let selected: Outcome<ModelChoice>;
+  try {
+    selected = await selectConsultModel(request, settings);
+  } catch (error) {
+    if (current()) recordConsultStart(ledger, callId, recorded.turn);
+    throw error;
+  }
+  if (!current()) return fail(SESSION_ENDED);
+  if (!selected.ok && isSameModelDisabledMessage(selected.message)) return selected;
+  const capMessage = perTurnCapMessage(settings, ledger, recorded);
+  recordConsultStart(ledger, callId, recorded.turn);
+  return capMessage === undefined ? selected : fail(capMessage);
 }
 
 async function runConsultAgent(request: ConsultRequest, plan: ConsultPlan): Promise<string> {
@@ -137,15 +176,19 @@ function consultInterruption(request: ConsultRequest): string | undefined {
 
 export async function runAdvisorConsult(request: ConsultRequest): Promise<string> {
   const loaded = await loadConsultSettings(request);
-  const interruptedAfterSettings = consultInterruption(request);
-  if (interruptedAfterSettings !== undefined) return interruptedAfterSettings;
-  if (!loaded.ok) return loaded.message;
-  const settings = loaded.value;
-  if (!settings.enabled) return "advisor is disabled in /preferences";
+  if (!request.current()) return SESSION_ENDED;
+  const { consults } = request.state;
   const entries = request.ctx.sessionManager.getBranch();
-  const capMessage = perTurnCapMessage(settings, entries);
-  if (capMessage !== undefined) return capMessage;
-  const selected = await selectConsultModel(request, settings);
+  const recorded = recordedAdvisorCallsThisTurn(entries);
+  adoptRecordedConsults(consults, recorded);
+  const enabled: Outcome<AdvisorSettings> =
+    loaded.ok && !loaded.value.enabled ? fail("advisor is disabled in /preferences") : loaded;
+  if (!enabled.ok) {
+    recordConsultStart(consults, request.callId, recorded.turn);
+    return enabled.message;
+  }
+  const settings = enabled.value;
+  const selected = await admitConsult(request, settings, recorded);
   const interruptedAfterModel = consultInterruption(request);
   if (interruptedAfterModel !== undefined) return interruptedAfterModel;
   if (!selected.ok) return selected.message;

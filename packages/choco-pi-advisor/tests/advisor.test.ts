@@ -32,7 +32,7 @@ import {
   type AgentMessageArgs,
   buildAdvisorExcerpt,
   CODE_MODE_TRACE_STATUSES,
-  countAdvisorCallsThisTurn,
+  recordedAdvisorCallsThisTurn,
 } from "../src/excerpt.ts";
 import { resolveAdvisorManager } from "../src/manager-slot.ts";
 import {
@@ -65,6 +65,12 @@ import {
 } from "../src/settings.ts";
 
 const isAgentMessageArgs = compile(AgentMessageArgsSchema).check;
+
+function countAdvisorCallsThisTurn(entries: readonly SessionEntry[]): number {
+  const { direct, nested } = recordedAdvisorCallsThisTurn(entries);
+  return direct.length + nested;
+}
+
 const isJsonValue = compile(
   recursive<JsonValue>("TestJsonValue", (self) =>
     union([nul(), bool(), num(), str(), arr(self), map(self)]),
@@ -714,6 +720,51 @@ test("turn cap counts only advisor tool results after the last user", () => {
   assert.equal(countAdvisorCallsThisTurn(entries), 2);
   assert.equal(countAdvisorCallsThisTurn([...entries, user("next")]), 0);
   assert.equal(DEFAULT_SETTINGS.maxUses, undefined);
+});
+
+test("turn cap counts advisor calls nested in code-mode results once", () => {
+  const skipped = sameModelDisabledMessage({ provider: "anthropic", id: "claude-fable" });
+  const consult = (id: string, text?: string): RuntimeToolTrace => {
+    const trace: RuntimeToolTrace = {
+      id,
+      name: "advisor",
+      input: { question: "q" },
+      status: "running",
+    };
+    if (text === undefined) return trace;
+    trace.status = "done";
+    trace.result = { content: [{ type: "text", text }] };
+    return trace;
+  };
+  const cell = (
+    toolName: string,
+    kind: "yielded" | "result",
+    traces: ReturnType<typeof consult>[],
+  ) => codeResult(toolName, toCodeModeToolResult({ kind, cellId: "1", contentItems: [], traces }));
+
+  const turn = [
+    user("question"),
+    result("advisor"),
+    cell("exec", "yielded", [consult("a", "advice"), consult("b")]),
+    cell("wait", "result", [
+      consult("a", "advice"),
+      consult("b", "more advice"),
+      consult("c", skipped),
+    ]),
+  ];
+  assert.equal(countAdvisorCallsThisTurn(turn), 3);
+  assert.equal(
+    countAdvisorCallsThisTurn([
+      ...turn,
+      user("next"),
+      cell("wait", "result", [consult("a", "advice"), consult("d", "advice")]),
+      nestedResult({
+        calls: [{ id: "n1", name: "advisor", status: "ok" }],
+        complete: true,
+      }),
+    ]),
+    2,
+  );
 });
 
 test("same-model gate matches provider and id case-insensitively", () => {

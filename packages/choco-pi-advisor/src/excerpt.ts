@@ -42,10 +42,17 @@ export const CODE_MODE_TRACE_STATUSES = ["running", "done", "error"] as const;
 
 const CodeModeTraceSchema = obj(
   {
+    id: opt(str()),
     name: str(),
     input: opt(JsonValueSchema),
     status: oneOf(CODE_MODE_TRACE_STATUSES),
     error: opt(str()),
+    result: opt(
+      obj(
+        { content: opt(arr(obj({ type: str(), text: opt(str()) }, { open: true }))) },
+        { open: true },
+      ),
+    ),
   },
   { open: true },
 );
@@ -114,12 +121,16 @@ function renderToolCall({ name, arguments: args }: ToolCall, bodyCap: number): s
 }
 
 interface NestedCall {
+  id: string;
   name: string;
   args?: JsonValue | undefined;
   argsBytes?: number | undefined;
   status: "ok" | "error" | "unfinished";
   error?: string | undefined;
+  content?: ResultContent | undefined;
 }
+
+type ResultContent = readonly { type: string; text?: string | undefined }[];
 
 interface NestedCalls {
   calls: NestedCall[];
@@ -140,11 +151,13 @@ function nestedCallsOf(message: ToolResultEntryMessage): NestedCalls | undefined
   const details = message.details;
   if (isCodeModeDetails(details) && details.traces) {
     return {
-      calls: details.traces.map((trace) => ({
+      calls: details.traces.map((trace, index) => ({
+        id: trace.id ?? `${message.toolCallId}:${index}`,
         name: trace.name,
         args: trace.input,
         status: NESTED_CALL_STATUS_BY_TRACE_STATUS[trace.status],
         error: trace.error,
+        content: trace.result?.content,
       })),
       dropped: details.droppedTraceCount ?? 0,
       incomplete: false,
@@ -154,6 +167,7 @@ function nestedCallsOf(message: ToolResultEntryMessage): NestedCalls | undefined
   if (!record) return undefined;
   return {
     calls: record.calls.map((call) => ({
+      id: `${message.toolCallId}:${call.id}`,
       name: call.name,
       args: call.arguments,
       argsBytes: call.argumentsBytes,
@@ -232,17 +246,44 @@ export function buildAdvisorExcerpt(
   return parts.join("\n\n").slice(0, totalCap);
 }
 
-export function countAdvisorCallsThisTurn(entries: readonly SessionEntry[]): number {
-  let count = 0;
+function spendsConsult(content: ResultContent): boolean {
+  return !content.some(
+    (part) =>
+      part.type === "text" && part.text !== undefined && isSameModelDisabledMessage(part.text),
+  );
+}
+
+export interface RecordedAdvisorCalls {
+  turn: string | undefined;
+  direct: string[];
+  nested: number;
+}
+
+export function recordedAdvisorCallsThisTurn(
+  entries: readonly SessionEntry[],
+): RecordedAdvisorCalls {
+  let turn: string | undefined;
+  let direct: string[] = [];
+  const nested = new Map<string, boolean>();
+  const earlierTurns = new Set<string>();
   for (const entry of entries) {
     if (entry.type !== "message") continue;
-    if (entry.message.role === "user") count = 0;
-    if (entry.message.role === "toolResult" && entry.message.toolName === "advisor") {
-      const skipped = entry.message.content.some(
-        (part) => part.type === "text" && isSameModelDisabledMessage(part.text),
-      );
-      if (!skipped) count += 1;
+    const { message } = entry;
+    if (message.role === "user") {
+      turn = entry.id;
+      direct = [];
+      for (const id of nested.keys()) earlierTurns.add(id);
+      nested.clear();
+    }
+    if (message.role !== "toolResult") continue;
+    if (message.toolName === "advisor") {
+      if (spendsConsult(message.content)) direct.push(message.toolCallId);
+      continue;
+    }
+    for (const call of nestedCallsOf(message)?.calls ?? []) {
+      if (call.name !== "advisor" || earlierTurns.has(call.id)) continue;
+      nested.set(call.id, spendsConsult(call.content ?? []));
     }
   }
-  return count;
+  return { turn, direct, nested: [...nested.values()].filter(Boolean).length };
 }

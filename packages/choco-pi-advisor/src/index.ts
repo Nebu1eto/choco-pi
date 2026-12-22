@@ -6,6 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import type { AdvisorState, ConsultRequest } from "./consult-runner.ts";
+import { releaseConsults } from "./consult-ledger.ts";
 import {
   registerAdvisorPreferencesProvider,
   surfaceAdvisorWriteError,
@@ -75,10 +76,11 @@ function registerAdvisorTool(state: AdvisorState): void {
         "Consult a fresh read-only advisor on an unproven diagnosis, a consequential plan, or final acceptance; its answer is advice, not evidence.",
       promptSnippet: "Consult a fresh read-only advisor for a focused second opinion.",
       parameters: hostParams(advisorParams),
-      async execute(_toolCallId, params: AdvisorParams, signal, onUpdate, ctx) {
+      async execute(toolCallId, params: AdvisorParams, signal, onUpdate, ctx) {
         const owner = state.generation;
         const request: ConsultRequest = {
           state,
+          callId: toolCallId,
           ctx,
           cwd: ctx.cwd,
           question: params.question,
@@ -111,6 +113,7 @@ export default function (pi: ExtensionAPI) {
     agentDir,
     migration: migrateLegacyAdvisorSettings(agentDir),
     settingsByCwd: new Map(),
+    consults: { starts: [], adopted: undefined },
     active: true,
     generation: 0,
     migrationWarningsShown: false,
@@ -123,6 +126,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     state.active = false;
     state.generation += 1;
+    releaseConsults(state.consults);
     unregister?.();
   });
   pi.on("session_start", async (_event, ctx) => {
