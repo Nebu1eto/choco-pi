@@ -13,6 +13,7 @@ import {
 } from "../clients/bootstrap.ts";
 import { isPartialTurnEndFindingsCache } from "../clients/cache-record-schemas.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
+import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import { MetricsClient } from "../clients/metrics-client.ts";
 import { runAutofix } from "../clients/pipeline.ts";
 import { fetchFreshProjectDiagnostics } from "../clients/project-diagnostics/fresh-fetch.ts";
@@ -97,12 +98,16 @@ test("fresh project diagnostics report a degraded opengrep client as cold", asyn
   });
 });
 
-function writeResultDeps(root: string, behavior: ReturnType<typeof agentBehaviorCallbacks>) {
+function writeResultDeps(
+  root: string,
+  behavior: ReturnType<typeof agentBehaviorCallbacks>,
+  isLspDisabled = true,
+) {
   const runtime = new RuntimeCoordinator();
   runtime.projectRoot = root;
   return {
     event: { toolName: "write", input: { path: join(root, "a.ts") }, content: [] },
-    getFlag: (name: string) => name === "no-lsp" || name === "no-autofix",
+    getFlag: (name: string) => (name === "no-lsp" && isLspDisabled) || name === "no-autofix",
     dbg: () => {},
     runtime,
     cacheManager: new CacheManager(),
@@ -133,6 +138,21 @@ test("a degraded agent-behavior client adds no behavior warnings to a write resu
   const expected = await writeOutcome(silent);
   assert.deepEqual(expected, ["✓ JavaScript/TypeScript clean · <n>ms"]);
   assert.deepEqual(await writeOutcome(degraded), expected);
+});
+
+test("a file no language server answered for is never reported clean", async () => {
+  const service = getLSPService();
+  service.touchFile = () => Promise.resolve(undefined);
+  const silent = agentBehaviorCallbacks(readyClient(new SilentBehaviorClient()));
+  try {
+    const outcome = await withProject(async (root) => {
+      await writeFile(join(root, "a.ts"), "export const value = 1;\n");
+      return outcomeTexts(await handleToolResult(writeResultDeps(root, silent, false)));
+    });
+    assert.doesNotMatch((outcome ?? []).join("\n"), /✓|TypeScript clean/);
+  } finally {
+    resetLSPService();
+  }
 });
 
 function erroringNeighborCascade(filePath: string, neighbor: string) {

@@ -55,6 +55,7 @@ export interface DispatchResult {
   output: string;
   blockerOutput: string;
   hasBlockers: boolean;
+  languageServerUnanswered?: boolean;
 }
 
 export type RunnerMode = "all" | "fallback" | "first-success";
@@ -74,6 +75,7 @@ export interface RunnerDefinition {
 
 export interface RunnerResult {
   status: "succeeded" | "failed" | "skipped";
+  unanswered?: boolean;
   diagnostics: Diagnostic[];
   semantic: OutputSemantic;
   rawOutput?: string;

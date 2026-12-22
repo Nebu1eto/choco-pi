@@ -5,6 +5,7 @@ import type { TouchFileResult } from "../clients/lsp/diagnostic-binding.ts";
 import { touchFile } from "../clients/lsp/service-touch.ts";
 import type { LSPTouchFileOptions } from "../clients/lsp/service-types.ts";
 import { normalizeMapKey } from "../clients/path-utils.ts";
+import { runWithProjectTrust } from "../clients/project-trust.ts";
 import {
   createFakeClient,
   createFakeLspCore,
@@ -93,6 +94,11 @@ export const TOUCH_SCENARIOS: TouchScenario[] = [
     options: WITH_AUX,
   },
   {
+    label: "aux-without-primary",
+    auxiliaries: [{ serverId: "fake-aux", publishOnOpen: [] }],
+    options: WITH_AUX,
+  },
+  {
     label: "all-aux-stale",
     primary: { serverId: "fake-lang", publishOnOpen: [ERROR] },
     auxiliaries: [{ serverId: "fake-aux", openBehavior: "hang", publishOnOpen: [WARNING] }],
@@ -129,10 +135,12 @@ export async function runTouchScenario(
   for (const spawned of all) await registerFakeClient(harness, spawned, filePath);
   if (scenario.destroyed) harness.core.isDestroyed = true;
 
-  const results = [await touchFile(harness.core, filePath, "content", scenario.options)];
-  if (scenario.touchTwice) {
-    results.push(await touchFile(harness.core, filePath, "content", scenario.options));
-  }
+  const touch = () =>
+    runWithProjectTrust({ sessionId: undefined, state: "trusted", projectDir: dir }, () =>
+      touchFile(harness.core, filePath, "content", scenario.options),
+    );
+  const results = [await touch()];
+  if (scenario.touchTwice) results.push(await touch());
   const key = normalizeMapKey(filePath);
   return {
     results,

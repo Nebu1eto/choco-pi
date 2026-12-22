@@ -21,6 +21,7 @@ export interface TouchFileResult {
   inconclusiveServerIds?: string[];
   inconclusiveReason?: TouchInconclusiveReason;
   unconfirmedServerIds?: string[];
+  primaryUnavailable?: boolean;
   binding?: DiagnosticBinding;
 }
 

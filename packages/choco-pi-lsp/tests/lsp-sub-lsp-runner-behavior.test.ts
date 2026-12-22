@@ -11,6 +11,7 @@ import type { TouchFileResult } from "../clients/lsp/diagnostic-binding.ts";
 import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "../clients/lsp/client.ts";
 import type { LSPTouchFileOptions } from "../clients/lsp/service-types.ts";
+import { runWithProjectTrust } from "../clients/project-trust.ts";
 
 type TouchBehavior = TouchFileResult | undefined | Error;
 
@@ -71,6 +72,7 @@ async function runOnPythonFile(
 }
 
 const SKIPPED = { status: "skipped", diagnostics: [], semantic: "none" };
+const UNANSWERED = { ...SKIPPED, unanswered: true };
 const SOURCE = "value = 1\nother = value\n";
 
 test.afterEach(() => {
@@ -84,7 +86,9 @@ test("lsp runner skips when disabled, unsupported, empty, or without a ready cli
   resetLSPService();
 
   stubService({ supportsLsp: false, touch: { diags: [] } });
-  assert.deepEqual(await runOnPythonFile(SOURCE), SKIPPED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED, "an untrusted project");
+  const trusted = { sessionId: undefined, state: "trusted", projectDir: tmpdir() } as const;
+  assert.deepEqual(await runWithProjectTrust(trusted, () => runOnPythonFile(SOURCE)), SKIPPED);
   resetLSPService();
 
   const empty = stubService({ touch: { diags: [] } });
@@ -93,7 +97,7 @@ test("lsp runner skips when disabled, unsupported, empty, or without a ready cli
   resetLSPService();
 
   const noClient = stubService({ touch: undefined });
-  assert.deepEqual(await runOnPythonFile(SOURCE), SKIPPED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
   assert.equal(noClient.touchCalls.length, 1);
   assert.equal(noClient.touchCalls[0].clientScope, "with-auxiliary");
   assert.ok((noClient.touchCalls[0].auxiliaryServerIds ?? []).length > 0);
@@ -117,7 +121,13 @@ test("lsp runner reports a server failure as a warning diagnostic", async () => 
 
 test("lsp runner withholds inconclusive or partially confirmed clean results", async () => {
   stubService({ touch: { diags: [diagnostic(1, 0, "boom")], inconclusive: true } });
-  assert.deepEqual(await runOnPythonFile(SOURCE), SKIPPED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
+  resetLSPService();
+
+  stubService({
+    touch: { diags: [], primaryUnavailable: true, unconfirmedServerIds: ["pyright"] },
+  });
+  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
   resetLSPService();
 
   stubService({ touch: { diags: [], confirmation: "partial", unconfirmedServerIds: ["ruff"] } });

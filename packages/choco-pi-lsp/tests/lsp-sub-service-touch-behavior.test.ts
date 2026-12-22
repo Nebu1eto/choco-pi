@@ -86,6 +86,15 @@ const EXPECTATIONS = new Map<string, (outcome: TouchScenarioOutcome) => void>([
     },
   ],
   [
+    "aux-without-primary",
+    (outcome) => {
+      const result = onlyResult(outcome);
+      assert.equal(result.confirmation, "partial");
+      assert.equal(result.primaryUnavailable, true);
+      assert.ok(result.unconfirmedServerIds?.includes("typescript"));
+    },
+  ],
+  [
     "notify-only",
     (outcome) => {
       assert.deepEqual(messages(onlyResult(outcome)), []);

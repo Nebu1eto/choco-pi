@@ -2,6 +2,7 @@ import { logExtension } from "../../extension-log.ts";
 import { getLspCapableKinds } from "../../language-policy.ts";
 import { touchCoverageGap } from "../../lsp/diagnostic-binding.ts";
 import { getLSPService } from "../../lsp/index.ts";
+import { isProjectExecutionAllowed } from "../../project-trust.ts";
 import { RUNTIME_CONFIG } from "../../runtime-config.ts";
 import { PRIORITY } from "../priorities.ts";
 import { resolveRunnerPathAsync } from "../runner-context.ts";
@@ -55,11 +56,16 @@ type LspTouchOutcome =
       diags: LSPDiagnostic[];
       inconclusive: boolean;
       unconfirmedServerIds: readonly string[];
+      primaryUnavailable: boolean;
       usedWarmAttach: boolean;
     };
 
 function skippedResult(): RunnerResult {
   return { status: "skipped", diagnostics: [], semantic: "none" };
+}
+
+function unansweredResult(): RunnerResult {
+  return { ...skippedResult(), unanswered: true };
 }
 
 function exceedsLspFileLimits(content: string): boolean {
@@ -103,6 +109,7 @@ async function touchForDiagnostics(
       diags: touched.diags,
       inconclusive: "inconclusive" in touched && touched.inconclusive === true,
       unconfirmedServerIds: touchCoverageGap(touched),
+      primaryUnavailable: "primaryUnavailable" in touched && touched.primaryUnavailable === true,
       usedWarmAttach,
     };
   } catch (err) {
@@ -281,7 +288,9 @@ const lspRunner: RunnerDefinition = {
     if (ctx.pi.getFlag("no-lsp")) return skippedResult();
 
     const lspService = getLSPService();
-    if (!lspService.supportsLSP(ctx.filePath)) return skippedResult();
+    if (!lspService.supportsLSP(ctx.filePath)) {
+      return isProjectExecutionAllowed() ? skippedResult() : unansweredResult();
+    }
 
     const content = await readFileContentAsync(ctx.filePath);
     if (!content || exceedsLspFileLimits(content)) return skippedResult();
@@ -291,7 +300,8 @@ const lspRunner: RunnerDefinition = {
       const diagnosticPath = await resolveRunnerPathAsync(ctx.cwd, ctx.filePath);
       return serverFailureResult(diagnosticPath, touched.reason);
     }
-    if (touched.kind === "no-client" || touched.inconclusive) return skippedResult();
+    if (touched.kind === "no-client" || touched.inconclusive) return unansweredResult();
+    if (touched.diags.length === 0 && touched.primaryUnavailable) return unansweredResult();
     if (touched.diags.length === 0) return cleanTouchResult(touched.unconfirmedServerIds);
     return diagnosticsResult(ctx, lspService, content, touched);
   },

@@ -1056,6 +1056,7 @@ async function confirmPrimarySilentClean(
 }
 
 interface CoverageVerdict {
+  missingPrimaryServerIds: string[];
   brokenSkippedServerIds: string[];
   auxNoAnswerServerIds: string[];
   unconfirmedServerIds: string[];
@@ -1077,6 +1078,12 @@ async function assessCoverage(
           state.spawned,
         )
       : [];
+  const missingPrimaryServerIds =
+    request.clientScope === "with-auxiliary" && state.primaryEntries.length === 0
+      ? getServersForFileWithConfig(request.filePath)
+          .filter((server) => server.role !== "auxiliary")
+          .map((server) => server.id)
+      : [];
   const auxNoAnswerServerIds = state.spawned
     .filter(
       (entry) =>
@@ -1092,15 +1099,22 @@ async function assessCoverage(
       ...auxNoAnswerServerIds,
       ...coverage.uncoveredDeferredServerIds,
       ...brokenSkippedServerIds,
+      ...missingPrimaryServerIds,
     ]),
   ].filter((serverId) => !coverage.auxCoveredAtMerge.has(serverId));
-  return { brokenSkippedServerIds, auxNoAnswerServerIds, unconfirmedServerIds };
+  return {
+    missingPrimaryServerIds,
+    brokenSkippedServerIds,
+    auxNoAnswerServerIds,
+    unconfirmedServerIds,
+  };
 }
 
 function coverageGapMetadata(verdict: CoverageVerdict, coverage: MergeCoverage): TouchMetadata {
-  const { brokenSkippedServerIds, auxNoAnswerServerIds } = verdict;
+  const { missingPrimaryServerIds, brokenSkippedServerIds, auxNoAnswerServerIds } = verdict;
   const { uncoveredDeferredServerIds } = coverage;
   return {
+    ...(missingPrimaryServerIds.length > 0 && { missingPrimaryServerIds }),
     ...(brokenSkippedServerIds.length > 0 && { brokenSkippedServerIds }),
     ...(uncoveredDeferredServerIds.length > 0 && {
       deferredResyncServerIds: uncoveredDeferredServerIds,
@@ -1115,6 +1129,7 @@ function logCoverageGap(
   coverage: MergeCoverage,
 ): void {
   if (
+    verdict.missingPrimaryServerIds.length === 0 &&
     verdict.brokenSkippedServerIds.length === 0 &&
     coverage.uncoveredDeferredServerIds.length === 0 &&
     verdict.auxNoAnswerServerIds.length === 0
@@ -1287,6 +1302,7 @@ async function finalizeTouch(request: TouchRequest, state: TouchState): Promise<
   const result: TouchFileResult = { diags: collected ?? [] };
   if (collected !== undefined) {
     applyConfirmation(result, verdict, coverageVerdict.unconfirmedServerIds);
+    if (coverageVerdict.missingPrimaryServerIds.length > 0) result.primaryUnavailable = true;
     result.binding = await touchBinding(request, state, coverage, diagnostics.syncConfirmed);
   }
   logTouchSuccess(request, state, verdict, result, coverage, coverageVerdict, collected);

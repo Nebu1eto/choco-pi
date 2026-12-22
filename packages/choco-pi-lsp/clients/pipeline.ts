@@ -880,12 +880,15 @@ type DispatchResult = Awaited<
   ReturnType<(typeof import("./dispatch/integration.ts"))["dispatchLintWithResult"]>
 >;
 function buildAllClearOutput(
-  _dispatchResult: DispatchResult,
+  dispatchResult: DispatchResult,
   elapsed: number,
   filePath: string,
 ): string {
   const kind = detectFileKind(filePath);
   const langLabel = kind ? getFileKindLabel(kind) : path.extname(filePath);
+  if (dispatchResult.languageServerUnanswered) {
+    return `⚠ ${langLabel}: linters found nothing, but no language server checked this file · ${elapsed}ms`;
+  }
   const parts: string[] = [];
 
   if (kind) {
