@@ -1,4 +1,10 @@
-import { normalizePipeOutput, truncateOutput, truncateToTail } from "./output.ts";
+import {
+  detachFromSource,
+  normalizePipeOutput,
+  releaseConsumedOutput,
+  truncateOutput,
+  truncateToTail,
+} from "./output.ts";
 import {
   createBridgeSessionRuntime,
   type BridgeExecInput,
@@ -20,10 +26,13 @@ import {
 } from "./shell.ts";
 import { registerAbortHandler, waitForExitOrInactivity } from "./wait.ts";
 import {
+  EARLIER_OUTPUT_OMITTED_NOTICE,
+  makeCompactedResult,
   makeExecResult,
   makeSnapshotResult,
   makeSnapshotSince,
   snapshotSession,
+  type CompletedResult,
 } from "./results.ts";
 
 export interface UnifiedExecResult {
@@ -109,6 +118,7 @@ const MAX_COMMAND_HISTORY = 256;
 const MAX_COMPLETED_SESSION_HISTORY = 32;
 const MAX_COMPLETED_SESSION_OUTPUT_CHARS = 64 * 1024;
 const MAX_COMPLETED_SESSION_OUTPUT_TOKENS = MAX_COMPLETED_SESSION_OUTPUT_CHARS / 4;
+const MAX_EXITED_SESSION_OUTPUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_TTY_SESSION_BUFFER_CHARS = 1024 * 1024;
 const DEFAULT_MAX_PIPE_SESSION_BUFFER_CHARS = 8 * 1024 * 1024;
 const TERMINATE_ESCALATE_MS = 2_000;
@@ -125,7 +135,7 @@ interface SessionManagerState {
   nextSessionId: number;
   sessions: Map<number, ExecSession>;
   commandHistory: Map<number, string>;
-  completedResults: Map<number, UnifiedExecResult>;
+  completedResults: Map<number, CompletedResult>;
   changeListeners: Set<(reason: ExecSessionChangeReason) => void>;
   exitListeners: Set<(sessionId: number, command: string) => void>;
   bridgeSessions: BridgeSessionRuntime;
@@ -227,31 +237,68 @@ function rememberCommand(state: SessionManagerState, sessionId: number, command:
   evictOldest(state.commandHistory, MAX_COMMAND_HISTORY);
 }
 
+function evictCompletedResult(completedResults: Map<number, CompletedResult>): void {
+  if (completedResults.size <= MAX_COMPLETED_SESSION_HISTORY) return;
+  for (const [sessionId, { delivered }] of completedResults) {
+    if (!delivered) continue;
+    completedResults.delete(sessionId);
+    return;
+  }
+  evictOldest(completedResults, MAX_COMPLETED_SESSION_HISTORY);
+}
+
 function rememberCompletedResult(
   state: SessionManagerState,
   sessionId: number,
-  result: UnifiedExecResult,
+  completed: CompletedResult,
 ): void {
-  const bounded = truncateToTail(result.output, MAX_COMPLETED_SESSION_OUTPUT_CHARS);
-  state.completedResults.set(sessionId, {
-    ...result,
-    output:
-      bounded.removed > 0
-        ? `[Earlier completed output omitted]\n${bounded.output}`
-        : bounded.output,
-  });
-  evictOldest(state.completedResults, MAX_COMPLETED_SESSION_HISTORY);
+  const bounded = truncateToTail(completed.result.output, MAX_COMPLETED_SESSION_OUTPUT_CHARS);
+  const omission = bounded.removed > 0 ? EARLIER_OUTPUT_OMITTED_NOTICE : "";
+  const output = detachFromSource(omission + bounded.output);
+  state.completedResults.set(sessionId, { ...completed, result: { ...completed.result, output } });
+  evictCompletedResult(state.completedResults);
 }
 
 function replayCompletedResult(
-  result: UnifiedExecResult,
+  { result, notice }: CompletedResult,
   maxOutputTokens?: number,
 ): UnifiedExecResult {
   const originalCharCount =
     result.original_token_count === undefined
       ? result.output.length
       : result.original_token_count * 4;
-  return { ...result, ...truncateOutput(result.output, maxOutputTokens, originalCharCount) };
+  const replayed = truncateOutput(result.output, maxOutputTokens, originalCharCount);
+  return { ...result, ...replayed, output: notice + replayed.output };
+}
+
+function compactExitedSessions(state: SessionManagerState): void {
+  const exited = [...state.sessions.values()]
+    .filter((session) => !isRunning(session) && session.attachedCallers === 0)
+    .filter((session) => session.buffer.length > 0)
+    .sort((a, b) => a.updatedAt - b.updatedAt || a.id - b.id);
+  let heldChars = exited.reduce((total, session) => total + session.buffer.length, 0);
+  for (const session of exited) {
+    if (heldChars <= MAX_EXITED_SESSION_OUTPUT_CHARS) return;
+    heldChars -= session.buffer.length;
+    rememberCompletedResult(
+      state,
+      session.id,
+      makeCompactedResult(session, MAX_COMPLETED_SESSION_OUTPUT_TOKENS),
+    );
+    state.sessions.delete(session.id);
+  }
+}
+
+function retainUnreadOutput(state: SessionManagerState, session: ExecSession): void {
+  if (isRunning(session) || session.attachedCallers > 0) return;
+  if (state.sessions.get(session.id) !== session) return;
+  releaseConsumedOutput(session);
+  compactExitedSessions(state);
+}
+
+function detachCaller(state: SessionManagerState, session: ExecSession): void {
+  session.attachedCallers -= 1;
+  retainUnreadOutput(state, session);
 }
 
 function finishResult(
@@ -274,9 +321,13 @@ function finishResult(
   );
   if (!replaySnapshot || state.sessions.has(session.id)) return result;
   rememberCompletedResult(state, session.id, {
-    ...replaySnapshot,
-    chunk_id: result.chunk_id,
-    wall_time_seconds: result.wall_time_seconds,
+    result: {
+      ...replaySnapshot,
+      chunk_id: result.chunk_id,
+      wall_time_seconds: result.wall_time_seconds,
+    },
+    notice: "",
+    delivered: true,
   });
   return result;
 }
@@ -310,6 +361,7 @@ function finalizeSession(
     listener(session.id, session.command);
   }
   notify(state, session, reason);
+  retainUnreadOutput(state, session);
 }
 
 function exposeSession(state: SessionManagerState, session: ExecSession): void {
@@ -423,6 +475,7 @@ async function execCommand(
 ): Promise<UnifiedExecResult> {
   if (state.shuttingDown) throw new Error("exec manager is shut down");
   const session = startExecSession(state, input, cwd, signal);
+  session.attachedCallers += 1;
   const abortCleanup = registerAbortHandler(signal, () => {
     if (isRunning(session)) {
       void state.bridgeSessions.terminate(session).catch(() => {});
@@ -453,6 +506,7 @@ async function execCommand(
     throw error;
   } finally {
     abortCleanup();
+    detachCaller(state, session);
   }
 }
 
@@ -464,9 +518,10 @@ function replayExitedSession(
   if (!completed) throw new Error(`Unknown process id ${input.session_id}`);
   if ((input.chars ?? "").length > 0) {
     throw new Error(
-      `Process id ${input.session_id} already exited with code ${completed.exit_code}; cannot write stdin`,
+      `Process id ${input.session_id} already exited with code ${completed.result.exit_code}; cannot write stdin`,
     );
   }
+  completed.delivered = true;
   return replayCompletedResult(completed, input.max_output_tokens);
 }
 
@@ -506,6 +561,21 @@ async function writeStdin(
   }
   const session = state.sessions.get(input.session_id);
   if (!session) return replayExitedSession(state, input);
+  session.attachedCallers += 1;
+  try {
+    return await writeToSession(state, session, input, signal, onUpdate);
+  } finally {
+    detachCaller(state, session);
+  }
+}
+
+async function writeToSession(
+  state: SessionManagerState,
+  session: ExecSession,
+  input: WriteStdinInput,
+  signal: AbortSignal | undefined,
+  onUpdate: ExecSessionUpdateCallback | undefined,
+): Promise<UnifiedExecResult> {
   const updateBaseline = session.bufferStartOffset + session.buffer.length;
   const chars = input.chars ?? "";
   const isEmptyPoll = chars.length === 0;

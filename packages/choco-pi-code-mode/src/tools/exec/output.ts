@@ -108,6 +108,16 @@ export function generateChunkId(): string {
   return randomBytes(3).toString("hex");
 }
 
+export function detachFromSource(text: string): string {
+  return Buffer.from(text, "utf8").toString("utf8");
+}
+
+export function releaseConsumedOutput(session: ExecOutputSessionState): void {
+  const consumed = Math.max(0, session.emittedOffset - session.bufferStartOffset);
+  session.buffer = detachFromSource(session.buffer.slice(consumed));
+  session.bufferStartOffset += consumed;
+}
+
 export function truncateOutput(
   text: string,
   maxOutputTokens?: number,
@@ -118,7 +128,7 @@ export function truncateOutput(
   const originalTokenCount = Math.ceil(Math.max(text.length, originalCharCount) / 4);
   if (text.length <= maxChars) return { output: text, original_token_count: originalTokenCount };
   return {
-    output: truncateToTail(text, maxChars).output,
+    output: detachFromSource(truncateToTail(text, maxChars).output),
     original_token_count: originalTokenCount,
   };
 }

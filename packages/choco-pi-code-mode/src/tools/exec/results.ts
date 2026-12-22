@@ -9,6 +9,8 @@ import {
   type ExecOutputSessionState,
 } from "./output.ts";
 
+export const EARLIER_OUTPUT_OMITTED_NOTICE = "[Earlier completed output omitted]\n";
+
 export interface ExecResultSessionState extends ExecOutputSessionState {
   id: number;
   command: string;
@@ -20,26 +22,40 @@ export interface ExecResultSessionState extends ExecOutputSessionState {
   droppedChunksReported?: number | undefined;
 }
 
+export interface CompletedResult {
+  result: UnifiedExecResult;
+  notice: string;
+  delivered: boolean;
+}
+
+function unreportedDropNotice(session: ExecResultSessionState): string {
+  const unreported = (session.droppedChunks ?? 0) - (session.droppedChunksReported ?? 0);
+  return unreported > 0 ? formatDroppedOutputNotice(unreported).trimStart() : "";
+}
+
 function fromSnapshot(
   session: ExecResultSessionState,
   waitMs: number,
   snapshot: { output: string; original_token_count?: number | undefined },
   consume = false,
 ): UnifiedExecResult {
-  let output = snapshot.output;
-  const dropped = session.droppedChunks ?? 0;
-  const reported = session.droppedChunksReported ?? 0;
-  if (dropped > reported) {
-    output = formatDroppedOutputNotice(dropped - reported).trimStart() + output;
-    if (consume) session.droppedChunksReported = dropped;
-  }
+  const output = unreportedDropNotice(session) + snapshot.output;
+  if (consume) session.droppedChunksReported = session.droppedChunks;
+  return resultWithOutput(session, waitMs, output, snapshot.original_token_count);
+}
+
+function resultWithOutput(
+  session: ExecResultSessionState,
+  waitMs: number,
+  output: string,
+  originalTokenCount: number | undefined,
+): UnifiedExecResult {
   const result: UnifiedExecResult = {
     chunk_id: generateChunkId(),
     wall_time_seconds: waitMs / 1000,
     output,
   };
-  if (snapshot.original_token_count !== undefined)
-    result.original_token_count = snapshot.original_token_count;
+  if (originalTokenCount !== undefined) result.original_token_count = originalTokenCount;
   if (session.exitCode === undefined || session.exitCode === null) result.session_id = session.id;
   else result.exit_code = session.exitCode;
   return result;
@@ -75,6 +91,20 @@ export function snapshotSession(
     updatedAt: session.updatedAt,
     outputTail: session.buffer.slice(-maxOutputChars),
     terminating: session.terminating,
+  };
+}
+
+export function makeCompactedResult(
+  session: ExecResultSessionState,
+  maxOutputTokens: number,
+): CompletedResult {
+  const unread = peekUnconsumedOutput(session, maxOutputTokens);
+  const unreadChars = session.bufferStartOffset + session.buffer.length - session.emittedOffset;
+  const omission = unread.output.length < unreadChars ? EARLIER_OUTPUT_OMITTED_NOTICE : "";
+  return {
+    result: resultWithOutput(session, 0, unread.output, unread.original_token_count),
+    notice: unreportedDropNotice(session) + omission,
+    delivered: false,
   };
 }
 

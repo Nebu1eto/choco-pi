@@ -9,6 +9,10 @@ import {
 import { formatDroppedOutputNotice } from "./output.ts";
 
 const EXIT_OUTPUT_GRACE_MS = 100;
+const MIN_IDLE_GAP_MS = 5;
+const MAX_IDLE_GAP_MS = 40;
+const SILENT_IDLE_GAP_MS = 100;
+const SILENT_AFTER_MS = 5_000;
 
 export interface BridgeExecInput {
   command: string;
@@ -40,6 +44,7 @@ export interface BridgeExecSession {
   finalized: boolean;
   exposed: boolean;
   terminating: boolean;
+  attachedCallers: number;
   outputDecoders: Record<"stdout" | "stderr" | "pty", StringDecoder>;
   outputDecodersFlushed: boolean;
   postExitIdleSince?: number | undefined;
@@ -73,8 +78,12 @@ export interface BridgeSessionRuntime {
   shutdown(): Promise<void>;
 }
 
+function isRunning(session: BridgeExecSession): boolean {
+  return session.exitCode === undefined || session.exitCode === null;
+}
+
 function setClosedExitCode(session: BridgeExecSession, code: number | null | undefined): void {
-  if (session.exitCode !== undefined && session.exitCode !== null) return;
+  if (!isRunning(session)) return;
   if (session.terminating) {
     session.exitCode = code === undefined || code === null || code === 0 ? 143 : code;
     return;
@@ -105,11 +114,14 @@ function emitChunks(
   hooks: BridgeSessionHooks,
   chunks: BridgeReadResponse["chunks"],
 ): boolean {
+  let emitted = false;
   for (const chunk of chunks ?? []) {
+    if (chunk.seq <= session.lastSeq) continue;
     hooks.onOutput(session, session.outputDecoders[chunk.stream].write(chunkToBytes(chunk.chunk)));
-    session.lastSeq = Math.max(session.lastSeq, chunk.seq);
+    session.lastSeq = chunk.seq;
+    emitted = true;
   }
-  return (chunks?.length ?? 0) > 0;
+  return emitted;
 }
 
 function noteExit(
@@ -135,6 +147,7 @@ function closeSession(
   hooks: BridgeSessionHooks,
   exitCode: number | null | undefined,
 ): void {
+  if (!isRunning(session) && session.outputDecodersFlushed) return;
   if (!session.outputDecodersFlushed) {
     session.outputDecodersFlushed = true;
     for (const decoder of Object.values(session.outputDecoders))
@@ -187,6 +200,7 @@ function newBridgeExecSession(id: number, input: BridgeExecInput): BridgeExecSes
     finalized: false,
     exposed: false,
     terminating: false,
+    attachedCallers: 0,
     outputDecoders: {
       stdout: new StringDecoder("utf8"),
       stderr: new StringDecoder("utf8"),
@@ -219,20 +233,118 @@ async function waitForStartup(session: BridgeExecSession, signal?: AbortSignal):
   }
 }
 
-function createSerialRunner(): (task: () => Promise<void>) => Promise<void> {
-  let queue = Promise.resolve();
-  return async (task) => {
-    const previous = queue;
-    let release!: () => void;
-    queue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      await task();
-    } finally {
-      release();
+interface SessionScheduler {
+  add(session: BridgeExecSession, hooks: BridgeSessionHooks): void;
+  expectActivity(): void;
+  stop(): void;
+}
+
+function createIdlePacer() {
+  let gapMs = MIN_IDLE_GAP_MS;
+  let lastActivityAt = 0;
+  let wake = () => {};
+  return {
+    currentGapMs: () => gapMs,
+    expectActivity(): void {
+      gapMs = MIN_IDLE_GAP_MS;
+      lastActivityAt = performance.now();
+      wake();
+    },
+    widenGap(): void {
+      gapMs =
+        performance.now() - lastActivityAt >= SILENT_AFTER_MS
+          ? SILENT_IDLE_GAP_MS
+          : Math.min(gapMs * 2, MAX_IDLE_GAP_MS);
+    },
+    rest: (durationMs: number): Promise<void> =>
+      new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          wake = () => {};
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.max(0, durationMs));
+        wake = finish;
+      }),
+    wake: () => {
+      wake();
+    },
+  };
+}
+
+function createSessionScheduler(poll: BridgeSessionRuntime["poll"]): SessionScheduler {
+  const live = new Map<BridgeExecSession, BridgeSessionHooks>();
+  const pacer = createIdlePacer();
+  let running = false;
+  let stopped = false;
+
+  const onlySessionWaitMs = () => Math.min(pacer.currentGapMs(), MAX_IDLE_GAP_MS);
+
+  async function readSession(
+    session: BridgeExecSession,
+    hooks: BridgeSessionHooks,
+  ): Promise<boolean> {
+    if (!hooks.isOwned(session) || !isRunning(session)) {
+      live.delete(session);
+      return false;
     }
+    const previousSeq = session.lastSeq;
+    try {
+      await poll(session, hooks, live.size === 1 ? onlySessionWaitMs() : 0);
+    } catch (error) {
+      live.delete(session);
+      if (isRunning(session))
+        failSession(session, hooks, error instanceof Error ? error.message : String(error));
+    }
+    return session.lastSeq !== previousSeq;
+  }
+
+  async function sweep(): Promise<boolean> {
+    let active = false;
+    for (const [session, hooks] of live) {
+      if (await readSession(session, hooks)) active = true;
+    }
+    return active;
+  }
+
+  async function sweepThenRest(): Promise<void> {
+    const startedAt = performance.now();
+    if (await sweep()) {
+      pacer.expectActivity();
+      return;
+    }
+    if (stopped || live.size === 0) return;
+    const restMs =
+      live.size === 1
+        ? onlySessionWaitMs() - (performance.now() - startedAt)
+        : pacer.currentGapMs();
+    pacer.widenGap();
+    if (restMs > 0) await pacer.rest(restMs);
+  }
+
+  async function run(): Promise<void> {
+    running = true;
+    try {
+      while (live.size > 0 && !stopped) await sweepThenRest();
+    } finally {
+      running = false;
+      if (live.size > 0 && !stopped) void run();
+    }
+  }
+
+  return {
+    add(session, hooks) {
+      live.set(session, hooks);
+      pacer.expectActivity();
+      if (!running) void run();
+    },
+    expectActivity: () => {
+      pacer.expectActivity();
+    },
+    stop() {
+      stopped = true;
+      pacer.wake();
+    },
   };
 }
 
@@ -241,24 +353,7 @@ export function createBridgeSessionRuntime(
 ): BridgeSessionRuntime {
   const bridge = createExecBridgeClient(binaryPath);
   const poll = createSessionPoller(bridge);
-  const runSerially = createSerialRunner();
-
-  const pollBackground = (session: BridgeExecSession, hooks: BridgeSessionHooks): Promise<void> =>
-    runSerially(() => poll(session, hooks, 250));
-
-  async function pollLoop(session: BridgeExecSession, hooks: BridgeSessionHooks): Promise<void> {
-    while (
-      hooks.isOwned(session) &&
-      (session.exitCode === undefined || session.exitCode === null)
-    ) {
-      try {
-        await pollBackground(session, hooks);
-      } catch (error) {
-        failSession(session, hooks, error instanceof Error ? error.message : String(error));
-        return;
-      }
-    }
-  }
+  const scheduler = createSessionScheduler(poll);
 
   async function start(
     session: BridgeExecSession,
@@ -282,7 +377,7 @@ export function createBridgeSessionRuntime(
         session.terminating = true;
         await bridge.request({ op: "terminate", process_id: session.processId });
       }
-      void pollLoop(session, hooks);
+      scheduler.add(session, hooks);
     } catch (error) {
       failSession(session, hooks, error instanceof Error ? error.message : String(error));
     }
@@ -290,22 +385,33 @@ export function createBridgeSessionRuntime(
 
   return {
     create(args) {
+      scheduler.expectActivity();
       const session = newBridgeExecSession(args.id, args.input);
       session.startup = start(session, args);
       return session;
     },
-    poll,
+    poll: (session, hooks, waitMs, maxBytes) => {
+      scheduler.expectActivity();
+      return poll(session, hooks, waitMs, maxBytes);
+    },
     waitForStartup,
     write: async (session, chars) => {
+      scheduler.expectActivity();
       await bridge.request({
         op: "write",
         process_id: session.processId,
         chunk: Array.from(Buffer.from(chars, "utf8")),
       });
+      scheduler.expectActivity();
     },
     terminate: async (session) => {
+      scheduler.expectActivity();
       await bridge.request({ op: "terminate", process_id: session.processId });
+      scheduler.expectActivity();
     },
-    shutdown: () => bridge.shutdown(),
+    shutdown: () => {
+      scheduler.stop();
+      return bridge.shutdown();
+    },
   };
 }
