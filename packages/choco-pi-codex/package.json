@@ -21,7 +21,6 @@
   "dependencies": {
     "@choco-pi/code-mode": "workspace:*",
     "@choco-pi/shared": "workspace:*",
-    "base64-js": "1.5.1",
     "js-tiktoken": "1.0.21",
     "openai": "7.69.0",
     "partial-json": "0.1.7",

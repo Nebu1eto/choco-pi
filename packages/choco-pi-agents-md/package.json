@@ -15,9 +15,6 @@
   "scripts": {
     "typecheck": "tsrs --noEmit"
   },
-  "dependencies": {
-    "@choco-pi/shared": "workspace:*"
-  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "~1.11.0",
     "@earendil-works/pi-coding-agent": "~1.11.0",
