@@ -54,7 +54,11 @@ async function withStandaloneScratch(run: (scratch: Scratch) => Promise<void>): 
 
 test("standalone hook sources keep ~/.claude and ~/.agents and use CHOCO_PI_HOME/agent, never ~/.pi", async () => {
   await withStandaloneScratch(({ home, chocoHome, cwd }) => {
-    const { sources, disabled } = loadHookSources({ cwd, managedSettingsPaths: [] });
+    const { sources, disabled } = loadHookSources({
+      cwd,
+      projectTrusted: true,
+      managedSettingsPaths: [],
+    });
     assert.equal(disabled, false);
     const ids = sources.map((source) => source.id);
     assert.deepEqual(ids, [
@@ -85,6 +89,7 @@ test("standalone hook watchers watch ~/.claude, ~/.agents and CHOCO_PI_HOME/agen
           return Promise.reject(new Error("unexpected dispatch"));
         },
         onAllowedConfigChange: () => {},
+        platform: "darwin",
       });
       watchers.dispose();
     } finally {

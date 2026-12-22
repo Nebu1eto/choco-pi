@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { HookBackends, RawExecution } from "./executor.ts";
 import type { HookInput, ModelHook } from "./types.ts";
+import { DETACHED, superviseProcessGroup } from "./process-group.ts";
 
 function firstText(...values: Array<string | undefined>): string | undefined {
   return values.find((value) => value !== undefined && value !== "");
@@ -30,11 +31,14 @@ function runPiEvaluator(
     const child = spawn(executable, args, {
       cwd: input.cwd,
       env: { ...process.env, CHOCO_PI_HOOK_EVALUATOR: "1" },
-      signal,
+      detached: DETACHED,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
+    superviseProcessGroup(child, signal, () => {
+      resolve({ exitCode: 1, stdout, stderr });
+    });
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
     });

@@ -83,6 +83,8 @@ const CONTINUATION_EVENTS = new Set<HookEventName>([
   "TeammateIdle",
 ]);
 const TOOL_EVENTS = new Set<HookEventName>(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
+const AFTER_TOOL_EVENTS = new Set<HookEventName>(["PostToolUse", "PostToolUseFailure"]);
+const INTERRUPTED_TIMEOUT_MS = 5_000;
 const SETTINGS_KINDS = new Set<HookSource["kind"]>(["managed", "user", "project", "local"]);
 const MODEL_HANDLER_EVENTS = new Set<HookEventName>([
   "PermissionDenied",
@@ -303,6 +305,26 @@ interface CompletionOrder {
   next: number;
 }
 
+interface RunLimits {
+  timeouts: Map<HookHandler, number> | undefined;
+  signal: AbortSignal | undefined;
+}
+
+function runLimits(
+  event: HookEventName,
+  handlers: HookHandler[],
+  signal: AbortSignal | undefined,
+): RunLimits {
+  if (event === "SessionEnd") return { timeouts: sessionEndTimeouts(handlers), signal };
+  if (!signal?.aborted || !AFTER_TOOL_EVENTS.has(event)) return { timeouts: undefined, signal };
+  const limit = (handler: HookHandler) =>
+    Math.min(INTERRUPTED_TIMEOUT_MS, (handler.timeout ?? Infinity) * 1000);
+  return {
+    timeouts: new Map(handlers.map((handler) => [handler, limit(handler)])),
+    signal: undefined,
+  };
+}
+
 interface ForegroundOutcome {
   exitCode: number;
   stderr: string;
@@ -370,6 +392,7 @@ function foregroundInvocation(
   handler: HookHandler,
   executed: RawExecution,
 ): HookInvocationResult {
+  if (executed.cancelled) return { source, handler, status: "cancelled" };
   const event = input.hook_event_name;
   const raw = missingHookFile(event, executed) ? { ...executed, exitCode: 1 } : executed;
   const parsed = parseOutput(raw.stdout);
@@ -521,11 +544,12 @@ export class HookEngine {
     input: HookInput,
     timeout: number | undefined,
     order: CompletionOrder,
+    signal: AbortSignal | undefined,
   ): Promise<HookInvocationResult> {
     const { source, handler, key } = job;
     let executed: RawExecution;
     try {
-      executed = await executeHandler(handler, input, this.backends, timeout);
+      executed = await executeHandler(handler, input, this.backends, timeout, signal);
     } catch (error) {
       this.#onceRunning.delete(key);
       throw error;
@@ -540,23 +564,24 @@ export class HookEngine {
   #runJob(
     job: HookJob,
     input: HookInput,
-    timeout: number | undefined,
+    limits: RunLimits,
     order: CompletionOrder,
   ): Promise<HookInvocationResult> {
     const handler = job.handler;
+    const timeout = limits.timeouts?.get(handler);
     if (handler.type === "command" && (handler.async || handler.asyncRewake))
       return Promise.resolve(this.#startBackgroundJob(job, handler, input, timeout, order));
-    return this.#runForegroundJob(job, input, timeout, order);
+    return this.#runForegroundJob(job, input, timeout, order, limits.signal);
   }
 
-  async run(input: HookInput): Promise<MergedHookResult> {
+  async run(input: HookInput, signal?: AbortSignal): Promise<MergedHookResult> {
     const event = input.hook_event_name;
     const jobs = this.#collectJobs(event, input);
-    const timeouts =
-      event === "SessionEnd" ? sessionEndTimeouts(jobs.map((job) => job.handler)) : undefined;
+    const handlers = jobs.map((job) => job.handler);
+    const limits = runLimits(event, handlers, signal);
     const order: CompletionOrder = { next: 0 };
     const invocations = await Promise.all(
-      jobs.map((job) => this.#runJob(job, input, timeouts?.get(job.handler), order)),
+      jobs.map((job) => this.#runJob(job, input, limits, order)),
     );
     invocations.sort((left, right) => (left.completionOrder ?? 0) - (right.completionOrder ?? 0));
     const merged = mergeResults(event, invocations);

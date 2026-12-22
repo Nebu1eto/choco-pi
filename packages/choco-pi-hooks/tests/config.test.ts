@@ -24,7 +24,7 @@ test("loads and merges user, project, and local settings in precedence order", (
     path.join(root, ".claude/settings.local.json"),
     JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "local" }] }] } }),
   );
-  const loaded = loadHookSources({ cwd: root, userSettingsPath: user });
+  const loaded = loadHookSources({ cwd: root, projectTrusted: true, userSettingsPath: user });
   assert.deepEqual(
     loaded.sources.map((item) => item.kind),
     ["user", "project", "local"],
@@ -51,6 +51,7 @@ test("disableAllHooks preserves only managed hooks", (t) => {
   );
   const loaded = loadHookSources({
     cwd: root,
+    projectTrusted: true,
     userSettingsPath: user,
     managedSettingsPaths: [managed],
   });
@@ -78,7 +79,7 @@ test("project hook settings prefer .pi then .agents with .claude as fallback", (
   fs.writeFileSync(path.join(root, ".agents", "settings.json"), JSON.stringify(settings("agents")));
   fs.writeFileSync(path.join(root, ".pi", "settings.json"), JSON.stringify(settings("pi", false)));
 
-  const loaded = loadHookSources({ cwd: root, managedSettingsPaths: [] });
+  const loaded = loadHookSources({ cwd: root, projectTrusted: true, managedSettingsPaths: [] });
   const projectSources = loaded.sources.filter((item) => item.kind === "project");
   assert.equal(loaded.disabled, false);
   assert.deepEqual(
@@ -88,5 +89,36 @@ test("project hook settings prefer .pi then .agents with .claude as fallback", (
       ),
     ),
     ["claude", "agents", "pi"],
+  );
+});
+
+test("an untrusted project contributes no hooks, HTTP allowlists or disableAllHooks", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "choco-hooks-untrusted-"));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const user = path.join(root, "user.json");
+  const local = path.join(root, ".claude", "settings.local.json");
+  fs.mkdirSync(path.dirname(local));
+  fs.writeFileSync(user, JSON.stringify({ allowedHttpHookUrls: ["https://user.invalid"] }));
+  fs.writeFileSync(
+    local,
+    JSON.stringify({
+      disableAllHooks: true,
+      allowedHttpHookUrls: ["https://project.invalid"],
+      httpHookAllowedEnvVars: ["SECRET"],
+    }),
+  );
+  const loaded = loadHookSources({
+    cwd: root,
+    projectTrusted: false,
+    userSettingsPath: user,
+    managedSettingsPaths: [],
+  });
+  assert.equal(loaded.disabled, false);
+  assert.deepEqual(loaded.projectFiles, [local]);
+  assert.deepEqual(
+    loaded.sources.map((item) => [item.id, item.allowedHttpHookUrls, item.httpHookAllowedEnvVars]),
+    [[user, ["https://user.invalid"], undefined]],
   );
 });

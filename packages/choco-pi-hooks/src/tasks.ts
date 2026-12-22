@@ -19,13 +19,19 @@ export function registerClaudeTaskTools(pi: ExtensionAPI, dispatch: HookDispatch
       label: "TaskCreate",
       description: "Create a tracked task.",
       parameters: hostParams(obj({ subject: str(), description: opt(str()) }, { open: true })),
-      execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
         const id = String(nextId++);
-        const decision = await dispatch("TaskCreated", ctx, {
-          task_id: id,
-          task_subject: params.subject,
-          task_description: params.description,
-        });
+        const decision = await dispatch(
+          "TaskCreated",
+          ctx,
+          {
+            task_id: id,
+            task_subject: params.subject,
+            task_description: params.description,
+          },
+          signal,
+        );
+        signal?.throwIfAborted();
         if (decision.blocked) throw new Error(decision.reason ?? "Task creation blocked by hook");
         const task: TaskRecord = {
           id,
@@ -54,15 +60,21 @@ export function registerClaudeTaskTools(pi: ExtensionAPI, dispatch: HookDispatch
           { open: true },
         ),
       ),
-      execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
         const task = tasks.get(params.task_id);
         if (!task) throw new Error(`Unknown task: ${params.task_id}`);
         if (params.status === "completed") {
-          const decision = await dispatch("TaskCompleted", ctx, {
-            task_id: task.id,
-            task_subject: params.subject ?? task.subject,
-            task_description: params.description ?? task.description,
-          });
+          const decision = await dispatch(
+            "TaskCompleted",
+            ctx,
+            {
+              task_id: task.id,
+              task_subject: params.subject ?? task.subject,
+              task_description: params.description ?? task.description,
+            },
+            signal,
+          );
+          signal?.throwIfAborted();
           if (decision.blocked)
             throw new Error(decision.reason ?? "Task completion blocked by hook");
         }

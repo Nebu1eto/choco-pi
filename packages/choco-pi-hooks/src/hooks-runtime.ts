@@ -25,6 +25,20 @@ import { isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-val
 import { isStaleContextError, rethrowUnlessStaleContext } from "@choco-pi/shared/lifecycle";
 import { readStopState } from "@choco-pi/shared/stop-control";
 import { loadHookSources } from "./config.ts";
+import {
+  askHookTrust,
+  canonicalPath,
+  foreignHookFiles,
+  type HookTrust,
+  rememberSessionTrust,
+  resolveHookTrust,
+  resolveSubagentTrust,
+  saveProjectTrust,
+  skippedHooksNotice,
+  startedWithoutApproval,
+  type TrustRequest,
+  trustRevoked,
+} from "./project-trust.ts";
 import { SkillGate } from "./skill-gate.ts";
 import { NavigationHint } from "./navigation-hint.ts";
 import { createPiHookBackends } from "./backends.ts";
@@ -32,6 +46,8 @@ import { HookEngine } from "./engine.ts";
 import { PROJECT_DIR_FIELD, sessionEndBudget } from "./executor.ts";
 import { hookOutputDirectory, limitHookResult } from "./output-limits.ts";
 import {
+  isOnlyRootSession,
+  isSubagentSession,
   registerRootSession,
   registerSubagentSession,
   resolveSubagentIdentity,
@@ -86,11 +102,26 @@ import {
 } from "./extension-helpers.ts";
 
 const MAX_PENDING_SCRATCH_WARNINGS = 256;
+const TURN_EVENTS = new Set<HookEventName>([
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "PostToolBatch",
+  "MessageDisplay",
+  "SubagentStart",
+  "SubagentStop",
+  "Stop",
+  "WorktreeCreate",
+]);
+const UNDECIDED: HookTrust = { state: "undecided", reason: "no trust decision" };
 const MODEL_SWITCH_SOURCES = { set: "command", cycle: "picker", restore: "resume" } as const;
 
 type SupplementalEvents = ReturnType<typeof registerSupplementalEvents>;
 type AssistantMessage = Extract<AgentEndEvent["messages"][number], { role: "assistant" }>;
 type PromptExpansion = { handled: true } | { handled: false; context: string };
+
+type RefreshRequest = TrustRequest &
+  Pick<ExtensionContext, "mode" | "hasUI" | "ui"> & { isCurrent: () => boolean };
 
 interface StopCycle {
   generation: number;
@@ -108,10 +139,10 @@ function replaceToolInput(target: ToolCallEvent["input"], replacement: JsonObjec
   Object.assign(target, replacement);
 }
 
-async function waitForBackgroundUntil(engine: HookEngine, deadline: number): Promise<void> {
+async function settledBefore(work: Promise<unknown>, deadline: number): Promise<void> {
   let budget: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
-    engine.waitForBackground(),
+    work,
     new Promise<void>((resolve) => {
       budget = setTimeout(resolve, Math.max(0, deadline - Date.now()));
     }),
@@ -125,6 +156,8 @@ interface RootSessionReaders {
   transcriptPath: () => string;
   projectDir: () => string;
   envFile: () => string;
+  projectTrust: () => HookTrust["state"];
+  worktrees: Set<string>;
   backgroundTasks: RootSessionView["backgroundTasks"];
 }
 
@@ -139,6 +172,10 @@ function liveRootSession(readers: RootSessionReaders): RootSessionView {
     get envFile() {
       return readers.envFile();
     },
+    get projectTrust() {
+      return readers.projectTrust();
+    },
+    worktrees: readers.worktrees,
     backgroundTasks: readers.backgroundTasks,
   };
 }
@@ -155,6 +192,13 @@ export function registerHookFlags(pi: ExtensionAPI): void {
 export class HooksRuntime {
   private readonly pi: ExtensionAPI;
   private engine = new HookEngine([]);
+  private readonly retiredEngines = new Set<HookEngine>();
+  private projectTrust = UNDECIDED;
+  private projectHookFiles: string[] = [];
+  private trustKey = "";
+  private hookRefresh: Promise<void> = Promise.resolve();
+  private lastTrustNotice: string | undefined;
+  private readonly worktrees = new Set<string>();
   private sessionId: string = crypto.randomUUID();
   private identity: SubagentIdentity | undefined;
   private unregisterRoot: (() => void) | undefined;
@@ -187,14 +231,20 @@ export class HooksRuntime {
   private readonly removeWorktreeListener: () => void;
   private externalProducersDisposed = false;
 
-  private readonly dispatch: HookDispatch = async (event, ctx, extra = {}) => {
+  private readonly dispatch: HookDispatch = async (
+    event,
+    ctx,
+    extra = {},
+    signal = TURN_EVENTS.has(event) ? ctx.signal : undefined,
+  ) => {
     const hookInput = this.hookInput(event, ctx, extra);
     const mode = ctx.mode;
     const hasUI = ctx.hasUI;
     const ui = ctx.ui;
     const outputDirectory = hookOutputDirectory(this.sessionId);
+    this.dropRevokedProjectHooks(hookInput.cwd);
     const result: MergedHookResult = await limitHookResult(
-      await this.engine.run(hookInput),
+      await this.engine.run(hookInput, signal),
       outputDirectory,
     );
     if (mode === "tui")
@@ -237,17 +287,92 @@ export class HooksRuntime {
     pi.on("session_shutdown", (event, ctx) => this.onSessionShutdown(event, ctx));
   }
 
-  private reload(ctx: ExtensionContext): void {
-    const loaded = loadHookSources({ cwd: ctx.cwd });
-    this.currentSources =
-      ctx.mode === "tui" && !ctx.isProjectTrusted()
-        ? loaded.sources.filter((source) => source.kind === "managed")
-        : loaded.sources;
+  private applyHookSources(cwd: string): void {
+    const projectTrusted = this.projectTrust.state === "trusted";
+    const retired = this.engine;
+    this.currentSources = loadHookSources({ cwd, projectTrusted }).sources;
     this.engine = new HookEngine(this.currentSources, createPiHookBackends(this.pi));
     this.watchers?.replaceSources(this.currentSources);
-    this.sessionId = ctx.sessionManager.getSessionId() || this.sessionId;
-    this.envFile = hookEnvironmentFile(this.sessionId);
-    this.transcriptPath = ctx.sessionManager.getSessionFile() ?? "";
+    this.retiredEngines.add(retired);
+    void retired.waitForBackground().then(() => this.retiredEngines.delete(retired));
+  }
+
+  private dropRevokedProjectHooks(cwd: string): void {
+    if (this.projectTrust.state !== "trusted") return;
+    const revoked = this.identity
+      ? rootSession(this.identity.rootSessionId)?.projectTrust === "untrusted"
+      : trustRevoked(this.trustKey);
+    if (!revoked) return;
+    this.projectTrust = { state: "untrusted", reason: "declined in this process" };
+    this.applyHookSources(cwd);
+  }
+
+  private resolveTrust(request: TrustRequest): Promise<HookTrust> {
+    if (this.identity)
+      return resolveSubagentTrust(rootSession(this.identity.rootSessionId), request.cwd);
+    if (isSubagentSession(this.sessionId))
+      return Promise.resolve({ state: "untrusted", reason: "no main session" });
+    return resolveHookTrust(request);
+  }
+
+  private refreshHooks(ctx: ExtensionContext, startReason?: string): Promise<void> {
+    const generation = this.lifecycleGeneration;
+    const { cwd, mode, hasUI, ui } = ctx;
+    const request: RefreshRequest = {
+      cwd,
+      mode,
+      hasUI,
+      ui,
+      hostTrusted: ctx.isProjectTrusted(),
+      startReason,
+      isCurrent: () => generation === this.lifecycleGeneration,
+    };
+    const refresh = this.hookRefresh.then(() => this.runHookRefresh(request));
+    this.hookRefresh = refresh.catch(() => undefined);
+    return refresh;
+  }
+
+  private async runHookRefresh(request: RefreshRequest): Promise<void> {
+    const { cwd, mode, hasUI, ui, startReason, isCurrent } = request;
+    if (!isCurrent()) return;
+    const { disabled, projectFiles } = loadHookSources({ cwd, projectTrusted: false });
+    const files = disabled ? [] : await foreignHookFiles(cwd, projectFiles);
+    const trustKey = await canonicalPath(cwd);
+    let trust = await this.resolveTrust(request);
+    if (!isCurrent()) return;
+    const asks = trust.state === "undecided" && files.length > 0;
+    if (asks && mode === "tui" && startReason !== undefined) {
+      const answer = await this.askForTrust(ui, cwd, files, isCurrent);
+      if (!answer) return;
+      trust = answer;
+    }
+    this.trustKey = trustKey;
+    this.projectTrust = trust;
+    this.projectHookFiles = files;
+    this.applyHookSources(cwd);
+    if (trust.state === "trusted" || !files.length || isSubagentSession(this.sessionId)) return;
+    const notice = skippedHooksNotice(files, trust.reason);
+    if (notice === this.lastTrustNotice) return;
+    this.lastTrustNotice = notice;
+    if (hasUI) ui.notify(notice, "warning");
+    else if (isOnlyRootSession(this.sessionId)) console.error(notice);
+  }
+
+  private async askForTrust(
+    ui: ExtensionContext["ui"],
+    cwd: string,
+    files: string[],
+    isCurrent: () => boolean,
+  ): Promise<HookTrust | undefined> {
+    const { allow, save } = await askHookTrust(ui, cwd, files);
+    if (!isCurrent()) return undefined;
+    const failure = save ? saveProjectTrust(cwd, allow) : undefined;
+    await rememberSessionTrust(cwd, allow);
+    if (!isCurrent()) return undefined;
+    if (failure) ui.notify(`Could not save the trust decision: ${failure}`, "warning");
+    const reason = allow ? "approved in this process" : "declined in this process";
+    this.lastTrustNotice = skippedHooksNotice(files, reason);
+    return { state: allow ? "trusted" : "untrusted", reason };
   }
 
   private hookInput(event: HookEventName, ctx: ExtensionContext, extra: JsonObject): HookInput {
@@ -289,13 +414,11 @@ export class HooksRuntime {
   private registerCommands(): void {
     this.pi.registerCommand("hooks", {
       description: "Browse configured Claude-compatible hooks",
-      handler: async (_args, ctx) => {
-        const rows = configuredHookRows(this.currentSources);
-        if (!rows.length) {
-          ctx.ui.notify("No hooks configured", "info");
-          return;
-        }
-        await ctx.ui.select("Configured hooks (read-only)", rows);
+      handler: async (args, ctx) => {
+        const action = args.trim();
+        if (action === "trust" || action === "untrust")
+          await this.changeProjectTrust(ctx, action === "trust");
+        else await this.showHooks(ctx);
       },
     });
     this.pi.registerCommand("add-dir", {
@@ -305,6 +428,40 @@ export class HooksRuntime {
         return Promise.resolve();
       },
     });
+  }
+
+  private trustSummary(): string {
+    const { state, reason } = this.projectTrust;
+    if (state === "trusted") return `This project is trusted (${reason}).`;
+    const skipped = this.projectHookFiles.length
+      ? ` Skipped: ${this.projectHookFiles.join(", ")}. Run /hooks trust to allow them.`
+      : "";
+    return `This project is not trusted (${reason}).${skipped}`;
+  }
+
+  private async showHooks(ctx: ExtensionCommandContext): Promise<void> {
+    const rows = configuredHookRows(this.currentSources);
+    if (rows.length)
+      await ctx.ui.select(`Configured hooks (read-only)\n${this.trustSummary()}`, rows);
+    else ctx.ui.notify(`No hooks configured. ${this.trustSummary()}`, "info");
+  }
+
+  private async changeProjectTrust(ctx: ExtensionCommandContext, allow: boolean): Promise<void> {
+    const { cwd, ui } = ctx;
+    const failure = saveProjectTrust(cwd, allow);
+    await rememberSessionTrust(cwd, allow);
+    this.lastTrustNotice = skippedHooksNotice(this.projectHookFiles, "declined in this process");
+    await this.refreshHooks(ctx);
+    if (failure) {
+      ui.notify(`Could not save the trust decision: ${failure}`, "warning");
+      return;
+    }
+    if (allow && startedWithoutApproval())
+      ui.notify(
+        "Saved. This session was started with --no-approve, so project hooks stay off until you restart without it.",
+        "info",
+      );
+    else ui.notify(`Saved. ${this.trustSummary()}`, "info");
   }
 
   private addDirectory(args: string, ctx: ExtensionCommandContext): void {
@@ -405,6 +562,8 @@ export class HooksRuntime {
         transcriptPath: () => this.transcriptPath,
         projectDir: () => this.projectDir,
         envFile: () => this.envFile,
+        projectTrust: () => this.projectTrust.state,
+        worktrees: this.worktrees,
         backgroundTasks: () => this.supplemental.getBackgroundTasks(),
       }),
     );
@@ -444,7 +603,7 @@ export class HooksRuntime {
       sources: this.currentSources,
       dispatch: this.dispatch,
       onAllowedConfigChange: () => {
-        this.reload(ctx);
+        void this.refreshHooks(ctx).catch(rethrowUnlessStaleContext);
       },
     });
     if (result.watchPaths) this.watchers.replaceDynamicPaths(result.watchPaths);
@@ -457,17 +616,24 @@ export class HooksRuntime {
     const generation = this.lifecycleGeneration;
     this.watchers?.dispose();
     this.watchers = undefined;
-    this.reload(ctx);
+    this.sessionId = ctx.sessionManager.getSessionId() || this.sessionId;
+    this.envFile = hookEnvironmentFile(this.sessionId);
+    this.transcriptPath = ctx.sessionManager.getSessionFile() ?? "";
+    this.projectTrust = UNDECIDED;
+    this.hookRefresh = Promise.resolve();
+    this.lastTrustNotice = undefined;
+    this.applyHookSources(ctx.cwd);
     this.resetSessionCaches();
     this.bindSessionIdentity(ctx);
     this.watchSessionResourceCleanup();
     this.lastCwd = ctx.cwd;
     this.supplemental.setContext(ctx);
-    if (this.identity) return;
     const generationToken = this.supplemental.captureGeneration();
     const isCurrent = (): boolean =>
       generation === this.lifecycleGeneration &&
       this.supplemental.isCurrentGeneration(generationToken);
+    await this.refreshHooks(ctx, event.reason);
+    if (this.identity || !isCurrent()) return;
     const setupTrigger = this.setupTrigger();
     if (setupTrigger) {
       await this.dispatch("Setup", ctx, { trigger: setupTrigger });
@@ -612,6 +778,7 @@ export class HooksRuntime {
     if (event.toolName === "Agent" && event.input.isolation === "worktree") {
       const blocked = await createHookWorktree(this.dispatch, ctx, event);
       if (blocked) return blocked;
+      this.adoptHookWorktree(event.input.__choco_hook_worktree_path);
     }
     const result = await this.dispatch("PreToolUse", ctx, {
       tool_name: claudeToolName(event.toolName),
@@ -621,6 +788,8 @@ export class HooksRuntime {
     notify(ctx, result.systemMessages);
     this.applyPreToolResult(event, result);
     await this.recordScratchWarnings(event, ctx);
+    if (result.invocations.some((invocation) => invocation.status === "cancelled"))
+      return { block: true, reason: "Cancelled before the PreToolUse hooks finished" };
     const blocked = result.blocked || result.permissionDecision === "deny" || !result.continue;
     if (!blocked) {
       this.recordSkillWarnings(event, ctx);
@@ -631,6 +800,12 @@ export class HooksRuntime {
       reason: result.reason ?? "Blocked by hook",
       terminate: !result.continue,
     };
+  }
+
+  private adoptHookWorktree(worktree: RuntimeValue): void {
+    if (!isStringValue(worktree)) return;
+    const root = this.identity ? rootSession(this.identity.rootSessionId) : undefined;
+    (root?.worktrees ?? this.worktrees).add(worktree);
   }
 
   private async onToolResult(event: ToolResultEvent, ctx: ExtensionContext) {
@@ -656,10 +831,12 @@ export class HooksRuntime {
 
   private async onSessionBeforeCompact(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
     if (await isBackgroundAdoptionRequest(ctx, event)) return undefined;
-    const result = await this.dispatch("PreCompact", ctx, {
-      trigger: event.reason === "manual" ? "manual" : "auto",
-      custom_instructions: event.reason === "manual" ? (event.customInstructions ?? null) : null,
-    });
+    const manual = event.reason === "manual";
+    const extra: JsonObject = {
+      trigger: manual ? "manual" : "auto",
+      custom_instructions: manual ? (event.customInstructions ?? null) : null,
+    };
+    const result = await this.dispatch("PreCompact", ctx, extra, event.signal);
     if (haltsProcessing(result)) return { cancel: true };
     return undefined;
   }
@@ -858,7 +1035,9 @@ export class HooksRuntime {
   ): Promise<void> {
     this.disposeExternalProducers();
     const mode = ctx.mode;
-    this.engine.cancelBackground();
+    const engines = () => [this.engine, ...this.retiredEngines];
+    const drained = () => Promise.all(engines().map((engine) => engine.waitForBackground()));
+    for (const engine of engines()) engine.cancelBackground();
     const deadline = Date.now() + sessionEndBudget(sessionEndHandlers(this.currentSources));
     if (this.identity) unregisterSubagentSession(this.sessionId);
     else {
@@ -866,9 +1045,9 @@ export class HooksRuntime {
       this.unregisterRoot = undefined;
       await this.dispatch("SessionEnd", ctx, { reason: endReason(event.reason, mode) });
     }
-    await waitForBackgroundUntil(this.engine, deadline);
-    this.engine.cancelBackground();
-    await this.engine.waitForBackground();
+    await settledBefore(drained(), deadline);
+    for (const engine of engines()) engine.cancelBackground();
+    await drained();
     removeHookEnvironment(this.envFile);
   }
 }

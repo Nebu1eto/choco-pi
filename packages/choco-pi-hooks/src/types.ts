@@ -120,7 +120,7 @@ export interface HookSource {
 export interface HookInvocationResult {
   source: HookSource;
   handler: HookHandler;
-  status: "success" | "blocking" | "error" | "timeout" | "background";
+  status: "success" | "blocking" | "error" | "timeout" | "cancelled" | "background";
   exitCode?: number;
   output?: HookOutput;
   plainText?: string;

@@ -15,6 +15,7 @@ import type {
   MergedHookResult,
 } from "./types.ts";
 import { isStringValue } from "./validation.ts";
+import { DETACHED, superviseProcessGroup } from "./process-group.ts";
 
 export interface ParsedHookOutput {
   output?: HookOutput;
@@ -27,6 +28,7 @@ export interface RawExecution {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  cancelled?: boolean;
 }
 export interface HookBackends {
   command?: (hook: CommandHook, input: HookInput, signal: AbortSignal) => Promise<RawExecution>;
@@ -135,7 +137,10 @@ export function substitute(value: JsonValue, input: JsonObject): JsonValue {
 }
 
 const isStdinClosedCode = compile(
-  obj({ code: oneOf(["EPIPE", "ENOTCONN", "ECONNRESET", "ERR_STREAM_DESTROYED"]) }, { open: true }),
+  obj(
+    { code: oneOf(["EPIPE", "ECANCELED", "ENOTCONN", "ECONNRESET", "ERR_STREAM_DESTROYED"]) },
+    { open: true },
+  ),
 ).check;
 
 function isStdinClosedByChild(error: Error): boolean {
@@ -149,9 +154,10 @@ function runCommand(
 ): Promise<RawExecution> {
   const payload = hookPayload(input);
   const projectDir = projectDirOf(input);
-  return commandDirectory(input).then((cwd) =>
-    spawnCommand(hook, input, signal, payload, projectDir, cwd),
-  );
+  return commandDirectory(input).then((cwd) => {
+    signal.throwIfAborted();
+    return spawnCommand(hook, input, signal, payload, projectDir, cwd);
+  });
 }
 
 function spawnCommand(
@@ -181,7 +187,7 @@ function spawnCommand(
     const child = spawn(command, args ?? [], {
       cwd,
       env,
-      signal,
+      detached: DETACHED,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -193,6 +199,9 @@ function spawnCommand(
       settled = true;
       resolve({ exitCode, stdout, stderr });
     };
+    superviseProcessGroup(child, signal, () => {
+      settle(1);
+    });
     const onStdinError = (error: Error | null | undefined) => {
       if (!error || settled || stdinErrors.has(error)) return;
       stdinErrors.add(error);
@@ -398,19 +407,22 @@ export async function executeHandler(
   timeoutMs?: number,
   cancel?: AbortSignal,
 ): Promise<RawExecution> {
+  const cancelled: RawExecution = { exitCode: 1, stdout: "", stderr: "", cancelled: true };
+  if (cancel?.aborted) return cancelled;
   const controller = new AbortController();
   const onCancel = () => {
     controller.abort();
   };
-  if (cancel?.aborted) controller.abort();
-  else cancel?.addEventListener("abort", onCancel, { once: true });
+  cancel?.addEventListener("abort", onCancel, { once: true });
   const timer = startTimeout(handler, input, timeoutMs, controller);
   try {
     const start = startBackend(handler, input, backends, controller.signal);
     if (start.kind === "unavailable") return start.result;
     const result = await start.execution;
+    if (cancel?.aborted) return cancelled;
     return controller.signal.aborted ? { ...result, timedOut: true } : result;
   } catch (error) {
+    if (cancel?.aborted) return cancelled;
     if (controller.signal.aborted)
       return { exitCode: 1, stdout: "", stderr: "Hook timed out", timedOut: true };
     return {

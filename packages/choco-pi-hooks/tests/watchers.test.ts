@@ -294,3 +294,139 @@ test("a dynamic watch path under a non-directory parent is skipped instead of th
     watcher.replaceDynamicPaths(["/dev/null/subdir/watchme"]);
   });
 });
+
+function collect(cwd: string, options: Partial<Parameters<typeof createHookWatchers>[0]> = {}) {
+  const events: string[] = [];
+  const notices: string[] = [];
+  const watcher = createHookWatchers({
+    cwd,
+    ctx: host.makeContext({
+      hasUI: true,
+      ui: host.makeUi({
+        notify: (message) => {
+          notices.push(message);
+        },
+      }),
+    }),
+    sources: [
+      { id: "user", kind: "user", hooks: { FileChanged: [{ matcher: ".env", hooks: [] }] } },
+    ],
+    dispatch: (event, _ctx, extra) => {
+      const file = extra?.file_path;
+      events.push(event + ":" + (isString(file) ? path.relative(cwd, file) : "?"));
+      return Promise.resolve(emptyResult());
+    },
+    onAllowedConfigChange: () => undefined,
+    ...options,
+  });
+  return { watcher, events, notices };
+}
+
+async function watchFixture(t: TestContext): Promise<string> {
+  const created = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hook-watch-limits-"));
+  const cwd = await fs.promises.realpath(created);
+  t.after(() => fs.promises.rm(cwd, { recursive: true, force: true }));
+  return cwd;
+}
+
+test("a watcher that fails later is closed with one notice instead of crashing", async (t) => {
+  const cwd = await watchFixture(t);
+  const opened: fs.FSWatcher[] = [];
+  const realWatch = fs.watch.bind(fs);
+  t.mock.method(fs, "watch", (_file: fs.PathLike, _options: fs.WatchOptions) => {
+    const watcher = realWatch(cwd, () => undefined);
+    opened.push(watcher);
+    return watcher;
+  });
+  const { watcher, notices } = collect(cwd);
+  watcher.replaceDynamicPaths(["/outside/one.txt"]);
+  t.after(() => {
+    watcher.dispose();
+  });
+  assert.ok(opened.length >= 2);
+  const failure = Object.assign(new Error("watch limit"), { code: "ENOSPC" });
+  for (const failing of opened) assert.doesNotThrow(() => failing.emit("error", failure));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0] ?? "", /ENOSPC/);
+});
+
+for (const code of ["ENOSPC", "EMFILE"])
+  test(`running out of watches at startup (${code}) degrades with one notice`, async (t) => {
+    const cwd = await watchFixture(t);
+    t.mock.method(fs, "watch", () => {
+      throw Object.assign(new Error("watch limit"), { code });
+    });
+    const { watcher, notices } = collect(cwd);
+    watcher.dispose();
+    assert.equal(notices.length, 1);
+    assert.match(notices[0] ?? "", new RegExp(code));
+  });
+
+test("Linux watches the project folder and its settings folders without recursing into the project", async (t) => {
+  const cwd = await watchFixture(t);
+  await fs.promises.mkdir(path.join(cwd, ".claude", "skills", "one"), { recursive: true });
+  await fs.promises.mkdir(path.join(cwd, "sub"));
+  const recursive: string[] = [];
+  const realWatch = fs.watch.bind(fs);
+  t.mock.method(
+    fs,
+    "watch",
+    (file: fs.PathLike, options: { recursive: boolean }, listener: fs.WatchListener<string>) => {
+      if (options.recursive) recursive.push(path.relative(cwd, String(file)));
+      return realWatch(file, options, listener);
+    },
+  );
+  const { watcher, events } = collect(cwd, { platform: "linux" });
+  t.after(() => {
+    watcher.dispose();
+  });
+  const touch = (file: string) => fs.promises.writeFile(path.join(cwd, file), String(Date.now()));
+  await waitFor(() => recursive.includes(path.join(".claude", "skills")));
+  assert.ok(!recursive.includes(""), "the project itself is not watched recursively");
+  const expected = [
+    ["FileChanged:.env", ".env"],
+    ["ConfigChange:.claude/settings.json", ".claude/settings.json"],
+    ["ConfigChange:.claude/skills/one/SKILL.md", ".claude/skills/one/SKILL.md"],
+  ] as const;
+  for (const [event, file] of expected) await touchUntil(events, event, () => touch(file));
+  await fs.promises.mkdir(path.join(cwd, ".agents"));
+  await touch(".agents/settings.json");
+  await waitFor(() => events.includes("ConfigChange:.agents/settings.json"));
+  watcher.replaceDynamicPaths([path.join(cwd, "sub", "deep.txt")]);
+  await touchUntil(events, "FileChanged:sub/deep.txt", () => touch("sub/deep.txt"));
+  await touch("sub/.env");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!events.includes("FileChanged:sub/.env"));
+});
+
+async function touchUntil(
+  events: string[],
+  event: string,
+  touch: () => Promise<void>,
+): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!events.includes(event)) {
+    if (Date.now() > deadline) assert.fail("never saw " + event + " in " + events.join(", "));
+    await touch();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+}
+
+test("a watch path outside the project returned by a FileChanged hook fires", async (t) => {
+  const cwd = await watchFixture(t);
+  const outside = path.join(await watchFixture(t), "outside.txt");
+  const files: string[] = [];
+  const { watcher } = collect(cwd, {
+    dispatch: (_event, _ctx, extra) => {
+      const file = extra?.file_path;
+      if (isString(file)) files.push(file);
+      return Promise.resolve({ ...emptyResult(), watchPaths: [outside] });
+    },
+  });
+  t.after(() => {
+    watcher.dispose();
+  });
+  const env = path.join(cwd, ".env");
+  await touchUntil(files, env, () => fs.promises.writeFile(env, String(Date.now())));
+  await touchUntil(files, outside, () => fs.promises.writeFile(outside, String(Date.now())));
+});

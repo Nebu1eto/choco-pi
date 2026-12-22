@@ -5,6 +5,8 @@ import type { HookGroup, HookSource, HooksConfiguration, SettingsWithHooks } fro
 
 export interface LoadHooksOptions {
   cwd: string;
+  /** Whether settings files inside `cwd` may contribute hooks, HTTP allowlists or `disableAllHooks`. */
+  projectTrusted: boolean;
   userSettingsPath?: string;
   managedSettingsPaths?: string[];
   extraSources?: HookSource[];
@@ -14,15 +16,20 @@ export interface LoadHooksOptions {
 export interface LoadedHookSources {
   sources: HookSource[];
   disabled: boolean;
+  /** Settings files inside `cwd` that configure hooks, whether or not they were allowed to contribute. */
+  projectFiles: string[];
 }
 
-interface SettingsCandidate {
+interface SettingsFile {
   file: string;
   kind: HookSource["kind"];
+}
+
+interface SettingsCandidate extends SettingsFile {
   settings: SettingsWithHooks | undefined;
 }
 
-function defaultSettingsCandidates(cwd: string): Array<Omit<SettingsCandidate, "settings">> {
+function defaultSettingsCandidates(cwd: string): SettingsFile[] {
   const home = os.homedir();
   const piAgentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(home, ".pi", "agent");
   return [
@@ -79,19 +86,45 @@ function source(
   };
 }
 
+function isProjectKind(kind: HookSource["kind"]): boolean {
+  return kind === "project" || kind === "local";
+}
+
+function withoutRepeatedUserFiles(files: SettingsFile[]): SettingsFile[] {
+  const userFiles = new Set(
+    files.filter(({ kind }) => kind === "user").map(({ file }) => path.resolve(file)),
+  );
+  return files.filter(({ file, kind }) => kind === "user" || !userFiles.has(path.resolve(file)));
+}
+
+function configuresHooks({ settings }: SettingsCandidate): boolean {
+  if (!settings) return false;
+  return (
+    Object.keys(settings.hooks ?? {}).length > 0 ||
+    settings.disableAllHooks !== undefined ||
+    settings.allowedHttpHookUrls !== undefined ||
+    settings.httpHookAllowedEnvVars !== undefined
+  );
+}
+
 export function loadHookSources(options: LoadHooksOptions): LoadedHookSources {
-  const candidates = (
-    options.userSettingsPath
-      ? [
-          { file: options.userSettingsPath, kind: "user" as const },
-          { file: path.join(options.cwd, ".claude", "settings.json"), kind: "project" as const },
-          {
-            file: path.join(options.cwd, ".claude", "settings.local.json"),
-            kind: "local" as const,
-          },
-        ]
-      : defaultSettingsCandidates(options.cwd)
-  ).map((candidate) => ({ ...candidate, settings: readSettings(candidate.file) }));
+  const files: SettingsFile[] = options.userSettingsPath
+    ? [
+        { file: options.userSettingsPath, kind: "user" },
+        { file: path.join(options.cwd, ".claude", "settings.json"), kind: "project" },
+        { file: path.join(options.cwd, ".claude", "settings.local.json"), kind: "local" },
+      ]
+    : defaultSettingsCandidates(options.cwd);
+  const found = withoutRepeatedUserFiles(files).map((item) => ({
+    ...item,
+    settings: readSettings(item.file),
+  }));
+  const projectFiles = found
+    .filter((item) => isProjectKind(item.kind) && configuresHooks(item))
+    .map((item) => item.file);
+  const candidates = options.projectTrusted
+    ? found
+    : found.filter((item) => !isProjectKind(item.kind));
   const managed = (options.managedSettingsPaths ?? defaultManagedSettingsPaths()).map((file) => ({
     file,
     settings: readSettings(file),
@@ -108,13 +141,13 @@ export function loadHookSources(options: LoadHooksOptions): LoadedHookSources {
   const managedSources = managed
     .map((item) => source(item.file, "managed", item.settings))
     .filter((item): item is HookSource => item !== undefined);
-  if (disabled) return { sources: managedSources, disabled: true };
+  if (disabled) return { sources: managedSources, disabled: true, projectFiles };
   const sources = [
     ...managedSources,
     ...candidates.map((candidate) => source(candidate.file, candidate.kind, candidate.settings)),
     ...(options.extraSources ?? []),
   ].filter((item): item is HookSource => item !== undefined);
-  return { sources, disabled: false };
+  return { sources, disabled: false, projectFiles };
 }
 
 export function mergeHooks(sources: HookSource[]): HooksConfiguration {

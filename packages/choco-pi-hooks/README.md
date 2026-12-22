@@ -9,6 +9,22 @@
 
 The engine exports all 33 documented hook event names and supports command, HTTP, prompt, and agent handlers. The Pi extension supplies the model backend and bridges task, sub-agent, worktree, configuration, file, and session events. `mcp_tool` handlers still parse but fail with a message to use a command hook, because Pi's built-in MCP runs tools only inside tool calls. `PermissionRequest` and `PermissionDenied` are ignored because Pi has no permission subsystem.
 
+## Project trust
+
+Settings files under `<project>/.claude`, `.agents` and `.pi` can run commands, so they count only after the project is trusted. Until then their hooks, `allowedHttpHookUrls`, `httpHookAllowedEnvVars` and `disableAllHooks` are all ignored, in every mode. User and managed hooks always run.
+
+A project is trusted when Pi was started with `--approve`, Pi's trust store has a saved decision for the folder or a parent, Pi asked about the project's own resources at startup and you agreed, or `defaultProjectTrust` is `"always"` in the agent `settings.json`. `--no-approve`, a saved refusal, `"never"` and an unreadable trust store keep project hooks off.
+
+Without a decision, the terminal UI asks once at session start. Other modes skip the project files and name them in one notice. `/hooks` shows the current state; `/hooks trust` and `/hooks untrust` save a decision in Pi's trust store, which also covers the project's other Pi resources, and apply it to hooks at once. A session started with `--no-approve` keeps project hooks off until it is restarted.
+
+A subagent follows the main session's decision inside the project and its Git worktrees. It never asks.
+
+## Cancellation and file watching
+
+Esc cancels the hooks of the running turn. A cancelled or timed-out command hook has its whole process group stopped with `SIGTERM`, then `SIGKILL` after two seconds. A tool call whose `PreToolUse` hooks were cancelled does not run. Tool-result hooks for an already interrupted call still run, for at most five seconds.
+
+On macOS and Windows the project is watched recursively. On Linux only the project folder itself, its settings folders and their `skills` trees, and the folders of paths returned in `watchPaths` are watched, so a `FileChanged` matcher there names files relative to the project folder.
+
 ## Pi integration
 
 The bundled extension maps Pi lifecycle events to their direct Claude Code equivalents:
@@ -59,7 +75,7 @@ A hint names only the suggested tools the session has selected, and is skipped w
 ```ts
 import { HookEngine, loadHookSources } from "@choco-pi/hooks";
 
-const { sources } = loadHookSources({ cwd: process.cwd() });
+const { sources } = loadHookSources({ cwd: process.cwd(), projectTrusted: false });
 const hooks = new HookEngine(sources, {
   model: async (handler, input, signal) => /* run prompt or agent evaluator */,
 });

@@ -31,7 +31,8 @@ tool-call protocol. Auto mode, `classifierContext`, and PowerShell-specific
 behavior have no Pi counterpart.
 
 Hooks declared in skill or subagent frontmatter are not loaded: Pi skills and
-choco-pi agent definitions have no `hooks` field. Command hooks inherit Pi's
-controlling terminal rather than running in a session without one.
+choco-pi agent definitions have no `hooks` field. On macOS and Linux, command
+hooks run in their own session without a controlling terminal, so `/dev/tty` is
+unavailable to them; use `terminalSequence` output instead.
 
 Compatibility is validated at three levels: pure protocol tests, live extension-host tests, and a dedicated tmux Pi run using the configured Luna model.

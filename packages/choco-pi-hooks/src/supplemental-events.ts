@@ -11,6 +11,7 @@ export type HookDispatch = (
   event: HookEventName,
   ctx: ExtensionContext,
   extra?: JsonObject,
+  signal?: AbortSignal,
 ) => Promise<MergedHookResult>;
 
 interface SupplementalLifecycle {

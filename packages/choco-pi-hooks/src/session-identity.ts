@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { compile, obj, str, unknown } from "@earendil-works/pi-schema";
+import { compile, obj, oneOf, str, unknown } from "@earendil-works/pi-schema";
 import { isRuntimeMap, isString, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import type { JsonObject } from "./types.ts";
@@ -20,6 +20,8 @@ export interface RootSession {
   transcriptPath: string;
   projectDir: string;
   envFile: string;
+  projectTrust: "trusted" | "untrusted" | "undecided";
+  worktrees: Set<string>;
   backgroundTasks(): JsonObject[];
 }
 
@@ -37,13 +39,24 @@ function isChildSessionRegistry<T>(value: T): value is T & ChildSessionRegistry 
 
 const matchesRootSession = compile(
   obj(
-    { transcriptPath: str(), projectDir: str(), envFile: str(), backgroundTasks: unknown() },
+    {
+      transcriptPath: str(),
+      projectDir: str(),
+      envFile: str(),
+      projectTrust: oneOf(["trusted", "untrusted", "undecided"]),
+      worktrees: unknown(),
+      backgroundTasks: unknown(),
+    },
     { open: true },
   ),
 ).check;
 
 function isRootSession(value: RuntimeValue): value is RootSession {
-  return matchesRootSession(value) && value.backgroundTasks instanceof Function;
+  return (
+    matchesRootSession(value) &&
+    value.worktrees instanceof Set &&
+    value.backgroundTasks instanceof Function
+  );
 }
 
 function isSessionRootMap(value: RuntimeValue): value is Map<string, string> {
@@ -99,16 +112,19 @@ function subagentMarker(ctx: ExtensionContext) {
   return parseRuntimeRecord(marker?.type === "custom" ? marker.data : undefined);
 }
 
-export function resolveSubagentIdentity(
-  sessionId: string,
-  ctx: ExtensionContext,
-): SubagentIdentity | undefined {
+export function isSubagentSession(sessionId: string): boolean {
   const registry: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     SUBAGENTS_MANAGER_KEY,
   )?.value;
-  if (!isChildSessionRegistry(registry)) return undefined;
-  if (registry.isChildSessionId(sessionId) !== true) return undefined;
+  return isChildSessionRegistry(registry) && registry.isChildSessionId(sessionId) === true;
+}
+
+export function resolveSubagentIdentity(
+  sessionId: string,
+  ctx: ExtensionContext,
+): SubagentIdentity | undefined {
+  if (!isSubagentSession(sessionId)) return undefined;
   const record = subagentMarker(ctx);
   const parent = nonEmptyText(record?.parentSessionId);
   if (!parent) return undefined;
@@ -137,4 +153,8 @@ export function registerRootSession(sessionId: string, session: RootSession): ()
 
 export function rootSession(sessionId: string): RootSession | undefined {
   return rootSessions().get(sessionId);
+}
+
+export function isOnlyRootSession(sessionId: string): boolean {
+  return [...rootSessions().keys()].every((other) => other === sessionId);
 }
