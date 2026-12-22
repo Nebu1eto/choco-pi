@@ -601,7 +601,7 @@ function compatibilityView(config: ZentuiConfig): PolishedTuiConfig {
 
 const unsupportedComponentStyles = new WeakMap<ZentuiConfig, ReadonlySet<ComponentStyleOwner>>();
 
-export const knownComponentStyleIds = {
+const knownComponentStyleIds = {
   editor: new Set([
     "opencode",
     "opencode-copy-friendly",

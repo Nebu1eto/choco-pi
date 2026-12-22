@@ -13,8 +13,6 @@ import {
   formatElapsedDuration,
 } from "./format.ts";
 
-export { formatElapsedDuration } from "./format.ts";
-
 import {
   EDITOR_ACCENT_FALLBACK,
   EDITOR_BORDER_FALLBACK,
@@ -64,7 +62,7 @@ function clampLines(lines: string[], width: number): string[] {
   return lines.map((line) => truncateToWidth(line, Math.max(0, width), ""));
 }
 
-export function renderFramedAutocompleteRows({
+function renderFramedAutocompleteRows({
   width,
   lines,
   renderBorder,

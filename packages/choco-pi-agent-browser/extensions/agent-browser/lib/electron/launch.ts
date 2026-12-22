@@ -23,9 +23,9 @@ import { createSecureTempDirectory } from "../temp.ts";
 
 export type { ElectronCdpTarget, ElectronCdpVersion } from "./cdp.ts";
 
-export const ELECTRON_LAUNCH_RECORD_VERSION = 1;
-export const ELECTRON_LAUNCH_DEFAULT_TIMEOUT_MS = 15_000;
-export const ELECTRON_LAUNCH_MAX_TIMEOUT_MS = 120_000;
+const ELECTRON_LAUNCH_RECORD_VERSION = 1;
+const ELECTRON_LAUNCH_DEFAULT_TIMEOUT_MS = 15_000;
+const ELECTRON_LAUNCH_MAX_TIMEOUT_MS = 120_000;
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
 export const ELECTRON_PROFILE_DIR_PREFIX = "electron-profile-";
@@ -58,7 +58,6 @@ export interface ElectronLaunchFailureDiagnostics {
 }
 
 const ElectronLaunchCleanupStateSchema = oneOf(["active", "cleaned", "dead", "failed", "partial"]);
-export type ElectronLaunchCleanupState = Static<typeof ElectronLaunchCleanupStateSchema>;
 export type ElectronLaunchFailureReason =
   | "aborted"
   | "non-electron-target"
@@ -185,7 +184,7 @@ function policyEntryMatchesApp(entry: string, app: ElectronAppDiscovery): boolea
   );
 }
 
-export function evaluateElectronLaunchPolicy(options: {
+function evaluateElectronLaunchPolicy(options: {
   allow?: string[];
   deny?: string[];
   target: ElectronAppDiscovery;
@@ -211,7 +210,7 @@ export function evaluateElectronLaunchPolicy(options: {
   return undefined;
 }
 
-export async function resolveElectronLaunchTarget(
+async function resolveElectronLaunchTarget(
   options: ResolveElectronTargetOptions,
 ): Promise<ElectronAppDiscovery | undefined> {
   if (options.appPath) return inspectElectronAppPath(options.appPath);

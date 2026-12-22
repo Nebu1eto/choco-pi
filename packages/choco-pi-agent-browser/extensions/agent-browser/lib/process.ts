@@ -57,7 +57,7 @@ const PI_AGENT_BROWSER_PROCESS_TIMEOUT_ENV = "PI_AGENT_BROWSER_PROCESS_TIMEOUT_M
 const PI_AGENT_BROWSER_SOCKET_DIR_ENV = "PI_AGENT_BROWSER_SOCKET_DIR";
 const DEFAULT_AGENT_BROWSER_SOCKET_DIR_PREFIX = "/tmp/piab";
 const TERMUX_PACKAGE_NAME_PATTERN = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/;
-export const SAFE_AGENT_BROWSER_OPERATION_TIMEOUT_MS = 25_000;
+const SAFE_AGENT_BROWSER_OPERATION_TIMEOUT_MS = 25_000;
 const DEFAULT_AGENT_BROWSER_PROCESS_TIMEOUT_MS = 35_000;
 const EXIT_STDIO_GRACE_MS = 100;
 const WINDOWS_AGENT_BROWSER_MISSING_MARKER = "PI_AGENT_BROWSER_COMMAND_NOT_FOUND:agent-browser.cmd";
@@ -119,7 +119,7 @@ export function getAgentBrowserExecutableContext(): AgentBrowserExecutableFinger
   return agentBrowserExecutableContext.getStore();
 }
 
-export function getWindowsExplicitDefaultNamespaceEnv(
+function getWindowsExplicitDefaultNamespaceEnv(
   args: string[],
   parentNamespace: string | undefined,
   platform: NodeJS.Platform = processPlatform,
@@ -213,7 +213,7 @@ function moveLeadingGlobalsAfterCommand(
     : [command, ...leadingGlobals, ...args.slice(commandIndex + 1)];
 }
 
-export function reorderWindowsLeadingGlobalArgs(args: string[]): string[] {
+function reorderWindowsLeadingGlobalArgs(args: string[]): string[] {
   const leadingGlobals: string[] = [];
   let index = 0;
   while (index < args.length) {
@@ -228,7 +228,7 @@ export function reorderWindowsLeadingGlobalArgs(args: string[]): string[] {
   return args;
 }
 
-export function pinAgentBrowserFileAccessDisabled(
+function pinAgentBrowserFileAccessDisabled(
   args: string[],
   wrapperCompatibilityUserAgent?: string,
   preserveAttachedBrowserSession = false,
@@ -284,7 +284,7 @@ export function buildAgentBrowserSpawnCommand(
   };
 }
 
-export function isWindowsAgentBrowserCommandMissing(stderr: string): boolean {
+function isWindowsAgentBrowserCommandMissing(stderr: string): boolean {
   const normalized = stderr.toLowerCase();
   return (
     normalized.includes(WINDOWS_AGENT_BROWSER_MISSING_MARKER.toLowerCase()) ||
@@ -295,7 +295,7 @@ export function isWindowsAgentBrowserCommandMissing(stderr: string): boolean {
   );
 }
 
-export function shouldCommitManagedRestoreAfterWindowsProcess(input: {
+function shouldCommitManagedRestoreAfterWindowsProcess(input: {
   exitCode: number;
   spawnError?: Error;
   stderr: string;
@@ -320,7 +320,7 @@ function terminateSpawnedChild(
   child.kill(signal);
 }
 
-export function resolveSpawnedChildExitCode(input: {
+function resolveSpawnedChildExitCode(input: {
   closeCode?: number | null;
   exitCode?: number | null;
   useExitFallback: boolean;
@@ -429,7 +429,7 @@ export function getAgentBrowserProcessTimeoutMs(env: NodeJS.ProcessEnv = process
   );
 }
 
-export function getAgentBrowserSocketDir(
+function getAgentBrowserSocketDir(
   platform: NodeJS.Platform = processPlatform,
   uid: number | undefined = hasRuntimeType(process.getuid, "function")
     ? process.getuid()
@@ -456,7 +456,7 @@ function getSocketDirPrefix(
   return DEFAULT_AGENT_BROWSER_SOCKET_DIR_PREFIX;
 }
 
-export function isTrustedAndroidAppDataRoot(
+function isTrustedAndroidAppDataRoot(
   path: string,
   metadata: { isDirectory(): boolean; isSymbolicLink(): boolean; mode: number; uid: number },
   uid: number,
@@ -474,7 +474,7 @@ export function isTrustedAndroidAppDataRoot(
   return parent === "/data/data" || /^\/data\/user\/\d+$/.test(parent);
 }
 
-export function isTrustedSocketDirAncestor(
+function isTrustedSocketDirAncestor(
   metadata: {
     gid: number;
     isDirectory(): boolean;
@@ -566,7 +566,7 @@ async function inspectSocketDir(socketDir: string, uid: number): Promise<string 
   return undefined;
 }
 
-export async function getAgentBrowserSocketDirValidationError(
+async function getAgentBrowserSocketDirValidationError(
   socketDir: string,
   uid: number | undefined = hasRuntimeType(process.getuid, "function")
     ? process.getuid()
@@ -581,16 +581,7 @@ export async function getAgentBrowserSocketDirValidationError(
   }
 }
 
-export async function ensureAgentBrowserSocketDir(
-  socketDir: string,
-  uid: number | undefined = hasRuntimeType(process.getuid, "function")
-    ? process.getuid()
-    : undefined,
-): Promise<boolean> {
-  return (await getAgentBrowserSocketDirValidationError(socketDir, uid)) === undefined;
-}
-
-export function getAgentBrowserSocketPathValidationError(options: {
+function getAgentBrowserSocketPathValidationError(options: {
   args: string[];
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -616,7 +607,7 @@ export function getAgentBrowserSocketPathValidationError(options: {
   return `Agent-browser Unix socket path would be ${pathBytes} bytes (max 103) for session ${JSON.stringify(sessionName)} under ${JSON.stringify(options.socketDir)}. Set PI_AGENT_BROWSER_SOCKET_DIR to a shorter absolute private directory such as /tmp/piab-<uid> with mode 0700; retrying session_mode "fresh" cannot shorten this configured root.`;
 }
 
-export function buildAgentBrowserProcessEnv(
+function buildAgentBrowserProcessEnv(
   baseEnv: NodeJS.ProcessEnv = processEnv,
   overrides?: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {

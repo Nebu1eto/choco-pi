@@ -13,9 +13,9 @@ import {
   type PolishedTuiConfig,
   type StarshipFooterStyleConfig,
 } from "./types.ts";
-export const CONFIG_FILE_NAME = "choco-pi-ui.json";
-export const LEGACY_CONFIG_FILE_NAME = "pi-choco-ui.json";
-export const UPSTREAM_CONFIG_FILE_NAME = "zentui.json";
+const CONFIG_FILE_NAME = "choco-pi-ui.json";
+const LEGACY_CONFIG_FILE_NAME = "pi-choco-ui.json";
+const UPSTREAM_CONFIG_FILE_NAME = "zentui.json";
 export const UI_SETTINGS_SECTION = "ui";
 
 export function legacyConfigPaths(agentDir: string): string[] {

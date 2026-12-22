@@ -10,11 +10,6 @@ import {
   ELECTRON_DISCOVERY_MAX_RESULTS,
 } from "../input-modes/types.ts";
 
-export {
-  ELECTRON_DISCOVERY_DEFAULT_MAX_RESULTS,
-  ELECTRON_DISCOVERY_MAX_RESULTS,
-} from "../input-modes/types.ts";
-
 const LINUX_ELECTRON_CANDIDATE_MAX_DEPTH = 7;
 const LINUX_ELECTRON_CANDIDATE_MAX_ENTRIES = 5_000;
 const LINUX_NON_EXECUTABLE_CANDIDATE_EXTENSIONS = new Set([
@@ -158,9 +153,7 @@ function normalizeSensitivityValue(value: string | undefined): string | undefine
   return normalized === "" ? undefined : normalized;
 }
 
-export function getElectronAppSensitivity(
-  app: ElectronAppDiscovery,
-): ElectronAppSensitivity | undefined {
+function getElectronAppSensitivity(app: ElectronAppDiscovery): ElectronAppSensitivity | undefined {
   const metadataValues = [app.name, app.bundleId, app.desktopId, app.appPath, app.executablePath]
     .map(normalizeSensitivityValue)
     .filter((value): value is string => value !== undefined);
@@ -344,7 +337,7 @@ async function resolveMacExecutablePath(
   }
 }
 
-export async function inspectDarwinApp(appPath: string): Promise<ElectronAppDiscovery | undefined> {
+async function inspectDarwinApp(appPath: string): Promise<ElectronAppDiscovery | undefined> {
   const frameworkPath = join(appPath, "Contents", "Frameworks", "Electron Framework.framework");
   const resourcesPath = join(appPath, "Contents", "Resources");
   const hasElectronFramework = await isDirectory(frameworkPath);
@@ -519,7 +512,7 @@ async function directoryContainsChromePak(directory: string): Promise<boolean> {
   }
 }
 
-export async function hasLinuxElectronEvidence(executablePath: string): Promise<boolean> {
+async function hasLinuxElectronEvidence(executablePath: string): Promise<boolean> {
   const resolvedExecutablePath = await resolveRealPath(executablePath);
   if (!(await isExecutableFile(resolvedExecutablePath))) return false;
   const executableDirectory = dirname(resolvedExecutablePath);

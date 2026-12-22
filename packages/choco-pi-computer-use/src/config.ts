@@ -119,13 +119,13 @@ export type ForegroundPromptMode = "ask" | "always" | "off";
 
 export type BackgroundDeliveryMode = "standard" | "extended";
 
-export function parseBackgroundDelivery(value: JsonField): BackgroundDeliveryMode | undefined {
+function parseBackgroundDelivery(value: JsonField): BackgroundDeliveryMode | undefined {
   if (!isString(value)) return undefined;
   const normalized = value.trim().toLowerCase();
   return normalized === "standard" || normalized === "extended" ? normalized : undefined;
 }
 
-export function parseForegroundPrompt(value: JsonField): ForegroundPromptMode | undefined {
+function parseForegroundPrompt(value: JsonField): ForegroundPromptMode | undefined {
   if (isString(value)) {
     const normalized = value.trim().toLowerCase();
     if (normalized === "ask") return "ask";
@@ -374,12 +374,6 @@ export function getSessionDenials(): string[] {
 
 export function sessionGrantGeneration(): number {
   return sessionGrantState().generation;
-}
-
-export function clearSessionGrants(): void {
-  const scope = currentSessionScope();
-  if (scope.retired) grantStates.delete(scope);
-  else grantStates.set(scope, freshGrantState());
 }
 
 export function foregroundGrantCovers(bundleId: string | undefined): boolean {

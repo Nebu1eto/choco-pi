@@ -206,7 +206,7 @@ export interface HelperAppBlock {
 }
 
 export const FOREGROUND_NOT_ACQUIRED = "foreground_not_acquired";
-export const FOREGROUND_LOST = "foreground_lost";
+const FOREGROUND_LOST = "foreground_lost";
 
 export function isForegroundDestinationCode(code: string | undefined): boolean {
   return code === FOREGROUND_NOT_ACQUIRED || code === FOREGROUND_LOST;

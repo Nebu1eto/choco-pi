@@ -71,7 +71,7 @@ export interface BatchRefSnapshotState {
 
 export type SessionTabPinningReason = "drift" | "restore";
 
-export class SessionPageStateUpdateToken {
+class SessionPageStateUpdateToken {
   readonly #order: number;
 
   constructor(order: number) {
@@ -161,7 +161,7 @@ function extractStringResultField(
   return text.length > 0 ? text : undefined;
 }
 
-export function extractSessionTabTargetFromData(data: HostValue): SessionTabTarget | undefined {
+function extractSessionTabTargetFromData(data: HostValue): SessionTabTarget | undefined {
   const directTarget = normalizeSessionTabTarget({
     title: extractStringResultField(data, "title"),
     url: extractStringResultField(data, "url"),

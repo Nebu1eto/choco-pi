@@ -149,7 +149,7 @@ function resolveThroughExistingAncestor(path: string): string | undefined {
   }
 }
 
-export function isProtectedAgentBrowserFileTarget(value: string | undefined, cwd: string): boolean {
+function isProtectedAgentBrowserFileTarget(value: string | undefined, cwd: string): boolean {
   if (!value) return false;
   const filePath = getFileUrlPath(value);
   const windowsDrivePath = /^[a-z]:/i.test(value);

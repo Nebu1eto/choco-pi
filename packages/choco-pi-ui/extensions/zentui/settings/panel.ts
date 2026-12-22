@@ -842,7 +842,7 @@ export function createZentuiPreferencesComponent(
   };
 }
 
-export const ZENTUI_PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.preferences-provider");
+const ZENTUI_PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.preferences-provider");
 
 export function registerZentuiPreferencesProvider(deps: SettingsCommandDeps): void {
   if (inSubagentChildLoad()) return;

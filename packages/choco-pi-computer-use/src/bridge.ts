@@ -19,37 +19,17 @@ import {
   ObservationRefreshRequiredError,
   type BrowserObservationDetails,
   type ComputerUseDetails,
-  type ObservationRefreshRequirement,
   type TerminalBrowserActionDetails,
   type TerminalDesktopActionDetails,
 } from "./bridge/types.ts";
 
-export type {
-  ActParams,
-  EvaluateBrowserParams,
-  ExpandUiParams,
-  FindParams,
-  ImageMode,
-  InspectUiParams,
-  LaunchBrowserParams,
-  MouseButtonName,
-  NavigateBrowserParams,
-  ObserveParams,
-  ObserveTargetParams,
-  ReadTextParams,
-  RootSelector,
-  SearchUiParams,
-  StateTargetParams,
-  UiAction,
-  WaitForParams,
-} from "./contract.ts";
+export type { ActParams, UiAction } from "./contract.ts";
 
 export {
   ObservationRefreshRequiredError,
   ensureComputerUseSetup,
   reconstructStateFromBranch,
   shutdownComputerUseSession,
-  type ObservationRefreshRequirement,
 };
 
 export const executeFind = makeToolExecutor("find_roots", performListWindows);

@@ -46,7 +46,7 @@ import {
 } from "../helper-contracts.ts";
 import { HelperCommandError, macosHelper } from "./helper.ts";
 
-export class HelperAppBlockedError extends AppBlockedError {
+class HelperAppBlockedError extends AppBlockedError {
   readonly effectPossible = false;
   readonly inputSent = false;
 }

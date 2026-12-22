@@ -81,7 +81,7 @@ export function ensurePointIsInLookImage(
   }
 }
 
-export function modelRefForRootDelta(
+function modelRefForRootDelta(
   delta: NonNullable<HelperActResult["rootDelta"]>[number],
 ): string | undefined {
   if (!delta.ref) return undefined;
@@ -136,7 +136,7 @@ export function errorEffectPossible(error: Error): boolean {
   return !("effectPossible" in error && error.effectPossible === false);
 }
 
-export function refusalProvesNoEffect(
+function refusalProvesNoEffect(
   effectPossibleFlag: boolean | undefined,
   evidence: HelperRefusalEvidence | undefined,
 ): boolean {
@@ -145,7 +145,7 @@ export function refusalProvesNoEffect(
   return evidence?.pidPointerAttempted !== true || evidence.observableChange === false;
 }
 
-export function usedExtendedDelivery(evidence: HelperRefusalEvidence | undefined): boolean {
+function usedExtendedDelivery(evidence: HelperRefusalEvidence | undefined): boolean {
   return evidence?.extendedDelivery === "used";
 }
 
@@ -177,7 +177,7 @@ export function keyWindowRefusalText(kind: KeyWindowRefusalKind): string {
   return `No key was sent: ${KEY_WINDOW_CAUSE[kind]}. Extended background delivery was used for the activation only (the app was told it was active; no input event was sent to it).`;
 }
 
-export function keyWindowRefusal(
+function keyWindowRefusal(
   target: ResolvedTarget,
   action: NativePreparedAction,
   kind: KeyWindowRefusalKind,
@@ -215,7 +215,7 @@ function keyWindowTraceError(
   return error;
 }
 
-export function extendedEndingResult(code: string, message: string): HelperActResult {
+function extendedEndingResult(code: string, message: string): HelperActResult {
   return {
     outcome: "unknown",
     performed: { delivery: "pid", extendedDelivery: "used" },
@@ -240,7 +240,7 @@ export function endedAfterExtendedDelivery(step: ExecutionTrace): boolean {
   return step.evidence?.extendedDeliveryEnding !== undefined;
 }
 
-export function foregroundCapability(action: NativePreparedAction): string {
+function foregroundCapability(action: NativePreparedAction): string {
   if ((action.action === "click" || action.action === "press") && "x" in action.target)
     return "coordinate_pointer_input";
   if (isPointerOnlyClick(action)) return "pointer_input";
@@ -249,7 +249,7 @@ export function foregroundCapability(action: NativePreparedAction): string {
   return "foreground_input";
 }
 
-export function foregroundGrantHint(
+function foregroundGrantHint(
   target: ResolvedTarget,
   action: NativePreparedAction,
   headless: boolean,
@@ -276,7 +276,7 @@ export function foregroundGrantHint(
   return `Foreground input for ${target.appName} needs a host-issued grant that the model cannot issue. ${prompt} ${fileHint}.`;
 }
 
-export function foregroundRefusal(
+function foregroundRefusal(
   target: ResolvedTarget,
   action: NativePreparedAction,
   headless: boolean,
@@ -312,15 +312,15 @@ export function foregroundRefusal(
   return refusal;
 }
 
-export function isKeyboardAction(action: NativePreparedAction): boolean {
+function isKeyboardAction(action: NativePreparedAction): boolean {
   return action.action === "typeText" || action.action === "keypress";
 }
 
-export function isPointerOnlyClick(action: NativePreparedAction): boolean {
+function isPointerOnlyClick(action: NativePreparedAction): boolean {
   return (action.action === "click" || action.action === "press") && action.pointerOnly;
 }
 
-export async function captureUserFocus(
+async function captureUserFocus(
   session: ForegroundSession | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -358,7 +358,7 @@ export async function enterForegroundSection(
   await captureUserFocus(session, signal);
 }
 
-export const HELPER_FOREGROUND_WAIT_MS = 10_000;
+const HELPER_FOREGROUND_WAIT_MS = 10_000;
 
 async function acquireHelperForegroundSection(
   session: ForegroundSession,
@@ -389,7 +389,7 @@ function releaseHelperForegroundSection(acquireId?: string): void {
   );
 }
 
-export const UNFINISHED_DELIVERY_GRACE_MS = 2_000;
+const UNFINISHED_DELIVERY_GRACE_MS = 2_000;
 
 export function endForegroundSection(
   session: ForegroundSession,
@@ -612,7 +612,7 @@ async function restoreWhileTargetFrontmost(
   }
 }
 
-export const LATE_ACTIVATION_SETTLE_MS = 150;
+const LATE_ACTIVATION_SETTLE_MS = 150;
 
 export async function restoreFocusAfterDestinationRefusal(
   execution: ExecutionTrace,
@@ -838,14 +838,14 @@ export async function helperAct(
   return retryInForeground(context, firstRefusal, escalation);
 }
 
-export function mayPidPointerAttempt(action: NativePreparedAction): boolean {
+function mayPidPointerAttempt(action: NativePreparedAction): boolean {
   if (action.action === "click" || action.action === "press")
     return "x" in action.target || action.pointerOnly;
   if (action.action === "scroll") return "x" in action.target;
   return action.action === "drag";
 }
 
-export function deferRetryAfterDelivery(trace: ExecutionTrace, target: ResolvedTarget): void {
+function deferRetryAfterDelivery(trace: ExecutionTrace, target: ResolvedTarget): void {
   trace.retryDeferred = true;
   trace.retryDeferredReason = "pid_pointer_delivered_without_observable_change";
   const refusal = trace.refusal;
@@ -858,7 +858,7 @@ export function deferRetryAfterDelivery(trace: ExecutionTrace, target: ResolvedT
     : `${refusal.grantHint} Call observe_ui on the target and confirm whether the action took effect before acting on it again.`;
 }
 
-export function helperRefusalSignal(attempt: HelperAttempt): HelperRefusalSignal | undefined {
+function helperRefusalSignal(attempt: HelperAttempt): HelperRefusalSignal | undefined {
   if (attempt.thrown) return attempt.thrown;
   const error = attempt.result.error;
   if (error?.code !== "foreground_required") return undefined;

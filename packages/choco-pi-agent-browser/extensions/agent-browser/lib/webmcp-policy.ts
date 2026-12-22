@@ -6,7 +6,7 @@ import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
 
 import { hasRuntimeType } from "./parsing.ts";
 
-export const WEBMCP_PARAMS_MAX_BYTES = 1_048_576;
+const WEBMCP_PARAMS_MAX_BYTES = 1_048_576;
 const SENSITIVE_KEY =
   /(?:authorization|cookie|credential|password|secret|token|api[-_]?key|private[-_]?key)/i;
 
@@ -128,10 +128,4 @@ export class WebMcpInvocationRegistry {
     }
     return owned;
   }
-}
-
-export function getWebMcpInvocationId(value: JsonObject): string | undefined {
-  return hasRuntimeType(value.invocationId, "string") && value.invocationId.length > 0
-    ? value.invocationId
-    : undefined;
 }

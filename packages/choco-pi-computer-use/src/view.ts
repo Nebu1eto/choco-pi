@@ -1,4 +1,5 @@
 import {
+  rebuildIndexes,
   serializeOutlineNode,
   type Outline,
   type OutlineChange,
@@ -10,22 +11,6 @@ import {
 function numericRef(ref: string): number {
   const match = /^@e(\d+)$/.exec(ref);
   return match ? Number(match[1]) : 0;
-}
-
-function rebuildIndexes(outline: Outline): void {
-  outline.nodes = [];
-  outline.refToWireRef = new Map();
-  outline.wireRefToRef = new Map();
-  const queue = [outline.root];
-  while (queue.length > 0) {
-    const node = queue.shift()!;
-    outline.nodes.push(node);
-    if (node.wireRef) {
-      outline.refToWireRef.set(node.ref, node.wireRef);
-      outline.wireRefToRef.set(node.wireRef, node.ref);
-    }
-    queue.push(...node.children);
-  }
 }
 
 function structuralToken(node: OutlineNode): string {

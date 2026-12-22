@@ -151,7 +151,7 @@ function wrapLine(line: string, maxWidth: number, segments: Segment[]): Chunk[] 
   return new LineWrapper(line, maxWidth).wrap(segments);
 }
 
-export function visualLines(lines: readonly string[], width: number): VisualLine[] {
+function visualLines(lines: readonly string[], width: number): VisualLine[] {
   const rows: VisualLine[] = [];
   lines.forEach((text, line) => {
     const chunks = wrapLine(text, width, segmentsOf(text));
@@ -265,10 +265,6 @@ export class EditorSelection {
     private readonly editor: SelectableEditor,
     private readonly clipboard: SelectionClipboard,
   ) {}
-
-  get active(): boolean {
-    return this.range() !== undefined;
-  }
 
   decorate(width: number, frame: readonly string[]): readonly string[] {
     this.drawn = { width, frame };

@@ -62,7 +62,7 @@ export function sameReferences(left: Set<string>, right: Set<string>): boolean {
   return left.size === right.size && [...left].every((name) => right.has(name));
 }
 
-export function ctxFooterOwner(ctx: ExtensionContext): BoundaryValue {
+function ctxFooterOwner(ctx: ExtensionContext): BoundaryValue {
   try {
     const descriptor = Object.getOwnPropertyDescriptor(ctx.ui, ZENTUI_FOOTER_OWNER);
     const owner: unknown = descriptor?.value;

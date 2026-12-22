@@ -11,10 +11,10 @@ type ThemeLike = {
 
 export type { ThemeLike };
 
-export const EDITOR_ACCENT_STYLE = "blue";
+const EDITOR_ACCENT_STYLE = "blue";
 export const EDITOR_BORDER_STYLE = "bright-black";
-export const MAX_SAFE_SGR_PREFIX_CODE_UNITS = 96;
-export const MAX_SAFE_SGR_PREFIX_SEQUENCES = 4;
+const MAX_SAFE_SGR_PREFIX_CODE_UNITS = 96;
+const MAX_SAFE_SGR_PREFIX_SEQUENCES = 4;
 
 export type SourceStyleFallback = {
   theme: ColorSpec;
@@ -227,7 +227,7 @@ function mapThemeColor(styleTokens: string[]): string | undefined {
   return fallback;
 }
 
-export function colorize(theme: ThemeLike, color: ColorSpec, text: string): string {
+function colorize(theme: ThemeLike, color: ColorSpec, text: string): string {
   if (isHexColor(color)) {
     return `${hexToAnsi(color)}${text}\x1b[39m`;
   }
@@ -294,7 +294,7 @@ export function isSafeSgrStylePrefix(value: BoundaryValue): value is string {
   return count > 0 && offset === value.length;
 }
 
-export function renderTerminalStyle(style: string, text: string): string {
+function renderTerminalStyle(style: string, text: string): string {
   const codes: string[] = [];
   for (const token of style.trim().split(/\s+/)) {
     if (!token) continue;
@@ -316,13 +316,13 @@ export function renderTerminalStyle(style: string, text: string): string {
   return codes.length ? `\x1b[${codes.join(";")}m${text}\x1b[0m` : text;
 }
 
-export function renderStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
+function renderStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
   if (style.trim() === "") return text;
   const styled = renderTerminalStyle(style, text);
   return styled === text ? colorize(theme, style, text) : styled;
 }
 
-export function renderThemeStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
+function renderThemeStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
   const trimmed = style.trim();
   if (trimmed === "") return text;
 
@@ -384,16 +384,8 @@ export function renderStyleForSourceOrFallbackStrict(
     : renderThemeStyleStrict(theme, resolvedStyle, text);
 }
 
-export function renderEditorAccent(text: string): string {
-  return renderTerminalStyle(EDITOR_ACCENT_STYLE, text);
-}
-
 export function renderEditorBorder(text: string): string {
   return renderTerminalStyle(EDITOR_BORDER_STYLE, text);
-}
-
-export function renderAccentLine(theme: ThemeLike, source: ColorSource, text: string): string {
-  return renderStyleForSourceOrFallback(theme, source, undefined, EDITOR_ACCENT_FALLBACK, text);
 }
 
 export function renderChromeBorder(

@@ -27,7 +27,7 @@ import type {
   SessionArtifactManifestEntry,
 } from "./results/contracts.ts";
 
-export const RECORDING_RESERVATION_ENTRY_TYPE = "agent-browser-recording-reservation";
+const RECORDING_RESERVATION_ENTRY_TYPE = "agent-browser-recording-reservation";
 
 export interface ActiveRecordingReservation {
   additionalDestinations?: RecordingReservedDestination[];

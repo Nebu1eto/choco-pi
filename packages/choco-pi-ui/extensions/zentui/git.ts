@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { pathExists } from "./path-exists.ts";
 import { type BoundaryValue, isBoundaryValue, isString } from "./runtime-values.ts";
 
 const execFileAsync = promisify(execFile);
@@ -159,7 +160,7 @@ function applyEntryLine(line: string, status: GitStatusSummary): void {
   countWorktreeChange(status, xy[1] ?? ".");
 }
 
-export function parseGitStatusPorcelain(stdoutText: string, stashCount: number): GitStatusSummary {
+function parseGitStatusPorcelain(stdoutText: string, stashCount: number): GitStatusSummary {
   const status = emptyGitStatus();
   status.stashed = stashCount;
   const header: BranchHeader = { oid: null, sawBranchHead: false, detached: false };
@@ -176,7 +177,7 @@ export function parseGitStatusPorcelain(stdoutText: string, stashCount: number):
   return status;
 }
 
-export function parseGitNumstat(stdoutText: string): GitMetricsInfo {
+function parseGitNumstat(stdoutText: string): GitMetricsInfo {
   let added = 0;
   let deleted = 0;
   for (const line of stdoutText.split(/\r?\n/)) {
@@ -196,10 +197,10 @@ export function parseGitNumstat(stdoutText: string): GitMetricsInfo {
   return { added, deleted };
 }
 
-function readOptionalText(path: string | undefined): string | undefined {
-  if (!path || !existsSync(path)) return undefined;
+async function readOptionalText(path: string | undefined): Promise<string | undefined> {
+  if (!path) return undefined;
   try {
-    return readFileSync(path, "utf8").trim();
+    return (await readFile(path, "utf8")).trim();
   } catch {
     return undefined;
   }
@@ -210,10 +211,12 @@ export type GitStateDetection = {
   gitStateLabel?: string;
 };
 
-export function detectGitState(paths: GitStatePaths): GitStateDetection {
+async function detectGitState(paths: GitStatePaths): Promise<GitStateDetection> {
   if (paths.rebaseMerge || paths.rebaseApply) {
-    const msgnum = readOptionalText(paths.rebaseMsgnum);
-    const end = readOptionalText(paths.rebaseEnd);
+    const [msgnum, end] = await Promise.all([
+      readOptionalText(paths.rebaseMsgnum),
+      readOptionalText(paths.rebaseEnd),
+    ]);
     if (msgnum && end) {
       return { gitState: "REBASING", gitStateLabel: `REBASING ${msgnum}/${end}` };
     }
@@ -242,30 +245,35 @@ async function resolveGitPath(cwd: string, pathSpec: string): Promise<string | u
   }
 }
 
+async function existingGitPath(cwd: string, pathSpec: string): Promise<string | undefined> {
+  const path = await resolveGitPath(cwd, pathSpec);
+  return path && (await pathExists(path)) ? path : undefined;
+}
+
 async function readGitOperationState(cwd: string): Promise<{
   gitState?: GitOperationState;
   gitStateLabel?: string;
 }> {
   const [rebaseMerge, rebaseApply, mergeHead, cherryPickHead, revertHead, bisectLog] =
-    await Promise.all([
-      resolveGitPath(cwd, "rebase-merge"),
-      resolveGitPath(cwd, "rebase-apply"),
-      resolveGitPath(cwd, "MERGE_HEAD"),
-      resolveGitPath(cwd, "CHERRY_PICK_HEAD"),
-      resolveGitPath(cwd, "REVERT_HEAD"),
-      resolveGitPath(cwd, "BISECT_LOG"),
-    ]);
-
-  const existing = (path: string | undefined) => (path && existsSync(path) ? path : undefined);
-  const rebaseDir = existing(rebaseMerge) ?? existing(rebaseApply);
+    await Promise.all(
+      [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+      ].map((pathSpec) => existingGitPath(cwd, pathSpec)),
+    );
+  const rebaseDir = rebaseMerge ?? rebaseApply;
 
   return detectGitState({
-    rebaseMerge: existing(rebaseMerge),
-    rebaseApply: existing(rebaseApply),
-    mergeHead: existing(mergeHead),
-    cherryPickHead: existing(cherryPickHead),
-    revertHead: existing(revertHead),
-    bisectLog: existing(bisectLog),
+    rebaseMerge,
+    rebaseApply,
+    mergeHead,
+    cherryPickHead,
+    revertHead,
+    bisectLog,
     rebaseMsgnum: rebaseDir ? join(rebaseDir, "msgnum") : undefined,
     rebaseEnd: rebaseDir ? join(rebaseDir, "end") : undefined,
   });

@@ -37,7 +37,7 @@ import {
 import { ensureTargetWindowId, nativeWindowRequest, resolveCurrentTarget } from "./targets.ts";
 import type { ReadTextDetails, ValidatedCondition, WaitForDetails } from "./types.ts";
 
-export function sliceText(
+function sliceText(
   value: string,
   offsetValue: ReadTextParams["offset"],
   _limitValue?: number,
@@ -158,11 +158,11 @@ export async function performReadText(
   return desktopTextResult(params, ref, signal);
 }
 
-export function normalizeWaitTimeoutMs(value: WaitForParams["timeoutMs"]): number {
+function normalizeWaitTimeoutMs(value: WaitForParams["timeoutMs"]): number {
   return Math.max(100, Math.min(60_000, Math.trunc(toFiniteNumber(value, 10_000))));
 }
 
-export function conditionScopeRef(
+function conditionScopeRef(
   params: WaitForParams | NonNullable<ActParams["expect"]>,
 ): string | undefined {
   const ref = trimOrUndefined(params.ref);
@@ -193,7 +193,7 @@ export function validateCondition(
   };
 }
 
-export function nodeWithinScope(
+function nodeWithinScope(
   node: OutlineNode,
   scopeRef: string | undefined,
   scopeExact: boolean,
@@ -208,7 +208,7 @@ export function nodeWithinScope(
   return false;
 }
 
-export function normalizedRole(value: string): string {
+function normalizedRole(value: string): string {
   return value
     .toLowerCase()
     .replace(/^ax/, "")

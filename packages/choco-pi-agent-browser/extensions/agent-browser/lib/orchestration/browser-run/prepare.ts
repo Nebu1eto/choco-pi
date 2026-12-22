@@ -48,14 +48,7 @@ import type {
   ScreenshotPathRequest,
 } from "./types.ts";
 
-export { buildInvocationPreview } from "./prepare/ready-run.ts";
-export { resolveSemanticActionVisibleRefArgs } from "./prepare/session-preparation.ts";
-export {
-  getExactSensitiveStdinValues,
-  validateStdinCommandContract,
-} from "./prepare/stdin-contract.ts";
-
-export function normalizeRunInput(input: BrowserRunOptions["input"]): BrowserRunInputFields {
+function normalizeRunInput(input: BrowserRunOptions["input"]): BrowserRunInputFields {
   const base = {
     redactedArgs: input.redactedArgs,
     toolArgs: input.toolArgs,
@@ -222,7 +215,7 @@ async function prepareBatchScreenshotPaths(
     : undefined;
 }
 
-export async function prepareAgentBrowserArgs(
+async function prepareAgentBrowserArgs(
   args: string[],
   stdin: string | undefined,
   cwd: string,

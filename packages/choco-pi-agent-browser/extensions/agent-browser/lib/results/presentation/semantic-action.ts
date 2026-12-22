@@ -34,9 +34,7 @@ function formatSemanticActionTarget(compiled: CompiledAgentBrowserSemanticAction
   return name ? `${target} (name ${JSON.stringify(name)})` : target;
 }
 
-export function formatSemanticActionCompactLine(
-  compiled: CompiledAgentBrowserSemanticAction,
-): string {
+function formatSemanticActionCompactLine(compiled: CompiledAgentBrowserSemanticAction): string {
   const target = formatSemanticActionTarget(compiled);
   const actionName: string = compiled.action;
   switch (compiled.action) {
@@ -53,7 +51,7 @@ export function formatSemanticActionCompactLine(
   }
 }
 
-export function resolveSemanticPresentationCommand(
+function resolveSemanticPresentationCommand(
   compiled: CompiledAgentBrowserSemanticAction | undefined,
 ): string | undefined {
   if (!compiled || !SEMANTIC_PRESENTATION_ACTIONS.has(compiled.action)) return undefined;

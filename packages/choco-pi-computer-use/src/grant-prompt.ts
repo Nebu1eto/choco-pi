@@ -185,7 +185,7 @@ async function askOnce(
   return { decision: "denied" };
 }
 
-export async function updateUserConfig(
+async function updateUserConfig(
   mutate: (config: JsonObject) => string | undefined,
 ): Promise<PersistOutcome> {
   const run = persistChain.then(() => writeUserConfig(mutate));
@@ -286,7 +286,7 @@ function mergedGrant(existing: JsonValue | undefined, bundleId: string): JsonVal
   return entries;
 }
 
-export async function persistUserGrant(bundleId: string): Promise<PersistOutcome> {
+async function persistUserGrant(bundleId: string): Promise<PersistOutcome> {
   const outcome = await updateUserConfig((config) => {
     const merged = mergedGrant(config.foreground_grant, bundleId);
     if (!merged) return "the existing foreground_grant is neither a list nor a string";

@@ -443,10 +443,10 @@ const nonGitSegmentKeys: FooterSegmentSettingId[] = [
   "os",
   "packageVersion",
 ];
-export function footerSegmentSettingId(key: FooterSegmentSettingId): string {
+function footerSegmentSettingId(key: FooterSegmentSettingId): string {
   return `${footerSegmentSettingPrefix}${key}`;
 }
-export function isFooterSegmentSettingId(value: string): value is FooterSegmentSettingId {
+function isFooterSegmentSettingId(value: string): value is FooterSegmentSettingId {
   return value in footerSegmentSettingLabels;
 }
 export function footerSegmentSettingFromId(id: string): FooterSegmentSettingId | undefined {
@@ -522,7 +522,7 @@ function buildGitItems(config: PolishedTuiConfig): SettingItem[] {
     },
   ];
 }
-export function thirdPartyStatusSettingId(key: string, kind: ThirdPartyStatusSettingKind): string {
+function thirdPartyStatusSettingId(key: string, kind: ThirdPartyStatusSettingKind): string {
   return `${thirdPartyStatusSettingPrefix}${kind}:${key}`;
 }
 export function thirdPartyStatusSettingFromId(

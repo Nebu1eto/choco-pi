@@ -24,10 +24,7 @@ export {
   getUnsupportedCapabilityError,
   probeAgentBrowserCompatibility,
 } from "./extension/compatibility.ts";
-export {
-  getArtifactPreflightValidationError,
-  mergeBrowserRunArtifactManifest,
-} from "./extension/artifacts.ts";
+export { getArtifactPreflightValidationError } from "./extension/artifacts.ts";
 export { runBranchRestoreForGeneration } from "./extension/branch-restore.ts";
 export { KeyedAsyncExecutionQueue } from "./extension/managed-resources.ts";
 

@@ -14,7 +14,7 @@ export type ProjectRefreshScheduler<T> = {
   stop: () => void;
 };
 
-export const PROJECT_REFRESH_THROTTLE_MS = 5_000;
+const PROJECT_REFRESH_THROTTLE_MS = 5_000;
 
 export function startProjectRefreshInterval(
   intervalMs: number,

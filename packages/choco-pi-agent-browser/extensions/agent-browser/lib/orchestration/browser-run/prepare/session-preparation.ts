@@ -38,7 +38,7 @@ const SELECT_LOCATOR_AMBIGUOUS_ERROR =
 const SELECT_LOCATOR_NO_SESSION_ERROR =
   "semantic_action select with locator requires an active browser session so the wrapper can resolve a current @ref; open a page first or pass selector plus value/values.";
 
-export function canResolveSemanticVisibleRef(
+function canResolveSemanticVisibleRef(
   compiled: CompiledAgentBrowserSemanticAction | undefined,
 ): compiled is CompiledAgentBrowserSemanticAction {
   if (!compiled?.locator) return false;
@@ -69,7 +69,7 @@ function resolveSemanticActionVisibleRefArgsFromSnapshot(
   };
 }
 
-export async function resolveSemanticActionVisibleRefArgs(options: {
+async function resolveSemanticActionVisibleRefArgs(options: {
   compiled: CompiledAgentBrowserSemanticAction | undefined;
   cwd: string;
   namespace?: string;

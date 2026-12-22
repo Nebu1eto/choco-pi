@@ -442,13 +442,6 @@ export function isPageMutationCommand(command: string | undefined): boolean {
   return hasCommandCapability(command, "triggersPostMutationSnapshot");
 }
 
-export function isWebMcpMutationCommand(
-  command: string | undefined,
-  subcommand: string | undefined,
-): boolean {
-  return command === "webmcp" && (subcommand === "invoke" || subcommand === "cancel");
-}
-
 export function isPageChangeSummaryCommand(command: string | undefined): boolean {
   return hasCommandCapability(command, "eligibleForPageChangeSummary");
 }

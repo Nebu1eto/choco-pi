@@ -10,7 +10,7 @@ export interface ProcessStartIdentityCommand {
   file: string;
 }
 
-export function buildProcessStartIdentityCommand(
+function buildProcessStartIdentityCommand(
   pid: number,
   platform: NodeJS.Platform = process.platform,
 ): ProcessStartIdentityCommand | undefined {
@@ -42,7 +42,7 @@ export function buildProcessStartIdentityCommand(
       };
 }
 
-export function buildProcessStartIdentityCommands(
+function buildProcessStartIdentityCommands(
   pid: number,
   platform: NodeJS.Platform = process.platform,
 ): ProcessStartIdentityCommand[] {
@@ -61,7 +61,7 @@ export function buildProcessStartIdentityCommands(
       ];
 }
 
-export function normalizeProcessStartIdentity(stdout: string): string | undefined {
+function normalizeProcessStartIdentity(stdout: string): string | undefined {
   return stdout.trim().replace(/\s+/g, " ") || undefined;
 }
 
@@ -82,7 +82,7 @@ async function executeProcessStartIdentityCommand(
   });
 }
 
-export async function resolveProcessStartIdentityFromCommands(
+async function resolveProcessStartIdentityFromCommands(
   commands: readonly ProcessStartIdentityCommand[],
   execute: (
     command: ProcessStartIdentityCommand,

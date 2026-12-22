@@ -206,7 +206,7 @@ export function createExtensionRuntimeState(pi: ExtensionAPI): ExtensionRuntimeS
   };
 }
 
-export function appendRecordingTransitions(
+function appendRecordingTransitions(
   state: ExtensionRuntimeState,
   transitions: ReturnType<typeof applyRecordingArtifactsToReservations>,
 ): void {

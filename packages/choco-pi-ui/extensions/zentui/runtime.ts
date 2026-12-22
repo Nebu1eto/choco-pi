@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { pathExists } from "./path-exists.ts";
 import { isString } from "./runtime-values.ts";
 
 const execFileAsync = promisify(execFile);
@@ -74,18 +75,21 @@ type RuntimeDef = RuntimeMetadata & {
   version: (cwd: string) => Promise<string | undefined>;
 };
 
-function hasAnyFile(cwd: string, names: readonly string[]): boolean {
-  return names.some((name) => existsSync(join(cwd, name)));
+async function directoryExists(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
-function hasAnyFolder(cwd: string, names: readonly string[]): boolean {
-  return names.some((name) => {
-    try {
-      return statSync(join(cwd, name)).isDirectory();
-    } catch {
-      return false;
-    }
-  });
+async function hasAnyEntry(
+  cwd: string,
+  names: readonly string[],
+  exists: (path: string) => Promise<boolean>,
+): Promise<boolean> {
+  const found = await Promise.all(names.map((name) => exists(join(cwd, name))));
+  return found.includes(true);
 }
 
 function entryExtensions(entry: string): string[] {
@@ -108,16 +112,16 @@ function hasAnyExtension(entries: readonly string[], extensions: readonly string
   );
 }
 
-function matchesDetection(
+async function matchesDetection(
   cwd: string,
   entries: string[],
   spec: DetectionSpec,
   env: RuntimeEnvironment,
-): boolean {
-  if (spec.excludedFiles && hasAnyFile(cwd, spec.excludedFiles)) return false;
+): Promise<boolean> {
+  if (spec.excludedFiles && (await hasAnyEntry(cwd, spec.excludedFiles, pathExists))) return false;
   return (
-    (spec.files !== undefined && hasAnyFile(cwd, spec.files)) ||
-    (spec.folders !== undefined && hasAnyFolder(cwd, spec.folders)) ||
+    (spec.files !== undefined && (await hasAnyEntry(cwd, spec.files, pathExists))) ||
+    (spec.folders !== undefined && (await hasAnyEntry(cwd, spec.folders, directoryExists))) ||
     (spec.extensions !== undefined && hasAnyExtension(entries, spec.extensions)) ||
     Boolean(spec.env?.(env))
   );
@@ -782,13 +786,13 @@ export const runtimeMetadata: RuntimeMetadata[] = runtimes.map(({ name, symbol, 
   style,
 }));
 
-export function detectRuntime(
+async function detectRuntime(
   cwd: string,
   entries: string[],
   env: RuntimeEnvironment = process.env,
-): RuntimeDef | undefined {
+): Promise<RuntimeDef | undefined> {
   for (const runtime of sortedRuntimes) {
-    if (matchesDetection(cwd, entries, runtime.detect, env)) return runtime;
+    if (await matchesDetection(cwd, entries, runtime.detect, env)) return runtime;
   }
   return undefined;
 }
@@ -796,7 +800,7 @@ export function detectRuntime(
 export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
   let entries: string[];
   try {
-    entries = readdirSync(cwd);
+    entries = await readdir(cwd);
   } catch {
     return { kind: "error" };
   }
@@ -809,7 +813,7 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
   }
 
   try {
-    const runtime = detectRuntime(cwd, entries);
+    const runtime = await detectRuntime(cwd, entries);
     if (!runtime) {
       cacheRuntimeInfo(cwd, fingerprint, undefined);
       return { kind: "ok", runtime: undefined };

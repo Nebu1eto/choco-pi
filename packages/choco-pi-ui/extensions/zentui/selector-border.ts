@@ -43,7 +43,7 @@ function renderBorderLine(
   return renderEditorBorder(text);
 }
 
-export function patchSelectorBorderStyle(
+function patchSelectorBorderStyle(
   prototype: PatchableSelectorPrototype,
   getTheme?: () => Theme | undefined,
   getConfig?: () => ZentuiConfig,

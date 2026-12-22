@@ -18,7 +18,3 @@ export function formatProviderLabel(provider: string | undefined): string {
     provider.replace(/[-_]/g, " ").replace(/\b\w/g, (char) => char.toUpperCase())
   );
 }
-
-export function formatModelRef(provider: string, id: string): string {
-  return `${provider}/${id}`;
-}

@@ -188,7 +188,7 @@ export function isAbortSignalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-export function hasArgvFlag(argv: readonly string[], longFlag: string, shortFlag: string): boolean {
+function hasArgvFlag(argv: readonly string[], longFlag: string, shortFlag: string): boolean {
   return argv.includes(longFlag) || argv.includes(shortFlag);
 }
 

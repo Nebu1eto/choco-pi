@@ -1,18 +1,16 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { access } from "node:fs/promises";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
-import { isJsonObject, isNumber, isString, type JsonField } from "../../json.ts";
-
-const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const SETUP_HELPER_SCRIPT = path.join(PACKAGE_ROOT, "scripts", "setup-helper.ts");
-const HELPER_SETUP_TIMEOUT_MS = 60_000;
-const COMMAND_TIMEOUT_MS = 15_000;
+import type { JsonField } from "../../json.ts";
+import {
+  closeHelperProcess,
+  HelperCommandChannel,
+  runHelperSetup,
+  type HelperCommandOptions,
+} from "../helper-process.ts";
+import { isExecutable } from "../run-process.ts";
 
 export const LINUX_HELPER_PROTOCOL_VERSION = 4;
 export function linuxHelperPath(
@@ -23,103 +21,7 @@ export function linuxHelperPath(
   if (override) return override;
   return path.join(piAgentDir(env, home), "helpers", "pi-computer-use", "linux-bridge");
 }
-export const LINUX_HELPER_PATH = linuxHelperPath();
-
-interface HelperResponseEnvelope {
-  id: string;
-  protocolVersion?: number;
-  ok?: JsonField;
-  result: JsonField;
-  error?: { message?: string; code?: string };
-}
-
-function decodeEnvelopeLine(line: string): HelperResponseEnvelope | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (!isJsonObject(parsed) || !isString(parsed.id)) return undefined;
-  const { id, protocolVersion, ok, result, error } = parsed;
-  return {
-    id,
-    protocolVersion: isNumber(protocolVersion) ? protocolVersion : undefined,
-    ok,
-    result,
-    error: isJsonObject(error)
-      ? {
-          message: isString(error.message) ? error.message : undefined,
-          code: isString(error.code) ? error.code : undefined,
-        }
-      : undefined,
-  };
-}
-
-interface Pending<T> {
-  resolve(value: T): void;
-  reject(error: Error): void;
-  timer: NodeJS.Timeout;
-}
-
-async function isExecutable(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function runProcess(
-  command: string,
-  args: string[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-  env?: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (signal?.aborted) throw new Error("Operation aborted.");
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      finish(new Error(`Command timed out after ${timeoutMs}ms: ${command} ${args.join(" ")}`));
-    }, timeoutMs);
-    const onAbort = () => {
-      child.kill("SIGTERM");
-      finish(new Error("Operation aborted."));
-    };
-    child.stdout.on("data", (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += String(chunk);
-    });
-    child.on("error", (error) => {
-      finish(error);
-    });
-    child.on("close", (code) => {
-      if (code === 0) {
-        finish();
-        return;
-      }
-      const output = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
-      finish(new Error(`Command failed (${code}): ${command} ${args.join(" ")}\n${output}`.trim()));
-    });
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
+const LINUX_HELPER_PATH = linuxHelperPath();
 
 async function waitForShared<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -140,65 +42,29 @@ async function waitForShared<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-export interface LinuxHelperClientOptions {
-  helperPath?: string;
-  setupHelperScript?: string;
-}
-
-export class LinuxHelperClient {
+class LinuxHelperClient {
   private installChecked = false;
   private installPromise?: Promise<void>;
   private child?: ChildProcessWithoutNullStreams;
   private processPromise?: Promise<ChildProcessWithoutNullStreams>;
-  private buffer = "";
-  private readonly pending = new Map<string, Pending<JsonField>>();
-  private readonly helperPath: string;
-  private readonly setupHelperScript: string;
-
-  constructor(options: LinuxHelperClientOptions = {}) {
-    this.helperPath = options.helperPath ?? LINUX_HELPER_PATH;
-    this.setupHelperScript = options.setupHelperScript ?? SETUP_HELPER_SCRIPT;
-  }
+  private readonly channel = new HelperCommandChannel("Linux", LINUX_HELPER_PROTOCOL_VERSION);
 
   dispose(): void {
-    this.rejectPending(new Error("Linux helper closed because the Pi session ended."));
+    this.channel.rejectAll(new Error("Linux helper closed because the Pi session ended."));
     const child = this.child;
     this.child = undefined;
-    if (!child) return;
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.stderr.destroy();
-    child.kill("SIGTERM");
-    child.unref();
-  }
-
-  private rejectPending(error: Error): void {
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-    }
-    this.pending.clear();
-    this.buffer = "";
+    if (child) closeHelperProcess(child);
   }
 
   async ensureInstalled(signal?: AbortSignal): Promise<void> {
-    if ((await isExecutable(this.helperPath)) && this.installChecked) return;
+    if ((await isExecutable(LINUX_HELPER_PATH)) && this.installChecked) return;
     if (!this.installPromise) {
       const installPromise = (async () => {
-        await runProcess(
-          process.execPath,
-          [this.setupHelperScript, "--platform", "linux", "--runtime"],
-          HELPER_SETUP_TIMEOUT_MS,
-          undefined,
-          {
-            ...process.env,
-            ELECTRON_RUN_AS_NODE: "1",
-            BUN_BE_BUN: "1",
-            PI_COMPUTER_USE_LINUX_HELPER_PATH: this.helperPath,
-          },
-        );
-        if (!(await isExecutable(this.helperPath)))
-          throw new Error(`Failed to install Linux helper at ${this.helperPath}.`);
+        await runHelperSetup("linux", {
+          env: { PI_COMPUTER_USE_LINUX_HELPER_PATH: LINUX_HELPER_PATH },
+        });
+        if (!(await isExecutable(LINUX_HELPER_PATH)))
+          throw new Error(`Failed to install Linux helper at ${LINUX_HELPER_PATH}.`);
         this.installChecked = true;
       })();
       this.installPromise = installPromise;
@@ -234,17 +100,11 @@ export class LinuxHelperClient {
   }
 
   private async startProcess(): Promise<ChildProcessWithoutNullStreams> {
-    const child = spawn(this.helperPath, [], { stdio: ["pipe", "pipe", "pipe"] });
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdin.setDefaultEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      this.onStdout(chunk);
-    });
+    const child = this.channel.open(LINUX_HELPER_PATH);
     child.on("exit", (code, signalName) => {
       if (this.child !== child) return;
       this.child = undefined;
-      this.rejectPending(
+      this.channel.rejectAll(
         new Error(
           `Linux helper exited${signalName ? ` on ${signalName}` : ` with code ${code ?? "unknown"}`}.`,
         ),
@@ -253,10 +113,9 @@ export class LinuxHelperClient {
     child.on("error", (error) => {
       if (this.child !== child) return;
       this.child = undefined;
-      this.rejectPending(error);
+      this.channel.rejectAll(error);
     });
     this.child = child;
-    this.buffer = "";
     return new Promise<ChildProcessWithoutNullStreams>((resolve, reject) => {
       child.once("spawn", () => {
         resolve(child);
@@ -265,80 +124,13 @@ export class LinuxHelperClient {
     });
   }
 
-  private onStdout(chunk: string): void {
-    this.buffer += chunk;
-    for (;;) {
-      const newline = this.buffer.indexOf("\n");
-      if (newline < 0) return;
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
-      if (!line) continue;
-      const parsed = decodeEnvelopeLine(line);
-      if (!parsed) continue;
-      const pending = this.pending.get(parsed.id);
-      if (!pending) continue;
-      this.pending.delete(parsed.id);
-      clearTimeout(pending.timer);
-      if (parsed.protocolVersion !== LINUX_HELPER_PROTOCOL_VERSION) {
-        pending.reject(
-          new Error(
-            `Linux helper protocol mismatch: expected ${LINUX_HELPER_PROTOCOL_VERSION}, got ${parsed.protocolVersion ?? "unknown"}. Restart Pi to use the installed helper.`,
-          ),
-        );
-      } else if (parsed.ok === true) {
-        pending.resolve(parsed.result);
-      } else {
-        const error: Error & { code?: string } = new Error(
-          parsed.error?.message ?? "Linux helper command failed.",
-        );
-        error.code = parsed.error?.code;
-        pending.reject(error);
-      }
-    }
-  }
-
   async command(
     cmd: string,
     args: RuntimeValue,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
+    options?: HelperCommandOptions,
   ): Promise<JsonField> {
     const child = await this.process(options?.signal);
-    const id = randomUUID();
-    const timeoutMs = options?.timeoutMs ?? COMMAND_TIMEOUT_MS;
-    return new Promise<JsonField>((resolve, reject) => {
-      const onAbort = () => {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(new Error("Operation aborted."));
-      };
-      const timer = setTimeout(() => {
-        options?.signal?.removeEventListener("abort", onAbort);
-        this.pending.delete(id);
-        reject(new Error(`Helper command '${cmd}' timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (value) => {
-          options?.signal?.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        reject: (error) => {
-          options?.signal?.removeEventListener("abort", onAbort);
-          reject(error);
-        },
-        timer,
-      });
-      options?.signal?.addEventListener("abort", onAbort, { once: true });
-      child.stdin.write(
-        `${JSON.stringify({ protocolVersion: LINUX_HELPER_PROTOCOL_VERSION, id, cmd, args })}\n`,
-        (error) => {
-          if (!error) return;
-          options?.signal?.removeEventListener("abort", onAbort);
-          this.pending.delete(id);
-          clearTimeout(timer);
-          reject(error);
-        },
-      );
-    });
+    return this.channel.send(child, cmd, args, options);
   }
 }
 

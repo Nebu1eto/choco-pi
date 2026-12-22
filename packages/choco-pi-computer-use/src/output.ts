@@ -6,11 +6,11 @@ import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isNumber, type JsonField } from "./json.ts";
 import type { SessionScope } from "./runtime.ts";
 
-export const MODEL_TEXT_MAX_BYTES = 48 * 1024;
-export const MODEL_TEXT_MAX_LINES = 2_000;
-export const OUTPUT_PAGE_BYTES = 16 * 1024;
+const MODEL_TEXT_MAX_BYTES = 48 * 1024;
+const MODEL_TEXT_MAX_LINES = 2_000;
+const OUTPUT_PAGE_BYTES = 16 * 1024;
 export const UI_TEXT_PAGE_CHARS = 12 * 1024;
-export const MODEL_PREVIEW_BYTES = 16 * 1024;
+const MODEL_PREVIEW_BYTES = 16 * 1024;
 const OUTPUT_ENTRY_MAX_BYTES = 16 * 1024 * 1024;
 const OUTPUT_STORE_MAX_BYTES = 64 * 1024 * 1024;
 

@@ -7,7 +7,7 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 
 export type HelperArch = "arm64" | "x64";
 
-export const HELPER_SOURCE_HASH_SCHEME = "pi-computer-use-helper-source-v1";
+const HELPER_SOURCE_HASH_SCHEME = "pi-computer-use-helper-source-v1";
 
 export const HELPER_SWIFT_SOURCES: readonly string[] = [
   "native/macos/agent_cursor.swift",

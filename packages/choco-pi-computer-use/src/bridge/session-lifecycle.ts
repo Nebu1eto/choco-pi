@@ -77,7 +77,7 @@ function assertClickCountInRange(action: UiAction): void {
   throw new Error("click_count must be an integer from 1 to 3.");
 }
 
-export function validateActionTarget(action: UiAction): void {
+function validateActionTarget(action: UiAction): void {
   assertKeyboardTakesNoPoint(action);
   assertSingleTarget(action);
   assertScrollHasDelta(action);

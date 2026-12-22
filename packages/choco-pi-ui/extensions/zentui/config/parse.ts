@@ -12,17 +12,13 @@ import { defaultComponents, defaultConfig, defaultStarshipStyle } from "./defaul
 import {
   DEFAULT_PROJECT_REFRESH_INTERVAL_MS,
   MIN_PROJECT_REFRESH_INTERVAL_MS,
-  type ColorSource,
-  type ColorSourcesConfig,
   type CompactFooterMaxLines,
   type ContextStyle,
   type ContextThresholds,
   type EditorBorderColorMode,
-  type EditorStyle,
   type ExtensionStatusColorMode,
   type ExtensionStatusPlacement,
   type ExtensionStatusesConfig,
-  type FooterSegmentsConfig,
   type GitBranchConfig,
   type GitBranchMaxLength,
   type GitCommitConfig,
@@ -31,7 +27,6 @@ import {
   type PathDisplayConfig,
   type PolishedTuiConfig,
   type SeparatorStyle,
-  type UiFeaturesConfig,
 } from "./types.ts";
 export type ConfigRecord = BoundaryRecord;
 
@@ -50,7 +45,7 @@ export function parseProjectRefreshIntervalMs(value: BoundaryValue): number {
   return Math.max(MIN_PROJECT_REFRESH_INTERVAL_MS, interval);
 }
 
-export function clampPercent(value: number): number {
+function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, value));
 }
 
@@ -65,15 +60,6 @@ export function parseEditorModelLabel(
 ): ModelLabelSource {
   if (value === "id" || value === "name") return value;
   return fallback;
-}
-
-export function parseEditorStyle(value: BoundaryValue): EditorStyle {
-  if (value === "opencode" || value === "opencode-copy-friendly" || value === "minimalist") {
-    return value;
-  }
-  if (value === "polished") return "opencode";
-  if (value === "polished-copy-friendly") return "opencode-copy-friendly";
-  return defaultConfig.editorStyle;
 }
 
 export function parseEditorBorderColorMode(value: BoundaryValue): EditorBorderColorMode {
@@ -125,7 +111,7 @@ export function parsePathDisplay(value: BoundaryValue): PathDisplayConfig {
   return { mode, depth };
 }
 
-export function normalizeGitBranchMaxLength(value: BoundaryValue): GitBranchMaxLength {
+function normalizeGitBranchMaxLength(value: BoundaryValue): GitBranchMaxLength {
   if (value === "full") return value;
   if (isNumber(value) && Number.isInteger(value) && value > 0) return value;
   return defaultConfig.gitBranch.maxLength;
@@ -148,12 +134,12 @@ export function parseCompactFooterMaxLines(value: BoundaryValue): CompactFooterM
   return value === 1 || value === 2 || value === 3 || value === "unlimited" ? value : 2;
 }
 
-export function colorValue(record: BoundaryRecord, key: string): string | undefined {
+function colorValue(record: BoundaryRecord, key: string): string | undefined {
   const value = stringValue(record, key);
   return value !== undefined && isSupportedColorSpec(value) ? value : undefined;
 }
 
-export function definedColors(
+function definedColors(
   colors: Partial<Record<keyof PolishedTuiConfig["colors"], string | undefined>>,
 ): Partial<PolishedTuiConfig["colors"]> {
   return definedEntries(colors);
@@ -207,7 +193,7 @@ export function normalizeColors(record: BoundaryRecord): Partial<PolishedTuiConf
   });
 }
 
-export function normalizeGitHashLength(value: BoundaryValue): number {
+function normalizeGitHashLength(value: BoundaryValue): number {
   const parsed = isNumber(value) ? value : Number(value);
   if (!Number.isFinite(parsed)) return defaultConfig.gitCommit.hashLength;
   const rounded = Math.round(parsed);
@@ -273,66 +259,6 @@ export function normalizeExtensionStatuses(record: BoundaryRecord): ExtensionSta
     placements,
     colorModes,
   };
-}
-
-function isColorSourceKey(value: string): value is keyof ColorSourcesConfig {
-  return value === "starship" || value === "editor" || value === "userMessages";
-}
-
-function isUiFeatureKey(value: string): value is keyof UiFeaturesConfig {
-  return value === "editor" || value === "statusLine" || value === "viewportIndicators";
-}
-
-const FOOTER_SEGMENT_KEYS: ReadonlySet<string> = new Set([
-  "cwd",
-  "sessionName",
-  "gitBranch",
-  "gitStatus",
-  "gitCounts",
-  "runtime",
-  "modelInfo",
-  "context",
-  "tokens",
-  "cost",
-  "sessionDuration",
-  "username",
-  "time",
-  "os",
-  "packageVersion",
-  "gitCommit",
-  "gitMetrics",
-] satisfies (keyof FooterSegmentsConfig)[]);
-
-function isFooterSegmentKey(value: string): value is keyof FooterSegmentsConfig {
-  return FOOTER_SEGMENT_KEYS.has(value);
-}
-
-export function validColorSourceEntries(record: BoundaryRecord): Partial<ColorSourcesConfig> {
-  const entries: Partial<ColorSourcesConfig> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (isColorSourceKey(key) && isColorSource(value)) entries[key] = value;
-  }
-  return entries;
-}
-
-export function validUiFeatureEntries(record: BoundaryRecord): Partial<UiFeaturesConfig> {
-  const entries: Partial<UiFeaturesConfig> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (isUiFeatureKey(key) && isBoolean(value)) entries[key] = value;
-  }
-  return entries;
-}
-
-export function validFooterSegmentEntries(record: BoundaryRecord): Partial<FooterSegmentsConfig> {
-  const entries: Partial<FooterSegmentsConfig> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (isFooterSegmentKey(key) && isBoolean(value)) entries[key] = value;
-  }
-  return entries;
-}
-
-function isColorSource(value: BoundaryValue): value is ColorSource {
-  return value === "theme" || value === "terminal";
 }
 
 function definedEntries<Target>(source: {

@@ -123,18 +123,6 @@ export type SettlementResult = {
   nextThought?: ThoughtSnapshot;
 };
 
-export type InteractionMetricsDiagnostics = Readonly<{
-  runs: number;
-  responseIds: number;
-  activeResponses: number;
-  contentBlocks: number;
-  thoughtBlocks: number;
-  thoughtIntervals: number;
-  maxContentTailUnits: number;
-  retainedContentUnits: number;
-  estimateIncomplete: boolean;
-}>;
-
 const MAX_CONTENT_BLOCKS = 128;
 const MAX_CONTENT_INDEX = 65_535;
 const MAX_DELTA_UNITS = 65_536;
@@ -167,9 +155,7 @@ function addTokens(left: InteractionTokens, right: InteractionTokens): Interacti
 
 type InteractionMessage = { role?: string; usage?: BoundaryValue; responseId?: BoundaryValue };
 
-export function parseAssistantMessageTokens(
-  message: InteractionMessage,
-): InteractionTokens | undefined {
+function parseAssistantMessageTokens(message: InteractionMessage): InteractionTokens | undefined {
   if (message.role !== "assistant" || !isBoundaryRecord(message.usage)) return undefined;
   const usage = message.usage;
   return isNonnegativeSafeInteger(usage.input) && isNonnegativeSafeInteger(usage.output)
@@ -272,7 +258,7 @@ function addThoughtInterval(
   return true;
 }
 
-export function subtractThoughtIntervalsWithinCap(
+function subtractThoughtIntervalsWithinCap(
   source: readonly Interval[],
   removed: readonly Interval[],
 ): IntervalDifference {
@@ -754,10 +740,6 @@ export class InteractionMetricsTracker {
     interaction.activeRun = undefined;
   }
 
-  currentTokens(): InteractionTokens | undefined {
-    return this.interaction ? this.totalTokens() : undefined;
-  }
-
   currentDisplayTokens(): LiveTokenDisplay | undefined {
     if (!this.interaction) return undefined;
     const run = this.interaction.activeRun;
@@ -816,28 +798,6 @@ export class InteractionMetricsTracker {
 
   shutdown(): void {
     this.interaction = undefined;
-  }
-
-  diagnostics(): InteractionMetricsDiagnostics {
-    const interaction = this.interaction;
-    const responses =
-      interaction?.runs.flatMap((run) => (run.response ? [run.response] : [])) ?? [];
-    const blocks = responses.flatMap((response) => [...response.contentBlocks.values()]);
-    return {
-      runs: interaction?.runs.length ?? 0,
-      responseIds:
-        interaction?.runs.reduce((total, run) => total + run.committedResponseIds.size, 0) ?? 0,
-      activeResponses: responses.length,
-      contentBlocks: blocks.length,
-      thoughtBlocks: responses.reduce((total, response) => total + response.thoughtBlocks.size, 0),
-      thoughtIntervals: interaction?.thoughtCoverage.intervals.length ?? 0,
-      maxContentTailUnits: blocks.reduce(
-        (maximum, block) => Math.max(maximum, block.tail.length),
-        0,
-      ),
-      retainedContentUnits: blocks.reduce((total, block) => total + block.tail.length, 0),
-      estimateIncomplete: responses.some((response) => response.estimateIncomplete),
-    };
   }
 
   private activeRun(): RunState | undefined {
@@ -1095,7 +1055,7 @@ function hasExactKeys(record: BoundaryRecord, expected: readonly string[]): bool
   return Object.keys(record).sort().join("\0") === [...expected].sort().join("\0");
 }
 
-export function isTurnSummaryData(value: BoundaryValue): value is TurnSummaryData {
+function isTurnSummaryData(value: BoundaryValue): value is TurnSummaryData {
   if (!isBoundaryRecord(value)) return false;
   const record = value;
   if (
@@ -1128,7 +1088,7 @@ export function isTurnSummaryData(value: BoundaryValue): value is TurnSummaryDat
   );
 }
 
-export function formatTurnSummary(data: TurnSummaryData | TurnSummaryMetrics): string {
+function formatTurnSummary(data: TurnSummaryData | TurnSummaryMetrics): string {
   const thought =
     "thoughtDurationMs" in data && data.thoughtDurationMs > 0
       ? ` · thought for ${formatElapsedDuration(data.thoughtDurationMs)}`

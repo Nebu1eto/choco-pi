@@ -711,12 +711,6 @@ export function serializeOutlineSearchMatch(
   return serialized;
 }
 
-export function countOutlineNodes(root: OutlineNode): number {
-  let count = 1;
-  for (const child of root.children) count += countOutlineNodes(child);
-  return count;
-}
-
 export function serializeOutline(outline: Outline): SerializedOutline {
   return { lookId: outline.lookId, root: serializeOutlineNode(outline.root) };
 }
@@ -760,7 +754,7 @@ function clearScopedRects(node: OutlineNode): void {
   for (const child of node.children) clearScopedRects(child);
 }
 
-function rebuildIndexes(outline: Outline): void {
+export function rebuildIndexes(outline: Outline): void {
   outline.nodes = [];
   outline.refToWireRef = new Map();
   outline.wireRefToRef = new Map();

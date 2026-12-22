@@ -14,7 +14,7 @@ function usageComponent(value: BoundaryValue): number {
   return isNumber(value) && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-export function calculateLiveContextTokens(usage: BoundaryValue): number | undefined {
+function calculateLiveContextTokens(usage: BoundaryValue): number | undefined {
   if (!isBoundaryRecord(usage)) return undefined;
   const totalTokens = usageComponent(usage.totalTokens);
   if (totalTokens > 0) return totalTokens;
@@ -26,7 +26,7 @@ export function calculateLiveContextTokens(usage: BoundaryValue): number | undef
   return calculated > 0 ? calculated : undefined;
 }
 
-export function liveContextFromMessage(message: BoundaryValue): LiveContextOverride | undefined {
+function liveContextFromMessage(message: BoundaryValue): LiveContextOverride | undefined {
   if (!isBoundaryRecord(message)) return undefined;
   if (message.role !== "assistant") return undefined;
   if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
@@ -34,7 +34,7 @@ export function liveContextFromMessage(message: BoundaryValue): LiveContextOverr
   return tokens === undefined ? undefined : { tokens };
 }
 
-export function estimateLiveContext(entries: SessionEntry[]): LiveContextOverride | undefined {
+function estimateLiveContext(entries: SessionEntry[]): LiveContextOverride | undefined {
   const tokens = entries
     .flatMap(sessionEntryToContextMessages)
     .reduce((total, message) => total + estimateTokens(message), 0);

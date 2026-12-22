@@ -25,54 +25,24 @@ import type {
 export {
   AGENT_BROWSER_CONFIG_ENV,
   BRAVE_API_KEY_ENV,
-  CONFIG_RELATIVE_PATH,
   DEFAULT_WEB_SEARCH_PROVIDER,
   EXA_API_KEY_ENV,
-  GLOBAL_CONFIG_RELATIVE_PATH,
-  SECRET_COMMAND_TIMEOUT_MS,
-  WEB_SEARCH_PROVIDER_CONFIG_KEYS,
-  WEB_SEARCH_PROVIDER_DESCRIPTORS,
-  WEB_SEARCH_PROVIDER_ENV_VARS,
   WEB_SEARCH_PROVIDERS,
-  buildAgentBrowserConfigState,
-  buildWebSearchCredentialSources,
   canRegisterWebSearchTool,
-  classifyCredentialSource,
   formatBrowserExecutableStatus,
   formatBrowserProfileStatus,
   getAgentBrowserConfigPaths,
   getCredentialSourceSummary,
-  getGlobalAgentBrowserConfigPath,
-  getProjectAgentBrowserConfigPath,
   getWebSearchCredentialSource,
   getWebSearchProviderConfigKey,
-  getWebSearchProviderDescriptor,
   getWebSearchProviderEnvVar,
   getWebSearchProviderLabel,
-  getWebSearchProviderOrder,
   hasPotentialCredentialSource,
-  isPlaintextCredentialValue,
-  isProjectSafeCredentialValueForProvider,
-  isWebSearchProvider,
-  mergeAgentBrowserConfig,
-  parseAgentBrowserConfigLayer,
-  resolveEnvInterpolations,
-  summarizeConfigFiles,
-  validateAgentBrowserConfig,
-  validateWebSearchProvider,
 } from "./config-policy.ts";
 export type {
-  AgentBrowserConfig,
-  AgentBrowserConfigLoadOptions,
-  AgentBrowserConfigScope,
   AgentBrowserConfigState,
-  BrowserDefaultProfileConfig,
   BrowserDefaultProfilePolicy,
-  ConfigLayer,
-  CredentialSource,
-  CredentialSourceKind,
   WebSearchProvider,
-  WebSearchProviderDescriptor,
 } from "./config-policy.ts";
 
 const exec = promisify(execCallback);
@@ -158,7 +128,7 @@ async function resolveCommandCredential(
   }
 }
 
-export async function resolveCredentialSource(
+async function resolveCredentialSource(
   source: CredentialSource | undefined,
   options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<ResolvedCredential | undefined> {

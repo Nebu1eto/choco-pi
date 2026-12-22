@@ -1237,7 +1237,7 @@ export function formatQaAttachedTargetText(
     .join(" — ");
 }
 
-export function buildQaAttachedRecoveryNextActions(
+function buildQaAttachedRecoveryNextActions(
   sessionName: string | undefined,
 ): AgentBrowserNextAction[] {
   const sessionArgs = (args: string[]) => withOptionalSessionArgs(sessionName, args);

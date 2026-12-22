@@ -508,24 +508,3 @@ export interface BrowserDispatchFailure {
   index: number;
   error: Error;
 }
-
-export interface RefToolParams {
-  ref?: string;
-}
-
-export interface StatefulToolParams {
-  stateId?: string;
-}
-
-export interface PersistedToolMessage {
-  role?: string;
-  toolName?: string;
-  details?: JsonObject;
-}
-
-export interface PersistedSessionEntry {
-  type?: string;
-  message?: PersistedToolMessage;
-}
-
-export type PersistedSerializedNode = JsonObject & SerializedOutline["root"];

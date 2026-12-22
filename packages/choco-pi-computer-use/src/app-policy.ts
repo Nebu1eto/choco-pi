@@ -47,7 +47,7 @@ export const DEFAULT_BLOCKED_APPS: readonly DefaultBlockedApp[] = [
   },
 ];
 
-export const HOST_BUNDLE_ENV = "__CFBundleIdentifier";
+const HOST_BUNDLE_ENV = "__CFBundleIdentifier";
 
 export interface AppBlock {
   reason: AppBlockReason;

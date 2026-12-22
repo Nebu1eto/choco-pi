@@ -85,8 +85,6 @@ export type AgentBrowserJobStepAction = (typeof AGENT_BROWSER_JOB_STEP_ACTIONS)[
 
 export type AgentBrowserQaLoadState = (typeof AGENT_BROWSER_QA_LOAD_STATES)[number];
 
-export type AgentBrowserElectronAction = (typeof AGENT_BROWSER_ELECTRON_ACTIONS)[number];
-
 export type AgentBrowserSourceLookupStatus = "candidates-found" | "no-candidates" | "unsupported";
 
 export type AgentBrowserNetworkSourceLookupStatus =

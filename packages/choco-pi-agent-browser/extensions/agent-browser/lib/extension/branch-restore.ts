@@ -269,7 +269,7 @@ export function restoreManagedSessionHeadedAutosaveIntervalFromBranch(
   return restored;
 }
 
-export function getToolResultArgs(details: RuntimeRecord<RuntimeValue>): string[] {
+function getToolResultArgs(details: RuntimeRecord<RuntimeValue>): string[] {
   if (
     isRuntimeArray(details.args) &&
     details.args.every((arg): arg is string => hasRuntimeType(arg, "string"))

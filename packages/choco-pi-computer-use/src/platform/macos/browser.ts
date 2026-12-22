@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import type { ManagedBrowserKind } from "../types.ts";
-import { runProcess } from "./helper.ts";
+import { executableCandidatesOnPath } from "../browser-path.ts";
+import { runProcess } from "../run-process.ts";
 
 const BROWSER_WINDOW_OPEN_TIMEOUT_MS = 10_000;
 
@@ -147,9 +148,5 @@ export function macosManagedBrowserExecutableCandidates(browser: ManagedBrowserK
     browser === "helium"
       ? ["helium", "helium-browser"]
       : ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
-  const pathCandidates = (process.env.PATH ?? "")
-    .split(path.delimiter)
-    .filter(Boolean)
-    .flatMap((directory) => pathNames.map((name) => path.join(directory, name)));
-  return [...new Set([...installCandidates, ...pathCandidates])];
+  return [...new Set([...installCandidates, ...executableCandidatesOnPath(pathNames)])];
 }

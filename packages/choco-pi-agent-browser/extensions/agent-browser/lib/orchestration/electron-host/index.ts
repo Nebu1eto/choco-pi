@@ -8,10 +8,7 @@ import { runElectronProbeAction } from "./probe-action.ts";
 import { runElectronStatusAction } from "./status-action.ts";
 
 export type { ElectronLaunchRecord } from "../../electron/launch.ts";
-export {
-  cleanupActiveElectronHostLaunches,
-  cleanupTrackedElectronHostLaunches,
-} from "./cleanup-action.ts";
+export { cleanupActiveElectronHostLaunches } from "./cleanup-action.ts";
 export { restoreElectronLaunchRecordsFromBranch } from "./launch-records.ts";
 export { ELECTRON_PROFILE_ISOLATION_DETAILS } from "./profile-isolation.ts";
 export { formatElectronProbeFocusedElement } from "./probe-result.ts";

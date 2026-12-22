@@ -129,7 +129,7 @@ import {
   ELECTRON_PROFILE_ISOLATION_NOTE,
 } from "../electron-host/profile-isolation.ts";
 
-export function buildMissingBinaryMessage(): string {
+function buildMissingBinaryMessage(): string {
   return [
     "agent-browser is required but was not found on PATH.",
     "This project does not bundle agent-browser.",
@@ -144,9 +144,7 @@ const SEMANTIC_ACTION_CANDIDATE_ACTION_IDS = new Set([
   "try-link-name-candidate",
 ]);
 
-export function formatSemanticActionCandidateText(
-  actions: AgentBrowserNextAction[],
-): string | undefined {
+function formatSemanticActionCandidateText(actions: AgentBrowserNextAction[]): string | undefined {
   const candidateActions = actions.filter(
     (action) => SEMANTIC_ACTION_CANDIDATE_ACTION_IDS.has(action.id) && action.params?.args,
   );
@@ -160,7 +158,7 @@ export function formatSemanticActionCandidateText(
   ].join("\n");
 }
 
-export function buildSemanticActionCandidateActions(
+function buildSemanticActionCandidateActions(
   compiled: CompiledAgentBrowserSemanticAction,
 ): AgentBrowserNextAction[] {
   const commandIndex = getCompiledSemanticActionCommandIndex(compiled);
@@ -210,16 +208,13 @@ export function buildWrapperRecoveryHint(options: {
   return `Wrapper recovery hint: this call used ${wrapperManagedContexts.join(" and ")}. Inspect details.effectiveArgs and details.sessionTabCorrection; if the selected tab looks wrong, run tab list for the same session before retrying.`;
 }
 
-export function redactExactSensitiveText(text: string, sensitiveValues: string[]): string {
+function redactExactSensitiveText(text: string, sensitiveValues: string[]): string {
   let redacted = text;
   for (const value of sensitiveValues) redacted = redacted.split(value).join("[REDACTED]");
   return redacted;
 }
 
-export function redactExactSensitiveValue(
-  value: RuntimeValue,
-  sensitiveValues: string[],
-): RuntimeValue {
+function redactExactSensitiveValue(value: RuntimeValue, sensitiveValues: string[]): RuntimeValue {
   if (sensitiveValues.length === 0) return value;
   if (hasRuntimeType(value, "string")) return redactExactSensitiveText(value, sensitiveValues);
   if (isRuntimeArray(value))
@@ -449,7 +444,7 @@ export function formatElectronTargetLines(targets: ElectronCdpTarget[], limit = 
   return lines;
 }
 
-export function formatElectronLaunchText(options: {
+function formatElectronLaunchText(options: {
   handoff?: FinalResultInput["electronHandoff"];
   record: ElectronLaunchRecord;
   targets: ElectronCdpTarget[];
@@ -1530,7 +1525,7 @@ export function buildFinalAgentBrowserToolResult(
   return redactNetworkSourceLookupResult(result);
 }
 
-export function isMissingAgentBrowserBinary(
+function isMissingAgentBrowserBinary(
   processResult: FinalResultInput["processResult"],
 ): processResult is FinalResultInput["processResult"] & { spawnError: Error } {
   return processResult.spawnError?.message.includes("ENOENT") === true;

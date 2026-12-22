@@ -1,5 +1,5 @@
 import { access } from "node:fs/promises";
-import { extname, parse, resolve } from "node:path";
+import { parse, resolve } from "node:path";
 
 export interface RecordingContactSheetDestination {
   absolutePath: string;
@@ -59,8 +59,4 @@ export async function assertRecordingDestinationsAvailable(options: {
     }
     throw new Error(`Recording destination '${destination.path}' already exists.`);
   }
-}
-
-export function isRecordingVideoPath(path: string): boolean {
-  return [".mp4", ".webm"].includes(extname(path).toLowerCase());
 }

@@ -134,7 +134,7 @@ export async function refreshBrowserSnapshot(
   );
 }
 
-export async function managedBrowserExecutable(browser: "helium" | "chrome"): Promise<string> {
+async function managedBrowserExecutable(browser: "helium" | "chrome"): Promise<string> {
   const candidates = managedBrowserExecutableCandidates(browser);
   for (const candidate of candidates) {
     try {
@@ -154,7 +154,7 @@ export async function managedBrowserExecutable(browser: "helium" | "chrome"): Pr
   throw new Error(`${browser} executable was not found. Set ${overrideName} to its absolute path.`);
 }
 
-export function freeTcpPort(): Promise<number> {
+function freeTcpPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.on("error", reject);
@@ -169,7 +169,7 @@ export function freeTcpPort(): Promise<number> {
   });
 }
 
-export async function waitForCdpPort(port: number, signal?: AbortSignal): Promise<void> {
+async function waitForCdpPort(port: number, signal?: AbortSignal): Promise<void> {
   const deadline = Date.now() + MANAGED_BROWSER_READY_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error("Browser launch was aborted.");

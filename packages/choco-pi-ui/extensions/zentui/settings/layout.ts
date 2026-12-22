@@ -11,7 +11,7 @@ import {
   sectionLabels,
   settingsSections,
 } from "./types.ts";
-export function standaloneExtras(extras: PreferencesExtraSection[]): PreferencesExtraSection[] {
+function standaloneExtras(extras: PreferencesExtraSection[]): PreferencesExtraSection[] {
   return extras.filter((extra) => extra.mergeInto === undefined);
 }
 
@@ -76,7 +76,7 @@ export interface Placement {
   nestedIn: Map<string, string>;
 }
 
-export const SUBMENU_OPENER_VALUE = "configure";
+const SUBMENU_OPENER_VALUE = "configure";
 
 function layoutGroups(tab: PreferencesLayoutTab): readonly PreferencesLayoutGroup[] {
   return [...tab.groups, ...(tab.submenus ?? []).flatMap((submenu) => submenu.groups)];
@@ -282,7 +282,7 @@ export interface TabItems {
   headers: Set<string>;
 }
 
-export function groupItems(
+function groupItems(
   headerPrefix: string,
   groups: readonly PlacedGroup[],
   theme: ExtensionContext["ui"]["theme"],
@@ -336,7 +336,7 @@ export function sectionOrder(
   const promoted = new Set(ordered);
   return [...ordered, ...available.filter((id) => !promoted.has(id))];
 }
-export function sectionLabel(section: string, extras: PreferencesExtraSection[]): string {
+function sectionLabel(section: string, extras: PreferencesExtraSection[]): string {
   const extra = standaloneExtras(extras).find((candidate) => candidate.id === section);
   if (extra) return extra.label;
   const builtIn = settingsSections.find((candidate) => candidate === section);
@@ -374,7 +374,7 @@ export interface StripCell {
   column: number;
 }
 
-export function sectionStrip(
+function sectionStrip(
   active: string,
   labelOf: (section: string) => string,
   width: number,

@@ -9,14 +9,9 @@ import {
   type AgentBrowserTestedVersion,
 } from "./compatibility-contract.ts";
 
-export {
-  AGENT_BROWSER_LEGACY_BASELINE_VERSION,
-  AGENT_BROWSER_LATEST_TESTED_VERSION,
-  AGENT_BROWSER_TESTED_VERSIONS,
-};
+export { AGENT_BROWSER_LATEST_TESTED_VERSION, AGENT_BROWSER_TESTED_VERSIONS };
 
 export const TARGET_AGENT_BROWSER_VERSION = AGENT_BROWSER_LATEST_TESTED_VERSION;
-export const TARGET_AGENT_BROWSER_VERSION_LABEL = `agent-browser ${TARGET_AGENT_BROWSER_VERSION}`;
 
 interface ParsedVersion {
   major: number;
@@ -39,7 +34,7 @@ function parseVersion(version: string): ParsedVersion | undefined {
   };
 }
 
-export function compareAgentBrowserVersions(left: string, right: string): -1 | 0 | 1 | undefined {
+function compareAgentBrowserVersions(left: string, right: string): -1 | 0 | 1 | undefined {
   const parsedLeft = parseVersion(left);
   const parsedRight = parseVersion(right);
   if (!parsedLeft || !parsedRight) return undefined;
@@ -55,7 +50,7 @@ export function compareAgentBrowserVersions(left: string, right: string): -1 | 0
     : 1;
 }
 
-export function parseAgentBrowserVersionOutput(stdout: string): string | undefined {
+function parseAgentBrowserVersionOutput(stdout: string): string | undefined {
   const match = /^agent-browser\s+(\S+)$/u.exec(stdout.trim());
   return match && parseVersion(match[1] ?? "") ? match[1] : undefined;
 }
@@ -148,8 +143,4 @@ export function resolveAgentBrowserCompatibility(stdout: string): AgentBrowserCo
     profileVersion,
     warnings,
   };
-}
-
-export function getAgentBrowserVersionValidationError(_stdout: string): undefined {
-  return undefined;
 }

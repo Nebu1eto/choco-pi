@@ -2,7 +2,6 @@ import { parseJsonValue } from "@choco-pi/shared/json";
 import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { hasRuntimeType, type RuntimeValue } from "./parsing.ts";
 
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { piStateRoot } from "@choco-pi/shared/pi-paths";
@@ -82,11 +81,6 @@ export interface AgentBrowserConfigState {
   projectConfigIncluded: boolean;
   warnings: string[];
 }
-export interface ConfigFileSummary {
-  scope: string;
-  path: string;
-  exists: boolean;
-}
 
 export interface WebSearchCredentialSourcesOptions {
   env: NodeJS.ProcessEnv;
@@ -112,13 +106,8 @@ const CONFIG_DIR_NAME = ".pi";
 export const AGENT_BROWSER_CONFIG_ENV = "PI_AGENT_BROWSER_CONFIG";
 export const BRAVE_API_KEY_ENV = "BRAVE_API_KEY";
 export const EXA_API_KEY_ENV = "EXA_API_KEY";
-export const CONFIG_RELATIVE_PATH = [
-  CONFIG_DIR_NAME,
-  "config",
-  "pi-agent-browser-native",
-  "config.json",
-];
-export const GLOBAL_CONFIG_RELATIVE_PATH = [
+const CONFIG_RELATIVE_PATH = [CONFIG_DIR_NAME, "config", "pi-agent-browser-native", "config.json"];
+const GLOBAL_CONFIG_RELATIVE_PATH = [
   CONFIG_DIR_NAME,
   "config",
   "pi-agent-browser-native",
@@ -126,7 +115,7 @@ export const GLOBAL_CONFIG_RELATIVE_PATH = [
 ];
 export const SECRET_COMMAND_TIMEOUT_MS = 15_000;
 
-export const WEB_SEARCH_PROVIDER_DESCRIPTORS: Readonly<
+const WEB_SEARCH_PROVIDER_DESCRIPTORS: Readonly<
   Record<WebSearchProvider, WebSearchProviderDescriptor>
 > = Object.freeze({
   exa: Object.freeze({
@@ -144,19 +133,8 @@ export const WEB_SEARCH_PROVIDER_DESCRIPTORS: Readonly<
 });
 export const WEB_SEARCH_PROVIDERS: readonly WebSearchProvider[] = Object.freeze(["exa", "brave"]);
 export const DEFAULT_WEB_SEARCH_PROVIDER: WebSearchProvider = "exa";
-export const WEB_SEARCH_PROVIDER_CONFIG_KEYS: Readonly<
-  Record<WebSearchProvider, WebSearchProviderConfigKey>
-> = Object.freeze({
-  exa: WEB_SEARCH_PROVIDER_DESCRIPTORS.exa.configKey,
-  brave: WEB_SEARCH_PROVIDER_DESCRIPTORS.brave.configKey,
-});
-export const WEB_SEARCH_PROVIDER_ENV_VARS: Readonly<Record<WebSearchProvider, string>> =
-  Object.freeze({
-    exa: WEB_SEARCH_PROVIDER_DESCRIPTORS.exa.apiKeyEnv,
-    brave: WEB_SEARCH_PROVIDER_DESCRIPTORS.brave.apiKeyEnv,
-  });
 
-export function isWebSearchProvider(value: RuntimeValue): value is WebSearchProvider {
+function isWebSearchProvider(value: RuntimeValue): value is WebSearchProvider {
   return (
     hasRuntimeType(value, "string") && WEB_SEARCH_PROVIDERS.some((provider) => provider === value)
   );
@@ -171,9 +149,7 @@ function nonEmptyString(value: string | undefined): string | undefined {
   return value;
 }
 
-export function getWebSearchProviderDescriptor(
-  provider: WebSearchProvider,
-): WebSearchProviderDescriptor {
+function getWebSearchProviderDescriptor(provider: WebSearchProvider): WebSearchProviderDescriptor {
   const descriptor = WEB_SEARCH_PROVIDER_DESCRIPTORS[provider];
   if (!descriptor) throw new Error(`Unknown web-search provider: ${provider}`);
   return descriptor;
@@ -200,7 +176,7 @@ export function getGlobalAgentBrowserConfigPath(env: NodeJS.ProcessEnv = process
   return join(piStateRoot(env, home), ...relativeToStateRoot);
 }
 
-export function getProjectAgentBrowserConfigPath(cwd: string = process.cwd()): string {
+function getProjectAgentBrowserConfigPath(cwd: string = process.cwd()): string {
   return resolve(cwd, ...CONFIG_RELATIVE_PATH);
 }
 
@@ -251,7 +227,7 @@ function validateBoolean(value: RuntimeValue, path: string, errors: string[]): b
   return value;
 }
 
-export function validateWebSearchProvider(
+function validateWebSearchProvider(
   value: RuntimeValue,
   path: string,
   errors: string[],
@@ -288,18 +264,6 @@ function validateBrowserDefaultProfile(
     return undefined;
   }
   return { name, policy };
-}
-
-export function isPlaintextCredentialValue(rawValue: string): boolean {
-  const trimmed = rawValue.trim();
-  return Boolean(trimmed) && !trimmed.startsWith("!") && !trimmed.startsWith("$");
-}
-
-export function isProjectSafeCredentialValueForProvider(
-  rawValue: string,
-  _provider: WebSearchProvider,
-): boolean {
-  return rawValue.trim().length > 0;
 }
 
 const RECOGNIZED_CONFIG_KEYS = ["version", "webSearch", "browser"];
@@ -359,7 +323,7 @@ function validateBrowserConfig(
   return browser;
 }
 
-export function validateAgentBrowserConfig(
+function validateAgentBrowserConfig(
   value: RuntimeValue,
   path: string,
   errors: string[],
@@ -411,7 +375,7 @@ export function parseAgentBrowserConfigLayer(
   return config ? { config, path, scope } : undefined;
 }
 
-export function classifyCredentialSource(
+function classifyCredentialSource(
   rawValue: string,
   scope: AgentBrowserConfigScope,
   provider?: WebSearchProvider,
@@ -486,7 +450,7 @@ function getWebSearchCredentialScope(
   return "global";
 }
 
-export function buildWebSearchCredentialSources(
+function buildWebSearchCredentialSources(
   options: WebSearchCredentialSourcesOptions,
 ): WebSearchCredentialSources {
   const sources: WebSearchCredentialSources = {};
@@ -654,19 +618,4 @@ export function formatBrowserExecutableStatus(
   if (!executablePath) return "not configured";
   const scope = state.browserExecutablePathScope ?? "unknown";
   return `${executablePath} (${scope})`;
-}
-
-export function summarizeConfigFiles(
-  state: Pick<AgentBrowserConfigState, "paths">,
-  exists: (path: string) => boolean = existsSync,
-): ConfigFileSummary[] {
-  const overrideEntries: Array<[string, string]> = state.paths.override
-    ? [["override", state.paths.override]]
-    : [];
-  const entries: Array<[string, string]> = [
-    ["global", state.paths.global],
-    ["project", state.paths.project],
-    ...overrideEntries,
-  ];
-  return entries.map(([scope, path]) => ({ scope, path, exists: exists(path) }));
 }

@@ -9,12 +9,7 @@ import type { AgentBrowserToolResult, BrowserRunOptions } from "./types.ts";
 
 export { closeManagedSession } from "./managed-session-daemon-policy.ts";
 export { getSessionContextKey } from "./session-state.ts";
-export type {
-  AgentBrowserToolResult,
-  BrowserRunOptions,
-  BrowserRunState,
-  TraceOwner,
-} from "./types.ts";
+export type { AgentBrowserToolResult, BrowserRunState, TraceOwner } from "./types.ts";
 
 export async function runAgentBrowserTool(
   options: BrowserRunOptions,

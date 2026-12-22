@@ -1,4 +1,4 @@
-export const PI_WORKING_LINE_DEFAULT_PHRASES = [
+const PI_WORKING_LINE_DEFAULT_PHRASES = [
   "Sautéing",
   "Cooking",
   "Ionizing",

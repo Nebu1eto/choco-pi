@@ -14,7 +14,6 @@ import {
   renderStyleForSourceOrFallback,
   type ThemeLike,
 } from "./style.ts";
-import { PI_WORKING_LINE_MESSAGES } from "./working-line-messages.ts";
 import { WORKING_LINE_SPINNERS } from "./working-line-spinners.ts";
 import { resolveToolLabel } from "./tool-labels.ts";
 import {
@@ -25,23 +24,20 @@ import {
   isRuntimeArray,
 } from "./runtime-values.ts";
 
-export { WORKING_LINE_SPINNERS } from "./working-line-spinners.ts";
+const WORKING_LINE_FALLBACK_MESSAGE = "Working…";
 
-export const BUILT_IN_WORKING_LINE_MESSAGES = PI_WORKING_LINE_MESSAGES;
-export const WORKING_LINE_FALLBACK_MESSAGE = "Working…";
-
-export const MAX_WORKING_LINE_MESSAGES = 48;
-export const MAX_WORKING_LINE_ROW_CELLS = 80;
-export const MAX_WORKING_LINE_FRAME_CELLS = MAX_WORKING_LINE_ROW_CELLS - 3;
-export const MAX_WORKING_LINE_MESSAGE_CELLS = 43;
+const MAX_WORKING_LINE_MESSAGES = 48;
+const MAX_WORKING_LINE_ROW_CELLS = 80;
+const MAX_WORKING_LINE_FRAME_CELLS = MAX_WORKING_LINE_ROW_CELLS - 3;
+const MAX_WORKING_LINE_MESSAGE_CELLS = 43;
 export const MAX_WORKING_LINE_TOOL_CELLS = 22;
-export const MAX_WORKING_LINE_FRAMES = 1024;
-export const MAX_WORKING_LINE_FRAME_CODE_UNITS = 512 * 1024;
-export const MAX_WORKING_LINE_RAW_CODE_UNITS = 4096;
-export const MAX_WORKING_LINE_NORMALIZED_CODE_UNITS = 256;
-export const MAX_WORKING_LINE_STYLE_TOKENS = 4;
-export const MAX_WORKING_LINE_STYLE_CODE_UNITS = 48;
-export const MAX_WORKING_LINE_ENTRIES_EXAMINED = 256;
+const MAX_WORKING_LINE_FRAMES = 1024;
+const MAX_WORKING_LINE_FRAME_CODE_UNITS = 512 * 1024;
+const MAX_WORKING_LINE_RAW_CODE_UNITS = 4096;
+const MAX_WORKING_LINE_NORMALIZED_CODE_UNITS = 256;
+const MAX_WORKING_LINE_STYLE_TOKENS = 4;
+const MAX_WORKING_LINE_STYLE_CODE_UNITS = 48;
+const MAX_WORKING_LINE_ENTRIES_EXAMINED = 256;
 
 const WORKING_LINE_FALLBACKS = {
   low: { theme: "dim", terminal: "bright-black" },
@@ -215,7 +211,7 @@ function stripC1TerminalSequences(value: string): string {
     .replaceAll(/\u009b[0-?]*[ -/]*[@-~]/g, "");
 }
 
-export function normalizeWorkingLineMessage(value: BoundaryValue): string {
+function normalizeWorkingLineMessage(value: BoundaryValue): string {
   if (!isString(value)) return "";
   const bounded = boundRawWorkingLineInput(value);
   const withoutTerminalSequences = stripVTControlCharacters(stripC1TerminalSequences(bounded));
@@ -248,13 +244,13 @@ export function normalizeWorkingLineMessages(values: BoundaryValue): string[] {
   return output;
 }
 
-export function effectiveWorkingLineMessages(config: WorkingLineComponentConfig): string[] {
+function effectiveWorkingLineMessages(config: WorkingLineComponentConfig): string[] {
   if (!config.messages.custom) return [WORKING_LINE_FALLBACK_MESSAGE];
   const custom = normalizeWorkingLineMessages(config.messages.values);
   return custom.length > 0 ? custom : [WORKING_LINE_FALLBACK_MESSAGE];
 }
 
-export function selectWorkingLineMessage(
+function selectWorkingLineMessage(
   config: WorkingLineComponentConfig,
   random: () => number = Math.random,
 ): string {
@@ -420,7 +416,7 @@ function styleForTier(colors: PolishedTuiColors, tier: Tier): ColorSpec | undefi
   }
 }
 
-export function normalizeWorkingLineStyleSpec(value: ColorSpec | undefined): ColorSpec | undefined {
+function normalizeWorkingLineStyleSpec(value: ColorSpec | undefined): ColorSpec | undefined {
   if (value === undefined) return undefined;
   const tokens: string[] = [];
   const seen = new Set<string>();
@@ -534,12 +530,6 @@ export type WorkingLineFrameState = {
   textTick: number;
 };
 
-type WorkingLineSpinnerFrames = {
-  frames: string[];
-  frameStates: WorkingLineFrameState[];
-  intervalMs: number;
-};
-
 export type WorkingLineSchedulerMetadata = {
   quantumMs: number;
   effectiveSpinnerIntervalMs: number;
@@ -574,23 +564,21 @@ export function formatWorkingLineElapsed(durationMs: number): string {
   return `${seconds}s`;
 }
 
-export function formatWorkingLineThought(
+function formatWorkingLineThought(
   thought: NonNullable<WorkingLineRuntimeSegments["thought"]>,
 ): string | undefined {
   if (!thought.active && thought.durationMs <= 0) return undefined;
   return `${thought.active ? "thinking" : "thought for"} ${formatWorkingLineElapsed(thought.durationMs)}`;
 }
 
-export function normalizeWorkingLineToolLabel(value: BoundaryValue): string {
+function normalizeWorkingLineToolLabel(value: BoundaryValue): string {
   const normalized = normalizeWorkingLineMessage(value);
   if (visibleWidth(normalized) <= MAX_WORKING_LINE_TOOL_CELLS) return normalized;
   const prefix = truncateGraphemes(normalized, MAX_WORKING_LINE_TOOL_CELLS - 1);
   return prefix ? `${prefix}…` : "";
 }
 
-export function formatWorkingLineTokens(
-  tokens: WorkingLineRuntimeSegments["tokens"],
-): string | undefined {
+function formatWorkingLineTokens(tokens: WorkingLineRuntimeSegments["tokens"]): string | undefined {
   if (
     !tokens ||
     !Number.isSafeInteger(tokens.input) ||
@@ -614,7 +602,7 @@ function truncateWithEllipsis(value: string, capacity: number): string {
 
 export type ComposedWorkingLine = { message: string; row: string };
 
-export function workingLineSpinnerWidth(spinnerId: WorkingLineComponentConfig["spinner"]): number {
+function workingLineSpinnerWidth(spinnerId: WorkingLineComponentConfig["spinner"]): number {
   const frames: readonly string[] = WORKING_LINE_SPINNERS[spinnerId].frames;
   const width = visibleWidth(frames[0] ?? "");
   if (width <= 0 || frames.some((frame) => visibleWidth(frame) !== width)) {
@@ -660,7 +648,7 @@ function fitOptionalSegments(optional: OptionalWorkingLineSegments, capacity: nu
   return [fitted.get("tool") ?? "", fitted.get("elapsed") ?? "", fitted.get("thought") ?? ""];
 }
 
-export function composeWorkingLineRow(
+function composeWorkingLineRow(
   config: WorkingLineComponentConfig,
   message: string,
   runtime: WorkingLineRuntimeSegments = {},
@@ -958,7 +946,7 @@ function startTick(tick: number): number {
   return Number.isFinite(tick) ? Math.max(0, Math.floor(tick)) : 0;
 }
 
-export function buildWorkingLineFrames(
+function buildWorkingLineFrames(
   config: WorkingLineComponentConfig,
   colors: PolishedTuiColors,
   theme: ThemeLike,
@@ -992,26 +980,6 @@ export function buildWorkingLineFrames(
     scheduleStartFrame,
   };
   return config.textAnimation === "disabled" ? staticTextFrames(build) : animatedFrames(build);
-}
-
-export function buildWorkingLineSpinnerFrames(
-  config: WorkingLineComponentConfig,
-  colors: PolishedTuiColors,
-  theme: ThemeLike,
-  startTick = 0,
-): WorkingLineSpinnerFrames {
-  const spinner = WORKING_LINE_SPINNERS[config.spinner];
-  workingLineSpinnerWidth(config.spinner);
-  const phase = Number.isFinite(startTick) ? Math.max(0, Math.floor(startTick)) : 0;
-  const frameStates = Array.from({ length: spinner.frames.length }, (_, index) => ({
-    spinnerTick: phase + index,
-    textTick: 0,
-  }));
-  const frames = frameStates.map((state) => {
-    const glyph = spinner.frames[state.spinnerTick % spinner.frames.length] ?? spinner.frames[0];
-    return `${renderTier(theme, config, colors, "high", glyph)}${SGR_RESET}`;
-  });
-  return { frames, frameStates, intervalMs: config.spinnerIntervalMs };
 }
 
 export function buildWorkingLinePreviewFrames(
@@ -1177,10 +1145,6 @@ export class WorkingLineController {
     this.reconcileElapsedUpdates(ctx);
   }
 
-  updateTokens(tokens: WorkingLineRuntimeSegments["tokens"], ctx: WorkingLineContext): void {
-    this.updateMetrics(tokens, this.getThought(), ctx);
-  }
-
   startTool(toolCallId: string, toolName: string, ctx: WorkingLineContext): void {
     this.activeTools.delete(toolCallId);
     this.activeTools.set(
@@ -1234,10 +1198,6 @@ export class WorkingLineController {
     this.clearRuntime();
     this.selectedMessage = undefined;
     this.installedPhase = undefined;
-  }
-
-  currentMessage(): string | undefined {
-    return this.selectedMessage;
   }
 
   private install(

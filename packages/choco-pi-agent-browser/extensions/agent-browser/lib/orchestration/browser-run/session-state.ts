@@ -65,7 +65,7 @@ import type {
   TraceOwner,
 } from "./types.ts";
 
-export const NAVIGATION_SUMMARY_EVAL = `({ title: document.title, url: location.href })`;
+const NAVIGATION_SUMMARY_EVAL = `({ title: document.title, url: location.href })`;
 
 type BrowserSessionData = AgentBrowserEnvelope["data"];
 
@@ -966,18 +966,8 @@ export async function collectOpenResultTabCorrection(options: {
     sessionName,
     signal,
   });
-  if (!isRecord(tabData) || !isRuntimeArray(tabData.tabs)) {
-    return undefined;
-  }
-  const tabs = tabData.tabs.filter(isRecord).map((tab, index) => ({
-    active: tab.active === true,
-    index: hasRuntimeType(tab.index, "number") ? tab.index : index,
-    label: hasRuntimeType(tab.label, "string") ? tab.label : undefined,
-    tabId: hasRuntimeType(tab.tabId, "string") ? tab.tabId : undefined,
-    title: hasRuntimeType(tab.title, "string") ? tab.title : undefined,
-    url: hasRuntimeType(tab.url, "string") ? tab.url : undefined,
-  }));
-  return chooseOpenResultTabCorrection({ tabs, targetTitle, targetUrl });
+  const tabs = mapTabData(tabData);
+  return tabs ? chooseOpenResultTabCorrection({ tabs, targetTitle, targetUrl }) : undefined;
 }
 
 function mapTabData(tabData: BrowserSessionData): MappedSessionTab[] | undefined {
@@ -1048,7 +1038,7 @@ export async function applyOpenResultTabCorrection(options: {
   return result === undefined ? undefined : correction;
 }
 
-export function isLiveElectronRendererTarget(target: ElectronCdpTarget): boolean {
+function isLiveElectronRendererTarget(target: ElectronCdpTarget): boolean {
   const normalizedUrl = normalizeComparableUrl(target.url);
   if (!normalizedUrl || normalizedUrl === "about:blank" || normalizedUrl.startsWith("devtools://"))
     return false;
@@ -1059,7 +1049,7 @@ export function getLiveElectronRendererTargets(targets: ElectronCdpTarget[]): El
   return targets.filter(isLiveElectronRendererTarget);
 }
 
-export function electronTargetLabel(target: ElectronCdpTarget | undefined): string {
+function electronTargetLabel(target: ElectronCdpTarget | undefined): string {
   if (!target) return "unknown target";
   return (
     [target.title, target.url, target.id].find(

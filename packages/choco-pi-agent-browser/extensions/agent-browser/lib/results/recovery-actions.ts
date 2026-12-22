@@ -32,7 +32,7 @@ export const AGENT_BROWSER_RECOVERY_NEXT_ACTION_IDS = {
   tabGoneNewTab: "open-tab-after-tab-gone",
 } as const;
 
-export const AGENT_BROWSER_RICH_INPUT_RECOVERY_NEXT_ACTION_IDS = {
+const AGENT_BROWSER_RICH_INPUT_RECOVERY_NEXT_ACTION_IDS = {
   click: "click-current-editable-ref",
   focus: "focus-current-editable-ref",
 } as const;

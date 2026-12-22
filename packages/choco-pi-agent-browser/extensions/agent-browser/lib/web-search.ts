@@ -28,30 +28,13 @@ import {
   type SearchFreshness,
   type WebSearchProviderParam,
   type WebSearchToolDetails,
-} from "./web-search-registration.ts";
+} from "./web-search-contract.ts";
 
-export {
-  AGENT_BROWSER_WEB_SEARCH_TOOL_NAME,
-  AgentBrowserWebSearchHostParams,
-  AgentBrowserWebSearchParams,
-  DEFAULT_SEARCH_RESULT_COUNT,
-  EXA_SEARCH_TYPES,
-  MAX_SEARCH_RESULT_COUNT,
-  WEB_SEARCH_PROVIDER_PARAM_VALUES,
-  createAgentBrowserWebSearchParamsSchema,
-} from "./web-search-registration.ts";
-export type {
-  AgentBrowserWebSearchParamsInput,
-  ExaSearchType,
-  WebSearchProviderParam,
-  WebSearchToolDetails,
-} from "./web-search-registration.ts";
-
-export const BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
-export const EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search";
-export const SEARCH_REQUEST_TIMEOUT_MS = 15_000;
-export const EXA_DEEP_SEARCH_REQUEST_TIMEOUT_MS = 45_000;
-export const WEB_SEARCH_MIN_REQUEST_INTERVAL_MS = 1_100;
+const BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search";
+const SEARCH_REQUEST_TIMEOUT_MS = 15_000;
+const EXA_DEEP_SEARCH_REQUEST_TIMEOUT_MS = 45_000;
+const WEB_SEARCH_MIN_REQUEST_INTERVAL_MS = 1_100;
 
 const isSearchRowList = compile(arr(unknown())).check;
 
@@ -324,7 +307,7 @@ function decodeHtmlEntity(entity: string): string {
   }
 }
 
-export function decodeHtmlEntities(value: string): string {
+function decodeHtmlEntities(value: string): string {
   return value.replace(/&([a-z][a-z0-9]+|#\d+|#x[0-9a-f]+);/gi, (_match, entity: string) =>
     decodeHtmlEntity(entity),
   );
@@ -347,7 +330,7 @@ function stripDecodedHtmlTags(value: string): string {
     );
 }
 
-export function cleanSearchText(value: HostValue, maxLength = 500): string | undefined {
+function cleanSearchText(value: HostValue, maxLength = 500): string | undefined {
   if (!hasRuntimeType(value, "string")) return undefined;
   const cleaned = stripDecodedHtmlTags(decodeHtmlEntities(value.replace(/<[^>]*>/g, " ")))
     .replace(/\s+/g, " ")
@@ -357,7 +340,7 @@ export function cleanSearchText(value: HostValue, maxLength = 500): string | und
   return `${cleaned.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
 }
 
-export function normalizeSearchUrl(value: HostValue): string | undefined {
+function normalizeSearchUrl(value: HostValue): string | undefined {
   if (!hasRuntimeType(value, "string")) return undefined;
   try {
     const url = new URL(value);
@@ -385,7 +368,7 @@ function normalizeHighlightList(value: string[] | undefined): string[] | undefin
   return highlights.length > 0 ? highlights : undefined;
 }
 
-export function normalizeBraveSearchResult(
+function normalizeBraveSearchResult(
   result: BraveWebSearchResult,
 ): NormalizedSearchResult | undefined {
   const title = cleanSearchText(result.title, 180);
@@ -401,9 +384,7 @@ export function normalizeBraveSearchResult(
   };
 }
 
-export function normalizeExaSearchResult(
-  result: ExaWebSearchResult,
-): NormalizedSearchResult | undefined {
+function normalizeExaSearchResult(result: ExaWebSearchResult): NormalizedSearchResult | undefined {
   const title = cleanSearchText(result.title, 180);
   const url = normalizeSearchUrl(result.url);
   if (!title || !url) return undefined;
@@ -423,7 +404,7 @@ function getProviderLabel(provider: WebSearchProvider): string {
   return provider === "exa" ? "Exa" : "Brave";
 }
 
-export function formatSearchResults(
+function formatSearchResults(
   provider: WebSearchProvider,
   query: string,
   results: NormalizedSearchResult[],
@@ -448,7 +429,7 @@ export function formatSearchResults(
   return lines.join("\n").trimEnd();
 }
 
-export function buildBraveSearchUrl(params: {
+function buildBraveSearchUrl(params: {
   query: string;
   count: number;
   offset: number;
@@ -495,7 +476,7 @@ export interface ExaSearchRequestBody {
   userLocation?: string;
 }
 
-export function buildExaSearchRequestBody(
+function buildExaSearchRequestBody(
   params: {
     query: string;
     count: number;
@@ -843,7 +824,7 @@ function parseExaSearchResponse(value: RuntimeValue): ExaWebSearchResponse {
   };
 }
 
-export async function fetchBraveSearchJson(
+async function fetchBraveSearchJson(
   url: URL,
   apiKey: string,
   signal?: AbortSignal,
@@ -971,12 +952,12 @@ const EXA_WEB_SEARCH_ADAPTER: WebSearchProviderAdapter<ExaSearchRequest, ExaWebS
   },
 };
 
-export const WEB_SEARCH_PROVIDER_ADAPTERS = {
+const WEB_SEARCH_PROVIDER_ADAPTERS = {
   exa: EXA_WEB_SEARCH_ADAPTER,
   brave: BRAVE_WEB_SEARCH_ADAPTER,
 } satisfies Readonly<Record<WebSearchProvider, WebSearchProviderAdapter>>;
 
-export function getWebSearchProviderAdapter(provider: WebSearchProvider): WebSearchProviderAdapter {
+function getWebSearchProviderAdapter(provider: WebSearchProvider): WebSearchProviderAdapter {
   return WEB_SEARCH_PROVIDER_ADAPTERS[provider];
 }
 

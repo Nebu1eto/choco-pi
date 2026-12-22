@@ -94,17 +94,14 @@ function getPolicyLockDigest(sessionName: string, namespace?: string): string {
   return createHash("sha256").update(identity).digest("hex");
 }
 
-export function getManagedSessionPolicyLockPath(sessionName: string, namespace?: string): string {
+function getManagedSessionPolicyLockPath(sessionName: string, namespace?: string): string {
   return join(
     getCoordinationDirectory(),
     `.pi-agent-browser-policy-${getPolicyLockDigest(sessionName, namespace)}.lock-v3`,
   );
 }
 
-export function getLegacyManagedSessionPolicyLockPath(
-  sessionName: string,
-  namespace?: string,
-): string {
+function getLegacyManagedSessionPolicyLockPath(sessionName: string, namespace?: string): string {
   return join(
     getCoordinationDirectory(),
     `.pi-agent-browser-policy-${getPolicyLockDigest(sessionName, namespace)}.lock-v2`,

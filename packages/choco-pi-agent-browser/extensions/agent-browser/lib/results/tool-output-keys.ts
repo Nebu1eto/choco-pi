@@ -9,7 +9,7 @@ export type ToolOutputValue =
   | ToolOutputValue[]
   | { [key: string]: ToolOutputValue };
 
-export function toSnakeCaseKey(key: string): string {
+function toSnakeCaseKey(key: string): string {
   return key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 

@@ -92,7 +92,7 @@ import type {
   ValidatedCondition,
 } from "./types.ts";
 
-export function prepareUiAction(
+function prepareUiAction(
   action: UiAction,
   state: ActionState,
   look: LookResponse,
@@ -115,7 +115,7 @@ export function isKeyboardUiAction(action: UiAction): action is UiAction & {
   return action.action === "typeText" || action.action === "keypress";
 }
 
-export function prepareDesktopTransaction(
+function prepareDesktopTransaction(
   actions: UiAction[],
   look: LookResponse,
   headless: boolean,
@@ -136,14 +136,14 @@ export function prepareDesktopTransaction(
   });
 }
 
-export function usesImplicitFocus(prepared: NativePreparedAction[]): boolean {
+function usesImplicitFocus(prepared: NativePreparedAction[]): boolean {
   return prepared.some(
     (action) =>
       (action.action === "typeText" || action.action === "keypress") && action.implicitFocus,
   );
 }
 
-export async function assertImplicitFocusWindow(
+async function assertImplicitFocusWindow(
   target: ResolvedTarget,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -318,7 +318,7 @@ async function dispatchSequentially(
   }
 }
 
-export async function dispatchUiTransaction(
+async function dispatchUiTransaction(
   prepared: NativePreparedAction[],
   target: ResolvedTarget,
   headless: boolean,
@@ -369,16 +369,13 @@ function unfinishedDelivery(error: Error): HelperInterruption | undefined {
   return TERMINAL_INTERRUPTION_STATES.has(interruption.state) ? undefined : interruption;
 }
 
-export const TERMINAL_INTERRUPTION_STATES: ReadonlySet<HelperInterruptionState> = new Set([
+const TERMINAL_INTERRUPTION_STATES: ReadonlySet<HelperInterruptionState> = new Set([
   "stopped",
   "completed",
   "refused",
 ]);
 
-export function unverifiedActions(
-  execution: ExecutionTrace,
-  actions: UiAction[],
-): UnverifiedAction[] {
+function unverifiedActions(execution: ExecutionTrace, actions: UiAction[]): UnverifiedAction[] {
   if (execution.outcome === "worked") return [];
   const steps = execution.steps;
   return actions.flatMap((action, index) => {
@@ -387,7 +384,7 @@ export function unverifiedActions(
   });
 }
 
-export function unverifiedEffectText(unverified: UnverifiedAction[]): string {
+function unverifiedEffectText(unverified: UnverifiedAction[]): string {
   if (unverified.length === 0) return "";
   const listed = unverified
     .map(
@@ -398,7 +395,7 @@ export function unverifiedEffectText(unverified: UnverifiedAction[]): string {
   return ` Effect not verified for ${listed}; confirm it in the returned state before reporting success.`;
 }
 
-export function extendedDeliveryText(execution: ExecutionTrace): string {
+function extendedDeliveryText(execution: ExecutionTrace): string {
   const steps = execution.steps ?? [execution];
   const used = steps.filter((step) => step.performed?.extendedDelivery === "used").length;
   if (used === 0) return "";
@@ -410,21 +407,21 @@ export function extendedDeliveryText(execution: ExecutionTrace): string {
   return ` Extended background delivery was used for ${used === 1 ? "1 action" : `${used} actions`} (the app was told it was active while the input was sent); an effect that was not verified was not sent again.${endedText}`;
 }
 
-export function offSpaceActText(execution: ExecutionTrace): string {
+function offSpaceActText(execution: ExecutionTrace): string {
   const steps = execution.steps ?? [execution];
   return steps.some((step) => step.performed?.offSpace === true)
     ? " The target window is on a Space no display shows; the input was sent in the background without switching Spaces, and no discovery activation was used for it."
     : "";
 }
 
-export function notSentText(executed: number, total: number): string {
+function notSentText(executed: number, total: number): string {
   if (executed >= total) return "";
   const first = executed + 1;
   const range = first === total ? `Action ${total} was` : `Actions ${first}-${total} were`;
   return ` ${range} not sent.`;
 }
 
-export function markUnverifiedRegions(
+function markUnverifiedRegions(
   note: WindowNote | undefined,
   outline: Outline,
   unverified: UnverifiedAction[],
@@ -442,10 +439,7 @@ export function markUnverifiedRegions(
   }
 }
 
-export function exactPlatformRootMatchesTarget(
-  root: HelperWindow,
-  target: ResolvedTarget,
-): boolean {
+function exactPlatformRootMatchesTarget(root: HelperWindow, target: ResolvedTarget): boolean {
   if (root.pid !== target.pid) return false;
   const nativeRefMatches = Boolean(
     target.nativeWindowRef &&
@@ -455,7 +449,7 @@ export function exactPlatformRootMatchesTarget(
   return nativeRefMatches || windowIdMatches;
 }
 
-export function clearDesktopOperationState(state: OperationState): void {
+function clearDesktopOperationState(state: OperationState): void {
   state.currentTarget = undefined;
   state.currentCapture = undefined;
   state.currentStateTarget = undefined;
@@ -464,9 +458,7 @@ export function clearDesktopOperationState(state: OperationState): void {
   state.currentNote = undefined;
 }
 
-export function terminalTargetDetails(
-  target: ResolvedTarget,
-): TerminalDesktopActionDetails["target"] {
+function terminalTargetDetails(target: ResolvedTarget): TerminalDesktopActionDetails["target"] {
   return {
     app: target.appName,
     bundleId: target.bundleId,
@@ -538,7 +530,7 @@ function verifyAgainstClosedRoot(
   }
 }
 
-export async function terminalDesktopActionResult(
+async function terminalDesktopActionResult(
   target: ResolvedTarget,
   baseStateId: string,
   execution: ExecutionTrace,
@@ -582,7 +574,7 @@ function refusalNoEffectText(refusal: ForegroundRefusal, target: ResolvedTarget)
   return "The refused action delivered no input.";
 }
 
-export function foregroundRequiredResult(
+function foregroundRequiredResult(
   target: ResolvedTarget,
   baseStateId: string,
   execution: ExecutionTrace,
@@ -657,7 +649,7 @@ export function foregroundRequiredResult(
 const SESSION_CONFLICT_CODES = ["target_busy", "foreground_busy", "key_window_conflict"] as const;
 type SessionConflictCode = (typeof SESSION_CONFLICT_CODES)[number];
 
-export function busyCodeOf(error: Error): SessionConflictCode | undefined {
+function busyCodeOf(error: Error): SessionConflictCode | undefined {
   if (!(error instanceof PlatformCommandError)) return undefined;
   return SESSION_CONFLICT_CODES.find((code) => code === error.code);
 }
@@ -675,7 +667,7 @@ function sessionConflictHeadline(code: SessionConflictCode, target: ResolvedTarg
   return assertNever(code);
 }
 
-export function sessionConflictResult(
+function sessionConflictResult(
   target: ResolvedTarget,
   baseStateId: string,
   dispatched: ExecutionTrace,
@@ -715,7 +707,7 @@ export function sessionConflictResult(
   return { content: [{ type: "text", text: `${headline}\n${advice}` }], details };
 }
 
-export function isLookGone(error: Error): boolean {
+function isLookGone(error: Error): boolean {
   return (
     error instanceof PlatformCommandError &&
     error.code === "stale_look" &&
@@ -723,7 +715,7 @@ export function isLookGone(error: Error): boolean {
   );
 }
 
-export function lookGoneResult(
+function lookGoneResult(
   target: ResolvedTarget,
   baseStateId: string,
   dispatched: ExecutionTrace,
@@ -794,7 +786,7 @@ function interruptionReason(interruption: HelperInterruption): InterruptedExecut
   return undefined;
 }
 
-export function helperInterruption(error: Error): HelperInterruptionOutcome | undefined {
+function helperInterruption(error: Error): HelperInterruptionOutcome | undefined {
   const interruption = interruptionOf(error);
   if (!interruption) return undefined;
   const effectPossible = interruption.effectPossible !== false;
@@ -821,7 +813,7 @@ export function helperInterruption(error: Error): HelperInterruptionOutcome | un
   return { code: "cancelled", message: error.message, execution };
 }
 
-export function cancelledHeadline(execution: InterruptedExecutionTrace): string {
+function cancelledHeadline(execution: InterruptedExecutionTrace): string {
   const at = execution.stoppedAt === undefined ? "" : ` at action ${execution.stoppedAt + 1}`;
   const stopped = `cancelled: the helper stopped this act_ui request (${execution.outcome}${at}).`;
   switch (execution.state) {
@@ -841,7 +833,7 @@ export function cancelledHeadline(execution: InterruptedExecutionTrace): string 
   return stopped;
 }
 
-export function helperInterruptedResult(
+function helperInterruptedResult(
   target: ResolvedTarget,
   baseStateId: string,
   interruption: HelperInterruptionOutcome,
@@ -889,7 +881,7 @@ export function helperInterruptedResult(
   };
 }
 
-export function interruptedEffectText(
+function interruptedEffectText(
   execution: InterruptedExecutionTrace,
   delivered: { index: number } | undefined,
 ): string {
@@ -900,10 +892,7 @@ export function interruptedEffectText(
   return "The helper reported that this request delivered no input. Earlier actions in the same call may have been delivered.";
 }
 
-export function refusalMayHaveChangedUi(
-  execution: ExecutionTrace,
-  refusal: ForegroundRefusal,
-): boolean {
+function refusalMayHaveChangedUi(execution: ExecutionTrace, refusal: ForegroundRefusal): boolean {
   return (
     (execution.stoppedAt ?? 0) > 0 ||
     refusal.effectPossible ||
@@ -936,7 +925,7 @@ function applyDeliveryEvidence(
   if (destination.reason !== undefined) traceError.destinationReason = destination.reason;
 }
 
-export function failedStepTrace(failure: DesktopDispatchFailure): ExecutionTrace {
+function failedStepTrace(failure: DesktopDispatchFailure): ExecutionTrace {
   const effectPossible = errorEffectPossible(failure.error);
   const code = failedStepCode(failure.error);
   const destination = destinationFailureOf(failure.error);
@@ -954,7 +943,7 @@ export function failedStepTrace(failure: DesktopDispatchFailure): ExecutionTrace
   });
 }
 
-export function foregroundNotAcquiredResult(
+function foregroundNotAcquiredResult(
   target: ResolvedTarget,
   baseStateId: string,
   dispatched: ExecutionTrace,
@@ -1266,7 +1255,7 @@ export async function performDesktopTransaction(
   return withWindowWriteLock(target, async () => commitDesktopTransaction(transaction));
 }
 
-export function partialSummary(
+function partialSummary(
   failure: DesktopDispatchFailure,
   actions: UiAction[],
   stateId: string,

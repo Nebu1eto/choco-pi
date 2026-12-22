@@ -513,6 +513,6 @@ export function formatRichInputRecoveryText(
   ].join("\n");
 }
 
-export function normalizeSemanticActionAccessibleName(name: string): string {
+function normalizeSemanticActionAccessibleName(name: string): string {
   return name.replace(/\s+/g, " ").trim().toLowerCase();
 }

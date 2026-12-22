@@ -42,8 +42,6 @@ export type { CommandInfo } from "./argv-descriptor.ts";
 export {
   extractCommandTokens,
   extractUpstreamCommandTokens,
-  findCommandStartIndex,
-  parseArgvDescriptor,
   parseCommandInfo,
   parseWaitCommandTokens,
 } from "./argv-descriptor.ts";

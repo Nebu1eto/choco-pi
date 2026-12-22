@@ -30,11 +30,6 @@ import { parseUserBatchStdin } from "./orchestration/batch-stdin.ts";
 import { getAgentBrowserProcessEnvironment } from "./process-environment.ts";
 import { getSecureTempSessionId, writeSecureTempFile } from "./temp.ts";
 
-export {
-  createManagedSessionRestoreKey,
-  ensureManagedSessionRestoreStorageIsSecure,
-  getManagedSessionRestoreScope,
-} from "./managed-session-storage.ts";
 export { pruneOwnedManagedSessionRestoreSnapshots } from "./managed-session-snapshots.ts";
 
 const AGENT_BROWSER_CONFIG_ENV = "AGENT_BROWSER_CONFIG";
@@ -163,7 +158,7 @@ export function getOwnedManagedSessionRestoreKey(): string | undefined {
   return ownedManagedSessionStorage.getStore()?.restoreKey;
 }
 
-export function resolveOwnedManagedSessionContext(options: {
+function resolveOwnedManagedSessionContext(options: {
   currentManagedSessionName?: string;
   currentManagedSessionNamespace?: string;
   cwd?: string;
@@ -248,7 +243,7 @@ export function agentBrowserExplicitConfigIsPresent(
   return hasExplicitConfigArg(args) || hasUpstreamEnvValue(parentEnv, AGENT_BROWSER_CONFIG_ENV);
 }
 
-export async function agentBrowserConfigBlocksManagedRestore(
+async function agentBrowserConfigBlocksManagedRestore(
   _cwd: string,
   parentEnv: NodeJS.ProcessEnv = getAgentBrowserProcessEnvironment(),
   args: string[] = [],

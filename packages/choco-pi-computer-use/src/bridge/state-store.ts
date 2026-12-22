@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { connectToManagedBrowser, disconnectCdp } from "../cdp.ts";
 import { getBackgroundDelivery, getComputerUseConfig, isHeadlessMode } from "../config.ts";
 import type { ImageMode, UiAction } from "../contract.ts";
-import { isNumber, isString, type JsonField, type JsonObject } from "../json.ts";
+import { isNumber, isString, type JsonObject } from "../json.ts";
 import {
   nodeByRef,
   outlineNodeLabel,
@@ -49,7 +49,7 @@ import {
   type WindowRefRecord,
 } from "./types.ts";
 
-export const MISSING_TARGET_ERROR =
+const MISSING_TARGET_ERROR =
   "No current controlled window. Call observe_ui first to choose a target window.";
 export const CURRENT_TARGET_GONE_ERROR =
   "The current controlled window is no longer available. Call observe_ui to choose a new target window.";
@@ -57,7 +57,7 @@ export const CURRENT_TARGET_GONE_ERROR =
 export const COMMAND_TIMEOUT_MS = 15_000;
 export const LOOK_TIMEOUT_MS = 33_000;
 
-export const ACTION_SETTLE_MS = 280;
+const ACTION_SETTLE_MS = 280;
 
 export const BROWSER_CONTEXT_PREFIX = "browser:";
 export const MANAGED_BROWSER_READY_TIMEOUT_MS = 15_000;
@@ -147,7 +147,7 @@ export function persistOperation(state: OperationState): void {
   savedStates.saveDesktop(state, resourceKey, epoch);
 }
 
-export function refreshArguments(state: OperationState): JsonObject {
+function refreshArguments(state: OperationState): JsonObject {
   const root = state.currentTarget?.windowRef;
   if (root) return { root, mode: "fused" };
   const contextId = state.contextId;
@@ -396,12 +396,6 @@ export function enterToolCall(
   return { cwd, scope: sessionScopeFor(sessionKey) };
 }
 
-export function hasOtherLiveSession(sessionKey: string): boolean {
-  for (const [key, instance] of processSlot().sessions)
-    if (key !== sessionKey && instance === INSTANCE_ID) return true;
-  return false;
-}
-
 export function liveComputerUseSessions(): string[] {
   return [...processSlot().sessions.keys()];
 }
@@ -448,7 +442,7 @@ async function releaseInstanceResources(slot: ProcessSlot): Promise<void> {
   );
 }
 
-export function currentRuntimeMode(): ExecutionVariant {
+function currentRuntimeMode(): ExecutionVariant {
   return isHeadlessMode() ? "stealth" : "default";
 }
 
@@ -458,7 +452,7 @@ export function currentDeliveryPolicy(): DeliveryPolicy {
   return value === "ax_only" || value === "ax-only" ? "ax_only" : "background";
 }
 
-export function deliveryPolicyEnv(): { name: string; value: string } | undefined {
+function deliveryPolicyEnv(): { name: string; value: string } | undefined {
   for (const name of ["PI_COMPUTER_USE_DELIVERY_POLICY", "PI_COMPUTER_USE_EVENT_DELIVERY"]) {
     const raw = process.env[name];
     if (raw !== undefined) return { name, value: raw.trim().toLowerCase() };
@@ -466,7 +460,7 @@ export function deliveryPolicyEnv(): { name: string; value: string } | undefined
   return undefined;
 }
 
-export function deliveryPolicyNotes(): string[] {
+function deliveryPolicyNotes(): string[] {
   const env = deliveryPolicyEnv();
   if (!env) return [];
   if (env.value === "foreground" || env.value === "hid") {
@@ -567,10 +561,6 @@ export function trimOrUndefined(value: string | undefined): string | undefined {
 
 export function normalizeText(value: string | undefined): string {
   return (value ?? "").trim().toLowerCase();
-}
-
-export function toBoolean(value: JsonField): boolean {
-  return value === true;
 }
 
 export function outlineNodeCenter(node: OutlineNode): PlatformPoint {

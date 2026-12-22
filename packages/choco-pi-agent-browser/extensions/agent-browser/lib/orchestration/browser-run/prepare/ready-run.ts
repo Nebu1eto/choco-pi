@@ -81,7 +81,7 @@ function getDialogAwareProcessTimeoutMs(
   return undefined;
 }
 
-export function buildInvocationPreview(effectiveArgs: string[]): string {
+function buildInvocationPreview(effectiveArgs: string[]): string {
   const preview = effectiveArgs.join(" ");
   return preview.length > 120 ? `${preview.slice(0, 117)}...` : preview;
 }

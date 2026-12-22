@@ -1,22 +1,8 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type IconMode, normalizeIconMode } from "../icons.ts";
-import { isBigInt, isBoolean, isString } from "../runtime-values.ts";
 import { normalizeWorkingLineMessages } from "../working-line.ts";
 import { defaultConfig } from "./defaults.ts";
-import {
-  type ConfigRecord,
-  isExtensionStatusPlacement,
-  isRecord,
-  parseCompactFooterMaxLines,
-  parseContextStyle,
-  parseEditorBorderColorMode,
-  parseEditorModelLabel,
-  parseEditorStyle,
-  parseSeparatorStyle,
-  validColorSourceEntries,
-  validFooterSegmentEntries,
-  validUiFeatureEntries,
-} from "./parse.ts";
+import { type ConfigRecord, isExtensionStatusPlacement, isRecord } from "./parse.ts";
 import { recordValue } from "./resolve.ts";
 import {
   deleteLegacyEditorCopyFriendly,
@@ -26,34 +12,18 @@ import {
   saveComponentsMutation,
 } from "./storage.ts";
 import {
-  type ColorSourcesConfig,
   type ComponentsConfig,
-  type ContextStyle,
-  type ContextThresholds,
-  type EditorBorderColorMode,
   type EditorComponentConfig,
-  type EditorStyle,
   type ExtensionStatusColorMode,
   type ExtensionStatusPlacement,
   type FeatureAction,
   type FooterComponentConfig,
-  type FooterSegmentsConfig,
-  type GitBranchConfig,
-  type GitCommitConfig,
-  type GitMetricsConfig,
-  type MinimalistConfig,
   type MinimalistEditorStyleConfig,
-  type ModelLabelSource,
-  type PathDisplayConfig,
-  type PolishedCopyFriendlyEditorStyleConfig,
-  type PolishedEditorStyleConfig,
   type PolishedTuiConfig,
   type SelectorBordersComponentConfig,
-  type SeparatorStyle,
   type StarshipFooterStyleConfig,
   type StarshipFooterStylePatch,
   type SwitchableFeature,
-  type UiFeaturesConfig,
   type UserMessagesComponentConfig,
   type WorkingLineComponentConfig,
   type WorkingLineComponentPatch,
@@ -109,26 +79,6 @@ export function saveEditorComponentPatch(
     patch.style !== undefined ? deleteLegacyEditorCopyFriendly : undefined,
     patch.style !== undefined ? "editor" : undefined,
   );
-}
-
-export function savePolishedEditorStylePatch(
-  patch: Partial<PolishedEditorStyleConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveComponentsMutation((components) => {
-    const style = components.editor.styles.opencode;
-    if (patch.metadataFormat !== undefined) style.metadataFormat = patch.metadataFormat;
-  }, agentDir);
-}
-
-export function savePolishedCopyFriendlyEditorStylePatch(
-  patch: Partial<PolishedCopyFriendlyEditorStyleConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveComponentsMutation((components) => {
-    const style = components.editor.styles["opencode-copy-friendly"];
-    if (patch.metadataFormat !== undefined) style.metadataFormat = patch.metadataFormat;
-  }, agentDir);
 }
 
 function applyMinimalistStylePatch(
@@ -356,77 +306,6 @@ export function saveStarshipFooterStylePatch(
   }, agentDir);
 }
 
-export function saveColorSourcesPatch(
-  patch: Partial<ColorSourcesConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  const valid = validColorSourceEntries(patch);
-  return saveComponentsMutation((components) => {
-    if (valid.starship !== undefined) components.footer.colorSource = valid.starship;
-    if (valid.editor !== undefined) {
-      components.editor.colorSource = valid.editor;
-      components.selectorBorders.colorSource = valid.editor;
-    }
-    if (valid.userMessages !== undefined) {
-      components.userMessages.colorSource = valid.userMessages;
-    }
-  }, agentDir);
-}
-
-export function saveUiFeaturesPatch(
-  patch: Partial<UiFeaturesConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  const valid = validUiFeatureEntries(patch);
-  return saveComponentsMutation(
-    (components) => {
-      if (valid.editor !== undefined) {
-        components.editor.enabled = valid.editor;
-        components.userMessages.enabled = valid.editor;
-        components.selectorBorders.enabled = valid.editor;
-      }
-      if (valid.statusLine !== undefined) {
-        components.footer.style = valid.statusLine ? "starship" : "native";
-      }
-      if (valid.viewportIndicators !== undefined) {
-        components.editor.viewportIndicators = valid.viewportIndicators;
-      }
-    },
-    agentDir,
-    valid.statusLine !== undefined ? deleteLegacyFooterEnabled : undefined,
-    valid.statusLine !== undefined ? "footer" : undefined,
-  );
-}
-
-export function saveFooterSegmentsPatch(
-  patch: Partial<FooterSegmentsConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveStarshipFooterStylePatch({ segments: validFooterSegmentEntries(patch) }, agentDir);
-}
-
-export function saveFooterFormatPatch(
-  value: string,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveStarshipFooterStylePatch({ format: isString(value) ? value : "" }, agentDir);
-}
-
-export function saveResponsiveFooterPatch(
-  patch: Partial<
-    Pick<PolishedTuiConfig, "responsiveFooter" | "compactFooterFormat" | "compactFooterMaxLines">
-  >,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  const canonical: Partial<StarshipFooterStyleConfig> = {};
-  if (isBoolean(patch.responsiveFooter)) canonical.responsive = patch.responsiveFooter;
-  if (isString(patch.compactFooterFormat)) canonical.compactFormat = patch.compactFooterFormat;
-  if (patch.compactFooterMaxLines !== undefined) {
-    canonical.compactMaxLines = parseCompactFooterMaxLines(patch.compactFooterMaxLines);
-  }
-  return saveStarshipFooterStylePatch(canonical, agentDir);
-}
-
 export function saveIconsModePatch(
   mode: IconMode,
   agentDir = getAgentDir(),
@@ -435,125 +314,6 @@ export function saveIconsModePatch(
     const existing = isRecord(record.icons) ? { ...record.icons } : {};
     record.icons = { ...existing, mode: normalizeIconMode(mode) };
   });
-}
-
-export function saveContextStylePatch(
-  style: ContextStyle,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveStarshipFooterStylePatch({ contextStyle: parseContextStyle(style) }, agentDir);
-}
-
-export function saveSeparatorPatch(
-  separator: SeparatorStyle,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveStarshipFooterStylePatch({ separator: parseSeparatorStyle(separator) }, agentDir);
-}
-
-export function saveContextThresholdsPatch(
-  thresholds: Partial<ContextThresholds>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  if (isBigInt(thresholds.warning) || isBigInt(thresholds.error)) {
-    throw new TypeError("Context thresholds must be JSON-serializable numbers");
-  }
-  return saveComponentsMutation((components) => {
-    components.editor.styles.minimalist.contextThresholds = {
-      ...components.editor.styles.minimalist.contextThresholds,
-      ...thresholds,
-    };
-    components.footer.styles.starship.contextThresholds = {
-      ...components.footer.styles.starship.contextThresholds,
-      ...thresholds,
-    };
-  }, agentDir);
-}
-
-export function savePathDisplayPatch(
-  patch: Partial<PathDisplayConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveComponentsMutation((components) => {
-    components.footer.styles.starship.pathDisplay = {
-      ...components.footer.styles.starship.pathDisplay,
-      ...patch,
-    };
-  }, agentDir);
-}
-
-export function saveGitBranchPatch(
-  patch: Partial<GitBranchConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveComponentsMutation((components) => {
-    components.footer.styles.starship.gitBranch = {
-      ...components.footer.styles.starship.gitBranch,
-      ...patch,
-    };
-  }, agentDir);
-}
-
-export function saveEditorModelLabel(
-  value: ModelLabelSource,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveComponentsMutation((components) => {
-    const normalized = parseEditorModelLabel(value);
-    components.editor.modelLabel = normalized;
-    components.footer.modelLabel = normalized;
-  }, agentDir);
-}
-
-export function saveEditorStyle(
-  value: EditorStyle,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveEditorComponentPatch({ style: parseEditorStyle(value) }, agentDir);
-}
-
-export function saveMinimalistPatch(
-  patch: Partial<MinimalistConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveMinimalistEditorStylePatch(patch, agentDir);
-}
-
-export function saveEditorBorderColorMode(
-  value: EditorBorderColorMode,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  return saveEditorComponentPatch({ borderColorMode: parseEditorBorderColorMode(value) }, agentDir);
-}
-
-export function saveGitCommitPatch(
-  patch: Partial<Pick<GitCommitConfig, "onlyDetached" | "showTag">>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  const valid: Partial<GitCommitConfig> = {};
-  if (isBoolean(patch.onlyDetached)) valid.onlyDetached = patch.onlyDetached;
-  if (isBoolean(patch.showTag)) valid.showTag = patch.showTag;
-  return saveComponentsMutation((components) => {
-    components.footer.styles.starship.gitCommit = {
-      ...components.footer.styles.starship.gitCommit,
-      ...valid,
-    };
-  }, agentDir);
-}
-
-export function saveGitMetricsPatch(
-  patch: Partial<GitMetricsConfig>,
-  agentDir = getAgentDir(),
-): Promise<PolishedTuiConfig> {
-  const valid: Partial<GitMetricsConfig> = {};
-  if (isBoolean(patch.onlyNonzero)) valid.onlyNonzero = patch.onlyNonzero;
-  if (isBoolean(patch.ignoreSubmodules)) valid.ignoreSubmodules = patch.ignoreSubmodules;
-  return saveComponentsMutation((components) => {
-    components.footer.styles.starship.gitMetrics = {
-      ...components.footer.styles.starship.gitMetrics,
-      ...valid,
-    };
-  }, agentDir);
 }
 
 export function saveExtensionStatusDefaultPlacement(

@@ -23,10 +23,10 @@ export function isPendingRecordingArtifact(artifact: FileArtifactMetadata): bool
   return isPendingRecordingCommand(artifact.command, artifact.subcommand, artifact.kind);
 }
 
-export const SESSION_ARTIFACT_MANIFEST_VERSION = 1;
-export const SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES_ENV =
+const SESSION_ARTIFACT_MANIFEST_VERSION = 1;
+const SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES_ENV =
   "PI_AGENT_BROWSER_SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES";
-export const DEFAULT_SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES = 100;
+const DEFAULT_SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES = 100;
 
 function parsePositiveSafeInteger(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
@@ -35,7 +35,7 @@ function parsePositiveSafeInteger(value: string | undefined): number | undefined
   return parsed;
 }
 
-export function getSessionArtifactManifestMaxEntries(env: NodeJS.ProcessEnv = process.env): number {
+function getSessionArtifactManifestMaxEntries(env: NodeJS.ProcessEnv = process.env): number {
   return (
     parsePositiveSafeInteger(env[SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES_ENV]) ??
     DEFAULT_SESSION_ARTIFACT_MANIFEST_MAX_ENTRIES

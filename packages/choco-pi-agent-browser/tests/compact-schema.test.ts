@@ -8,7 +8,7 @@ import { hasRuntimeType } from "../extensions/agent-browser/lib/parsing.ts";
 import {
   AgentBrowserWebSearchParams,
   createAgentBrowserWebSearchParamsSchema,
-} from "../extensions/agent-browser/lib/web-search-registration.ts";
+} from "../extensions/agent-browser/lib/web-search-contract.ts";
 
 const isParams = compile(AGENT_BROWSER_PARAMS).check;
 const isSearchParams = compile(AgentBrowserWebSearchParams).check;

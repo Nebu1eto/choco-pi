@@ -60,18 +60,14 @@ import type {
   TerminalBrowserActionDetails,
 } from "./types.ts";
 
-export function browserActionNode(action: BrowserPreparedAction): number | undefined {
+function browserActionNode(action: BrowserPreparedAction): number | undefined {
   if (action.action === "click")
     return "backendNodeId" in action.target ? action.target.backendNodeId : undefined;
   if (action.action === "drag" || action.action === "moveMouse") return undefined;
   return action.backendNodeId;
 }
 
-export function browserRefNode(
-  base: BrowserBase,
-  operation: string,
-  ref: string | undefined,
-): number {
+function browserRefNode(base: BrowserBase, operation: string, ref: string | undefined): number {
   if (!ref)
     throw new Error(
       `Browser ${actionLabel(operation)} requires an actionable @e ref owned by ${base.stateId}.`,
@@ -90,7 +86,7 @@ export function browserRefNode(
   return target.backendNodeId;
 }
 
-export function browserPoint(
+function browserPoint(
   base: BrowserBase,
   x: number | undefined,
   y: number | undefined,
@@ -192,7 +188,7 @@ function prepareBrowserMove(
   return { action: "moveMouse", ...browserPoint(base, action.x, action.y, "move_mouse") };
 }
 
-export function prepareBrowserAction(action: UiAction, base: BrowserBase): BrowserPreparedAction {
+function prepareBrowserAction(action: UiAction, base: BrowserBase): BrowserPreparedAction {
   if (!BROWSER_TRANSACTION_ACTIONS.has(action.action))
     throw new Error(`Browser transactions do not support '${actionLabel(action.action)}'.`);
   const ref = trimOrUndefined(action.ref);
@@ -226,7 +222,7 @@ export function prepareBrowserAction(action: UiAction, base: BrowserBase): Brows
   return assertNever(action.action);
 }
 
-export function prepareBrowserTransaction(
+function prepareBrowserTransaction(
   actions: UiAction[],
   base: BrowserBase,
 ): BrowserPreparedAction[] {
@@ -240,7 +236,7 @@ export function prepareBrowserTransaction(
   });
 }
 
-export async function preflightBrowserTransaction(
+async function preflightBrowserTransaction(
   prepared: BrowserPreparedAction[],
   actions: UiAction[],
   base: BrowserBase,
@@ -336,7 +332,7 @@ async function deliverBrowserClick(
   return clickNodeRepeatedly(contextId, node, action.clickCount, signal);
 }
 
-export async function deliverBrowserAction(
+async function deliverBrowserAction(
   action: BrowserPreparedAction,
   contextId: string,
   signal?: AbortSignal,
@@ -369,7 +365,7 @@ export async function deliverBrowserAction(
   return assertNever(action);
 }
 
-export async function dispatchBrowserTransaction(
+async function dispatchBrowserTransaction(
   prepared: BrowserPreparedAction[],
   contextId: string,
   signal?: AbortSignal,
@@ -402,7 +398,7 @@ export async function dispatchBrowserTransaction(
   return { steps };
 }
 
-export function failedBrowserStepTrace(error: Error): ExecutionTrace {
+function failedBrowserStepTrace(error: Error): ExecutionTrace {
   const effectPossible = errorEffectPossible(error);
   return executionTrace("cdp_act", "default", {
     outcome: effectPossible ? "unknown" : "didnt",
@@ -414,7 +410,7 @@ export function failedBrowserStepTrace(error: Error): ExecutionTrace {
   });
 }
 
-export async function verifyBrowserCondition(
+async function verifyBrowserCondition(
   contextId: string,
   condition: ReturnType<typeof validateCondition>,
   baseOutline: Outline,
@@ -442,7 +438,7 @@ export async function verifyBrowserCondition(
     };
 }
 
-export async function terminalBrowserActionResult(
+async function terminalBrowserActionResult(
   contextId: string,
   base: CdpPageSnapshot,
   execution: ExecutionTrace,

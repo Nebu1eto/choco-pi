@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
 
 export class SessionScope {
   readonly key: string;
@@ -101,12 +100,6 @@ export class StateStore<T> {
     this.limit = limit;
   }
 
-  create(resourceKey: string, epoch: number, value: T): StoredState<T> {
-    const record = { stateId: randomUUID(), resourceKey, epoch, value };
-    this.set(record);
-    return record;
-  }
-
   set(record: StoredState<T>): void {
     this.records.delete(record.stateId);
     this.records.set(record.stateId, record);
@@ -123,10 +116,6 @@ export class StateStore<T> {
 
   clear(): void {
     this.records.clear();
-  }
-
-  get size(): number {
-    return this.records.size;
   }
 }
 

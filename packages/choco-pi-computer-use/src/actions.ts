@@ -175,7 +175,7 @@ function focusedTarget(env: ActionEnvironment): ActionTarget {
   return { focus: { x: Math.floor(env.image.width / 2), y: Math.floor(env.image.height / 2) } };
 }
 
-export function headlessKeyboardRefusal(operation: "typeText" | "keypress"): string {
+function headlessKeyboardRefusal(operation: "typeText" | "keypress"): string {
   return `${actionLabel(operation)} without ref is unavailable in headless mode: headless delivery cannot send keys to the app's focused element. Pass the @e ref of the control that should receive the input.`;
 }
 

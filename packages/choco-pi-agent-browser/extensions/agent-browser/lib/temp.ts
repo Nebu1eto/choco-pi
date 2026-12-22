@@ -298,7 +298,7 @@ async function getProcessStartIdentity(pid: number | undefined): Promise<string 
   return pid === undefined ? undefined : readProcessStartIdentity(pid);
 }
 
-export async function writeSecureTempRootOwnershipMarker(
+async function writeSecureTempRootOwnershipMarker(
   tempRoot: string,
   options: TempRootOwnershipMarkerOptions = {},
 ): Promise<string> {
@@ -457,11 +457,11 @@ function registerExitCleanup(): void {
   });
 }
 
-export function getSecureTempRootMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+function getSecureTempRootMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
   return parsePositiveInteger(env[TEMP_ROOT_MAX_BYTES_ENV]) ?? DEFAULT_TEMP_ROOT_MAX_BYTES;
 }
 
-export function getPersistentSessionArtifactMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+function getPersistentSessionArtifactMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
   return (
     parsePositiveInteger(env[SESSION_ARTIFACT_MAX_BYTES_ENV]) ?? DEFAULT_SESSION_ARTIFACT_MAX_BYTES
   );

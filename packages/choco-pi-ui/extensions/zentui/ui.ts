@@ -216,7 +216,7 @@ function textPosition(value: BoundaryValue): TextPosition | undefined {
   return isNumber(line) && isNumber(col) ? { line, col } : undefined;
 }
 
-export function editorMouseEvent(
+function editorMouseEvent(
   event: TuiMouseEvent,
   frame: EditorFrameGeometry,
 ): TuiMouseEvent | undefined {
@@ -442,7 +442,7 @@ function installRender(list: AutocompleteListInternals, descriptor: PropertyDesc
   }
 }
 
-export function renderWithAutocompleteCapture<T>(
+function renderWithAutocompleteCapture<T>(
   source: AutocompleteEditorInternals,
   render: () => T,
 ): AutocompleteRenderResult<T> {

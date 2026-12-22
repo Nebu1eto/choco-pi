@@ -26,7 +26,7 @@ import {
   toModelVisibleData,
   toSnakeCaseKeys,
 } from "../extensions/agent-browser/lib/results/tool-output-keys.ts";
-import { AgentBrowserWebSearchParams } from "../extensions/agent-browser/lib/web-search-registration.ts";
+import { AgentBrowserWebSearchParams } from "../extensions/agent-browser/lib/web-search-contract.ts";
 
 const isParams = compile(AGENT_BROWSER_PARAMS).check;
 const isSearchParams = compile(AgentBrowserWebSearchParams).check;

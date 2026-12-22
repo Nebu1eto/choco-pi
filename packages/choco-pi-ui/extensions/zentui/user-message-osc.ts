@@ -49,7 +49,7 @@ function findOscBoundary(text: string, payloadStart: number): ControlBoundary | 
 const terminalControlPattern = new RegExp(String.raw`[\u0000-\u001f\u007f-\u009f]`);
 const safeParameterKeyPattern = /^[A-Za-z0-9_.-]+$/;
 
-export function isValidUserMessageOsc8Payload(payload: string): boolean {
+function isValidUserMessageOsc8Payload(payload: string): boolean {
   if (!payload.startsWith("8;")) return false;
   const uriSeparator = payload.indexOf(";", 2);
   if (uriSeparator < 0) return false;

@@ -30,14 +30,9 @@ import {
   getRecognizedCompatibilityWorkaround,
   getSuccessfulToolResult,
   type AgentBrowserBranchResult,
-  type ElectronClosedManagedSessionIdentity,
 } from "./branch-restore.ts";
 
-export {
-  getCleanupResultClosedManagedSessionIdentities,
-  getCleanupResultsClosedManagedSessionIdentities,
-  type ElectronClosedManagedSessionIdentity,
-};
+export { getCleanupResultsClosedManagedSessionIdentities };
 export type OwnedManagedSession = {
   branchOwned: boolean;
   compatibilityWorkaround?: CompatibilityWorkaround;
@@ -223,7 +218,7 @@ export function removeInactiveOwnedElectronLaunchRecords(
   }
 }
 
-export function mergeElectronLaunchRecordMaps(
+function mergeElectronLaunchRecordMaps(
   ...maps: Array<Map<string, ElectronLaunchRecord>>
 ): Map<string, ElectronLaunchRecord> {
   const merged = new Map<string, ElectronLaunchRecord>();
@@ -280,9 +275,7 @@ export function getElectronHostLaunchRecordsForInput(options: {
   return options.branchRecords;
 }
 
-export function getCleanupResultsElectronRecords(
-  cleanupResults: unknown[],
-): ElectronLaunchRecord[] {
+function getCleanupResultsElectronRecords(cleanupResults: unknown[]): ElectronLaunchRecord[] {
   return cleanupResults
     .map((result) => (isRecord(result) ? result.record : undefined))
     .filter(isElectronLaunchRecord);

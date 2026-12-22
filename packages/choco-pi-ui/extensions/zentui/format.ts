@@ -233,11 +233,6 @@ export function __usageTotalsAggregationPassCount(): number {
   return usageTotalsAggregationPassCount;
 }
 
-export function __resetUsageTotalsCacheForTests(): void {
-  usageTotalsCache = undefined;
-  usageTotalsAggregationPassCount = 0;
-}
-
 export function readUsageEntries(ctx: ExtensionContext): readonly SessionEntry[] | undefined {
   const sessionManager = ctx.sessionManager;
   if (sessionManager.getEntries instanceof Function) return sessionManager.getEntries();
@@ -319,7 +314,7 @@ export function buildContextGauge(percent: number, width = 10, ascii = false): s
   return `${on.repeat(filled)}${off.repeat(Math.max(0, width - filled))}`;
 }
 
-export function formatContextPercentLabel(
+function formatContextPercentLabel(
   percent: number | null | undefined,
   contextWindow: number | undefined,
 ): string {

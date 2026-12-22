@@ -347,7 +347,7 @@ export function getResultFileArtifacts(result: AgentBrowserToolResult): FileArti
   return isRuntimeArray(details?.artifacts) ? details.artifacts.filter(isResultFileArtifact) : [];
 }
 
-export function reportsNoRecordingInProgress(value: RuntimeValue): boolean {
+function reportsNoRecordingInProgress(value: RuntimeValue): boolean {
   try {
     return /no recording in progress/i.test(JSON.stringify(value));
   } catch {

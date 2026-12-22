@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
-import { access, mkdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -39,6 +37,7 @@ import {
   type PlatformDiagnostics,
   type PlatformRequestSession,
 } from "../types.ts";
+import { isExecutable, runProcess } from "../run-process.ts";
 import { resolveMacosHelperAppPath } from "./helper-path.ts";
 
 const COMMAND_TIMEOUT_MS = 15_000;
@@ -61,12 +60,12 @@ const SESSIONLESS_COMMANDS = new Set([
   "release",
   "cancel",
 ]);
-export const MULTI_SESSION_INVARIANT = "exclusive-foreground-section";
+const MULTI_SESSION_INVARIANT = "exclusive-foreground-section";
 const HELPER_SETUP_TIMEOUT_MS = 180_000;
 
 export const HELPER_BUNDLE_ID = "com.injaneity.pi-computer-use";
 export const HELPER_APP_PATH = resolveMacosHelperAppPath();
-export const HELPER_APP_EXECUTABLE_PATH = path.join(HELPER_APP_PATH, "Contents", "MacOS", "bridge");
+const HELPER_APP_EXECUTABLE_PATH = path.join(HELPER_APP_PATH, "Contents", "MacOS", "bridge");
 const DEFAULT_HELPER_SOCKET_PATH = path.join(
   os.homedir(),
   "Library",
@@ -207,7 +206,7 @@ function parseAppBlock(error: HelperErrorDetails | undefined): HelperAppBlock | 
   return block;
 }
 
-export function parseDestinationFailure(
+function parseDestinationFailure(
   error: HelperErrorDetails | undefined,
 ): HelperDestinationFailure | undefined {
   if (!error || !isForegroundDestinationCode(error.code)) return undefined;
@@ -293,15 +292,6 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   }).finally(() => signal?.throwIfAborted?.());
 }
 
-async function isExecutable(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function acquireHelperSetupLock(signal?: AbortSignal): Promise<() => Promise<void>> {
   const deadline = Date.now() + HELPER_SETUP_TIMEOUT_MS * 2;
   await mkdir(path.dirname(HELPER_SETUP_LOCK_PATH), { recursive: true });
@@ -358,68 +348,6 @@ async function helperStaleReason(diagnostics: PlatformDiagnostics): Promise<stri
   if (mtimeMs !== undefined && mtimeMs > diagnostics.startedAt * 1000)
     return `executable ${HELPER_APP_EXECUTABLE_PATH} modified at ${new Date(mtimeMs).toISOString()}, after the daemon started at ${new Date(diagnostics.startedAt * 1000).toISOString()}`;
   return undefined;
-}
-
-export async function runProcess(
-  command: string,
-  args: string[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-  env?: NodeJS.ProcessEnv,
-): Promise<void> {
-  throwIfAborted(signal);
-
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env,
-    });
-
-    let stderr = "";
-    let stdout = "";
-
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      cleanup();
-      reject(new Error(`Command timed out after ${timeoutMs}ms: ${command} ${args.join(" ")}`));
-    }, timeoutMs);
-
-    const onAbort = () => {
-      child.kill("SIGTERM");
-      cleanup();
-      reject(new Error("Operation aborted."));
-    };
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-
-    child.stdout.on("data", (chunk) => {
-      stdout += String(chunk);
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr += String(chunk);
-    });
-
-    child.on("error", (error) => {
-      cleanup();
-      reject(error);
-    });
-
-    child.on("close", (code) => {
-      cleanup();
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      const output = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
-      reject(new Error(`Command failed (${code}): ${command} ${args.join(" ")}\n${output}`.trim()));
-    });
-
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function parseMacosDiagnostics(result: JsonObject): PlatformDiagnostics {
@@ -726,10 +654,6 @@ export class MacosHelperClient {
     if (!isJsonObject(result))
       throw new Error("Helper foregroundSection returned an invalid result.");
     return result;
-  }
-
-  get diagnostics(): PlatformDiagnostics | undefined {
-    return this.diagnosticsCache;
   }
 
   async ensureInstalled(signal?: AbortSignal): Promise<void> {

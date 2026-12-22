@@ -44,7 +44,7 @@ function hasVisibleStatusText(value: string): boolean {
   return sanitizeExtensionStatusText(value).length > 0;
 }
 
-export function sanitizeExtensionStatusOriginalText(value: string): string {
+function sanitizeExtensionStatusOriginalText(value: string): string {
   const safeSequences: string[] = [];
   const protectedValue = value.replace(safeSgrPattern, (sequence) => {
     const index = safeSequences.push(sequence) - 1;

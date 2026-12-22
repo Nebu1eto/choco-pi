@@ -56,20 +56,20 @@ export const pathDepthValues = ["0", "1", "2", "3", "4", "5"];
 export const branchLengthPresetValues = ["full", "10", "20", "30", "40", "50"];
 export const iconModeValues: IconMode[] = ["auto", "nerd", "ascii"];
 export const modelLabelValues: ModelLabelSource[] = ["id", "name"];
-export const editorStyleLabels = {
+const editorStyleLabels = {
   opencode: "Opencode",
   "opencode-copy-friendly": "Opencode (copy-friendly)",
   minimalist: "Minimalist",
 };
 export const editorStyleValues = Object.values(editorStyleLabels);
-export const userMessageStyleLabels = {
+const userMessageStyleLabels = {
   framed: "Framed",
   "framed-copy-friendly": "Framed (copy-friendly)",
   compact: "Compact",
   labeled: "Labeled",
 };
 export const userMessageStyleValues = Object.values(userMessageStyleLabels);
-export const footerStyleLabels = {
+const footerStyleLabels = {
   native: "Native",
   starship: "Starship",
   hidden: "Hidden",
@@ -155,12 +155,6 @@ export function pendingReloadSuffix(result: ApplyResult | undefined): string {
   if (result === undefined || result.applied) return "";
   return ` (${result.reason ?? "reload Pi to apply this change"})`;
 }
-
-export type ZentuiPreferencesOutcome =
-  | "close"
-  | "edit-working-line-messages"
-  | "edit-working-line-spinner-speed"
-  | "edit-working-line-text-speed";
 
 export interface PreferencesExtraSection {
   id: string;

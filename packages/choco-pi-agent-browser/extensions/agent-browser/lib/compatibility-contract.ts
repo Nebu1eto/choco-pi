@@ -11,7 +11,7 @@ export const AGENT_BROWSER_LATEST_TESTED_VERSION = "0.38.1";
 
 export type AgentBrowserTestedVersion = (typeof AGENT_BROWSER_TESTED_VERSIONS)[number];
 
-export const AGENT_BROWSER_CAPABILITIES = [
+const AGENT_BROWSER_CAPABILITIES = [
   "legacy-snapshot",
   "delta-snapshot",
   "screenshot-if-changed",
@@ -49,10 +49,4 @@ export interface AgentBrowserCompatibilityProfile {
   executable?: AgentBrowserExecutableFingerprint;
   profileVersion?: AgentBrowserTestedVersion;
   warnings: readonly AgentBrowserCompatibilityWarning[];
-}
-
-export interface AgentBrowserCompatibilityRequirement {
-  capability: AgentBrowserCapability;
-  reason: string;
-  safetyCritical: boolean;
 }

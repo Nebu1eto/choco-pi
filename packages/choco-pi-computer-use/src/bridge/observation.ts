@@ -76,7 +76,7 @@ import type {
   ResolvedTarget,
 } from "./types.ts";
 
-export function captureForLook(look: LookResponse): CurrentCapture {
+function captureForLook(look: LookResponse): CurrentCapture {
   return {
     stateId: randomUUID(),
     width: look.image?.width ?? 0,
@@ -86,7 +86,7 @@ export function captureForLook(look: LookResponse): CurrentCapture {
   };
 }
 
-export async function performLook(
+async function performLook(
   target: ResolvedTarget,
   options: {
     readText: "auto" | "always" | "never";
@@ -339,7 +339,7 @@ export async function buildToolResult(
   return { content, details };
 }
 
-export function normalizeImageMode(value: ImageMode): ImageMode {
+function normalizeImageMode(value: ImageMode): ImageMode {
   return value === "always" || value === "never" ? value : "auto";
 }
 
@@ -418,7 +418,7 @@ export async function performObserve(
   });
 }
 
-export function matchIsNonActionableStatic(match: OutlineSearchMatch): boolean {
+function matchIsNonActionableStatic(match: OutlineSearchMatch): boolean {
   const node = match.node;
   return (
     !node.canPress &&
@@ -429,7 +429,7 @@ export function matchIsNonActionableStatic(match: OutlineSearchMatch): boolean {
   );
 }
 
-export function shouldEscalateSearchOCR(matches: OutlineSearchMatch[], _text?: string): boolean {
+function shouldEscalateSearchOCR(matches: OutlineSearchMatch[], _text?: string): boolean {
   return matches.every(matchIsNonActionableStatic);
 }
 

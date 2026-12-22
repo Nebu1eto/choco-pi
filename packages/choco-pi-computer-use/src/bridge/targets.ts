@@ -62,7 +62,7 @@ export async function listWindows(pid: number, signal?: AbortSignal): Promise<He
   return currentPlatformBackend.listRoots({ pid }, signal);
 }
 
-export function appMatchesWindowQuery(app: HelperApp, query: FindParams): boolean {
+function appMatchesWindowQuery(app: HelperApp, query: FindParams): boolean {
   const appQuery = trimOrUndefined(query.app);
   const bundleQuery = trimOrUndefined(query.bundleId);
   const pidQuery = Number.isFinite(query.pid) ? Math.trunc(query.pid!) : undefined;
@@ -73,12 +73,12 @@ export function appMatchesWindowQuery(app: HelperApp, query: FindParams): boolea
   return true;
 }
 
-export function platformRootSheetCount(window: Pick<HelperWindow, "metadata">): number | undefined {
+function platformRootSheetCount(window: Pick<HelperWindow, "metadata">): number | undefined {
   const value = window.metadata?.sheetCount;
   return isNumber(value) && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : undefined;
 }
 
-export function platformRootPairing(
+function platformRootPairing(
   window: Pick<HelperWindow, "metadata">,
 ): { confidence: "exact" | "high" | "low"; score: number } | undefined {
   const value = window.metadata?.pairing;
@@ -123,7 +123,7 @@ function windowFrameText(window: ListedRoot): string {
   return `${Math.round(x)},${Math.round(y)} ${Math.round(w)}x${Math.round(h)}`;
 }
 
-export function formatWindowLine(window: ListedRoot): string {
+function formatWindowLine(window: ListedRoot): string {
   if (window.kind === "browser_page")
     return `- ${window.windowRef} browser_page ${JSON.stringify(window.windowTitle)}${window.url ? ` — ${window.url}` : ""}`;
   const flags = windowFlags(window);
@@ -137,7 +137,7 @@ export async function getFrontmost(signal?: AbortSignal): Promise<FrontmostResul
   return currentPlatformBackend.getFrontmost(signal);
 }
 
-export function assertBrowserUseAllowed(target: { appName: string; bundleId?: string }): void {
+function assertBrowserUseAllowed(target: { appName: string; bundleId?: string }): void {
   if (
     !isBrowserUseEnabled() &&
     currentPlatformBackend.isBrowserApp(target.appName, target.bundleId)
@@ -164,7 +164,7 @@ export function windowRecordIdentity(
   return `pid:${record.pid}|title:${normalizeText(record.windowTitle)}|frame:${Math.round(x)},${Math.round(y)},${Math.round(w)},${Math.round(h)}`;
 }
 
-export function storeWindowRef(record: Omit<WindowRefRecord, "ref">): WindowRefRecord {
+function storeWindowRef(record: Omit<WindowRefRecord, "ref">): WindowRefRecord {
   const identity = windowRecordIdentity(record);
   const existingRef = runtimeState.windowRefByIdentity.get(identity);
   if (existingRef) {
@@ -183,7 +183,7 @@ export function storeWindowRef(record: Omit<WindowRefRecord, "ref">): WindowRefR
   return stored;
 }
 
-export function storeWindowRefForTarget(target: ResolvedTarget): string {
+function storeWindowRefForTarget(target: ResolvedTarget): string {
   return storeWindowRef({
     appName: target.appName,
     bundleId: target.bundleId,
@@ -199,7 +199,7 @@ export function storeWindowRefForTarget(target: ResolvedTarget): string {
   }).ref;
 }
 
-export function storeWindowRefForAppWindow(app: HelperApp, window: HelperWindow): WindowRefRecord {
+function storeWindowRefForAppWindow(app: HelperApp, window: HelperWindow): WindowRefRecord {
   return storeWindowRef({
     appName: app.appName,
     bundleId: app.bundleId,
@@ -216,7 +216,7 @@ export function storeWindowRefForAppWindow(app: HelperApp, window: HelperWindow)
   });
 }
 
-export function choosePreferredWindow(windows: HelperWindow[], appName: string): HelperWindow {
+function choosePreferredWindow(windows: HelperWindow[], appName: string): HelperWindow {
   if (!windows.length) {
     throw new Error(`No controllable root was found in app '${appName}'.`);
   }
@@ -225,7 +225,7 @@ export function choosePreferredWindow(windows: HelperWindow[], appName: string):
   return scored[0];
 }
 
-export function summarizeWindowCandidate(window: HelperWindow): string {
+function summarizeWindowCandidate(window: HelperWindow): string {
   const flags = [
     window.isFocused ? "focused" : undefined,
     window.isMain ? "main" : undefined,
@@ -237,7 +237,7 @@ export function summarizeWindowCandidate(window: HelperWindow): string {
   return `${window.title || "(untitled)"} [score=${scoreWindow(window)}${flags ? `, ${flags}` : ""}]`;
 }
 
-export function summarizeWindowCandidates(windows: HelperWindow[], limit = 6): string {
+function summarizeWindowCandidates(windows: HelperWindow[], limit = 6): string {
   return [...windows]
     .sort((a, b) => scoreWindow(b) - scoreWindow(a))
     .slice(0, limit)
@@ -245,7 +245,7 @@ export function summarizeWindowCandidates(windows: HelperWindow[], limit = 6): s
     .join("; ");
 }
 
-export function chooseRankedWindowOrUndefined(windows: HelperWindow[]): HelperWindow | undefined {
+function chooseRankedWindowOrUndefined(windows: HelperWindow[]): HelperWindow | undefined {
   if (windows.length === 0) return undefined;
   const ranked = [...windows].sort((a, b) => scoreWindow(b) - scoreWindow(a));
   if (ranked.length === 1) return ranked[0];
@@ -254,7 +254,7 @@ export function chooseRankedWindowOrUndefined(windows: HelperWindow[]): HelperWi
   return topScore >= nextScore + 25 ? ranked[0] : undefined;
 }
 
-export function toResolvedTarget(app: HelperApp, window: HelperWindow): ResolvedTarget {
+function toResolvedTarget(app: HelperApp, window: HelperWindow): ResolvedTarget {
   const baseTarget = {
     appName: app.appName,
     bundleId: app.bundleId,
@@ -489,7 +489,7 @@ export async function resolveCurrentTarget(signal?: AbortSignal): Promise<Resolv
   return resolved;
 }
 
-export async function resolveFrontmostTarget(signal?: AbortSignal): Promise<ResolvedTarget> {
+async function resolveFrontmostTarget(signal?: AbortSignal): Promise<ResolvedTarget> {
   const frontmost = await getFrontmost(signal);
   const apps = await listApps(signal);
   const app = apps.find((candidate) => candidate.pid === frontmost.pid) ?? {
@@ -554,7 +554,7 @@ export async function ensureTargetWindowId(
   return refreshed;
 }
 
-export function windowDetails(
+function windowDetails(
   app: HelperApp,
   window: HelperWindow,
   config: ReturnType<typeof getComputerUseConfig>,
@@ -598,16 +598,14 @@ function offSpaceAccessOf(window: HelperWindow): ListedRoot["off_space_access"] 
   return "unchecked";
 }
 
-export function sortWindowDetails(
-  windows: ListWindowsDetails["windows"],
-): ListWindowsDetails["windows"] {
+function sortWindowDetails(windows: ListWindowsDetails["windows"]): ListWindowsDetails["windows"] {
   return windows.sort(
     (a, b) =>
       b.score - a.score || a.app.localeCompare(b.app) || a.windowTitle.localeCompare(b.windowTitle),
   );
 }
 
-export async function collectWindowDetails(
+async function collectWindowDetails(
   apps: HelperApp[],
   config: ReturnType<typeof getComputerUseConfig>,
   signal?: AbortSignal,
@@ -622,7 +620,7 @@ export async function collectWindowDetails(
   );
 }
 
-export function collectBroadWindowDetails(
+function collectBroadWindowDetails(
   roots: HelperWindow[],
   config: ReturnType<typeof getComputerUseConfig>,
 ): ListWindowsDetails["windows"] {
@@ -640,7 +638,7 @@ export function collectBroadWindowDetails(
   return sortWindowDetails(windows);
 }
 
-export async function windowDetailsForFind(
+async function windowDetailsForFind(
   query: FindParams,
   config: ReturnType<typeof getComputerUseConfig>,
   signal?: AbortSignal,

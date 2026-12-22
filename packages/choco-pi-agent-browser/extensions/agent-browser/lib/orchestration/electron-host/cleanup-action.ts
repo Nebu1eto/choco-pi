@@ -162,7 +162,7 @@ async function cleanupTrackedElectronHostLaunch(
   return result;
 }
 
-export async function cleanupTrackedElectronHostLaunches(
+async function cleanupTrackedElectronHostLaunches(
   options: ElectronHostLaunchCleanupOptions & { records: ElectronLaunchRecord[] },
 ): Promise<ElectronCleanupResult[]> {
   const results: ElectronCleanupResult[] = [];

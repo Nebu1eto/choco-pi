@@ -19,21 +19,18 @@ async function loadWorkingLine(): Promise<WorkingLineModule> {
   return module;
 }
 
-test("formatWorkingLineElapsed: seconds only", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
-  const { formatWorkingLineElapsed } = await loadWorkingLine();
-  assert.equal(formatWorkingLineElapsed(42_000), "42s");
-});
-
-test("formatWorkingLineElapsed: minutes and seconds", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
-  const { formatWorkingLineElapsed } = await loadWorkingLine();
-  assert.equal(formatWorkingLineElapsed(27 * 60_000 + 5_000), "27m 05s");
-});
-
 test(
-  "formatWorkingLineElapsed: hours, minutes and seconds with single-digit padding",
+  "formatWorkingLineElapsed pads single-digit minutes and seconds below the largest unit",
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const { formatWorkingLineElapsed } = await loadWorkingLine();
-    assert.equal(formatWorkingLineElapsed(3_661_000), "1h 01m 01s");
+    const cases = [
+      { durationMs: 42_000, expected: "42s" },
+      { durationMs: 27 * 60_000 + 5_000, expected: "27m 05s" },
+      { durationMs: 3_661_000, expected: "1h 01m 01s" },
+    ];
+    for (const { durationMs, expected } of cases) {
+      assert.equal(formatWorkingLineElapsed(durationMs), expected, `durationMs: ${durationMs}`);
+    }
   },
 );

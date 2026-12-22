@@ -11,7 +11,7 @@ export function getStringRecordField<Value>(
   return hasRuntimeType(field, "string") && field.trim().length > 0 ? field.trim() : undefined;
 }
 
-export function getNetworkRequestUrlPath(url: string | undefined): string | undefined {
+function getNetworkRequestUrlPath(url: string | undefined): string | undefined {
   if (!url) return undefined;
   try {
     return new URL(url).pathname;

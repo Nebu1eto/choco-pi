@@ -1,7 +1,7 @@
 import type { PlatformDiagnostics } from "./types.ts";
 
-export const PLATFORM_ARCHITECTURE_VERSION = 1;
-export const REQUIRED_PLATFORM_INVARIANTS = [
+const PLATFORM_ARCHITECTURE_VERSION = 1;
+const REQUIRED_PLATFORM_INVARIANTS = [
   "state-scoped-observations",
   "bounded-observation-history",
   "multi-root-forest",

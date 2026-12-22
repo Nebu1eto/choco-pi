@@ -73,7 +73,7 @@ export const NERD_DEFAULT_ICONS: IconGlyphs = {
   package: "",
 };
 
-export const ASCII_DEFAULT_ICONS: IconGlyphs = {
+const ASCII_DEFAULT_ICONS: IconGlyphs = {
   cwd: "",
   git: "*",
   ahead: "^",
@@ -104,19 +104,19 @@ interface RuntimeAsciiSymbolMap {
   [runtime: string]: string;
 }
 
-export const OS_PLATFORM_ICONS_NERD: PlatformIconMap = {
+const OS_PLATFORM_ICONS_NERD: PlatformIconMap = {
   darwin: "\uf179",
   linux: "\uf17c",
   win32: "\uf17a",
 };
 
-export const OS_PLATFORM_ICONS_ASCII: PlatformIconMap = {
+const OS_PLATFORM_ICONS_ASCII: PlatformIconMap = {
   darwin: "mac",
   linux: "linux",
   win32: "win",
 };
 
-export const RUNTIME_ASCII_SYMBOLS: RuntimeAsciiSymbolMap = {
+const RUNTIME_ASCII_SYMBOLS: RuntimeAsciiSymbolMap = {
   xmake: "xm",
   maven: "mvn",
   gradle: "grd",
@@ -184,7 +184,7 @@ export function normalizeIconMode(value: BoundaryValue): IconMode {
   return isIconMode(value) ? value : "auto";
 }
 
-export function modeDefaultIcons(mode: IconMode): IconGlyphs {
+function modeDefaultIcons(mode: IconMode): IconGlyphs {
   return mode === "ascii" ? { ...ASCII_DEFAULT_ICONS } : { ...NERD_DEFAULT_ICONS };
 }
 

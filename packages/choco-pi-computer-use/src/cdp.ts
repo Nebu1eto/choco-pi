@@ -289,7 +289,7 @@ export function replaceCdpTransportForTest(factory: (url: string) => CdpTranspor
   };
 }
 
-export class CdpTab {
+class CdpTab {
   private nextId = 1;
   private readonly pending = new Map<
     number,

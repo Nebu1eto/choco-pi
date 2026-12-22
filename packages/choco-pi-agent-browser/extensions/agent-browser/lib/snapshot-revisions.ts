@@ -344,10 +344,6 @@ export class SnapshotRevisionStore {
     }
   }
 
-  clear(): void {
-    this.baselines.clear();
-  }
-
   private setBaseline(
     context: SnapshotRevisionContext,
     data: NormalizedSnapshotData,
@@ -368,12 +364,4 @@ export class SnapshotRevisionStore {
       this.baselines.delete(oldest);
     }
   }
-}
-
-export function normalizeSnapshotResult(
-  data: RuntimeValue,
-  context?: SnapshotRevisionContext,
-  store = new SnapshotRevisionStore(),
-): SnapshotNormalizationOutcome {
-  return store.normalize(data, context);
 }

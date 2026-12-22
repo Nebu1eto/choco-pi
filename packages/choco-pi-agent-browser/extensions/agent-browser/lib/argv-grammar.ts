@@ -84,7 +84,7 @@ export const COMMAND_VALUE_FLAGS = [
   "--contact-sheet-threshold",
 ] as const;
 
-export const OPTIONAL_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set(["--restore"]);
+const OPTIONAL_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set(["--restore"]);
 export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   ...GLOBAL_VALUE_FLAGS,
   ...COMMAND_VALUE_FLAGS,

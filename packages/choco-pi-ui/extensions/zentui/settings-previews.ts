@@ -10,9 +10,9 @@ import { ICON_GLYPH_KEYS } from "./icons.ts";
 import { isString } from "./runtime-values.ts";
 
 export const SETTINGS_PREVIEW_MAX_WIDTH = 72;
-export const SETTINGS_PREVIEW_MAX_ROWS = 8;
-export const EDITOR_PREVIEW_INPUT = "Explain this change safely.";
-export const USER_MESSAGE_PREVIEW_MARKDOWN = "Please review **this change** safely.";
+const SETTINGS_PREVIEW_MAX_ROWS = 8;
+const EDITOR_PREVIEW_INPUT = "Explain this change safely.";
+const USER_MESSAGE_PREVIEW_MARKDOWN = "Please review **this change** safely.";
 
 function boundedRows(rows: string[], width: number): string[] {
   const safeWidth = Math.max(0, Math.min(SETTINGS_PREVIEW_MAX_WIDTH, width));

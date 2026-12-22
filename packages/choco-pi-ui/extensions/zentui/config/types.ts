@@ -348,36 +348,6 @@ export type PolishedTuiConfig = ZentuiConfig & {
   extensionStatuses: ExtensionStatusesConfig;
 };
 
-export const FOOTER_FORMAT_VARIABLES = [
-  "cwd",
-  "session_name",
-  "git_branch",
-  "git_status",
-  "git_state",
-  "runtime",
-  "model",
-  "provider",
-  "session_duration",
-  "username",
-  "os",
-  "time",
-  "context",
-  "tokens",
-  "cache_read",
-  "cache_write",
-  "cost",
-  "subscription",
-  "auto_compaction",
-  "package",
-  "package_version",
-  "git_commit",
-  "git_tag",
-  "git_metrics",
-  "git_added",
-  "git_deleted",
-  "sep",
-] as const;
-
 interface FooterFormatAliases {
   [alias: string]: string;
 }

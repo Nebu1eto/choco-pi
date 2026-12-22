@@ -827,7 +827,7 @@ export function formatNetworkRouteDiagnosticsText(
   return lines.join("\n");
 }
 
-export function buildNetworkRouteDiagnosticsNextActions(
+function buildNetworkRouteDiagnosticsNextActions(
   diagnostics: NetworkRouteDiagnostic[] | undefined,
   sessionName: string | undefined,
 ): AgentBrowserNextAction[] | undefined {
