@@ -25,15 +25,9 @@ import {
   reportFailure,
   shutdown,
 } from "./pane-session.ts";
-import { manualRefresh } from "./recorded-sync.ts";
-import {
-  applySource,
-  resetToSessionSource,
-  branchSource,
-  showSource,
-  sourceBranch,
-  sourceTurn,
-} from "./checkpoint-nav.ts";
+import { applySource, manualRefresh, resetToSessionSource } from "./pane-store.ts";
+import { branchSource } from "./checkpoint-nav.ts";
+import { showSource, sourceBranch, sourceTurn } from "./source-commands.ts";
 import { sendNotes, clearNotes, startReview } from "./pane-actions.ts";
 import {
   setWidth,
@@ -48,16 +42,7 @@ import {
 } from "./host-binding.ts";
 import { requestRefresh, autoOpenInBackground } from "./refresh-lifecycle.ts";
 
-export {
-  DOUBLE_ESCAPE_MS,
-  ENTER_PANE_SHORTCUT,
-  FOCUS_SHORTCUT,
-  READ_ONLY_TOOLS,
-  SUBAGENT_DONE_EVENTS,
-  TOGGLE_SHORTCUT,
-  type DiffPaneDependencies,
-  type DiffPaneProbe,
-} from "./pane-state.ts";
+export { FOCUS_SHORTCUT, TOGGLE_SHORTCUT, type DiffPaneDependencies } from "./pane-state.ts";
 
 type DiffSession = ReturnType<typeof sessionFor>;
 

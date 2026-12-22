@@ -25,7 +25,7 @@ import {
 } from "./fast.ts";
 
 export type Period = "24h" | "3d" | "7d" | "30d" | "all";
-export const PERIODS: readonly Period[] = ["24h", "3d", "7d", "30d", "all"];
+const PERIODS: readonly Period[] = ["24h", "3d", "7d", "30d", "all"];
 export const DEFAULT_PERIOD: Period = "30d";
 
 export function isPeriod(value: string): value is Period {
@@ -50,7 +50,7 @@ export function periodLabel(period: Period): string {
   return "All time";
 }
 
-export function periodDays(period: Period): number | undefined {
+function periodDays(period: Period): number | undefined {
   if (period === "3d") return 3;
   if (period === "7d") return 7;
   if (period === "30d") return 30;
@@ -77,9 +77,9 @@ export function periodStart(period: Period, now: number): number | undefined {
   return start.getTime();
 }
 
-export const ALL_TIME_CHART_DAYS = 60;
+const ALL_TIME_CHART_DAYS = 60;
 
-export type BucketUnit = "day" | "hour";
+type BucketUnit = "day" | "hour";
 
 export function bucketUnitOf(period: Period): BucketUnit {
   return period === "24h" ? "hour" : "day";
@@ -90,7 +90,7 @@ export function hourStart(at: number): number {
   return at - (date.getMinutes() * 60_000 + date.getSeconds() * 1000 + date.getMilliseconds());
 }
 
-export function bucketKey(unit: BucketUnit, at: number): string {
+function bucketKey(unit: BucketUnit, at: number): string {
   return unit === "day" ? dayKey(at) : String(hourStart(at));
 }
 
@@ -113,7 +113,7 @@ export function timelineOf(period: Period, now: number): Timeline {
   return { unit, keys };
 }
 
-export type DedupedRecords = { records: CallRecord[]; duplicates: number };
+type DedupedRecords = { records: CallRecord[]; duplicates: number };
 
 export function dedupeRecords(records: readonly CallRecord[]): DedupedRecords {
   const seen = new Set<string>();
@@ -130,14 +130,14 @@ export function dedupeRecords(records: readonly CallRecord[]): DedupedRecords {
   return { records: kept, duplicates };
 }
 
-export type RecordFilter = {
+type RecordFilter = {
   period: Period;
   scope: Scope;
   projectDirs: readonly string[];
   now: number;
 };
 
-export function normalizeDir(dir: string): string {
+function normalizeDir(dir: string): string {
   const trimmed = dir.replace(/[\\/]+$/, "");
   return trimmed.length > 0 ? trimmed : dir;
 }
@@ -177,7 +177,7 @@ export type SpeedRow = {
 
 export type DayBucket = { day: string; tokens: number; cost: number; calls: number };
 
-export type TimelineData = {
+type TimelineData = {
   unit: BucketUnit;
   totals: Map<string, DayBucket>;
   byModel: Map<string, Map<string, number>>;
@@ -224,11 +224,11 @@ export function dayKey(at: number): string {
   return `${date.getFullYear()}-${month}-${day}`;
 }
 
-export function featureOf(record: CallRecord): string {
+function featureOf(record: CallRecord): string {
   return record.isSubagent ? FEATURE_SUBAGENTS : record.feature;
 }
 
-export function estimateCost(
+function estimateCost(
   record: CallRecord,
   prices: ModelPrices,
   fast: FastState | undefined,
@@ -252,7 +252,7 @@ function percentile(sorted: readonly number[], fraction: number): number | undef
   return sorted[index];
 }
 
-export type SpeedAccumulator = {
+type SpeedAccumulator = {
   model: string;
   fast: FastState | undefined;
   samples: SpeedSample[];
@@ -362,7 +362,7 @@ function toBreakdown(map: Map<string, BreakdownAccumulator>, allTokens: number):
     .sort((a, b) => b.share - a.share || b.cost - a.cost || a.key.localeCompare(b.key));
 }
 
-export type ContextStats = {
+type ContextStats = {
   calls: number;
   over100k: number;
   over200k: number;
@@ -371,7 +371,7 @@ export type ContextStats = {
   p90Context: number | undefined;
 };
 
-export type CompactionProviderRow = {
+type CompactionProviderRow = {
   provider: string;
   builtIn: number;
   serverSide: number;
@@ -381,7 +381,7 @@ export type CompactionProviderRow = {
   noOps: number;
 };
 
-export type CompactionSummary = {
+type CompactionSummary = {
   total: number;
   manual: number;
   auto: number;
@@ -492,7 +492,7 @@ export function filterEvents<Event extends { key: string; at: number; cwd: strin
   });
 }
 
-export function modelKey(record: CallRecord): string {
+function modelKey(record: CallRecord): string {
   return `${record.provider}/${record.model}`;
 }
 

@@ -39,13 +39,7 @@ const REVIEW_FINDING_CUSTOM_TYPES = new Set([
   "choco-pi:review-agent:finding",
 ]);
 
-export type StructuralValue =
-  | boolean
-  | number
-  | string
-  | null
-  | StructuralObject
-  | StructuralValue[];
+type StructuralValue = boolean | number | string | null | StructuralObject | StructuralValue[];
 export type StructuralObject = { [key: string]: StructuralValue };
 export type AppendEntry = ExtensionAPI["appendEntry"];
 export type IndexFailureReason =
@@ -54,7 +48,7 @@ export type IndexFailureReason =
   | "task-start-unavailable"
   | "summary-lock-timeout";
 
-export type ParentTask = {
+type ParentTask = {
   taskId: string;
   rootSessionId: string;
   startedAt: string;
@@ -80,7 +74,7 @@ export type ActiveTask = ParentTask & {
   workflowKindChanges?: number | undefined;
 };
 
-export type PendingResource = {
+type PendingResource = {
   toolCallId: string;
   role: LineageRole;
   purpose: LineagePurpose;

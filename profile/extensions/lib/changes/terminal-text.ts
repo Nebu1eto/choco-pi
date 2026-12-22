@@ -1,8 +1,8 @@
 import type { DiffFile } from "./types.ts";
 
-export const TAB_SPACES = 3;
+const TAB_SPACES = 3;
 
-export const REPLACEMENT = "\uFFFD";
+const REPLACEMENT = "\uFFFD";
 
 const C0_PICTURE_BASE = 0x2400;
 const DEL_PICTURE = "\u2421";
@@ -28,7 +28,7 @@ function hasUnsafe(text: string): boolean {
   return false;
 }
 
-export type TabHandling = "picture" | "spaces";
+type TabHandling = "picture" | "spaces";
 
 export function sanitizeTerminalText(text: string, tabs: TabHandling = "picture"): string {
   if (!hasUnsafe(text)) return text;

@@ -13,7 +13,7 @@ export type DiffCommand =
   | { kind: "review" }
   | { kind: "invalid"; message: string };
 
-export const DIFF_USAGE =
+const DIFF_USAGE =
   "Usage: /diff [open | close | focus | width <columns> | wrap ellipsis | wrap soft-wrap | refresh | source session | source uncommitted | source turn [<n>] | source branch [<base>] | auto on | auto off | notes send | notes clear | review]";
 
 const SOURCE_USAGE = "Usage: /diff source session | uncommitted | turn [<n>] | branch [<base>]";

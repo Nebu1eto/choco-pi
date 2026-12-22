@@ -23,7 +23,7 @@ export const defaultExecRunner: ExecRunner = async (cmd, args, opts) => {
   return { stdout, stderr, code: isNumber(error.code) ? error.code : 1 };
 };
 
-export class GitCommandError extends Error {
+class GitCommandError extends Error {
   readonly code: number;
   readonly stderr: string;
 
@@ -70,7 +70,7 @@ export async function gitCommonDirectory(
   ).trim();
 }
 
-export type GitRemote = {
+type GitRemote = {
   name: string;
   urls: string[];
 };
@@ -176,7 +176,7 @@ export function readRawDiff(
   return runGit(cwd, ["diff", ...DIFF_ARGS, base, head, "--"], runner);
 }
 
-export type ResolvedBranchTarget = {
+type ResolvedBranchTarget = {
   baseSha: string;
   headSha: string;
   includesWorkingTree: boolean;
@@ -197,14 +197,4 @@ export async function resolveBranchTarget(
     headSha,
     includesWorkingTree: target.target === undefined,
   };
-}
-
-export async function resolveReviewTarget(
-  cwd: string,
-  target: ReviewTarget,
-  runner: ExecRunner = defaultExecRunner,
-): Promise<ResolvedBranchTarget> {
-  if (target.kind === "branch") return resolveBranchTarget(cwd, target, runner);
-  if (target.kind === "pr") throw new Error("Pull request review targets are not implemented yet.");
-  throw new Error("Session review targets require a SessionCheckpointProvider.");
 }

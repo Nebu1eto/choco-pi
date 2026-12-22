@@ -180,11 +180,7 @@ export function stopComment(ctx: ReviewContext): void {
   ctx.tui.requestRender();
 }
 
-export function displayHunk(
-  ctx: ReviewContext,
-  path: string,
-  hunkId: string,
-): DiffHunk | undefined {
+function displayHunk(ctx: ReviewContext, path: string, hunkId: string): DiffHunk | undefined {
   const hunk = ctx.store
     .model()
     .files.find((file) => file.path === path)

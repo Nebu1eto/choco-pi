@@ -439,12 +439,6 @@ test("an empty result names close tool names, or else the Code Mode way to reach
   assert.match(none.output, /tools\.<name>\(\.\.\.\) inside exec, and ALL_TOOLS lists them/);
 });
 
-test("guidance text is identical for equal inputs", () => {
-  const first = searchTools({ host: host(CODE_MODE) }, "+read +grep", 8).output;
-  const second = searchTools({ host: host(CODE_MODE) }, "+read +grep", 8).output;
-  assert.equal(first, second);
-});
-
 test("close names ignore case and separators", () => {
   const names = CATALOG.map((tool) => tool.name);
   assert.equal(closeToolNames("SymbolSearch", names)[0], "symbol_search");

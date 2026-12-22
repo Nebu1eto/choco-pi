@@ -21,7 +21,7 @@ import {
   type RuntimeValue,
 } from "./runtime-values.ts";
 
-export const NATIVE_SETTINGS_SECTION_ID = "pi";
+const NATIVE_SETTINGS_SECTION_ID = "pi";
 
 const MODEL_ROW_ID = "piModel";
 const SCOPED_MODELS_ROW_ID = "piScopedModels";

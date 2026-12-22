@@ -1,9 +1,9 @@
 import { lstat, open, readlink } from "node:fs/promises";
 import { isString } from "../../runtime-values.ts";
 
-export const BINARY_SNIFF_BYTES = 8000;
+const BINARY_SNIFF_BYTES = 8000;
 
-export type WorktreeRead =
+type WorktreeRead =
   | { kind: "missing" }
   | { kind: "too-large"; bytes: number }
   | { kind: "binary" }

@@ -4,7 +4,7 @@ import type { ExecRunner } from "../types.ts";
 import type { DiffClock } from "./clock.ts";
 import type { DiffLimits } from "./limits.ts";
 
-export const PINNED_GIT_OPTIONS: readonly string[] = [
+const PINNED_GIT_OPTIONS: readonly string[] = [
   "--no-optional-locks",
   "--no-pager",
   "--literal-pathspecs",
@@ -35,7 +35,7 @@ export class DiffGitError extends Error {
   }
 }
 
-export type CapturedExecOptions = {
+type CapturedExecOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: string;

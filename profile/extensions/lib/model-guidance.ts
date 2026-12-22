@@ -1,6 +1,6 @@
 export const MODEL_GUIDANCE_START = "<choco_pi_model_guidance>";
-export const MODEL_GUIDANCE_END = "</choco_pi_model_guidance>";
-export const CURRENT_MODEL_PLACEHOLDER = "{{PI_CURRENT_MODEL}}";
+const MODEL_GUIDANCE_END = "</choco_pi_model_guidance>";
+const CURRENT_MODEL_PLACEHOLDER = "{{PI_CURRENT_MODEL}}";
 
 const SECTION_PATTERN =
   /<!-- choco-pi:model-guidance ([A-Za-z0-9./:_-]+(?:,[A-Za-z0-9./:_-]+)*) -->\r?\n([\s\S]*?)\r?\n<!-- choco-pi:model-guidance:end -->/g;
@@ -14,7 +14,7 @@ const MAX_SOURCE_LENGTH = 65_536;
 const MAX_SECTION_LENGTH = 2_048;
 const MAX_MODEL_LENGTH = 512;
 
-export interface RuntimeModel {
+interface RuntimeModel {
   provider: string;
   id: string;
 }

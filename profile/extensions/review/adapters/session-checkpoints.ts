@@ -5,15 +5,15 @@ import { turnCheckpointsFromEntries, type TurnCheckpoint } from "../../checkpoin
 import { sessionBaselineOf } from "../../lib/changes/session-baseline.ts";
 import type { ReviewRecord, SessionCheckpointProvider } from "../core/types.ts";
 
-export const REVIEW_STATE_ENTRY = "choco-pi:review-state";
+const REVIEW_STATE_ENTRY = "choco-pi:review-state";
 
-export type SessionCheckpointAdapterOptions = {
+type SessionCheckpointAdapterOptions = {
   entries: readonly SessionEntry[] | (() => readonly SessionEntry[]);
   sessionEntries?: () => readonly SessionEntry[];
   appendEntry?: (customType: string, data: ReviewRecord) => void;
 };
 
-export function reviewTurnsFromEntries(
+function reviewTurnsFromEntries(
   entries: readonly SessionEntry[],
 ): Array<{ turnIndex: number; tree: string; label: string }> {
   return turnCheckpointsFromEntries(entries).map((turn: TurnCheckpoint, index) => ({

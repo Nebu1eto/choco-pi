@@ -132,7 +132,7 @@ export function moveLine(
   return row ? { ...row } : cursor;
 }
 
-export function lineCommentSide(line: DiffLine): DiffSide | undefined {
+function lineCommentSide(line: DiffLine): DiffSide | undefined {
   if (line.newLine !== undefined) return "RIGHT";
   return line.oldLine === undefined ? undefined : "LEFT";
 }
@@ -227,7 +227,7 @@ export function currentCommentPosition(
 
 export type LineTarget = { path: string; hunkId: string; lineIndex: number };
 
-export type SearchMatch = LineTarget & { side: DiffSide; line: number; text: string };
+type SearchMatch = LineTarget & { side: DiffSide; line: number; text: string };
 
 export function changedLineMatches(files: readonly DiffFile[], query: string): SearchMatch[] {
   const needle = query.toLocaleLowerCase();

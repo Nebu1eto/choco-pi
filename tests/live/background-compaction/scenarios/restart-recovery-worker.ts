@@ -13,7 +13,7 @@ import {
   WORKER_CHECKS,
   type PhaseResult,
   type RestartPhase,
-} from "./restart-recovery.ts";
+} from "./restart-recovery-contract.ts";
 import { textAdoptionEvidence } from "./text-adoption-checks.ts";
 import type { Host } from "./types.ts";
 import { prepare } from "./workload.ts";

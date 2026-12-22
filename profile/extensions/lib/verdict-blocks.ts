@@ -19,8 +19,8 @@ import { parseStrictJson } from "./strict-json.ts";
 export const VERDICT_INFO = "choco-pi-verdict";
 export const REVIEW_INFO = "choco-pi-review";
 export const WORK_TASK_PATTERN = "^[a-z0-9][a-z0-9-]{0,63}$";
-export const AGENT_ID_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$";
-export const MAX_BLOCK_BYTES = 1024 * 1024;
+const AGENT_ID_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$";
+const MAX_BLOCK_BYTES = 1024 * 1024;
 
 const claimSchema = obj({
   id: str({ minLength: 1 }),
@@ -30,7 +30,7 @@ const claimSchema = obj({
 });
 export type VerdictClaim = Static<typeof claimSchema>;
 
-export const VerdictBlockSchema = obj({
+const VerdictBlockSchema = obj({
   schema: lit(1),
   kind: lit("claims"),
   workTask: str({ pattern: WORK_TASK_PATTERN }),
@@ -57,7 +57,7 @@ const findingSchema = obj({
 });
 export type ReviewFinding = Static<typeof findingSchema>;
 
-export const ReviewBlockSchema = obj({
+const ReviewBlockSchema = obj({
   schema: lit(1),
   verdict: oneOf(["FINDINGS", "NO_FINDINGS", "INCOMPLETE"]),
   bundleDigest: str({ minLength: 1 }),
@@ -68,7 +68,7 @@ export const ReviewBlockSchema = obj({
 });
 export type ReviewBlock = Static<typeof ReviewBlockSchema>;
 
-export const AgentParseRecordSchema = obj({
+const AgentParseRecordSchema = obj({
   schema: lit(1),
   agentId: str({ pattern: AGENT_ID_PATTERN }),
   agentType: str({ minLength: 1 }),
@@ -91,7 +91,7 @@ export type BlockParse<Value> =
   | { status: "missing" }
   | { status: "invalid"; reason: string };
 
-export type Validation<Value> = { ok: true; value: Value } | { ok: false; errors: string[] };
+type Validation<Value> = { ok: true; value: Value } | { ok: false; errors: string[] };
 
 type FencedBlock = {
   info: string;
@@ -106,7 +106,7 @@ const CLOSING_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const FENCE_LIKE = /^[\s>]*(`{3,}|~{3,})(.*)$/;
 const STRUCTURED_INFOS: readonly string[] = [VERDICT_INFO, REVIEW_INFO];
 
-function fencedBlocks(lines: string[]): FencedBlock[] {
+export function fencedBlocks(lines: string[]): FencedBlock[] {
   const blocks: FencedBlock[] = [];
   let open: { fence: string; info: string; lines: string[]; startLine: number } | undefined;
   for (const [index, line] of lines.entries()) {
@@ -176,7 +176,7 @@ function duplicates(ids: string[]): string[] {
   return [...repeated];
 }
 
-export function validateVerdictBlock(value: RuntimeValue): Validation<VerdictBlock> {
+function validateVerdictBlock(value: RuntimeValue): Validation<VerdictBlock> {
   if (!verdictValidator.check(value)) {
     return { ok: false, errors: schemaErrors(verdictValidator.errors(value)) };
   }
@@ -224,7 +224,7 @@ function reviewFindingErrors(findings: readonly ReviewFinding[]): string[] {
   return errors;
 }
 
-export function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock> {
+function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock> {
   if (!reviewValidator.check(value)) {
     return { ok: false, errors: schemaErrors(reviewValidator.errors(value)) };
   }
@@ -355,7 +355,7 @@ export function parseReviewBlock(text: RuntimeValue): BlockParse<ReviewBlock> {
   return parseSingleBlock(text, REVIEW_INFO, validateReviewBlock);
 }
 
-export function validateAgentParseRecord(value: RuntimeValue): Validation<AgentParseRecord> {
+function validateAgentParseRecord(value: RuntimeValue): Validation<AgentParseRecord> {
   if (!agentRecordValidator.check(value)) {
     return { ok: false, errors: schemaErrors(agentRecordValidator.errors(value)) };
   }
@@ -378,7 +378,7 @@ export function validateAgentParseRecord(value: RuntimeValue): Validation<AgentP
   return errors.length > 0 ? { ok: false, errors } : { ok: true, value };
 }
 
-export type AgentRecordIdentity = {
+type AgentRecordIdentity = {
   agentId: string;
   agentType: string;
   workTask: string;
@@ -449,7 +449,7 @@ export async function writeAgentParseRecord(
   return target;
 }
 
-export type RecordRead<Value> =
+type RecordRead<Value> =
   | { status: "valid"; value: Value }
   | { status: "missing" }
   | { status: "invalid"; reason: string };
@@ -479,7 +479,7 @@ export async function readAgentParseRecord(
   return { status: "valid", value: validation.value };
 }
 
-export type AgentRecordListing = {
+type AgentRecordListing = {
   records: AgentParseRecord[];
   invalid: { file: string; reason: string }[];
 };

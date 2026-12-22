@@ -36,7 +36,7 @@ const GH_FIELDS = [
 const GH_HELP =
   "GitHub CLI is unavailable or not authenticated. Install `gh`, run `gh auth login`, and retry.";
 
-export type PullRequestAuthor = {
+type PullRequestAuthor = {
   login: string;
   name: string | null;
   isBot: boolean;
@@ -63,7 +63,7 @@ export type PullRequestReview = {
   repositoryRoot: string;
 };
 
-export type PullRequestResolveOptions = {
+type PullRequestResolveOptions = {
   runner?: ExecRunner;
   reviewDirectory?: string;
 };

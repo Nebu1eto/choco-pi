@@ -3,8 +3,6 @@ import type { CommentPosition } from "../../lib/changes/view/line-cursor.ts";
 import { buildCommentAnchor } from "../core/anchor.ts";
 import type { DiffHunk, ReviewComment, ReviewRecord } from "../core/types.ts";
 
-export type { CommentPosition } from "../../lib/changes/view/line-cursor.ts";
-
 export type DiffViewMode = "unified" | "split";
 
 export type CommentDraft = {
@@ -12,7 +10,7 @@ export type CommentDraft = {
   body: string;
 };
 
-export type CommitCommentInput = {
+type CommitCommentInput = {
   id: string;
   timestamp: string;
 };

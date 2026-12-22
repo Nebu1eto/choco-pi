@@ -42,7 +42,7 @@ export function statusLetter(status: FileStatus): string {
   return STATUS_LETTERS[status];
 }
 
-export function middleTruncate(text: string, width: number): string {
+function middleTruncate(text: string, width: number): string {
   if (width <= 0) return "";
   const total = visibleWidth(text);
   if (total <= width) return text;
@@ -52,10 +52,6 @@ export function middleTruncate(text: string, width: number): string {
   const start = sliceByColumn(text, 0, head, true);
   const end = tail > 0 ? sliceByColumn(text, total - tail, tail, true) : "";
   return `${start}…${end}`;
-}
-
-export function displayPath(file: FileSummary): string {
-  return file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path;
 }
 
 function extensionOf(name: string): string {
@@ -117,7 +113,7 @@ export function fitRename(oldPath: string, path: string, width: number): string 
   return `${oldPart}${arrow}${fitPath(path, width - visibleWidth(oldPart) - arrow.length)}`;
 }
 
-export function fittedFilePath(file: FileSummary, width: number): string {
+function fittedFilePath(file: FileSummary, width: number): string {
   return file.oldPath && file.oldPath !== file.path
     ? fitRename(safe(file.oldPath), safe(file.path), width)
     : fitPath(safe(file.path), width);

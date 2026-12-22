@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -9,6 +9,7 @@ import {
   SESSION_AUTO_NAME_FALLBACK_MODEL,
   type AgentPreferences,
 } from "./lib/agent-preferences.ts";
+import { resolveAllowedModel } from "./lib/allowed-models.ts";
 import { isString } from "./lib/runtime-values.ts";
 
 const MAX_SOURCE_CHARS = 4_000;
@@ -78,19 +79,6 @@ export function firstSuccessfulInteraction(ctx: ExtensionContext): Interaction |
   return { user: firstUser, assistant: successfulAssistant };
 }
 
-function allowedModels(ctx: ExtensionContext): readonly Model<Api>[] {
-  if (ctx.scopedModels.length === 0) return ctx.modelRegistry.getAvailable();
-  return ctx.scopedModels.map(({ model }) => model);
-}
-
-function resolveModel(ctx: ExtensionContext, value: string): Model<Api> | undefined {
-  const separator = value.indexOf("/");
-  if (separator <= 0) return undefined;
-  const provider = value.slice(0, separator);
-  const id = value.slice(separator + 1);
-  return allowedModels(ctx).find((model) => model.provider === provider && model.id === id);
-}
-
 function completionText(message: AssistantMessage): string {
   if (message.stopReason === "error" || message.stopReason === "aborted") return "";
   return message.content
@@ -119,7 +107,7 @@ export const generateSessionTitle: SessionTitleGenerator = async ({
   interaction,
   signal,
 }) => {
-  const model = resolveModel(ctx, modelName);
+  const model = resolveAllowedModel(ctx, modelName);
   if (!model) throw new Error(`Session naming model unavailable: ${modelName}`);
   const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
   if (!auth.ok) throw new Error(auth.error);

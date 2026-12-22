@@ -14,7 +14,6 @@ import type {
   ProviderUsageReport,
   ProviderUsageSnapshot,
   UsageStyle,
-  UsageWindow,
 } from "./lib/provider-usage/types.ts";
 import { xaiUsageProviderAdapter } from "./lib/provider-usage/xai.ts";
 import type { UsageCache } from "./lib/usage-cache.ts";
@@ -101,13 +100,6 @@ export async function providerUsageSnapshot(
   } catch {
     return undefined;
   }
-}
-
-export async function providerUsageWindows(
-  ctx: ExtensionContext,
-  provider: string,
-): Promise<UsageWindow[] | undefined> {
-  return (await providerUsageSnapshot(ctx, provider))?.windows;
 }
 
 export async function providerAccountId(

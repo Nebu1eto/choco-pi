@@ -116,7 +116,7 @@ class PaneHeader implements Component {
   invalidate(): void {}
 }
 
-export class BorderHandle implements Component {
+class BorderHandle implements Component {
   dragging = false;
   readonly rows: () => number;
   readonly onDrag: (screenX: number) => void;

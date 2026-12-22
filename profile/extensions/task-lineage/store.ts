@@ -1,35 +1,17 @@
 export {
   TASK_BOUNDARY_CUSTOM_TYPE,
-  TASK_LINEAGE_SCHEMA_VERSION,
   TASK_OUTCOME_CUSTOM_TYPE,
   TASK_PARTICIPANT_CUSTOM_TYPE,
   TaskLineageOperationalError,
-  WORKFLOW_KINDS,
-  type AuditTaskOptions,
-  type CoverageEntry,
   type FindingCounts,
   type JsonObject,
   type JsonValue,
-  type LineageCustomRecord,
   type LineagePurpose,
   type LineageRole,
-  type ParticipantRetryRecord,
   type ParticipantSpawnRecord,
-  type ParticipantStartRecord,
-  type ParticipantSummary,
-  type SessionCursor,
-  type SessionJsonlHeader,
-  type SummaryPage,
-  type SummaryPageFilters,
-  type TaskBoundaryRecord,
-  type TaskLineageOperationalErrorCode,
   type TaskLineageSummary,
-  type TaskMetrics,
-  type TaskOutcomeRecord,
-  type TaskParticipantRecord,
   type TaskSessionSnapshot,
   type TerminalOutcome,
-  type UnavailableSessionHeader,
   type WorkflowKind,
 } from "./types.ts";
 export {
@@ -43,4 +25,4 @@ export {
   sessionSnapshotSince,
 } from "./records.ts";
 export { auditTaskLineage, listProjectSessionJsonl, snapshotProjectSessions } from "./audit.ts";
-export { paginateTaskSummaries, validateSummary, writeTaskSummary } from "./summary-storage.ts";
+export { paginateTaskSummaries, writeTaskSummary } from "./summary-storage.ts";

@@ -14,11 +14,11 @@ import { isBoolean, isFunction, isRuntimeRecord, isNumber, isString } from "./ru
 import type { RuntimeValue } from "./runtime-values.ts";
 
 export const FAST_MODE_ENTRY = "choco-pi-fast-mode";
-export const FAST_MODE_BRIDGE_SYMBOL = Symbol.for("choco-pi.fast-mode-state");
+const FAST_MODE_BRIDGE_SYMBOL = Symbol.for("choco-pi.fast-mode-state");
 
-export type FastModeSource = "default" | "explicit" | "inherited";
+type FastModeSource = "default" | "explicit" | "inherited";
 
-export type FastModeState = Readonly<{
+type FastModeState = Readonly<{
   sessionId: string;
   requested: boolean;
   source: FastModeSource;
@@ -36,21 +36,21 @@ export type FastModeDecision = FastModeState &
 
 export type FastModeAuthRegistry = Readonly<{ isUsingOAuth(model: Model<Api>): boolean }>;
 
-export const OPENAI_PLATFORM_BASE_URL = "https://api.openai.com/v1";
+const OPENAI_PLATFORM_BASE_URL = "https://api.openai.com/v1";
 export const OPENAI_SIGN_IN_FAST_REASON =
   "accepted but not honored by api.openai.com subscription sign-in";
 
-export const XAI_FAST_HOST = "api.x.ai";
-export const XAI_FAST_MODEL_IDS: ReadonlyMap<string, string> = new Map([
+const XAI_FAST_HOST = "api.x.ai";
+const XAI_FAST_MODEL_IDS: ReadonlyMap<string, string> = new Map([
   ["grok-4.7", "grok-4.7-build-fast"],
 ]);
-export const XAI_FAST_PRICE_MULTIPLIER = 2;
+const XAI_FAST_PRICE_MULTIPLIER = 2;
 export const XAI_FAST_MODEL_REASON = `xAI Fast exists only for ${[...XAI_FAST_MODEL_IDS.keys()].join(", ")}`;
 export const XAI_FAST_HOST_REASON = `xAI Fast requires ${XAI_FAST_HOST}`;
 
-export const SYNTHETIC_FAST_HOST = "api.synthetic.new";
-export const SYNTHETIC_FAST_PREFIX = "fast:";
-export const SYNTHETIC_INFINITE_PREFIX = "infinite:";
+const SYNTHETIC_FAST_HOST = "api.synthetic.new";
+const SYNTHETIC_FAST_PREFIX = "fast:";
+const SYNTHETIC_INFINITE_PREFIX = "infinite:";
 export const SYNTHETIC_FAST_HOST_REASON = `Synthetic Fast requires ${SYNTHETIC_FAST_HOST}`;
 export const SYNTHETIC_FAST_INFINITE_REASON =
   "Synthetic Fast is mutually exclusive with infinite: models";
@@ -63,7 +63,7 @@ function baseUrlHostname(model: Model<Api>): string | undefined {
   }
 }
 
-export function xaiFastModelId(model: Model<Api> | undefined): string | undefined {
+function xaiFastModelId(model: Model<Api> | undefined): string | undefined {
   if (model?.provider !== "xai" || baseUrlHostname(model) !== XAI_FAST_HOST) return undefined;
   return XAI_FAST_MODEL_IDS.get(model.id);
 }
@@ -73,7 +73,7 @@ function xaiFastUnsupportedReason(model: Model<Api> | undefined): string | undef
   return baseUrlHostname(model) === XAI_FAST_HOST ? XAI_FAST_MODEL_REASON : XAI_FAST_HOST_REASON;
 }
 
-export function syntheticFastModelId(model: Model<Api> | undefined): string | undefined {
+function syntheticFastModelId(model: Model<Api> | undefined): string | undefined {
   if (model?.provider !== "synthetic" || baseUrlHostname(model) !== SYNTHETIC_FAST_HOST)
     return undefined;
   if (!model.id || model.id.startsWith(SYNTHETIC_INFINITE_PREFIX)) return undefined;
@@ -103,12 +103,12 @@ export function isOpenAISubscriptionSignIn(
   }
 }
 
-export type FastModeInitialization = Readonly<{
+type FastModeInitialization = Readonly<{
   requested: boolean;
   source: FastModeSource;
 }>;
 
-export type FastModeRegistration = Readonly<{
+type FastModeRegistration = Readonly<{
   sessionId: string;
   owner: object;
   generation: number;
@@ -125,7 +125,7 @@ export type FastModeController = Readonly<{
   dispose(): void;
 }>;
 
-export type FastModeBridge = Readonly<{
+type FastModeBridge = Readonly<{
   version: 1;
   register(input: FastModeRegistration): FastModeController;
   get(sessionId: string): FastModeController | undefined;
@@ -139,7 +139,7 @@ export type FastModeExtensionContext = Pick<ExtensionContext, "model"> & {
   modelRegistry?: FastModeAuthRegistry;
 };
 
-export type FastModeExtensionHooks = Readonly<{
+type FastModeExtensionHooks = Readonly<{
   appendEntry(type: string, data: Readonly<Record<string, boolean | number | string>>): void;
   onSessionStart(handler: (ctx: FastModeExtensionContext) => void): void;
   onSessionTree(handler: (ctx: FastModeExtensionContext) => void): void;
@@ -272,7 +272,7 @@ export function applyFastModeRequest(
   return standard;
 }
 
-export type XaiFastPricing = Readonly<{
+type XaiFastPricing = Readonly<{
   observe(provider: string, data: RuntimeValue): void;
   apply(message: AgentMessage): AssistantMessage | undefined;
 }>;

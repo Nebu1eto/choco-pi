@@ -19,16 +19,12 @@ export {
   DAYBREAK_BRIDGE_SYMBOL,
   type DaybreakBridge,
   type DaybreakController,
-  type DaybreakInitialization,
   type DaybreakOutcome,
-  type DaybreakRegistration,
-  type DaybreakRequest,
-  type DaybreakSource,
   type DaybreakState,
 };
 
 export const DAYBREAK_ENTRY = "choco-pi-daybreak";
-export const DAYBREAK_ACCESS_FIELD = "access_programs";
+const DAYBREAK_ACCESS_FIELD = "access_programs";
 export const OPENAI_SIGN_IN_DAYBREAK_REASON =
   "not controllable on api.openai.com (no account id, no entitlement endpoint); server echo is not a grant";
 
@@ -37,7 +33,7 @@ export type DaybreakExtensionContext = Pick<ExtensionContext, "model"> & {
   modelRegistry?: FastModeAuthRegistry;
 };
 
-export type DaybreakExtensionHooks = Readonly<{
+type DaybreakExtensionHooks = Readonly<{
   appendEntry(type: string, data: Readonly<Record<string, boolean | number | string>>): void;
   onSessionStart(handler: (ctx: DaybreakExtensionContext) => void): void;
   onSessionTree(handler: (ctx: DaybreakExtensionContext) => void): void;
@@ -54,11 +50,11 @@ type StoredState = {
   unregisterCleanup: () => void;
 };
 
-export function defaultDaybreakOutcome(requested: DaybreakRequest): DaybreakOutcome {
+function defaultDaybreakOutcome(requested: DaybreakRequest): DaybreakOutcome {
   return requested ? "pending" : "off";
 }
 
-export type DaybreakEntryData = Readonly<{
+type DaybreakEntryData = Readonly<{
   enabled: DaybreakRequest;
   source: DaybreakSource;
   revision: number;
@@ -249,7 +245,7 @@ export function describeDaybreakState(state: DaybreakState | undefined, signIn =
   return `Daybreak: ${daybreakStatusValue(state, signIn)}`;
 }
 
-export function reportDaybreakSignIn(
+function reportDaybreakSignIn(
   controller: DaybreakController | undefined,
   ctx: Pick<DaybreakExtensionContext, "model" | "modelRegistry">,
 ): boolean {

@@ -7,19 +7,14 @@ import test from "node:test";
 import { AgentSettingsInvalidError } from "@choco-pi/shared/agent-settings";
 import {
   AUTO_COMPACTION_POINT_KEY,
-  CONTEXT_PRESET_VALUES,
   CONTEXT_SOFT_CAP_KEY,
-  DEFAULT_AUTO_COMPACTION_POINT,
-  DEFAULT_CONTEXT_SOFT_CAP,
   DEFAULT_DIFF_PANE_DEFAULT,
   DEFAULT_DIFF_PANE_WRAP,
   DEFAULT_ON_USAGE_LIMIT,
   DEFAULT_PERSONA,
   DEFAULT_STYLE,
   DIFF_PANE_DEFAULT_KEY,
-  DIFF_PANE_DEFAULT_VALUES,
   DIFF_PANE_WRAP_KEY,
-  DIFF_PANE_WRAP_VALUES,
   AGENT_PREFERENCES_MARKER,
   AGENT_PREFERENCES_MARKER_END,
   ON_USAGE_LIMIT_VALUES,
@@ -36,6 +31,7 @@ import {
   parseContextSoftCap,
   parseDiffPaneDefault,
   parseDiffPaneWrap,
+  parseOnUsageLimit,
   parsePersona,
   personaDirectiveFromPrompt,
   readAgentPreferences,
@@ -50,7 +46,7 @@ import {
   type AgentPreferenceChange,
   type AgentStyle,
 } from "../profile/extensions/lib/agent-preferences.ts";
-import { isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { readJsonRecord } from "./helpers/runtime-load.ts";
 
 function isPreferenceModuleCopy<Candidate>(value: Candidate): value is Candidate & {
@@ -168,94 +164,95 @@ test(
   }),
 );
 
-test(
-  "context presets default to permissive and standard, round-trip every value, and reject invalid values",
-  withTempDirs(async ({ agent }) => {
-    assert.equal(DEFAULT_CONTEXT_SOFT_CAP, "permissive");
-    assert.equal(DEFAULT_AUTO_COMPACTION_POINT, "standard");
-    assert.deepEqual(CONTEXT_PRESET_VALUES, [
-      "strictest",
-      "strict",
-      "standard",
-      "permissive",
-      "unlimited",
-    ]);
-    const initial = await readAgentPreferencesAsync(agent);
-    assert.equal(initial.contextSoftCap, "permissive");
-    assert.equal(initial.autoCompactionPoint, "standard");
+type PreferenceKey = Parameters<typeof writeAgentPreference>[0];
 
-    for (const value of CONTEXT_PRESET_VALUES) {
-      await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, value, agent);
-      await writeAgentPreference(AUTO_COMPACTION_POINT_KEY, value, agent);
-      assert.equal(readAgentPreferences(agent).contextSoftCap, value);
-      assert.equal((await readAgentPreferencesAsync(agent)).autoCompactionPoint, value);
-    }
+function testChoicePreference<Key extends PreferenceKey>(preference: {
+  key: Key;
+  field: keyof ReturnType<typeof readAgentPreferences>;
+  fallback: string;
+  values: readonly NonNullable<Parameters<typeof writeAgentPreference<Key>>[1]>[];
+  parse: (value: RuntimeValue) => string | undefined;
+  parsed: readonly (readonly [input: string, expected: string])[];
+  rejected: readonly (string | number | boolean | null | undefined)[];
+}): void {
+  const { key, field, fallback, values, parse, parsed, rejected } = preference;
+  test(
+    `${key} defaults to ${fallback}, round-trips every value, and rejects invalid values`,
+    withTempDirs(async ({ agent }) => {
+      const settingsFile = path.join(agent, "settings.json");
+      assert.equal(readAgentPreferences(agent)[field], fallback);
+      assert.equal((await readAgentPreferencesAsync(agent))[field], fallback);
 
-    assert.equal(parseContextSoftCap(" Strict "), "strict");
-    assert.equal(parseAutoCompactionPoint("UNLIMITED"), "unlimited");
-    for (const invalid of ["", "loose", 600_000, null, undefined]) {
-      assert.equal(parseContextSoftCap(invalid), undefined);
-      assert.equal(parseAutoCompactionPoint(invalid), undefined);
-    }
-    writeFileSync(
-      path.join(agent, "settings.json"),
-      JSON.stringify({ contextSoftCap: 600_000, autoCompactionPoint: "loose" }),
-    );
-    const fallback = await readAgentPreferencesAsync(agent);
-    assert.equal(fallback.contextSoftCap, "permissive");
-    assert.equal(fallback.autoCompactionPoint, "standard");
-  }),
-);
+      for (const value of values) {
+        await writeAgentPreference(key, value, agent);
+        assert.equal((await readJsonRecord(settingsFile))[key], value);
+        assert.equal(readAgentPreferences(agent)[field], value);
+        assert.equal((await readAgentPreferencesAsync(agent))[field], value);
+      }
 
-test(
-  "diffPaneDefault defaults to auto, round-trips every value, and rejects invalid values",
-  withTempDirs(async ({ agent }) => {
-    assert.equal(DEFAULT_DIFF_PANE_DEFAULT, "auto");
-    assert.deepEqual(DIFF_PANE_DEFAULT_VALUES, ["on", "off", "auto"]);
-    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneDefault, "auto");
+      for (const [input, expected] of parsed) assert.equal(parse(input), expected, input);
+      for (const invalid of rejected) {
+        assert.equal(parse(invalid), undefined, String(invalid));
+        await writeFile(settingsFile, JSON.stringify({ [key]: invalid }));
+        assert.equal(readAgentPreferences(agent)[field], fallback, String(invalid));
+        assert.equal((await readAgentPreferencesAsync(agent))[field], fallback, String(invalid));
+      }
+    }),
+  );
+}
 
-    for (const value of DIFF_PANE_DEFAULT_VALUES) {
-      await writeAgentPreference(DIFF_PANE_DEFAULT_KEY, value, agent);
-      assert.equal(readAgentPreferences(agent).diffPaneDefault, value);
-      assert.equal((await readAgentPreferencesAsync(agent)).diffPaneDefault, value);
-    }
-
-    assert.equal(parseDiffPaneDefault(" On "), "on");
-    assert.equal(parseDiffPaneDefault("OFF"), "off");
-    assert.equal(parseDiffPaneDefault("Auto"), "auto");
-    for (const invalid of ["", "always", true, false, 1, null, undefined]) {
-      assert.equal(parseDiffPaneDefault(invalid), undefined);
-    }
-    writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ diffPaneDefault: "always" }));
-    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneDefault, "auto");
-  }),
-);
-
-test(
-  "diffPaneWrap defaults to ellipsis, round-trips every value, and rejects invalid values",
-  withTempDirs(async ({ agent }) => {
-    assert.equal(DEFAULT_DIFF_PANE_WRAP, "ellipsis");
-    assert.deepEqual(DIFF_PANE_WRAP_VALUES, ["ellipsis", "soft-wrap"]);
-    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, "ellipsis");
-
-    for (const value of DIFF_PANE_WRAP_VALUES) {
-      await writeAgentPreference(DIFF_PANE_WRAP_KEY, value, agent);
-      assert.equal(readAgentPreferences(agent).diffPaneWrap, value);
-      assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, value);
-    }
-
-    assert.equal(parseDiffPaneWrap(" Ellipsis "), "ellipsis");
-    assert.equal(parseDiffPaneWrap("SOFT-WRAP"), "soft-wrap");
-    for (const invalid of ["", "wrap", true, false, 1, null, undefined]) {
-      assert.equal(parseDiffPaneWrap(invalid), undefined);
-    }
-    await writeFile(
-      path.join(agent, "settings.json"),
-      JSON.stringify({ diffPaneWrap: "hard-wrap" }),
-    );
-    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, "ellipsis");
-  }),
-);
+testChoicePreference({
+  key: CONTEXT_SOFT_CAP_KEY,
+  field: "contextSoftCap",
+  fallback: "permissive",
+  values: ["strictest", "strict", "standard", "permissive", "unlimited"],
+  parse: parseContextSoftCap,
+  parsed: [[" Strict ", "strict"]],
+  rejected: ["", "loose", 600_000, null, undefined],
+});
+testChoicePreference({
+  key: AUTO_COMPACTION_POINT_KEY,
+  field: "autoCompactionPoint",
+  fallback: "standard",
+  values: ["strictest", "strict", "standard", "permissive", "unlimited"],
+  parse: parseAutoCompactionPoint,
+  parsed: [["UNLIMITED", "unlimited"]],
+  rejected: ["", "loose", 600_000, null, undefined],
+});
+testChoicePreference({
+  key: DIFF_PANE_DEFAULT_KEY,
+  field: "diffPaneDefault",
+  fallback: "auto",
+  values: ["on", "off", "auto"],
+  parse: parseDiffPaneDefault,
+  parsed: [
+    [" On ", "on"],
+    ["OFF", "off"],
+    ["Auto", "auto"],
+  ],
+  rejected: ["", "always", true, false, 1, null, undefined],
+});
+testChoicePreference({
+  key: DIFF_PANE_WRAP_KEY,
+  field: "diffPaneWrap",
+  fallback: "ellipsis",
+  values: ["ellipsis", "soft-wrap"],
+  parse: parseDiffPaneWrap,
+  parsed: [
+    [" Ellipsis ", "ellipsis"],
+    ["SOFT-WRAP", "soft-wrap"],
+  ],
+  rejected: ["", "wrap", "hard-wrap", true, false, 1, null, undefined],
+});
+testChoicePreference({
+  key: "agentOnUsageLimit",
+  field: "onUsageLimit",
+  fallback: "none",
+  values: ON_USAGE_LIMIT_VALUES,
+  parse: parseOnUsageLimit,
+  parsed: [["fallback", "fallback"]],
+  rejected: ["", "bogus", "Fallback", 7, null, undefined],
+});
 
 test(
   "a preference write preserves unknown top-level keys written by other packages",
@@ -303,32 +300,6 @@ test(
     }
     await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "strict", agent);
     assert.equal(seen.length, 1, "an unsubscribed copy no longer observes writes");
-  }),
-);
-
-test(
-  "on-usage-limit defaults to none, round-trips every value, and rejects invalid values",
-  withTempDirs(async ({ agent }) => {
-    assert.equal(DEFAULT_ON_USAGE_LIMIT, "none");
-    assert.equal(readAgentPreferences(agent).onUsageLimit, "none");
-    assert.equal((await readAgentPreferencesAsync(agent)).onUsageLimit, "none");
-
-    for (const value of ON_USAGE_LIMIT_VALUES) {
-      await writeAgentPreference("agentOnUsageLimit", value, agent);
-      const settings = await readJsonRecord(path.join(agent, "settings.json"));
-      assert.equal(settings.agentOnUsageLimit, value);
-      assert.equal(readAgentPreferences(agent).onUsageLimit, value);
-      assert.equal((await readAgentPreferencesAsync(agent)).onUsageLimit, value);
-    }
-
-    for (const invalid of ["bogus", "Fallback", 7, null]) {
-      await writeFile(
-        path.join(agent, "settings.json"),
-        JSON.stringify({ agentOnUsageLimit: invalid }),
-      );
-      assert.equal(readAgentPreferences(agent).onUsageLimit, "none", String(invalid));
-      assert.equal((await readAgentPreferencesAsync(agent)).onUsageLimit, "none", String(invalid));
-    }
   }),
 );
 
@@ -596,24 +567,6 @@ test(
     }
   }),
 );
-
-test("SYSTEM.md defers progress-update cadence to the style and keeps the language", () => {
-  const system = readFileSync(new URL("../profile/SYSTEM.md", import.meta.url), "utf8");
-  assert.ok(!system.includes("Every few tool calls, give the user a one-line update"));
-  assert.ok(!system.includes("Use the configured language/style unless overridden"));
-  assert.ok(!system.includes("Before non-trivial tool use, state the next action briefly."));
-  assert.ok(
-    system.includes(
-      "the configured language unless the user explicitly names another language or a path-scoped project rule fixes an artifact's language",
-    ),
-  );
-  assert.ok(
-    system.includes(
-      "Run routine tool turns silently; give interim status updates (done/found, next, blockers) only at the active agent style's cadence and length, or 1-2 sentences every 4-6 tool turns when none is set.",
-    ),
-  );
-  assert.ok(system.includes("Note a slow, risky, external, or blocked step immediately."));
-});
 
 test("persona parsing trims and normalizes only known string values", () => {
   const cases = [

@@ -31,7 +31,7 @@ type HeadlessReviewUi = TargetPickerHost & {
   setWidget?(key: string, content: string[] | undefined): void;
 };
 
-export type HeadlessReviewRequest =
+type HeadlessReviewRequest =
   | { action: "pick" }
   | { action: "resume" }
   | { action: "review"; target: ReviewTarget };
@@ -51,7 +51,7 @@ export function headlessSafeText(text: string): string {
     .join("\n");
 }
 
-export type HeadlessReviewDependencies = {
+type HeadlessReviewDependencies = {
   store?: ReviewStore;
   runner?: ExecRunner;
   loadConfig?: typeof loadReviewConfig;
@@ -68,7 +68,7 @@ export type HeadlessReviewDependencies = {
   env?: Readonly<Partial<Record<string, string>>>;
 };
 
-export type PresentHeadlessReviewOptions = {
+type PresentHeadlessReviewOptions = {
   request: HeadlessReviewRequest;
   cwd: string;
   sessionId: string;

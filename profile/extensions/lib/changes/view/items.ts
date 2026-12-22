@@ -7,7 +7,7 @@ import { BODY_INDENT } from "./body-block.ts";
 import type { ItemPlace } from "./line-cursor.ts";
 import type { PaneColor, PaneStyler } from "./rows.ts";
 
-export const EXCERPT_RADIUS = 2;
+const EXCERPT_RADIUS = 2;
 
 export type CommentPlacement =
   | { status: "placed"; hunkId: string; side: DiffSide; line: number; startLine: number }
@@ -50,15 +50,15 @@ export type FileItems = {
 
 export const EMPTY_FILE_ITEMS: FileItems = { items: [], groups: [], groupOf: new Map() };
 
-export function findingItemId(finding: Pick<RecordedFinding, "workTask" | "id">): string {
+function findingItemId(finding: Pick<RecordedFinding, "workTask" | "id">): string {
   return `finding:${finding.workTask}/${finding.id}`;
 }
 
-export function commentItemId(comment: Pick<PaneComment, "id">): string {
+function commentItemId(comment: Pick<PaneComment, "id">): string {
   return `comment:${comment.id}`;
 }
 
-export function hunkContains(hunk: DiffHunk, line: number): boolean {
+function hunkContains(hunk: DiffHunk, line: number): boolean {
   return hunk.newLines > 0 && line >= hunk.newStart && line <= hunk.newStart + hunk.newLines - 1;
 }
 
@@ -247,7 +247,7 @@ function arrange(drafts: Draft[], hunks: readonly DiffHunk[]): FileItems {
   return { items, groups, groupOf };
 }
 
-export type ItemDrawing = {
+type ItemDrawing = {
   open: boolean;
   selected: boolean;
   width: number;
@@ -257,7 +257,7 @@ export type ItemDrawing = {
   textColumn?: number;
 };
 
-export const ITEM_MIN_TEXT_COLUMNS = 40;
+const ITEM_MIN_TEXT_COLUMNS = 40;
 
 export function itemTextColumn(column: number, width: number): number {
   return Math.max(BODY_INDENT.length, Math.min(column, width - ITEM_MIN_TEXT_COLUMNS));

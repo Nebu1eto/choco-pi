@@ -6,7 +6,7 @@ import type { DiffLimits } from "./limits.ts";
 import { MAX_EXCERPT_LINES, type FileExcerpt } from "./model.ts";
 import { readWorktreeFile } from "./worktree-files.ts";
 
-export const MAX_EXCERPT_LINE_CHARS = 2_000;
+const MAX_EXCERPT_LINE_CHARS = 2_000;
 
 export type ExcerptContext = {
   runner: ExecRunner;
@@ -15,7 +15,7 @@ export type ExcerptContext = {
   head?: string;
 };
 
-export type ExcerptRange = { first: number; last: number };
+type ExcerptRange = { first: number; last: number };
 
 export function excerptRange(from: number, to: number): ExcerptRange {
   const first = Number.isFinite(from) ? Math.max(1, Math.floor(from)) : 1;

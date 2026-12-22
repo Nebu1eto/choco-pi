@@ -1,5 +1,3 @@
-export { KEYBOARD_RESIZE_STEP } from "../../lib/changes/view/surface.ts";
-
 export const MIN_PANE_WIDTH = 24;
 export const MIN_TRANSCRIPT_WIDTH = 40;
 export const BORDER_WIDTH = 1;

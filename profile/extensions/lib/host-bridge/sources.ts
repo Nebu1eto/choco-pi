@@ -64,7 +64,7 @@ function isSubagentRegistry(value: RuntimeValue): value is SubagentRegistry {
   ]);
 }
 
-export const ShellResultSchema = obj(
+const ShellResultSchema = obj(
   {
     shellId: str(),
     ownerId: str(),
@@ -138,7 +138,7 @@ function shellManager(): ShellManager | undefined {
   return isShellManager(slot) ? slot : undefined;
 }
 
-export interface SubagentSource {
+interface SubagentSource {
   readonly available: boolean;
   records(): AgentRecordView[];
   record(id: string): AgentRecordView | undefined;
@@ -146,7 +146,7 @@ export interface SubagentSource {
   stop(id: string): boolean;
 }
 
-export interface ShellSource {
+interface ShellSource {
   readonly available: boolean;
   shells(): ShellResultView[];
   bytes(shellId: string): number;
@@ -154,7 +154,7 @@ export interface ShellSource {
   stop(shellId: string): Promise<void>;
 }
 
-export interface GoalSource {
+interface GoalSource {
   readonly available: boolean;
   goal(): RuntimeValue;
   complete(ctx: RuntimeValue): void;

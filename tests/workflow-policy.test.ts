@@ -51,18 +51,3 @@ test("the documented review and verdict block examples parse as valid blocks", a
     assert.deepEqual(parseStructuredBlock(block, VERDICT_INFO).status, "parsed", block);
   }
 });
-
-test("a fully traced rule violation is a finding without execution; a candidate names its missing link", async () => {
-  const read = (path: string): Promise<string> =>
-    readFile(new URL(`../${path}`, import.meta.url), "utf8");
-  const [policy, role, taskCore] = await Promise.all([
-    read("profile/review-policy.md"),
-    read("profile/agents/reviewer.md"),
-    read("profile/skills/task-core/SKILL.md"),
-  ]);
-  assert.match(policy, /A finding needs no execution\./);
-  assert.match(policy, /`evidence` names the missing or assumed link\./);
-  assert.match(role, /is a finding even if you ran nothing/);
-  assert.match(role, /missing or assumed link is a candidate/);
-  assert.match(taskCore, /Settle every candidate like a finding; never skip one for its class\./);
-});

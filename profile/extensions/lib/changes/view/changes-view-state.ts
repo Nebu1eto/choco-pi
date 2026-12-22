@@ -31,8 +31,6 @@ import type { PaneColor, PaneStyler, RowBadge } from "./rows.ts";
 import type { NotesBook } from "../notes.ts";
 import type { CursorRow, LineCursor, LineTarget } from "./line-cursor.ts";
 
-export type { CommentPlacement, PaneComment } from "./items.ts";
-
 export type AskTarget = {
   file: FileSummary;
   hunk?: DiffHunk;
@@ -71,23 +69,23 @@ export type FileBodyRenderer = (
   layout?: BodyLayout,
 ) => string[];
 
+function unifiedRenderOptions(file: DiffFile, width: number, layout: BodyLayout | undefined) {
+  return {
+    mode: layout?.mode ?? "unified",
+    width,
+    wrap: layout?.wrap ?? "ellipsis",
+    highlight: createHighlight({
+      config: DEFAULT_HIGHLIGHT,
+      filePath: file.path,
+      diffLines: file.hunks.reduce((total, hunk) => total + hunk.lines.length, 0),
+    }),
+    fold: (hunkId: string) => layout?.fold(hunkId) ?? false,
+    foldReason: (hunkId: string) => layout?.foldReason(hunkId),
+  };
+}
+
 export const renderUnifiedBody: FileBodyRenderer = (file, width, styler, layout) =>
-  renderDiffFile(
-    file,
-    {
-      mode: layout?.mode ?? "unified",
-      width,
-      wrap: layout?.wrap ?? "ellipsis",
-      highlight: createHighlight({
-        config: DEFAULT_HIGHLIGHT,
-        filePath: file.path,
-        diffLines: file.hunks.reduce((total, hunk) => total + hunk.lines.length, 0),
-      }),
-      fold: (hunkId) => layout?.fold(hunkId) ?? false,
-      foldReason: (hunkId) => layout?.foldReason(hunkId),
-    },
-    styler,
-  ).slice(1);
+  renderDiffFile(file, unifiedRenderOptions(file, width, layout), styler).slice(1);
 
 export function renderUnifiedHunks(
   file: DiffFile,
@@ -95,22 +93,7 @@ export function renderUnifiedHunks(
   styler: PaneStyler,
   layout?: BodyLayout,
 ): HunkRows[] {
-  return renderDiffFileHunks(
-    file,
-    {
-      mode: layout?.mode ?? "unified",
-      width,
-      wrap: layout?.wrap ?? "ellipsis",
-      highlight: createHighlight({
-        config: DEFAULT_HIGHLIGHT,
-        filePath: file.path,
-        diffLines: file.hunks.reduce((total, hunk) => total + hunk.lines.length, 0),
-      }),
-      fold: (hunkId) => layout?.fold(hunkId) ?? false,
-      foldReason: (hunkId) => layout?.foldReason(hunkId),
-    },
-    styler,
-  ).map((hunk) =>
+  return renderDiffFileHunks(file, unifiedRenderOptions(file, width, layout), styler).map((hunk) =>
     hunk.lineSpans !== undefined
       ? { lines: hunk.lines, mapped: true, lineSpans: hunk.lineSpans }
       : { lines: hunk.lines, mapped: false },
@@ -119,7 +102,7 @@ export function renderUnifiedHunks(
 
 export type LoadedBody = { revision: number; body: FileBody };
 
-export type ViewStore = Pick<DiffStore, "loadFile"> &
+type ViewStore = Pick<DiffStore, "loadFile"> &
   Partial<Pick<DiffStore, "loadContext">> & {
     peekFile?(path: string): LoadedBody | undefined;
   };
@@ -148,7 +131,7 @@ export type FindingsIndex = {
   unlistedComments: PaneComment[];
 };
 
-export type PaneMessage = { text: string; color: PaneColor };
+type PaneMessage = { text: string; color: PaneColor };
 
 export type RowDetail = { text: string; color: PaneColor };
 

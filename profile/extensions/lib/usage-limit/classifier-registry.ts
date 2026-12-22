@@ -10,11 +10,9 @@ import {
 } from "../runtime-values.ts";
 import type { UsageLimitClassification } from "../usage-limit-contract.ts";
 
-export const USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL = Symbol.for(
-  "choco-pi:usage-limit-classifiers/v1",
-);
+const USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL = Symbol.for("choco-pi:usage-limit-classifiers/v1");
 
-export type UsageLimitClassifierInput = {
+type UsageLimitClassifierInput = {
   provider: string;
   modelId: string;
   errorMessage: string;

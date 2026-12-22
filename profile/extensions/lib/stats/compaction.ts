@@ -2,14 +2,8 @@ import type { RuntimeValue } from "../runtime-values.ts";
 import { isRuntimeRecord } from "../runtime-values.ts";
 import { stringField } from "./records.ts";
 
-export type CompactionMethod = "built-in" | "server-side" | "host" | "unknown";
-export type CompactionTrigger =
-  | "manual"
-  | "threshold"
-  | "overflow"
-  | "idle"
-  | "context-cap"
-  | "unknown";
+type CompactionMethod = "built-in" | "server-side" | "host" | "unknown";
+type CompactionTrigger = "manual" | "threshold" | "overflow" | "idle" | "context-cap" | "unknown";
 
 const TRIGGERS: ReadonlyMap<string, CompactionTrigger> = new Map([
   ["manual", "manual"],

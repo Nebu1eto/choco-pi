@@ -3,7 +3,7 @@ import type { DiffSource } from "./git/model.ts";
 import { agentStringLiteral, escapeForAgent, needsSanitizing } from "./terminal-text.ts";
 import type { DiffHunk, DiffLine } from "./types.ts";
 
-export const MAX_INLINE_HUNK_LINES = 60;
+const MAX_INLINE_HUNK_LINES = 60;
 
 const NEEDS_QUOTES = /[\s"'=]/u;
 
@@ -37,7 +37,7 @@ export function fenceFor(body: string): string {
   return "`".repeat(Math.max(3, longest + 1));
 }
 
-export type HunkReference = {
+type HunkReference = {
   text: string;
   includesContent: boolean;
 };
@@ -74,7 +74,7 @@ function numberRange(numbers: readonly number[], one: string, many: string): str
   return first === last ? `${one} ${first}` : `${many} ${first}-${last}`;
 }
 
-export function lineRangeText(lines: readonly DiffLine[]): string {
+function lineRangeText(lines: readonly DiffLine[]): string {
   const current = lines.flatMap((line) => (line.newLine === undefined ? [] : [line.newLine]));
   if (current.length > 0) return numberRange(current, "line", "lines");
   const removed = lines.flatMap((line) => (line.oldLine === undefined ? [] : [line.oldLine]));

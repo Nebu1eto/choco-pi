@@ -18,8 +18,8 @@ import {
   TOOLS_SECTION_ID,
 } from "./native-settings.ts";
 
-export const STATUSLINE_SECTION_ID = "statusline";
-export const ADVANCED_SECTION_ID = "advanced";
+const STATUSLINE_SECTION_ID = "statusline";
+const ADVANCED_SECTION_ID = "advanced";
 export const PROVIDERS_SUBMENU_ID = "providers";
 
 const BACKGROUND_COMPACTION_ROW = "backgroundCompaction.enabled";

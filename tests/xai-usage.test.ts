@@ -10,7 +10,7 @@ import {
   grokPeriodLabel,
   grokUsage,
   normalizeGrokUsage,
-  providerUsageWindows,
+  providerUsageSnapshot,
   readProviderUsages,
   type ProviderUsageReport,
 } from "../profile/extensions/provider-usage.ts";
@@ -477,7 +477,7 @@ test("an absent xai credential is neither fetched nor shown as a row", async (t)
   assert.equal(formatUsageReport(report), "");
   assert.deepEqual(calls, []);
   assert.deepEqual(tokenRequests, []);
-  assert.equal(await providerUsageWindows(ctx, "xai"), undefined);
+  assert.equal(await providerUsageSnapshot(ctx, "xai"), undefined);
 });
 
 function allEndpoints(url: string): Promise<Response> {

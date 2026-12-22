@@ -14,26 +14,13 @@ import {
 import { sanitizeTerminalText as safe } from "../../lib/changes/terminal-text.ts";
 import { countsText, plural, statusLetter, terminalPath } from "../../lib/changes/view/rows.ts";
 
-export {
-  baselineText,
-  emptyMessage,
-  sourceLabel,
-  totalsText,
-} from "../../lib/changes/view/source-text.ts";
+export { emptyMessage, sourceLabel } from "../../lib/changes/view/source-text.ts";
 
 export {
-  bodyNotice,
-  countsText,
-  displayPath,
   fileRow,
-  middleTruncate,
   plainPaneStyler,
-  plural,
-  statusLetter,
-  terminalPath,
   type PaneColor,
   type PaneStyler,
-  type RowBadge,
 } from "../../lib/changes/view/rows.ts";
 
 const INLINE_FILE_LIMIT = 30;

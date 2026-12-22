@@ -15,13 +15,13 @@ const PanePrefsSchema = obj(
 );
 const isPanePrefsFile = compile(PanePrefsSchema).check;
 
-export type PanePrefsFile = Static<typeof PanePrefsSchema>;
-export type PanePrefs = { width: number };
+type PanePrefsFile = Static<typeof PanePrefsSchema>;
+type PanePrefs = { width: number };
 
 export const DEFAULT_PANE_PREFS: PanePrefs = {
   width: DEFAULT_PANE_WIDTH,
 };
-export const PREFS_DEBOUNCE_MS = 200;
+const PREFS_DEBOUNCE_MS = 200;
 
 export function prefsPath(agentDir: string): string {
   return join(agentDir, "choco-pi", "diff-pane.json");

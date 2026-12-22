@@ -124,7 +124,7 @@ export const REVIEW_CHROME_ROWS = 5;
 export const REVIEW_CHAT_SPLIT_MIN_WIDTH = 120;
 export const COLLAPSED_TOOL_RENDER_WIDTH = 512;
 
-export type ReviewViewHeights = {
+type ReviewViewHeights = {
   bodyHeight: number;
   overlayMaxHeight: "100%";
   reservedRows: number;
@@ -240,7 +240,7 @@ export function reviewEditorTheme(theme: Theme): EditorTheme {
   };
 }
 
-export function wrapPlainText(text: string, width: number): string[] {
+function wrapPlainText(text: string, width: number): string[] {
   if (width <= 0) return [""];
   const sourceLines = text.split("\n");
   const wrapped: string[] = [];

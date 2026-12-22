@@ -1,7 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { DiffSource, DiffStore } from "../../lib/changes/git/model.ts";
+import type { DiffSource } from "../../lib/changes/git/model.ts";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
-import { createTurnCheckpointProvider } from "../core/checkpoints.ts";
 import { isStaleContextError } from "../../lib/lifecycle.ts";
 import {
   DEFAULT_DIFF_PANE_DEFAULT,
@@ -14,8 +13,6 @@ import { sourceLabel, type PaneColor } from "./format.ts";
 import { createPrefsStore, DEFAULT_PANE_PREFS, prefsPath, type PrefsStore } from "./prefs.ts";
 import { appendToEditor } from "../../lib/changes/references.ts";
 import { type Session, type DiffPaneController, SESSION_SOURCE } from "./pane-state.ts";
-import { refreshChangeTimes, reloadComments } from "./recorded-sync.ts";
-import { followTurn } from "./checkpoint-nav.ts";
 
 export function prefs(pane: DiffPaneController): PrefsStore {
   pane.prefsStore ??= createPrefsStore(
@@ -108,37 +105,6 @@ export function sessionHasBaseline(pane: DiffPaneController, session: Session): 
   }
 }
 
-export function ensureStore(pane: DiffPaneController, session: Session): DiffStore {
-  if (session.store) return session.store;
-  const ctx = session.ctx;
-  const listTurns = pane.deps.listTurns;
-  const baseline = pane.deps.sessionBaseline;
-  const checkpoints = listTurns
-    ? createTurnCheckpointProvider(() => listTurns(ctx), baseline ? () => baseline(ctx) : undefined)
-    : undefined;
-  const store = pane.deps.createStore(ctx.cwd, checkpoints, session.source);
-  session.store = store;
-  session.unsubscribeStore = store.subscribe((update) => {
-    if (!session.alive) return;
-    const generation = session.sourceGeneration;
-    followTurn(pane, session);
-    const state = generation === session.sourceGeneration ? update : store.getState();
-    session.view?.setState(state);
-    if (
-      state.kind === "ready" &&
-      state.snapshot.revision !== session.timesRevision &&
-      (session.recorded?.findings.length ?? 0) > 0
-    ) {
-      void refreshChangeTimes(pane, session);
-    }
-    if (state.kind === "ready" && state.snapshot.revision !== session.commentsRevision) {
-      void reloadComments(pane, session);
-    }
-    session.host?.requestRender();
-  });
-  return store;
-}
-
 export function say(
   pane: DiffPaneController,
   session: Session,
@@ -182,7 +148,7 @@ export function reportFailure(
   }
 }
 
-export function returnToEditor(pane: DiffPaneController, session: Session): void {
+function returnToEditor(pane: DiffPaneController, session: Session): void {
   if (session.host?.isFocused()) session.host.unfocus();
 }
 

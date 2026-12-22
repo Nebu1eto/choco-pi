@@ -337,7 +337,7 @@ function sourceLabel(tool: ToolInfo): string {
   return tool.sourceInfo.source === "builtin" ? "Pi" : tool.sourceInfo.source.replace(/^npm:/, "");
 }
 
-export type ContextReportContext = Pick<
+type ContextReportContext = Pick<
   ExtensionContext,
   "cwd" | "model" | "getContextUsage" | "getSystemPrompt" | "sessionManager"
 >;

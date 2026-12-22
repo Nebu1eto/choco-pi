@@ -21,12 +21,12 @@ function splitTruncation(value: string): { body: string; suffix: string } {
     : { body: value, suffix: "" };
 }
 
-export function markdownText(value: string): string {
+function markdownText(value: string): string {
   const { body, suffix } = splitTruncation(value);
   return `${escapedText(body)}${suffix}`;
 }
 
-export function markdownName(value: string): string {
+function markdownName(value: string): string {
   const { body, suffix } = splitTruncation(value);
   return `${nameSpan(body)}${suffix}`;
 }

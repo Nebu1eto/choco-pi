@@ -13,13 +13,13 @@ import { sessionsRoots } from "../stats/report.ts";
 
 export { closeOpenDialogs, registerDialogClose } from "./dialog-registry.ts";
 
-export type ToolInventory = Pick<ExtensionAPI, "getAllTools" | "getActiveTools"> &
+type ToolInventory = Pick<ExtensionAPI, "getAllTools" | "getActiveTools"> &
   Partial<Pick<ExtensionAPI, "getMcpServers" | "getSettings">>;
 
 const TOOL_INVENTORY_KEY: unique symbol = Symbol.for("choco-pi.status.tool-inventory");
 const CACHE_WARMING_SOURCE_KEY: unique symbol = Symbol.for("choco-pi.status.cache-warming-source");
 
-export type CacheWarmingSource = {
+type CacheWarmingSource = {
   readonly session: Pick<AgentSession, "cacheWarmingStatus">;
   readonly settingsManager: { getCacheWarmingMode(): CacheWarmingMode };
 };
@@ -82,7 +82,7 @@ export function registeredMcpNames(): string[] {
   );
 }
 
-export type PromptOptionsSource = { sessionId: string; read: () => BuildSystemPromptOptions };
+type PromptOptionsSource = { sessionId: string; read: () => BuildSystemPromptOptions };
 let latestPromptOptions: PromptOptionsSource | undefined;
 
 export function getLatestPromptOptions(): PromptOptionsSource | undefined {

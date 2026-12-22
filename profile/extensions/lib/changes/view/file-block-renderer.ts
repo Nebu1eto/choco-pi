@@ -23,7 +23,7 @@ import {
   type PlacedItem,
 } from "./items.ts";
 import { bodyNotice, fileRow, type RowBadge } from "./rows.ts";
-import { noteStatus, type DiffNote } from "../notes.ts";
+import type { DiffNote } from "../notes.ts";
 import { isSensitiveFile } from "../sensitive.ts";
 import type { RuntimeValue } from "../../runtime-values.ts";
 import { selectedLineIndexes, type CursorRow } from "./line-cursor.ts";
@@ -783,10 +783,5 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     const loaded = this.bodies.get(path);
     if (!loaded) return undefined;
     return loaded.body.kind === "text" ? loaded.body.file.hunks : [];
-  }
-
-  statusOf(note: DiffNote) {
-    const listed = this.files().some((file) => file.path === note.path);
-    return noteStatus(note, listed, this.loadedHunks(note.path));
   }
 }

@@ -34,7 +34,7 @@ export function copySelection(ctx: ReviewContext, target: AskTarget): void {
   });
 }
 
-export function seedFolds(ctx: ReviewContext): void {
+function seedFolds(ctx: ReviewContext): void {
   const reviewed = new Set(ctx.record.cursor.reviewedHunkIds);
   const collapsed = new Set(
     ctx.assessments.hunks.filter((hunk) => hunk.collapsed).map((hunk) => hunk.hunkId),
@@ -117,7 +117,7 @@ export async function search(ctx: ReviewContext): Promise<void> {
   if (found?.matches.length === 0) notify(ctx, `No changed line contains “${query}”.`, "info");
 }
 
-export function editorLine(ctx: ReviewContext): number {
+function editorLine(ctx: ReviewContext): number {
   const position = ctx.changes.commentPosition();
   if (position) return position.line;
   const current = ctx.changes.currentHunk();
@@ -206,7 +206,7 @@ export async function refresh(ctx: ReviewContext, reason: "manual" | "tool"): Pr
   }
 }
 
-export function followComparison(ctx: ReviewContext): void {
+function followComparison(ctx: ReviewContext): void {
   dropMovedContext(ctx);
   followComments(ctx);
   restoreCommentContext(ctx);

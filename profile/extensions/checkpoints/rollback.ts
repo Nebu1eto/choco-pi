@@ -10,7 +10,7 @@ export type RollbackHost = Pick<ExtensionCommandContext, "cwd" | "navigateTree">
   ui?: Pick<ExtensionUIContext, "notify">;
 };
 
-export type SnapshotRestorer = (
+type SnapshotRestorer = (
   cwd: string,
   target: GitSnapshot,
   safety: GitSnapshot,

@@ -34,7 +34,7 @@ function agentLines(text: string): string {
     .join("\n");
 }
 
-export type ReviewMarkdownOptions = {
+type ReviewMarkdownOptions = {
   hiddenPaths?: readonly string[];
 };
 

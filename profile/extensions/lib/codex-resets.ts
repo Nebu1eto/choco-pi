@@ -4,7 +4,7 @@ import { isRuntimeArray, isRuntimeRecord, isString } from "./runtime-values.ts";
 const RESET_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 export class CodexResetError extends Error {}
 
-export type CodexReset = { id: string; expiresAt: string };
+type CodexReset = { id: string; expiresAt: string };
 export type CodexResetClient = {
   accountId: string;
   list(): Promise<CodexReset[]>;

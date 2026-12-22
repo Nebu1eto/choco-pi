@@ -7,7 +7,7 @@ export type CallTokens = {
   cacheWrite: number;
 };
 
-export type CallCost = {
+type CallCost = {
   input: number;
   output: number;
   cacheRead: number;

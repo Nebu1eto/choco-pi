@@ -23,9 +23,9 @@ import type {
 export const USAGE_LIMIT_MESSAGE_TYPE = "choco-pi-usage-limit";
 export const RESUME_MESSAGE = "Usage window reset; continue the previous task.";
 
-export const SECOND_MS = 1_000;
+const SECOND_MS = 1_000;
 export const MINUTE_MS = 60 * SECOND_MS;
-export const HOUR_MS = 60 * MINUTE_MS;
+const HOUR_MS = 60 * MINUTE_MS;
 export const DEFAULT_CLOSE_MS = 30 * MINUTE_MS;
 export const RESET_MARGIN_MS = 30 * SECOND_MS;
 export const MAX_WAIT_MS = 24 * HOUR_MS;
@@ -40,7 +40,7 @@ export const LOCAL_ACCOUNT_PROVIDERS: ReadonlySet<string> = new Set(["openai-cod
 
 export type TimerHandle = { cancel(): void };
 
-export type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
 export type UsageLimitModel = { readonly provider: string; readonly id: string };
 

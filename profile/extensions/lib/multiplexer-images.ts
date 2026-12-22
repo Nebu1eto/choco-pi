@@ -8,11 +8,11 @@ export type ImageEnvironment = {
   readonly TERM?: string;
 };
 
-export type Multiplexer = "zellij" | "tmux" | "screen";
+type Multiplexer = "zellij" | "tmux" | "screen";
 
 export type ZellijVersion = readonly [number, number, number] | null;
 
-export const ZELLIJ_KITTY_MIN_VERSION: readonly [number, number, number] = [0, 45, 0];
+const ZELLIJ_KITTY_MIN_VERSION: readonly [number, number, number] = [0, 45, 0];
 
 export function parseZellijVersion(raw: string | undefined): ZellijVersion {
   const match = raw?.match(/(\d+)\.(\d+)\.(\d+)/);
@@ -28,11 +28,11 @@ function atLeast(version: ZellijVersion, minimum: readonly [number, number, numb
   return true;
 }
 
-export type ImageProtocolPreference =
+type ImageProtocolPreference =
   | { readonly kind: "auto" }
   | { readonly kind: "force"; readonly protocol: ImageProtocol };
 
-export const IMAGE_PROTOCOL_ENV = "CHOCO_PI_IMAGE_PROTOCOL";
+const IMAGE_PROTOCOL_ENV = "CHOCO_PI_IMAGE_PROTOCOL";
 
 export function detectMultiplexer(env: ImageEnvironment): Multiplexer | null {
   if (env.ZELLIJ !== undefined || env.ZELLIJ_SESSION_NAME !== undefined) return "zellij";
@@ -42,7 +42,7 @@ export function detectMultiplexer(env: ImageEnvironment): Multiplexer | null {
   return null;
 }
 
-export function carriesImageProtocol(
+function carriesImageProtocol(
   multiplexer: Multiplexer | null,
   protocol: ImageProtocol,
   zellijVersion: ZellijVersion = null,

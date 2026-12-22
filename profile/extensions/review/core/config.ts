@@ -13,18 +13,16 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_HIGHLIGHT } from "../../lib/changes/render/highlight.ts";
 import type { EditorConfig, ResolvedReviewConfig, ReviewConfig } from "./types.ts";
 
-export { DEFAULT_HIGHLIGHT };
-
-export const REVIEW_CONFIG_FILE = "review.json";
+const REVIEW_CONFIG_FILE = "review.json";
 
 export const DEFAULT_EDITOR: EditorConfig = {
   command: ["zed", "--wait", "{path}:{line}"],
   mode: "gui",
 };
 
-export type ReviewConfigEnv = Record<string, string | undefined>;
+type ReviewConfigEnv = Record<string, string | undefined>;
 
-export type EditorAvailabilityProbe = (command: string) => Promise<boolean>;
+type EditorAvailabilityProbe = (command: string) => Promise<boolean>;
 
 async function executableOnPath(command: string): Promise<boolean> {
   const dirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
@@ -37,10 +35,10 @@ async function executableOnPath(command: string): Promise<boolean> {
   return false;
 }
 
-export const defaultEditorAvailabilityProbe: EditorAvailabilityProbe = (command) =>
+const defaultEditorAvailabilityProbe: EditorAvailabilityProbe = (command) =>
   executableOnPath(command);
 
-export type LoadReviewConfigOptions = {
+type LoadReviewConfigOptions = {
   cwd: string;
   agentDir?: string;
   env?: ReviewConfigEnv;
@@ -95,7 +93,7 @@ function editorField(value: JsonData | undefined, source: string): EditorConfig 
   return { command, mode: editor.mode };
 }
 
-export function parseReviewConfig(content: string, source: string): ReviewConfig {
+function parseReviewConfig(content: string, source: string): ReviewConfig {
   let parsed: JsonData;
   try {
     parsed = parseJsonValue(content);
@@ -140,7 +138,7 @@ export async function resolveEditor(
   return { command: [...DEFAULT_EDITOR.command], mode: DEFAULT_EDITOR.mode };
 }
 
-export async function resolveReviewConfig(
+async function resolveReviewConfig(
   config: ReviewConfig,
   env: ReviewConfigEnv,
   isEditorAvailable: EditorAvailabilityProbe = defaultEditorAvailabilityProbe,

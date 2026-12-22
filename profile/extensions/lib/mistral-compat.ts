@@ -7,7 +7,7 @@ import {
 import { isMistralTarget } from "@choco-pi/shared/mistral-model";
 import { isString } from "@choco-pi/shared/runtime-values";
 
-export const MISTRAL_OVERFLOW_PATTERN =
+const MISTRAL_OVERFLOW_PATTERN =
   /invalid_request_prompt_too_long|\bprompt \d+ > \d+ maximum context length/i;
 
 export const OVERFLOW_PREFIX = "context_length_exceeded: ";
@@ -60,7 +60,7 @@ function missingToolHint(name: string, activeTools: readonly string[]): string {
   );
 }
 
-export interface ToolHintContext {
+interface ToolHintContext {
   readonly activeTools: readonly string[];
   readonly producer: AssistantMessage | undefined;
 }

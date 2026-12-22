@@ -1,6 +1,6 @@
-export const PREFIX_LOCK_SYMBOL = Symbol.for("choco-pi.prefix.locked");
+const PREFIX_LOCK_SYMBOL = Symbol.for("choco-pi.prefix.locked");
 
-export interface PrefixLock {
+interface PrefixLock {
   isLocked: () => boolean;
 }
 

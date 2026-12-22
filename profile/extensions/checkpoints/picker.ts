@@ -10,7 +10,7 @@ import type { TurnTimelineItem } from "./turns.ts";
 
 export type TurnAction = "rewind" | "rollback" | "fork";
 
-export type PickerKey =
+type PickerKey =
   | { kind: "move"; delta: number }
   | { kind: "jump"; position: "first" | "last" }
   | { kind: "act"; action: TurnAction }
@@ -86,7 +86,7 @@ export function resolvePickerKey(data: string): PickerKey | undefined {
   }
 }
 
-export function changeSummaryText(changes: ChangeSummary | undefined, theme: Theme): string {
+function changeSummaryText(changes: ChangeSummary | undefined, theme: Theme): string {
   if (!changes) return theme.fg("dim", "No checkpoint");
   if (changes.files === 0) return theme.fg("dim", "No code changes");
   return [
@@ -96,7 +96,7 @@ export function changeSummaryText(changes: ChangeSummary | undefined, theme: The
   ].join(" ");
 }
 
-export type PickerView = {
+type PickerView = {
   mode: PickerMode;
   items: readonly TurnTimelineItem[];
   selectedIndex: number;

@@ -176,10 +176,7 @@ export function normalizeClaudeUsage(payload: RuntimeValue, profile?: RuntimeVal
   };
 }
 
-export async function claudeProfile(
-  token: string,
-  cache: UsageCache = usageCache,
-): Promise<RuntimeValue> {
+async function claudeProfile(token: string, cache: UsageCache = usageCache): Promise<RuntimeValue> {
   try {
     const result = await cache.request(
       "anthropic:profile",
@@ -192,7 +189,7 @@ export async function claudeProfile(
   }
 }
 
-export async function readClaudeUsage(
+async function readClaudeUsage(
   token: string,
   cache: UsageCache = usageCache,
 ): Promise<ProviderUsage> {
@@ -207,7 +204,7 @@ export async function readClaudeUsage(
   return withCacheNote(normalizeClaudeUsage(usage.payload, profile), usage);
 }
 
-export async function claudeUsage(
+async function claudeUsage(
   ctx: ExtensionContext,
   cache: UsageCache,
 ): Promise<ProviderUsage | undefined> {

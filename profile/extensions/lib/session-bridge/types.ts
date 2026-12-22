@@ -18,7 +18,7 @@ import {
 import type { SessionDeliveryTracker } from "../session-communication.ts";
 import type { SubmittedMailboxClaim } from "../session-mailbox-delivery.ts";
 
-export const MAILBOX_DIRECTORY = join(BRIDGE_DIRECTORY, "mailboxes");
+const MAILBOX_DIRECTORY = join(BRIDGE_DIRECTORY, "mailboxes");
 export const MAILBOX_FALLBACK_INTERVAL_MS = 5_000;
 export const WAIT_POLL_INTERVAL_MS = 250;
 export const MAILBOX_LOCK_STALE_MS = 10_000;
@@ -52,13 +52,13 @@ export type MailboxMessage = {
   createdAt: string;
 };
 
-export type HeldMailboxMessage = {
+type HeldMailboxMessage = {
   message: MailboxMessage;
   claimedPath: string;
   sourcePath: string;
 };
 
-export type StartupAdmission = {
+type StartupAdmission = {
   started: Promise<void>;
   release(): void;
 };
@@ -72,7 +72,7 @@ export type ManagedSession = {
   unsubscribe?: () => void;
 };
 
-export type BridgeState = {
+type BridgeState = {
   runtimes: Map<string, ManagedSession>;
 };
 
@@ -107,7 +107,7 @@ export type DeliveryStage =
   | "heartbeat"
   | "watch";
 
-export type DeliveryErrorDetails = {
+type DeliveryErrorDetails = {
   stage: DeliveryStage;
   errorName: string;
   code: string | null;

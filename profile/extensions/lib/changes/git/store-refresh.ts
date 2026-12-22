@@ -14,7 +14,7 @@ import {
 
 export type RefreshMode = "full" | "probe";
 
-export type Run = {
+type Run = {
   id: number;
   generation: number;
   mode: RefreshMode;
@@ -22,7 +22,7 @@ export type Run = {
   waiters: Array<() => void>;
 };
 
-export type Applied = {
+type Applied = {
   snapshot: DiffSnapshot;
   compareBase: string;
   compareHead?: string;
@@ -85,7 +85,7 @@ export function comparisonOf(target: { compareBase: string; compareHead?: string
   return JSON.stringify([target.compareBase, target.compareHead ?? null]);
 }
 
-export function setState(core: StoreCore, next: DiffStoreState): void {
+function setState(core: StoreCore, next: DiffStoreState): void {
   core.state = next;
   for (const listener of Array.from(core.listeners)) {
     try {

@@ -49,7 +49,7 @@ export function createChatCommands(ctx: ReviewSession): SlashCommand[] {
   ];
 }
 
-export function refreshChatCommands(ctx: ReviewContext): void {
+function refreshChatCommands(ctx: ReviewContext): void {
   if (!ctx.chat) return;
   const known = new Set(ctx.chatCommands.map((command) => command.name));
   for (const info of ctx.chat.commands()) {
@@ -63,7 +63,7 @@ export function refreshChatCommands(ctx: ReviewContext): void {
   ctx.tui.requestRender();
 }
 
-export function watchToolCalls(ctx: ReviewContext): void {
+function watchToolCalls(ctx: ReviewContext): void {
   const current = ctx.chat;
   if (!current || ctx.closed) return;
   let finished = false;
@@ -104,7 +104,7 @@ export function openChat(ctx: ReviewContext): void {
   }
 }
 
-export function chatContext(ctx: ReviewContext): ReviewChatContext | undefined {
+function chatContext(ctx: ReviewContext): ReviewChatContext | undefined {
   const position = ctx.changes.commentPosition();
   const current = ctx.changes.currentDisplayHunk();
   const focused = current?.hunk.lines[ctx.changes.cursorLine ?? -1];
@@ -126,7 +126,7 @@ export function closeChat(ctx: ReviewContext): void {
   setFocus(ctx, "review");
 }
 
-export async function handleChatCommand(
+async function handleChatCommand(
   ctx: ReviewContext,
   kind: "model" | "effort" | "reload",
   argument: string,

@@ -14,7 +14,7 @@ export function bodyNote(
   return truncateToWidth(`${BODY_INDENT}${styler.fg(color, text)}`, width, "…");
 }
 
-export type RowSpan = { start: number; end: number };
+type RowSpan = { start: number; end: number };
 
 export type HunkRows = { lines: string[]; mapped: boolean; lineSpans?: readonly RowSpan[] };
 
@@ -42,8 +42,6 @@ export function renderHunkRows<File extends { hunks: readonly DiffHunk[] }>(
     return { lines, mapped: lines.length === 1 + hunk.lines.length };
   });
 }
-
-export { splitRowPairs };
 
 type SplitLayout = { rows: number; rowOfLine: Int32Array };
 
@@ -100,7 +98,7 @@ export function hunkLineRowSpan(
   return row === undefined ? undefined : { start: row, end: row + 1 };
 }
 
-export type AnnotationPlace = "header" | "end" | { afterLine: number };
+type AnnotationPlace = "header" | "end" | { afterLine: number };
 
 export type BodyAnnotation = { hunkId: string; place: AnnotationPlace; lines: string[] };
 
@@ -117,7 +115,7 @@ export type BodyBlockInput = {
   annotations?: readonly BodyAnnotation[];
 };
 
-export type BodyBlock = {
+type BodyBlock = {
   lines: string[];
   hunkStart: Map<string, number>;
   rowOfLine(hunkId: string, lineIndex: number): number | undefined;

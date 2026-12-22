@@ -1,7 +1,7 @@
 import type { TUI } from "@earendil-works/pi-tui";
 import { isFunction } from "./runtime-values.ts";
 
-export const ESC = "\u001b";
+const ESC = "\u001b";
 export const MOUSE_WINDOW_MS = 300;
 export const HOLD_MS = 50;
 
@@ -20,11 +20,11 @@ export function isMouseReport(data: string): boolean {
   return match?.[0].length === data.length - 1;
 }
 
-export type InputDecision = { consume: true } | { data: string } | undefined;
+type InputDecision = { consume: true } | { data: string } | undefined;
 
-export type Cancel = () => void;
+type Cancel = () => void;
 
-export interface GuardHost {
+interface GuardHost {
   now(): number;
   replay(data: string): void;
   after(ms: number, run: () => void): Cancel;
@@ -75,10 +75,6 @@ export class MouseEscapeGuard {
     this.endHold();
     this.settle(hold.tail);
     return this.handleFree(data);
-  }
-
-  isHolding(): boolean {
-    return this.hold !== undefined;
   }
 
   dispose(): void {

@@ -16,7 +16,7 @@ const BORDER_IDLE = "\u001b[2m│\u001b[22m";
 const BORDER_ACTIVE = "\u001b[1m┃\u001b[22m";
 const MIN_OVERLAY_ROWS = 3;
 
-export function transcriptRows(tui: PaneTui): number {
+function transcriptRows(tui: PaneTui): number {
   const columns = tui.terminal.columns;
   let dock = 0;
   for (const child of tui.children.slice(1)) dock += child.render(columns).length;

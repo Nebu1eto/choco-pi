@@ -11,7 +11,7 @@ const FIRST_TOKEN_EVENTS: ReadonlySet<string> = new Set([
   "toolcall_delta",
 ]);
 
-export type TimingEntry = {
+type TimingEntry = {
   v: 1;
   at: number;
   provider: string;

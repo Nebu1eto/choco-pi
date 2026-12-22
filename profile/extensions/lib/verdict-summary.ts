@@ -1,6 +1,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { sanitizeTerminalText } from "./changes/terminal-text.ts";
 import {
+  fencedBlocks,
   parseReviewBlock,
   parseVerdictBlock,
   REVIEW_INFO,
@@ -13,7 +14,7 @@ import {
 
 export type SummaryTone = "error" | "warning" | "success" | "muted" | "normal";
 
-export interface SummaryEntry {
+interface SummaryEntry {
   label: string;
   location?: string;
   text?: string;
@@ -34,7 +35,7 @@ export interface SummaryLine {
   role: "headline" | "entry" | "footer" | "notice";
 }
 
-export type BlockNotice = { info: string; reason: string };
+type BlockNotice = { info: string; reason: string };
 
 export type VerdictTextAnalysis =
   | { state: "absent" }
@@ -42,7 +43,7 @@ export type VerdictTextAnalysis =
   | { state: "invalid"; notices: BlockNotice[] }
   | { state: "parsed"; blocks: ParsedBlockDisplay[] };
 
-export interface ParsedBlockDisplay {
+interface ParsedBlockDisplay {
   summary: VerdictSummary;
   startLine: number;
   endLine: number;
@@ -50,8 +51,6 @@ export interface ParsedBlockDisplay {
 
 export const MAX_ANALYZED_CHARS = 256 * 1024;
 const MENTION = /choco-pi-(?:review|verdict)/i;
-const OPENING_FENCE = /^ {0,3}(\x60{3,}|~{3,})(.*)$/;
-const CLOSING_FENCE = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/;
 const STRUCTURED: readonly string[] = [REVIEW_INFO, VERDICT_INFO];
 const SEVERITY_ORDER: readonly ReviewFinding["severity"][] = ["critical", "high", "medium", "low"];
 const DIGEST_CHARS = 24;
@@ -60,41 +59,6 @@ export function messageLines(text: string): string[] {
   return (text.startsWith("\uFEFF") ? text.slice(1) : text)
     .split("\n")
     .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-}
-
-type Fence = { info: string; closed: boolean; startLine: number; endLine: number };
-
-function topLevelFences(lines: string[]): Fence[] {
-  const fences: Fence[] = [];
-  let open: { fence: string; info: string; startLine: number } | undefined;
-  for (const [index, line] of lines.entries()) {
-    if (open) {
-      const closing = CLOSING_FENCE.exec(line);
-      if (
-        closing &&
-        closing[1].startsWith(open.fence[0]) &&
-        closing[1].length >= open.fence.length
-      ) {
-        fences.push({ info: open.info, closed: true, startLine: open.startLine, endLine: index });
-        open = undefined;
-      }
-      continue;
-    }
-    const opening = OPENING_FENCE.exec(line);
-    if (!opening) continue;
-    const info = opening[2].trim();
-    if (opening[1].startsWith("\x60") && info.includes("\x60")) continue;
-    open = { fence: opening[1], info, startLine: index };
-  }
-  if (open) {
-    fences.push({
-      info: open.info,
-      closed: false,
-      startLine: open.startLine,
-      endLine: lines.length - 1,
-    });
-  }
-  return fences;
 }
 
 function plural(count: number, noun: string): string {
@@ -279,7 +243,7 @@ export function summarizeVerdict(block: VerdictBlock): VerdictSummary {
 export function analyzeVerdictText(text: string): VerdictTextAnalysis {
   if (text.length > MAX_ANALYZED_CHARS || !MENTION.test(text)) return { state: "absent" };
   const lines = messageLines(text);
-  const fences = topLevelFences(lines);
+  const fences = fencedBlocks(lines);
   if (fences.some((fence) => !fence.closed && STRUCTURED.includes(fence.info))) {
     return { state: "unterminated" };
   }
@@ -306,7 +270,7 @@ export function analyzeVerdictText(text: string): VerdictTextAnalysis {
   return { state: "parsed", blocks };
 }
 
-export function noticeText(notice: BlockNotice): string {
+function noticeText(notice: BlockNotice): string {
   return "Invalid " + notice.info + " block, not summarised: " + notice.reason;
 }
 
@@ -386,7 +350,7 @@ export function entryText(entry: SummaryEntry): string {
     .join(" \u00b7 ");
 }
 
-export interface LayoutOptions {
+interface LayoutOptions {
   maxEntries?: number;
 }
 
@@ -425,7 +389,7 @@ export function layoutNotice(notice: BlockNotice, width: number): SummaryLine[] 
   }));
 }
 
-export function escapeMarkdownInline(text: string): string {
+function escapeMarkdownInline(text: string): string {
   return text.replace(/[!-'*-/:-@\\\]-\x60{-~]/g, (character) => "\\" + character);
 }
 

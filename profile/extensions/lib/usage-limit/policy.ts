@@ -69,7 +69,7 @@ function closedKey(providerKey: string, accountId: string, scope?: UsageLimitSco
 
 type ClosedAccount = { until: number; closedAt: number; scope?: UsageLimitScope };
 
-export type RecheckTarget =
+type RecheckTarget =
   | { kind: "closure"; scope?: UsageLimitScope }
   | { kind: "model"; modelId: string };
 
@@ -80,7 +80,7 @@ function exhaustedDetail(windows: readonly ExhaustedWindow[]): string {
     : "live usage shows the quota exhausted";
 }
 
-export function recheckReading(
+function recheckReading(
   reading: QuotaReading | undefined,
   closedAt: number,
   now: number,

@@ -297,6 +297,10 @@ test("agent parse records: build, write, read, and reject bad files", async (con
     listing.invalid.map((entry) => entry.file),
     ["agent-3.json", "agent-4.json", "agent-5.json"],
   );
+  const [unparsed, malformed, renamed] = listing.invalid.map((entry) => entry.reason);
+  assert.match(unparsed ?? "", /requires verdict or review/);
+  assert.match(malformed ?? "", /not valid JSON/);
+  assert.match(renamed ?? "", /agentId does not match the file name/);
 
   assert.throws(() => agentRecordPath(dir, "../escape"), /safe file name/);
   await assert.rejects(

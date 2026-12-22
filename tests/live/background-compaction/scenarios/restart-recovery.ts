@@ -2,51 +2,18 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { arr, int, nullable, obj, oneOf, str, type Static } from "@earendil-works/pi-schema";
 import { matches } from "../schema-check.ts";
 import type { CheckEvidence, Observation } from "../checks.ts";
 import { WORKTREE } from "../profile.ts";
+import {
+  PHASE_RECORD,
+  PhaseResultSchema,
+  RESTART_SETTINGS,
+  WORKER_CHECKS,
+  type PhaseResult,
+  type RestartPhase,
+} from "./restart-recovery-contract.ts";
 import { evidence, type Host, type Scenario } from "./types.ts";
-
-export const RESTART_SETTINGS = { enabled: true, text: true, minReductionTokens: 0 };
-export const RESTART_PHASES = ["persist", "recover", "reload"] as const;
-export type RestartPhase = (typeof RESTART_PHASES)[number];
-export const WORKER_CHECKS = ["post-adoption-transport", "kept-suffix-exact"] as const;
-export const PHASE_RECORD = "restart-phase";
-
-export const PhaseUsageSchema = nullable(
-  obj(
-    {
-      requests: int(),
-      inputTokens: int(),
-      outputTokens: int(),
-      unreported: int(),
-    },
-    { open: true },
-  ),
-);
-
-const PhaseResultSchema = obj(
-  {
-    phase: oneOf(["persist", "recover", "reload"]),
-    sessionFile: str(),
-    candidateIds: arr(str()),
-    coordinatorState: str(),
-    coordinatorReason: nullable(str()),
-    summaryDispatches: int(),
-    checkpointCandidateIds: arr(str()),
-    checks: obj(
-      {
-        "post-adoption-transport": str(),
-        "kept-suffix-exact": str(),
-      },
-      { open: true },
-    ),
-    usage: PhaseUsageSchema,
-  },
-  { open: true },
-);
-export type PhaseResult = Static<typeof PhaseResultSchema>;
 
 const WORKER = fileURLToPath(new URL("./restart-recovery-worker.ts", import.meta.url));
 

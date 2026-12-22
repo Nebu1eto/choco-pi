@@ -23,7 +23,12 @@ import {
   type ReviewViewResult,
 } from "../profile/extensions/review/ui/review-view.ts";
 import { unavailableZentuiLoader } from "./zentui-build.ts";
-import { makeTerminal, makeTui } from "./helpers/host-fixtures.ts";
+import {
+  makeTerminal,
+  makeTui,
+  PLAIN_BACKGROUND,
+  PLAIN_FOREGROUND,
+} from "./helpers/host-fixtures.ts";
 import { mountingCustom } from "./test-fixtures.ts";
 
 export function settle<T>(work: () => T): Promise<T> {
@@ -38,70 +43,6 @@ export const CONFIG: ResolvedReviewConfig = {
   editor: { command: ["true"], mode: "gui" },
   highlight: { enabled: false, maxFileBytes: 512_000, maxDiffLines: 20_000 },
   heuristics: { riskPatterns: [], collapsePatterns: [] },
-};
-
-type ThemeArguments = ConstructorParameters<typeof Theme>;
-
-const PLAIN_FOREGROUND: ThemeArguments[0] = {
-  accent: "",
-  border: "",
-  borderAccent: "",
-  borderMuted: "",
-  success: "",
-  error: "",
-  warning: "",
-  muted: "",
-  dim: "",
-  text: "",
-  thinkingText: "",
-  scrollbarTrack: "",
-  scrollbarThumb: "",
-  searchMatchText: "",
-  userMessageText: "",
-  customMessageText: "",
-  customMessageLabel: "",
-  toolTitle: "",
-  toolOutput: "",
-  mdHeading: "",
-  mdLink: "",
-  mdLinkUrl: "",
-  mdCode: "",
-  mdCodeBlock: "",
-  mdCodeBlockBorder: "",
-  mdQuote: "",
-  mdQuoteBorder: "",
-  mdHr: "",
-  mdListBullet: "",
-  toolDiffAdded: "",
-  toolDiffRemoved: "",
-  toolDiffContext: "",
-  syntaxComment: "",
-  syntaxKeyword: "",
-  syntaxFunction: "",
-  syntaxVariable: "",
-  syntaxString: "",
-  syntaxNumber: "",
-  syntaxType: "",
-  syntaxOperator: "",
-  syntaxPunctuation: "",
-  thinkingOff: "",
-  thinkingMinimal: "",
-  thinkingLow: "",
-  thinkingMedium: "",
-  thinkingHigh: "",
-  thinkingXhigh: "",
-  thinkingMax: "",
-  bashMode: "",
-};
-
-const PLAIN_BACKGROUND: ThemeArguments[1] = {
-  selectedBg: "",
-  searchMatchBg: "",
-  userMessageBg: "",
-  customMessageBg: "",
-  toolPendingBg: "",
-  toolSuccessBg: "",
-  toolErrorBg: "",
 };
 
 const unstyled = (text: string): string => text;

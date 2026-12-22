@@ -1,6 +1,6 @@
 import type { DiffLine } from "../types.ts";
 
-export type SplitRow = [left: number | undefined, right: number | undefined];
+type SplitRow = [left: number | undefined, right: number | undefined];
 
 export function splitRowPairs(lines: readonly Pick<DiffLine, "kind">[]): SplitRow[] {
   const rows: SplitRow[] = [];

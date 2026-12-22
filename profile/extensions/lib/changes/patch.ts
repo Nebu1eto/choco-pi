@@ -406,5 +406,3 @@ export function parseGitDiff(rawDiff: string, baseSha: string, headSha: string):
   }
   return notices.length > 0 ? { baseSha, headSha, files, notices } : { baseSha, headSha, files };
 }
-
-export const parseDiff = parseGitDiff;

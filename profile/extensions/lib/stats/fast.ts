@@ -2,7 +2,7 @@ import type { CallRecord } from "./records.ts";
 
 export type FastState = "on" | "off" | "unknown";
 
-export type PriceTier = {
+type PriceTier = {
   inputTokensAbove: number;
   input: number;
   output: number;
@@ -10,7 +10,7 @@ export type PriceTier = {
   cacheWrite: number;
 };
 
-export type PriceRates = {
+type PriceRates = {
   input: number;
   output: number;
   cacheRead: number;
@@ -40,7 +40,7 @@ const FAST_RATIO = 1.9;
 const LIST_RATIO = 1.6;
 const XAI_FAST_PRICE_MULTIPLIER = 2;
 
-export function supportsFast(provider: string): boolean {
+function supportsFast(provider: string): boolean {
   return FAST_PROVIDERS.has(provider);
 }
 

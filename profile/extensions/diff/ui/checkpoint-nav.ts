@@ -1,12 +1,6 @@
 import type { DefaultBaseChoice } from "../../lib/changes/git/default-base.ts";
 import type { DiffSource } from "../../lib/changes/git/model.ts";
-import { sourceKey } from "../../lib/changes/git/snapshot.ts";
-import {
-  chooseTurn,
-  turnOnlySource,
-  turnSource,
-  type TurnCheckpointInfo,
-} from "../core/checkpoints.ts";
+import { chooseTurn, turnSource } from "../core/checkpoints.ts";
 import { FALLBACK_BRANCH_BASE } from "./command.ts";
 import { sourceLabel } from "./format.ts";
 import {
@@ -15,34 +9,8 @@ import {
   type BranchChoice,
   SESSION_SOURCE,
 } from "./pane-state.ts";
-import { ensureStore, say, saySource } from "./pane-session.ts";
-import { userOpen } from "./host-binding.ts";
-
-export function applySource(pane: DiffPaneController, session: Session, source: DiffSource): void {
-  if (source.kind === "branch-base") session.branchBase = source.base;
-  session.source = source;
-  delete session.turnOnly;
-  session.sourceGeneration += 1;
-  const store = ensureStore(pane, session);
-  store.setSource(source);
-  if (session.view) {
-    session.view.source = source;
-    session.view.selectedHunk = undefined;
-  }
-}
-
-export function resetToSessionSource(pane: DiffPaneController, session: Session): void {
-  if (session.source.kind === "session") return;
-  applySource(pane, session, SESSION_SOURCE);
-}
-
-export function turnsOf(pane: DiffPaneController, session: Session): readonly TurnCheckpointInfo[] {
-  try {
-    return pane.deps.listTurns?.(session.ctx) ?? [];
-  } catch {
-    return [];
-  }
-}
+import { say, saySource } from "./pane-session.ts";
+import { applySource, showTurnOnly, turnsOf } from "./pane-store.ts";
 
 export async function branchSource(
   pane: DiffPaneController,
@@ -73,50 +41,6 @@ export async function branchSource(
   }
   session.branchBase = choice.base;
   return { kind: "found", source: { kind: "branch-base", base: choice.base } };
-}
-
-export async function showSource(
-  pane: DiffPaneController,
-  session: Session,
-  source: DiffSource,
-): Promise<void> {
-  applySource(pane, session, source);
-  if (session.host) {
-    saySource(pane, session, source);
-    return;
-  }
-  if (await userOpen(pane, session, { keepSource: true })) {
-    saySource(pane, session, source);
-    return;
-  }
-  if (session.alive) resetToSessionSource(pane, session);
-}
-
-export async function sourceBranch(
-  pane: DiffPaneController,
-  session: Session,
-  base: string | undefined,
-): Promise<void> {
-  const choice = await branchSource(pane, session, base);
-  if (choice.kind === "stale") return;
-  if (choice.kind === "none") {
-    say(pane, session, `${choice.message} The diff source is unchanged.`, "warning");
-    return;
-  }
-  await showSource(pane, session, choice.source);
-}
-
-export async function sourceTurn(
-  pane: DiffPaneController,
-  session: Session,
-  turn: number | undefined,
-): Promise<void> {
-  const choice = chooseTurn(turnsOf(pane, session), turn);
-  if (choice.kind === "none") {
-    say(pane, session, choice.message, "warning");
-    return;
-  }
-  await showSource(pane, session, turnSource(choice.turn));
 }
 
 export async function cycleSource(pane: DiffPaneController, session: Session): Promise<void> {
@@ -151,20 +75,6 @@ export async function cycleSource(pane: DiffPaneController, session: Session): P
   else saySource(pane, session, next);
 }
 
-export function showTurnOnly(
-  pane: DiffPaneController,
-  session: Session,
-  turns: readonly TurnCheckpointInfo[],
-  index: number,
-): boolean {
-  const turn = turns[index];
-  const source = turnOnlySource(turns, index);
-  if (!turn || !source) return false;
-  applySource(pane, session, source);
-  session.turnOnly = turn.turn;
-  return true;
-}
-
 export function stepTurn(pane: DiffPaneController, session: Session, delta: -1 | 1): void {
   const turns = turnsOf(pane, session);
   const shown =
@@ -196,21 +106,4 @@ export function stepTurn(pane: DiffPaneController, session: Session, delta: -1 |
     session,
     `Diff source: ${sourceLabel(session.source)}, ${index + 1} of ${turns.length} (← older, → newer).`,
   );
-}
-
-export function followTurn(pane: DiffPaneController, session: Session): void {
-  if (session.turnOnly === undefined) return;
-  const turns = turnsOf(pane, session);
-  const index = turns.findIndex((turn) => turn.turn === session.turnOnly);
-  const source = turnOnlySource(turns, index);
-  if (!source) {
-    applySource(pane, session, SESSION_SOURCE);
-    say(
-      pane,
-      session,
-      "The turn that was shown is not on this branch any more. Diff source: Session changes.",
-    );
-    return;
-  }
-  if (sourceKey(source) !== sourceKey(session.source)) showTurnOnly(pane, session, turns, index);
 }

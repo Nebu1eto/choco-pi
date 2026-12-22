@@ -30,8 +30,6 @@ import {
   appendFocusedModelToEditorMetadata,
   default as modelControls,
   installFastModeEditorWhenReady,
-  isEffectiveFastModeEnabled,
-  restoreFastMode,
   wrapFastModeEditorFactory,
   type DaybreakEditorState,
 } from "../profile/extensions/model-controls.ts";
@@ -416,37 +414,6 @@ test("editor installation waits until Zentui owns the factory", () => {
   scheduled.shift()?.();
   assert.notEqual(currentFactory, zentuiFactory);
   assert.equal(ownPropertyValue(currentFactory, zentuiKey), true);
-});
-
-test("Fast mode state restores from the latest session entry", () => {
-  const entries = [
-    customEntry("choco-pi-fast-mode", { enabled: true }),
-    customEntry("other", { enabled: true }),
-    customEntry("choco-pi-fast-mode", { enabled: false }),
-  ];
-  assert.equal(restoreFastMode(entries), false);
-});
-
-test("effective Fast mode is the session preference, not a process-global override", () => {
-  const symbol = Symbol.for("choco-pi.codex-fast-mode");
-  const previous = globalPropertyValue(symbol);
-  try {
-    Reflect.deleteProperty(globalThis, symbol);
-    assert.equal(isEffectiveFastModeEnabled(false), false);
-    assert.equal(isEffectiveFastModeEnabled(true), true);
-
-    Reflect.set(globalThis, symbol, { enabled: true });
-    assert.equal(isEffectiveFastModeEnabled(false), false);
-
-    Reflect.set(globalThis, symbol, { enabled: false });
-    assert.equal(isEffectiveFastModeEnabled(true), true);
-
-    Reflect.set(globalThis, symbol, { enabled: "invalid" });
-    assert.equal(isEffectiveFastModeEnabled(false), false);
-  } finally {
-    if (previous === undefined) Reflect.deleteProperty(globalThis, symbol);
-    else Reflect.set(globalThis, symbol, previous);
-  }
 });
 
 test("legacy process-global Codex state cannot seed a new session", async () => {

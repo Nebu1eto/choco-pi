@@ -190,12 +190,12 @@ async function readRepositoryRecords(
     .map(([, record]) => record);
 }
 
-export type ReviewListWarning = {
+type ReviewListWarning = {
   fileName: string;
   error: unknown;
 };
 
-export type ReviewStoreOptions = {
+type ReviewStoreOptions = {
   cleanup?: ReviewCleanupSession | false;
   beforeWrite?: (repositoryDirectory: string) => Promise<void>;
 };
@@ -287,7 +287,7 @@ export function createReviewStore(
   };
 }
 
-export type UnreviewedHunk = { path: string; hunk: DiffHunk };
+type UnreviewedHunk = { path: string; hunk: DiffHunk };
 
 export function unreviewedHunks(record: ReviewRecord, diff: DiffModel): UnreviewedHunk[] {
   const reviewed = new Set(record.cursor.reviewedHunkIds);

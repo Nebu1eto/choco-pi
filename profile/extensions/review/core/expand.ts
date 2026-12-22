@@ -4,14 +4,14 @@ import type { DiffFile, DiffHunk, DiffLine, DiffModel, ExecRunner } from "./type
 export const EXPANSION_STEP = 10;
 export const EXPANSION_LIMIT = 100;
 
-export type ExpansionEdge = "above" | "below";
+type ExpansionEdge = "above" | "below";
 
 export type HunkExpansion = {
   above: readonly DiffLine[];
   below: readonly DiffLine[];
 };
 
-export type ExpandHunkContextOptions = {
+type ExpandHunkContextOptions = {
   cwd: string;
   model: DiffModel;
   file: DiffFile;
@@ -22,12 +22,12 @@ export type ExpandHunkContextOptions = {
   runner?: ExecRunner;
 };
 
-export type ExpandHunkContextResult = {
+type ExpandHunkContextResult = {
   expansion: HunkExpansion;
   addedLines: number;
 };
 
-export function emptyHunkExpansion(): HunkExpansion {
+function emptyHunkExpansion(): HunkExpansion {
   return { above: [], below: [] };
 }
 

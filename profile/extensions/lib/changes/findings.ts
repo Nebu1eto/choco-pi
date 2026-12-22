@@ -12,9 +12,9 @@ import {
   type VerdictClaim,
 } from "../verdict-blocks.ts";
 
-export type ClaimOutcome = VerdictClaim["outcome"];
+type ClaimOutcome = VerdictClaim["outcome"];
 
-export type TaskRecords = {
+type TaskRecords = {
   workTask: string;
   records: AgentParseRecord[];
   invalid: Array<{ file: string; reason: string }>;
@@ -62,7 +62,7 @@ export const readRecords: RecordsReader = async (scratchDir) => {
   return read;
 };
 
-export type ReviewState =
+type ReviewState =
   | { kind: "unrecorded"; agentId: string; completedAt: number; reason: string }
   | {
       kind: "parsed";
@@ -73,7 +73,7 @@ export type ReviewState =
       candidates: number;
     };
 
-export type TaskSummary = {
+type TaskSummary = {
   workTask: string;
   review?: ReviewState;
   claims: ReadonlyMap<string, ClaimOutcome>;
@@ -214,7 +214,7 @@ export function reviewLine(summary: FindingsSummary): string | undefined {
 
 export type ReviewTone = "success" | "error" | "warning" | "muted";
 
-export type ReviewLabel = { text: string; tone: ReviewTone };
+type ReviewLabel = { text: string; tone: ReviewTone };
 
 export function reviewLabels(summary: FindingsSummary): ReviewLabel[] {
   const labels: ReviewLabel[] = [];

@@ -23,7 +23,7 @@ function crossing(verticalHeavy: boolean, horizontalHeavy: boolean): string {
   return "┼";
 }
 
-export type ChartOptions = {
+type ChartOptions = {
   rows: number;
   width: number;
   gutter: number;

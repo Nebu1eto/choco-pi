@@ -27,7 +27,7 @@ import type { ModelNameLookup } from "./names.ts";
 import type { CallRecord } from "./records.ts";
 import { billedRecords, scanSessions, type ScanCache, type ScanResult } from "./scan.ts";
 
-export type StatsView = {
+type StatsView = {
   period: Period;
   scope: Scope;
   expanded: boolean;
@@ -63,7 +63,7 @@ type ScanEntry = {
   ready: Map<string, StatsSnapshot>;
 };
 
-export type StatsCache = {
+type StatsCache = {
   ttlMs: number;
   clock: () => number;
   scan: (roots: readonly string[]) => Promise<ScanResult>;
@@ -100,7 +100,7 @@ export type StatsDataOptions = {
   cache?: StatsCache;
 };
 
-export type StatsBodyOptions = Omit<StatsDataOptions, "period" | "scope"> & {
+type StatsBodyOptions = Omit<StatsDataOptions, "period" | "scope"> & {
   view: StatsView;
   modelNames?: ModelNameLookup;
   style?: SessionInfoStyle;
@@ -123,7 +123,7 @@ export function sessionsRoots(
 
 const runFile = promisify(execFile);
 
-export async function projectDirsOf(cwd: string): Promise<string[]> {
+async function projectDirsOf(cwd: string): Promise<string[]> {
   const dirs = new Set([cwd]);
   try {
     const { stdout } = await runFile("git", ["worktree", "list", "--porcelain"], {
@@ -230,9 +230,9 @@ export function loadStatsSnapshot(options: StatsDataOptions): Promise<StatsSnaps
   return view;
 }
 
-export type StatsLayout = (width: number) => string;
+type StatsLayout = (width: number) => string;
 
-export type StatsLayoutOptions = {
+type StatsLayoutOptions = {
   expanded: boolean;
   section?: StatsSection;
   modelNames?: ModelNameLookup;
@@ -260,7 +260,7 @@ export function layoutStats(snapshot: StatsSnapshot, options: StatsLayoutOptions
   };
 }
 
-export async function statsLayout(options: StatsBodyOptions): Promise<StatsLayout> {
+async function statsLayout(options: StatsBodyOptions): Promise<StatsLayout> {
   const snapshot = await loadStatsSnapshot({
     ...options,
     period: options.view.period,
@@ -278,7 +278,7 @@ export async function statsBody(options: StatsBodyOptions): Promise<string> {
   return (await statsLayout(options))(STATS_DEFAULT_WIDTH);
 }
 
-export type StatsModelRegistry = {
+type StatsModelRegistry = {
   find(
     provider: string,
     modelId: string,

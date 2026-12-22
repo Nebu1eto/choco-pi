@@ -32,7 +32,7 @@ export type ReviewComment = {
   updatedAt: string;
 };
 
-export type ReviewCursorState = {
+type ReviewCursorState = {
   reviewedHunkIds: string[];
   lastHeadSha: string;
 };

@@ -6,18 +6,18 @@ import { isString, type RuntimeValue } from "../../lib/runtime-values.ts";
 
 export const REVIEW_RECORD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-export const REVIEW_CLEANUP_MAX_ENTRIES = 1000;
+const REVIEW_CLEANUP_MAX_ENTRIES = 1000;
 
-export const REVIEW_CLEANUP_MAX_LISTED = 10_000;
+const REVIEW_CLEANUP_MAX_LISTED = 10_000;
 
-export const REVIEW_RECORD_MAX_BYTES = 16 * 1024 * 1024;
+const REVIEW_RECORD_MAX_BYTES = 16 * 1024 * 1024;
 
 const REPOSITORY_DIRECTORY = /^[A-Za-z0-9._-]+-[0-9a-f]{64}$/;
 const RECORD_FILE = /^(?:session|session-turn|branch|pr)-[0-9a-f]{64}\.json$/;
 
-export type ReviewCleanupEntryKind = "file" | "directory" | "symlink" | "other";
+type ReviewCleanupEntryKind = "file" | "directory" | "symlink" | "other";
 
-export type ReviewCleanupEntry = {
+type ReviewCleanupEntry = {
   kind: ReviewCleanupEntryKind;
   dev: number;
   ino: number;
@@ -84,7 +84,7 @@ export type ReviewCleanupResult = {
   skippedBase?: "missing" | "symlink" | "not-directory" | "error";
 };
 
-export type ReviewRecordCheck = (text: string, repository: string, fileName: string) => boolean;
+type ReviewRecordCheck = (text: string, repository: string, fileName: string) => boolean;
 
 export type ReviewCleanupOptions = {
   baseDirectory: string;
@@ -524,7 +524,7 @@ export type ReviewCleanupSession = {
   watch?(repository: string): ReviewQuarantineWatch;
 };
 
-export type ReviewCleanupSessionOptions = {
+type ReviewCleanupSessionOptions = {
   isRecord: ReviewRecordCheck;
   now?: (() => number) | undefined;
   maxEntries?: number | undefined;

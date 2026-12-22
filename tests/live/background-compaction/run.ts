@@ -22,11 +22,8 @@ import {
   scenario as manualBackground,
 } from "./scenarios/manual-background-compaction.ts";
 import { PENDING_SCENARIOS } from "./scenarios/pending.ts";
-import {
-  PHASE_RECORD,
-  PhaseUsageSchema,
-  scenario as restart,
-} from "./scenarios/restart-recovery.ts";
+import { PHASE_RECORD, PhaseUsageSchema } from "./scenarios/restart-recovery-contract.ts";
+import { scenario as restart } from "./scenarios/restart-recovery.ts";
 import { scenario as textBoundary } from "./scenarios/text-boundary-adoption.ts";
 import { scenario as xaiNative } from "./scenarios/xai-native-adoption.ts";
 import { scenario as xaiForeground } from "./scenarios/xai-foreground-compaction.ts";

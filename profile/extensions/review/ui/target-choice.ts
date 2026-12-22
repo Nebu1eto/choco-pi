@@ -10,7 +10,7 @@ import {
   type TargetPickerHost,
 } from "./target-picker.ts";
 
-export type TargetChoiceContext = {
+type TargetChoiceContext = {
   cwd: string;
   sessionId: string;
   ui: TargetPickerHost & { notify(message: string, type?: "info" | "warning" | "error"): void };

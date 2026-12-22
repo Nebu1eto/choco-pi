@@ -12,20 +12,20 @@ const FallbackTierSchema = obj({
   next: opt(str()),
 });
 
-export const ModelFallbacksSchema = obj({
+const ModelFallbacksSchema = obj({
   tiers: map(FallbackTierSchema),
   preferWhenAvailable: opt(map(str())),
   lastResort: arr(str()),
 });
 
-export const ModelFallbacksOverrideSchema = obj({
+const ModelFallbacksOverrideSchema = obj({
   tiers: opt(map(FallbackTierSchema)),
   preferWhenAvailable: opt(map(str())),
   lastResort: opt(arr(str())),
 });
 
 export type ModelFallbacks = Static<typeof ModelFallbacksSchema>;
-export type ModelFallbacksOverride = Static<typeof ModelFallbacksOverrideSchema>;
+type ModelFallbacksOverride = Static<typeof ModelFallbacksOverrideSchema>;
 const isModelFallbacks = compile(ModelFallbacksSchema).check;
 const isModelFallbacksOverride = compile(ModelFallbacksOverrideSchema).check;
 
@@ -52,7 +52,7 @@ async function readJson(path: string): Promise<{ found: boolean; value: RuntimeV
   }
 }
 
-export function mergeModelFallbacks(
+function mergeModelFallbacks(
   base: ModelFallbacks,
   override: ModelFallbacksOverride,
 ): ModelFallbacks {
@@ -87,7 +87,7 @@ export async function loadModelFallbacks(
 
 type ModelRef = { provider: string; id: string };
 
-export function parseModelRef(ref: string): ModelRef | undefined {
+function parseModelRef(ref: string): ModelRef | undefined {
   const slash = ref.indexOf("/");
   if (slash <= 0 || slash === ref.length - 1) return undefined;
   return { provider: ref.slice(0, slash), id: ref.slice(slash + 1) };

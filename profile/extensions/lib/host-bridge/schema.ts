@@ -15,7 +15,7 @@ import { finiteNum } from "../finite-number.ts";
 export const HOST_BRIDGE_SCHEMA_VERSION = 1;
 export const HOST_BRIDGE_STATUS_KEY = "choco-pi.host-bridge";
 export const REPORT_STATUS_KEY = "choco-pi.report";
-export const HOST_BRIDGE_ENTRY_PREFIX = "choco-pi:host-bridge/";
+const HOST_BRIDGE_ENTRY_PREFIX = "choco-pi:host-bridge/";
 export const SUBAGENT_ENTRY_TYPE = `${HOST_BRIDGE_ENTRY_PREFIX}subagent`;
 export const SHELL_ENTRY_TYPE = `${HOST_BRIDGE_ENTRY_PREFIX}shell`;
 export const GOAL_ENTRY_TYPE = `${HOST_BRIDGE_ENTRY_PREFIX}goal`;
@@ -26,7 +26,7 @@ const NullableString = nullable(str());
 const NullableNumber = nullable(finiteNum());
 const SchemaVersion = lit(HOST_BRIDGE_SCHEMA_VERSION);
 
-export const SubagentEventSchema = oneOf([
+const SubagentEventSchema = oneOf([
   "created",
   "started",
   "completed",
@@ -38,14 +38,7 @@ export const SubagentEventSchema = oneOf([
 ]);
 export type SubagentEvent = Static<typeof SubagentEventSchema>;
 
-export const SubagentStatusSchema = oneOf([
-  "queued",
-  "running",
-  "completed",
-  "failed",
-  "stopped",
-  "lost",
-]);
+const SubagentStatusSchema = oneOf(["queued", "running", "completed", "failed", "stopped", "lost"]);
 export type SubagentStatus = Static<typeof SubagentStatusSchema>;
 
 export const SubagentAgentSchema = obj({
@@ -72,9 +65,8 @@ export const SubagentEntrySchema = obj({
   agent: SubagentAgentSchema,
   live: arr(str()),
 });
-export type SubagentEntry = Static<typeof SubagentEntrySchema>;
 
-export const ShellEventSchema = oneOf(["started", "exited", "stopped", "lost"]);
+const ShellEventSchema = oneOf(["started", "exited", "stopped", "lost"]);
 export type ShellEvent = Static<typeof ShellEventSchema>;
 
 const shellRecordProperties = {
@@ -99,10 +91,9 @@ export const ShellEntrySchema = obj({
   shell: ShellRecordSchema,
   live: arr(str()),
 });
-export type ShellEntry = Static<typeof ShellEntrySchema>;
 
-export const GoalStatusSchema = oneOf(["active", "paused", "complete"]);
-export const GoalPausedBySchema = nullable(oneOf(["user", "agent", "runtime"]));
+const GoalStatusSchema = oneOf(["active", "paused", "complete"]);
+const GoalPausedBySchema = nullable(oneOf(["user", "agent", "runtime"]));
 const GoalRevision = int({ minimum: 1 });
 
 export const GoalMirrorSchema = obj({
@@ -123,7 +114,7 @@ export const GoalEntrySchema = obj({
 });
 export type GoalEntry = Static<typeof GoalEntrySchema>;
 
-export const WorkflowEventSchema = oneOf(["created", "completed", "cancelled"]);
+const WorkflowEventSchema = oneOf(["created", "completed", "cancelled"]);
 
 export const WorkflowEntrySchema = obj({
   schema: SchemaVersion,
@@ -184,7 +175,7 @@ export const ShellLifecyclePayloadSchema = obj(shellRecordProperties, {
   open: true,
 });
 
-export const ThreadGoalSchema = obj(
+const ThreadGoalSchema = obj(
   {
     goalId: str(),
     objective: str(),
@@ -201,7 +192,6 @@ export const ThreadGoalSchema = obj(
   { open: true },
 );
 export const GoalChangedPayloadSchema = nullable(ThreadGoalSchema);
-export type GoalChangedPayload = Static<typeof GoalChangedPayloadSchema>;
 
 export const WorkflowPayloadSchema = obj(
   {
@@ -212,4 +202,3 @@ export const WorkflowPayloadSchema = obj(
   },
   { open: true },
 );
-export type WorkflowPayload = Static<typeof WorkflowPayloadSchema>;

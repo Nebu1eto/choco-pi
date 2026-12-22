@@ -57,7 +57,7 @@ export function mcpServerOf(toolName: string): string | undefined {
   return match?.[1];
 }
 
-export function mcpFeature(server: string): string {
+function mcpFeature(server: string): string {
   return `MCP: ${server}`;
 }
 

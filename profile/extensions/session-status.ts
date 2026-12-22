@@ -479,7 +479,8 @@ function configuredPackageCount(cwd: string): number {
     const raw = jsonObjectOf(readJsonFile(settingsPath));
     if (!raw || !isRuntimeArray(raw.packages)) continue;
     for (const entry of raw.packages) {
-      if (isString(entry)) names.add(normalizePackageKey(entry));
+      const source = isRuntimeRecord(entry) ? entry.source : entry;
+      if (isString(source)) names.add(normalizePackageKey(source));
     }
   }
   return names.size;

@@ -83,9 +83,7 @@ export function turnOnlySource(
     : { kind: "since-checkpoint", checkpointId: turn.tree, label, turnOnly: true };
 }
 
-export type TurnChoice =
-  | { kind: "found"; turn: TurnCheckpointInfo }
-  | { kind: "none"; message: string };
+type TurnChoice = { kind: "found"; turn: TurnCheckpointInfo } | { kind: "none"; message: string };
 
 export function chooseTurn(
   turns: readonly TurnCheckpointInfo[],

@@ -38,7 +38,7 @@ type SpeedFigures = {
   low: boolean;
 };
 
-export type SpeedTable = { lines: string[]; low: string; anyLow: boolean; anyFitted: boolean };
+type SpeedTable = { lines: string[]; low: string; anyLow: boolean; anyFitted: boolean };
 
 type SpeedColumns = {
   figures: SpeedFigures[];

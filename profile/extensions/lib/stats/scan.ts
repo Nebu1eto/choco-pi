@@ -49,7 +49,7 @@ export const TIMING_ENTRY_TYPE = "choco-pi:stats/timing";
 export const FAST_MODE_ENTRY_TYPE = "choco-pi-fast-mode";
 const SUBAGENT_USAGE_KIND = "subagent";
 
-export type SessionScan = {
+type SessionScan = {
   path: string;
   size: number;
   mtimeMs: number;
@@ -86,7 +86,7 @@ export type ScanResult = {
 const READ_CONCURRENCY = 8;
 const READ_CHUNK_BYTES = 1 << 20;
 
-export function timingKey(provider: string, model: string, at: number): string {
+function timingKey(provider: string, model: string, at: number): string {
   return `${provider}|${model}|${at}`;
 }
 
@@ -534,7 +534,7 @@ function applyEntry(scan: SessionScan, entry: JsonObject, line: string): boolean
   return true;
 }
 
-export function applyLines(scan: SessionScan, lines: readonly string[]): boolean {
+function applyLines(scan: SessionScan, lines: readonly string[]): boolean {
   for (const line of lines) {
     if (line.length === 0) continue;
     const entry = jsonObjectOf(parseEntry(scan, line));

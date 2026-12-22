@@ -58,7 +58,7 @@ function hunksFor(path: string, hunkLines: readonly string[]): DiffHunk[] | unde
   }));
 }
 
-export const UNPARSABLE_PATCH = "the patch git produced for this file could not be parsed";
+const UNPARSABLE_PATCH = "the patch git produced for this file could not be parsed";
 
 function sectionsBody(summary: FileSummary, sections: ReadonlyArray<readonly string[]>): BodyRead {
   const hunks: DiffHunk[] = [];

@@ -2,7 +2,7 @@ import { recordOf } from "../../lib/runtime-values.ts";
 import { spawn as nodeSpawn } from "node:child_process";
 import type { EditorConfig } from "./types.ts";
 
-export type EditorLocation = {
+type EditorLocation = {
   path: string;
   line: number;
   column?: number;
@@ -31,13 +31,13 @@ export type SpawnEditor = (
   options: EditorSpawnOptions,
 ) => SpawnedEditor;
 
-export type TuiLifecycle = {
+type TuiLifecycle = {
   stop(): void;
   start(): void;
   requestRender(force?: boolean): void;
 };
 
-export type ResolvedEditorCommand = {
+type ResolvedEditorCommand = {
   command: string;
   args: string[];
 };

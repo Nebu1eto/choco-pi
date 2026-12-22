@@ -12,7 +12,6 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
-  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -259,24 +258,6 @@ function isFastEditorState(value: RuntimeValue): value is FastEditorState {
 
 export function fastInactiveNote(reason: string | undefined): string {
   return ` (saved; ${reason ?? "inactive for this model"})`;
-}
-
-export function isEffectiveFastModeEnabled(sessionEnabled: boolean): boolean {
-  return sessionEnabled;
-}
-
-export function restoreFastMode(entries: readonly SessionEntry[], fallback = false): boolean {
-  let enabled = fallback;
-  for (const entry of entries) {
-    if (
-      entry.type !== "custom" ||
-      entry.customType !== FAST_MODE_ENTRY ||
-      !isRuntimeRecord(entry.data)
-    )
-      continue;
-    if (isBoolean(entry.data.enabled)) enabled = entry.data.enabled;
-  }
-  return enabled;
 }
 
 export const DAYBREAK_USAGE = "Usage: /daybreak [on|off|status]";

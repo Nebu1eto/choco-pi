@@ -26,7 +26,7 @@ export const ProfileMarkerSchema = obj({
   }),
   bundledPackages: opt(arr(str())),
 });
-export type ProfileMarker = Static<typeof ProfileMarkerSchema>;
+type ProfileMarker = Static<typeof ProfileMarkerSchema>;
 const isProfileMarker = compile(ProfileMarkerSchema).check;
 export type ProfileMarkerObservation =
   | {
@@ -60,7 +60,7 @@ export async function checkoutRevision(checkout: string): Promise<string | null>
   }
 }
 
-export async function launcherVersion(launcher: string): Promise<string | null> {
+async function launcherVersion(launcher: string): Promise<string | null> {
   try {
     const { stdout } = await runFile(launcher, ["--version"], {
       timeout: 5000,

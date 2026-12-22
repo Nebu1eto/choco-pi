@@ -2,11 +2,11 @@ import { isSensitiveFile } from "../../lib/changes/sensitive.ts";
 import type { DiffAssessment } from "./heuristics.ts";
 import type { DiffFile, DiffModel, ReviewRecord, ReviewTarget } from "./types.ts";
 
-export const MAX_HEADLESS_REVIEW_FILES = 50;
-export const MAX_HEADLESS_DIFF_UNIT_BYTES = 32 * 1024;
+const MAX_HEADLESS_REVIEW_FILES = 50;
+const MAX_HEADLESS_DIFF_UNIT_BYTES = 32 * 1024;
 export const MAX_HEADLESS_PRESENTATION_BYTES = 256 * 1024;
-export const MAX_HEADLESS_RISKS = 100;
-export const MAX_HEADLESS_SAVED_REVIEWS = 50;
+const MAX_HEADLESS_RISKS = 100;
+const MAX_HEADLESS_SAVED_REVIEWS = 50;
 
 const MAX_PATH_BYTES = 4 * 1024;
 const MAX_LABEL_BYTES = 8 * 1024;
@@ -16,8 +16,8 @@ const encoder = new TextEncoder();
 
 type TruncatedText = { text: string; truncated: boolean };
 
-export type HeadlessReviewLocation = { path: string; line: number; column?: number };
-export type HeadlessReviewDiffUnit = {
+type HeadlessReviewLocation = { path: string; line: number; column?: number };
+type HeadlessReviewDiffUnit = {
   path: string;
   oldText: string;
   newText: string;
@@ -29,7 +29,7 @@ export type HeadlessReviewUnifiedDiff = {
   chars: number;
   truncated?: boolean;
 };
-export type HeadlessReviewFormat = "plain" | "markdown";
+type HeadlessReviewFormat = "plain" | "markdown";
 export type HeadlessReviewPresentation = {
   title: string;
   summary: string;
@@ -42,7 +42,7 @@ export type HeadlessReviewPresentation = {
   unifiedDiffs?: HeadlessReviewUnifiedDiff[];
 };
 
-export type HeadlessReviewPresentationInput = {
+type HeadlessReviewPresentationInput = {
   target: ReviewTarget;
   model: DiffModel;
   assessments: DiffAssessment;

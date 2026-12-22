@@ -12,9 +12,9 @@ import { toolCallSignature } from "@choco-pi/code-mode/tool-signature";
 import { isBoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isInputSchemaDeclarable } from "./tool-search-declarable.ts";
 
-export const TOOL_SEARCH_TOOL_NAME = "tool_search";
-export const DEFAULT_TOOL_SEARCH_LIMIT = 8;
-export const CODE_MODE_TOOL_NAME = "exec";
+const TOOL_SEARCH_TOOL_NAME = "tool_search";
+const DEFAULT_TOOL_SEARCH_LIMIT = 8;
+const CODE_MODE_TOOL_NAME = "exec";
 
 export const EXEC_DIRECT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "Agent",
@@ -57,7 +57,7 @@ function stripQueryOperators(query: string): string {
     .join(" ");
 }
 
-export interface NormalizedToolQuery {
+interface NormalizedToolQuery {
   exact: string;
   terms: string[];
 }
@@ -91,7 +91,7 @@ function compareNames(left: string, right: string): number {
   return left > right ? 1 : 0;
 }
 
-export function compactName(name: string): string {
+function compactName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
@@ -133,7 +133,7 @@ export function closeToolNames(requested: string, names: readonly string[], limi
     .map(({ name }) => name);
 }
 
-export function firstSentence(description: string): string {
+function firstSentence(description: string): string {
   const line = description.trim().split(/\r?\n/, 1)[0] ?? "";
   const sentence = line.split(/(?<=[.!?])\s/, 1)[0]?.trim() ?? "";
   return sentence.length > 160 ? sentence.slice(0, 159) + "…" : sentence;
@@ -165,20 +165,20 @@ export type ToolSearchHost = Pick<
   "getAllTools" | "getActiveTools" | "setActiveTools"
 >;
 
-export interface ToolSearchOptions {
+interface ToolSearchOptions {
   host: ToolSearchHost;
   isAvailable?: (name: string) => boolean;
   onActivate?: (names: readonly string[]) => void;
 }
 
-export interface ToolSearchEntry {
+interface ToolSearchEntry {
   name: string;
   description: string;
   call: string;
   namespace?: string;
 }
 
-export interface ToolSearchOutcome {
+interface ToolSearchOutcome {
   mode: "code" | "normal";
   tools: ToolSearchEntry[];
   loaded: string[];
@@ -410,7 +410,7 @@ export function searchTools(
   return codeModeSearch(pool, fileWords);
 }
 
-export const TOOL_SEARCH_DESCRIPTION =
+const TOOL_SEARCH_DESCRIPTION =
   "Find tools by name or capability, including Pi tools callable as tools.<name> inside exec. In Code Mode it only lists matches; otherwise it loads them for your next call.";
 
 const toolSearchParameters = hostParams(

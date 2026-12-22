@@ -1,15 +1,15 @@
 import { compile, int, num, obj } from "@earendil-works/pi-schema";
 import { isRuntimeRecord, type RuntimeValue } from "./runtime-values.ts";
 
-export type PresetTokens = number | "unlimited";
+type PresetTokens = number | "unlimited";
 
-export const MIN_POLICY_WINDOW = 64_000;
+const MIN_POLICY_WINDOW = 64_000;
 export const DEFAULT_HOST_RESERVE_TOKENS = 16_384;
 export const HEADROOM_MARGIN_TOKENS = 8_000;
 export const HEADROOM_MAX_TOKENS = 100_000;
 export const HEADROOM_RATIO = 0.15;
 
-export interface ContextPolicyInput {
+interface ContextPolicyInput {
   nativeWindow: number;
   softCap: PresetTokens;
   compactionPoint: PresetTokens;
@@ -81,7 +81,7 @@ const NativeWindowRecordSchema = obj(
 );
 const nativeWindowRecord = compile(NativeWindowRecordSchema);
 
-export interface ContextWindowOwner {
+interface ContextWindowOwner {
   readonly contextWindow?: number;
 }
 
@@ -115,7 +115,7 @@ export function recordNativeContextWindow(model: ContextWindowOwner, nativeWindo
 
 export const NATIVE_COMPACTION_BUDGET_SYMBOL = Symbol.for("choco-pi.native-compaction-budget");
 
-export interface BudgetModel {
+interface BudgetModel {
   provider: string;
   id: string;
   contextWindow: number;

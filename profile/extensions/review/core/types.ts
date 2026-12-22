@@ -10,14 +10,11 @@ export type {
   DiffSide,
   ExecRunner,
   HighlightFn,
-  HighlightLimits,
-  TurnTreeProvider,
 } from "../../lib/changes/types.ts";
 
 export type {
   CommentAnchor,
   ReviewComment,
-  ReviewCursorState,
   ReviewRecord,
   ReviewTarget,
 } from "../../lib/changes/review-records.ts";

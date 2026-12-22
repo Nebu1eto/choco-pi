@@ -9,9 +9,9 @@ import type {
   PointerGesture,
 } from "../../lib/changes/view/surface.ts";
 
-export type FailureKind = "render" | "input";
+type FailureKind = "render" | "input";
 
-export function failureText(error: RuntimeValue): string {
+function failureText(error: RuntimeValue): string {
   const raw = errorMessage(error);
   const first = raw.split(/\r?\n/u)[0] ?? "";
   return sanitizeTerminalText(first.trim() || "unknown error");

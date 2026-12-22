@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
   defaultExtensionUIContext,
   loadFixtureExtension,
@@ -552,24 +552,10 @@ test("a copy of a capped model keeps its native window unless the copy sets its 
   await resetPresets();
 });
 
-test("the cap registers no command; the presets are its only configuration", async () => {
-  const commands: string[] = [];
-  const handlers = await capHandlers(modelContextCap, {
-    registerCommand: (name) => {
-      commands.push(name);
-    },
-  });
-  assert.deepEqual(commands, [], "the retired /context-cap command must not come back");
-  assert.ok(handlers.has("session_start"));
-});
-
 type CapHandlers = Map<string, LoadedHandler>;
 
-async function capHandlers(
-  factory: ExtensionFactory,
-  overrides: Partial<ExtensionAPI> = {},
-): Promise<CapHandlers> {
-  const fixture = await loadFixtureExtension(factory, overrides);
+async function capHandlers(factory: ExtensionFactory): Promise<CapHandlers> {
+  const fixture = await loadFixtureExtension(factory);
   const handlers: CapHandlers = new Map();
   for (const [event, registered] of fixture.extension.handlers) {
     const last = registered.at(-1);

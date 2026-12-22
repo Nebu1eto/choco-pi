@@ -44,7 +44,7 @@ export type RefreshOutcome =
   | { kind: "unchanged" }
   | { kind: "snapshot"; read: SnapshotRead };
 
-export type RefreshContext = {
+type RefreshContext = {
   runner: ExecRunner;
   cwd: string;
   limits: DiffLimits;

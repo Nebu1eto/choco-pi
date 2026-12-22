@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
@@ -13,6 +13,7 @@ import { readAgentPreferencesAsync, renderPreferredLanguageLine } from "./agent-
 import { createProcessSources } from "./host-bridge/sources.ts";
 import { isStaleContextError } from "./lifecycle.ts";
 import { hasRunningSubagents } from "./subagent-manager.ts";
+import { resolveAllowedModel } from "./allowed-models.ts";
 import { isString, type RuntimeValue } from "./runtime-values.ts";
 
 export const PROMPT_SUGGESTION_MODEL = "openai-codex/gpt-6-luna";
@@ -128,13 +129,13 @@ function letterScript(letter: string): string {
   return SCRIPT_PATTERNS.find(([, pattern]) => pattern.test(letter))?.[0] ?? "Other";
 }
 
-export function scriptsIn(text: string): Set<string> {
+function scriptsIn(text: string): Set<string> {
   const scripts = new Set<string>();
   for (const [letter] of text.matchAll(SCRIPT_LETTER)) scripts.add(letterScript(letter));
   return scripts;
 }
 
-export function allowedSuggestionScripts(
+function allowedSuggestionScripts(
   entries: readonly SessionEntry[],
   language: string | undefined,
 ): Set<string> {
@@ -152,7 +153,7 @@ export function allowedSuggestionScripts(
   return allowed;
 }
 
-export function usesAllowedScripts(text: string, allowed: ReadonlySet<string>): boolean {
+function usesAllowedScripts(text: string, allowed: ReadonlySet<string>): boolean {
   for (const script of scriptsIn(text)) if (!allowed.has(script)) return false;
   return true;
 }
@@ -229,7 +230,7 @@ export function renderGhostSuggestion(lines: readonly string[], suggestion: stri
   return result;
 }
 
-export interface PromptSuggestionRequest {
+interface PromptSuggestionRequest {
   ctx: ExtensionContext;
   modelName: string;
   transcript: string;
@@ -241,19 +242,6 @@ export type PromptSuggestionGenerator = (
   request: PromptSuggestionRequest,
 ) => Promise<string | undefined>;
 
-function allowedModels(ctx: ExtensionContext): readonly Model<Api>[] {
-  if (ctx.scopedModels.length === 0) return ctx.modelRegistry.getAvailable();
-  return ctx.scopedModels.map(({ model }) => model);
-}
-
-function resolveModel(ctx: ExtensionContext, value: string): Model<Api> | undefined {
-  const separator = value.indexOf("/");
-  if (separator <= 0) return undefined;
-  const provider = value.slice(0, separator);
-  const id = value.slice(separator + 1);
-  return allowedModels(ctx).find((model) => model.provider === provider && model.id === id);
-}
-
 function completionText(message: AssistantMessage): string {
   if (message.stopReason === "error" || message.stopReason === "aborted") {
     throw new Error(message.errorMessage ?? "Prompt suggestion request failed");
@@ -264,14 +252,14 @@ function completionText(message: AssistantMessage): string {
     .trim();
 }
 
-export const generatePromptSuggestion: PromptSuggestionGenerator = async ({
+const generatePromptSuggestion: PromptSuggestionGenerator = async ({
   ctx,
   modelName,
   transcript,
   language,
   signal,
 }) => {
-  const model = resolveModel(ctx, modelName);
+  const model = resolveAllowedModel(ctx, modelName);
   if (!model) throw new Error("Prompt suggestion model unavailable: " + modelName);
   const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
   if (!auth.ok) throw new Error(auth.error);
@@ -307,12 +295,12 @@ export const generatePromptSuggestion: PromptSuggestionGenerator = async ({
   return sanitizePromptSuggestion(completionText(response));
 };
 
-export interface PromptSuggestionOptions {
+interface PromptSuggestionOptions {
   generate?: PromptSuggestionGenerator;
   readPreferences?: () => Promise<PromptSuggestionPreferences>;
 }
 
-export interface PromptSuggestionPreferences {
+interface PromptSuggestionPreferences {
   enabled: boolean;
   language: string | undefined;
 }
@@ -339,7 +327,7 @@ async function readSuggestionPreferences(): Promise<PromptSuggestionPreferences>
 
 const isActiveGoal = compile(obj({ status: lit("active") }, { open: true })).check;
 
-export function agentContinuesUnprompted(ctx: ExtensionContext, sessionId: string): boolean {
+function agentContinuesUnprompted(ctx: ExtensionContext, sessionId: string): boolean {
   if (ctx.hasPendingMessages()) return true;
   if (hasRunningSubagents()) return true;
   const sources = createProcessSources();

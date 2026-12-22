@@ -23,7 +23,7 @@ export type ReviewChatContext = {
   hiddenPaths?: readonly string[];
 };
 
-export type ReviewChatTextMessage = { role: "user" | "assistant"; text: string };
+type ReviewChatTextMessage = { role: "user" | "assistant"; text: string };
 
 export type ReviewChatToolCall = {
   role: "tool";
@@ -46,14 +46,14 @@ export const REVIEW_CHAT_THINKING_LEVELS = [
   "xhigh",
   "max",
 ] as const;
-export type ReviewChatThinkingLevel = (typeof REVIEW_CHAT_THINKING_LEVELS)[number];
+type ReviewChatThinkingLevel = (typeof REVIEW_CHAT_THINKING_LEVELS)[number];
 
-export type ReviewChatStatus = {
+type ReviewChatStatus = {
   model?: string;
   thinkingLevel?: string;
 };
 
-export type ReviewChatCommandInfo = {
+type ReviewChatCommandInfo = {
   name: string;
   description?: string;
 };
@@ -107,9 +107,7 @@ export type ReviewChatSessionRequest = {
   hiddenPaths?: HiddenPaths;
 };
 
-export type ReviewChatSessionFactory = (
-  request: ReviewChatSessionRequest,
-) => Promise<ReviewChatSession>;
+type ReviewChatSessionFactory = (request: ReviewChatSessionRequest) => Promise<ReviewChatSession>;
 
 export type ReviewChatOptions = {
   cwd: string;

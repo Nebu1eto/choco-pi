@@ -32,6 +32,7 @@ import {
   type SettingsSeed,
 } from "../scripts/standalone/settings-seed.ts";
 import { runWhileSettingsLocked } from "./helpers/settings-lock-contention.ts";
+import { withoutRetryDelays } from "./helpers/without-retry-delays.ts";
 
 const runFile = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -68,25 +69,6 @@ async function warmStartEnvironment(directory: string) {
     NODE_COMPILE_CACHE: path.join(COMPILE_CACHE, "node"),
     PI_CU_SOCKET_PATH: path.join(directory, "no-helper.sock"),
   };
-}
-
-async function withoutRetryDelays<Result>(t: test.TestContext, body: () => Promise<Result>) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let settled = false;
-  const markSettled = () => {
-    settled = true;
-  };
-  const result = body();
-  result.then(markSettled, markSettled);
-  try {
-    while (!settled) {
-      await new Promise((resolve) => setImmediate(resolve));
-      t.mock.timers.tick(250);
-    }
-  } finally {
-    t.mock.timers.reset();
-  }
-  return result;
 }
 
 async function readJson(file: string): Promise<JsonObject> {

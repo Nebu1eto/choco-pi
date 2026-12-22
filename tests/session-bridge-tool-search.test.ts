@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,12 @@ import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
 import { isRuntimeRecord, isString } from "../profile/extensions/lib/runtime-values.ts";
 import { createToolSearchResourceLoader } from "../profile/extensions/lib/tool-surface.ts";
 import rootToolSearch from "../profile/extensions/tool-search.ts";
+import { createReviewChat } from "../profile/extensions/review/core/ask.ts";
+import { bridgeState } from "../profile/extensions/lib/session-bridge/types.ts";
+import { createToolSearchToolDefinition } from "../profile/extensions/lib/tool-search-tool.ts";
+import { installAgentTools } from "../profile/extensions/session-bridge.ts";
+import { makeExtensionAPI } from "./helpers/host-fixtures.ts";
+import { createSessionSdkFixture } from "./helpers/session-sdk-fixture.ts";
 
 async function withSession(
   settings: Parameters<typeof SettingsManager.inMemory>[0],
@@ -101,18 +107,69 @@ test("with the root tool-search extension loaded, an SDK session has one tool_se
   }
 });
 
-test("session bridge and review side chat build their sessions with the shared loader", async () => {
-  const [bridge, ask] = await Promise.all([
-    readFile(new URL("../profile/extensions/session-bridge.ts", import.meta.url), "utf8"),
-    readFile(new URL("../profile/extensions/review/core/ask.ts", import.meta.url), "utf8"),
-  ]);
-  for (const [name, source] of [
-    ["session-bridge", bridge],
-    ["review ask", ask],
-  ] as const) {
-    assert.match(source, /createToolSearchResourceLoader\(/, `${name} builds the shared loader`);
-    assert.match(source, /resourceLoader,\n/, `${name} passes it to createAgentSession`);
+const SHARED_DESCRIPTION = createToolSearchToolDefinition({
+  host: makeExtensionAPI({}),
+}).description;
+
+async function withAgentDir(run: (root: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-session-tool-search-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  try {
+    await run(root);
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
   }
+}
+
+test("session_create starts a conversation that declares choco-pi's tool_search", async () => {
+  await withAgentDir(async (root) => {
+    const sender = await createSessionSdkFixture(root, [installAgentTools]);
+    const running = new Set(bridgeState().runtimes.keys());
+    try {
+      const definition = sender.session.extensionRunner.getToolDefinition("session_create");
+      assert.ok(definition);
+      const signal = new AbortController().signal;
+      await definition.execute(
+        "create",
+        { initial_prompt: "hello" },
+        signal,
+        () => undefined,
+        sender.session.extensionRunner.createToolContext("create", signal),
+      );
+      const created = [...bridgeState().runtimes].filter(([id]) => !running.has(id));
+      assert.equal(created.length, 1);
+      for (const [, { session }] of created) {
+        assert.ok(session.getActiveToolNames().includes("tool_search"));
+        assert.equal(session.getToolDefinition("tool_search")?.description, SHARED_DESCRIPTION);
+      }
+    } finally {
+      for (const [id, managed] of bridgeState().runtimes) {
+        if (running.has(id)) continue;
+        bridgeState().runtimes.delete(id);
+        managed.unsubscribe?.();
+        await managed.session.abort();
+        managed.session.dispose();
+      }
+      sender.session.dispose();
+    }
+  });
+});
+
+test("the review side chat declares choco-pi's tool_search", async () => {
+  await withAgentDir(async (root) => {
+    const chat = createReviewChat({ cwd: root });
+    try {
+      await chat.prepare(root);
+      const definition = chat.toolDefinition("tool_search");
+      assert.ok(isRuntimeRecord(definition));
+      assert.equal(definition.description, SHARED_DESCRIPTION);
+    } finally {
+      chat.dispose();
+    }
+  });
 });
 
 test("extra extension factories load after the shared ones, and tool_search stays", async () => {

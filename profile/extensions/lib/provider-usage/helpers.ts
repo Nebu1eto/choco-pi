@@ -71,38 +71,26 @@ export function formatCredits(value: RuntimeValue): string | undefined {
   return text;
 }
 
+function durationText(totalMinutes: number): string {
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  return [days ? `${days}d` : "", hours ? `${hours}h` : "", !days && minutes ? `${minutes}m` : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
 export function relativeTime(date: Date | undefined, at = Date.now()): string | undefined {
   if (!date) return undefined;
   const milliseconds = date.getTime() - at;
   if (milliseconds <= 0) return "soon";
-  const totalMinutes = Math.ceil(milliseconds / 60_000);
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  const minutes = totalMinutes % 60;
-  const value = [
-    days ? `${days}d` : "",
-    hours ? `${hours}h` : "",
-    !days && minutes ? `${minutes}m` : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return `in ${value || "<1m"}`;
+  return `in ${durationText(Math.ceil(milliseconds / 60_000)) || "<1m"}`;
 }
 
 export function elapsedTime(date: Date, at = Date.now()): string {
   const totalMinutes = Math.floor(Math.max(0, at - date.getTime()) / 60_000);
   if (totalMinutes < 1) return "just now";
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  const minutes = totalMinutes % 60;
-  const value = [
-    days ? `${days}d` : "",
-    hours ? `${hours}h` : "",
-    !days && minutes ? `${minutes}m` : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return `${value} ago`;
+  return `${durationText(totalMinutes)} ago`;
 }
 
 export async function providerToken(

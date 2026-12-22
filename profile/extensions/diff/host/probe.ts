@@ -2,7 +2,7 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { toPaneTui, type PaneTui } from "./types.ts";
 
-export const PROBE_WIDGET_KEY = "choco-pi-diff-probe";
+const PROBE_WIDGET_KEY = "choco-pi-diff-probe";
 
 type ProbeCapture = { tui?: TUI };
 

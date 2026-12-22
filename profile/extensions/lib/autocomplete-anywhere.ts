@@ -19,7 +19,7 @@ export const AUTOCOMPLETE_ANYWHERE_BRIDGE = Symbol.for("choco-pi.autocomplete-an
 
 export const SLASH_COMPLETION_ITEM = Symbol.for("choco-pi.slash-completion-item");
 
-export interface AutocompleteCursorState {
+interface AutocompleteCursorState {
   lines: string[];
   cursorLine: number;
   cursorCol: number;

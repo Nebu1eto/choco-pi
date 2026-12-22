@@ -6,7 +6,7 @@ export function editorRendersMarkdown(env: Readonly<Partial<Record<string, strin
   return env[EDITOR_MARKDOWN_ENV] === "1";
 }
 
-export function longestBacktickRun(text: string): number {
+function longestBacktickRun(text: string): number {
   let longest = 0;
   let current = 0;
   for (const character of text) {

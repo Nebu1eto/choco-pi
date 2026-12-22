@@ -26,7 +26,7 @@ export type ReviewViewHost = Pick<
   "custom" | "input" | "notify" | "select" | "setEditorText"
 >;
 
-export type ReviewViewDependencies = {
+type ReviewViewDependencies = {
   host: ReviewViewHost;
   store: ReviewStore;
   styler: DiffStyler;

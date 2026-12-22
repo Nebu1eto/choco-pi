@@ -28,18 +28,18 @@ import {
   type ReviewViewResult,
 } from "./review-view-types.ts";
 
-export type ReviewPaneFocus = "review" | "chat";
+type ReviewPaneFocus = "review" | "chat";
 export type ToolExecutionDefinition = ConstructorParameters<typeof ToolExecutionComponent>[4];
 
-export type ReviewPhase =
+type ReviewPhase =
   | { kind: "open" }
   | { kind: "finishing"; token: number }
   | { kind: "leaving"; token: number; timer: ReturnType<typeof setTimeout> }
   | { kind: "closed" };
 
-export type ReviewDiffArea = { headerTop: number; top: number; rows: number; width: number };
+type ReviewDiffArea = { headerTop: number; top: number; rows: number; width: number };
 
-export type ReviewToolView = {
+type ReviewToolView = {
   component: ToolExecutionComponent;
   result?: unknown;
   done?: boolean;
@@ -74,7 +74,7 @@ export type ReviewSession = {
   readonly failedReads: Map<string, (comment: ReviewComment) => boolean>;
 };
 
-export type ReviewScreen = {
+type ReviewScreen = {
   readonly tui: TUI;
   readonly theme: Theme;
   readonly done: (result: ReviewViewResult | undefined) => void;

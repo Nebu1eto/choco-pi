@@ -19,37 +19,22 @@ import { footerLines, SECTION_LINES, sectionBody } from "./format-sections.ts";
 import { fastTagWidth } from "./format-tables.ts";
 
 export {
-  colourMapOf,
   DEFAULT_STATS_SECTION,
   fitLabel,
   fitLabels,
   isStatsSection,
-  providerSuffixFits,
   SERIES_TOKENS,
   seriesToken,
   shortenToFit,
   STATS_DEFAULT_WIDTH,
-  STATS_MIN_WIDTH,
   STATS_SECTION_ROWS,
   STATS_SECTIONS,
   statsSectionAt,
   stepStatsSection,
-  withoutSuffix,
-  type ColourMap,
-  type StatsFormatOptions,
   type StatsScanSummary,
   type StatsSection,
-  type SuffixMode,
 } from "./format-layout.ts";
-export {
-  chartModelKeys,
-  sparkline,
-  sparklineAxis,
-  sparklineRows,
-  throughputTrend,
-  tokensPerDayChart,
-} from "./format-charts.ts";
-export { LOW_SAMPLE_LONG, LOW_SAMPLE_SHORT } from "./format-tables.ts";
+export { sparkline, sparklineAxis } from "./format-charts.ts";
 
 export function formatStats(report: StatsReport, options: StatsFormatOptions): string {
   const width = Math.max(STATS_MIN_WIDTH, Math.floor(options.width ?? STATS_DEFAULT_WIDTH));

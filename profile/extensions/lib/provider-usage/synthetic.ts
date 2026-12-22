@@ -137,7 +137,7 @@ export function normalizeSyntheticUsage(
   };
 }
 
-export async function readSyntheticUsage(
+async function readSyntheticUsage(
   token: string,
   cache: UsageCache = usageCache,
 ): Promise<ProviderUsage> {
@@ -152,7 +152,7 @@ export async function readSyntheticUsage(
   );
 }
 
-export async function syntheticUsage(
+async function syntheticUsage(
   ctx: ExtensionContext,
   cache: UsageCache,
 ): Promise<ProviderUsage | undefined> {

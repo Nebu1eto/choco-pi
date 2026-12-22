@@ -3,8 +3,6 @@ import { sessionTurnsFromEntries, turnCheckpointsFromEntries } from "../../check
 import { NO_SESSION_CHECKPOINT } from "./git/snapshot.ts";
 import type { SessionBaselineChoice } from "./types.ts";
 
-export type { SessionBaselineChoice } from "./types.ts";
-
 export const SESSION_WITHOUT_CHECKPOINTS =
   "This session has prompts but no file checkpoint (file checkpoints are off or failed), so its changes cannot be told apart from older ones. /diff source uncommitted shows every uncommitted change.";
 

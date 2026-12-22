@@ -33,7 +33,7 @@ export type ChangesAction =
   | "toggleWrap"
   | "back";
 
-export type KeyBinding = string | { key: KeyId };
+type KeyBinding = string | { key: KeyId };
 
 type OptionalAction = "toggleItems" | "toggleWrap";
 

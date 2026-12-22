@@ -3,7 +3,7 @@ import type { HighlightFn, HighlightLimits } from "../types.ts";
 
 export const DEFAULT_HIGHLIGHT = { enabled: true, maxFileBytes: 512_000, maxDiffLines: 20_000 };
 
-export type HighlightFactoryOptions = {
+type HighlightFactoryOptions = {
   config: HighlightLimits;
   filePath: string;
   fileBytes?: number;
@@ -35,13 +35,4 @@ export function createHighlight(options: HighlightFactoryOptions): HighlightFn {
       return sourceLines;
     }
   };
-}
-
-export function createDiffHighlighter(
-  config: { highlight: HighlightLimits },
-  filePath: string,
-  fileBytes?: number,
-  diffLines?: number,
-): HighlightFn {
-  return createHighlight({ config: config.highlight, filePath, fileBytes, diffLines });
 }

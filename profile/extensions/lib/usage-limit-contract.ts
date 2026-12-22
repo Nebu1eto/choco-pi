@@ -28,8 +28,8 @@ export function parseOnUsageLimit(value: RuntimeValue): OnUsageLimit | undefined
   }
 }
 
-export type UsageLimitKind = "quota" | "billing" | "transient";
-export type UsageLimitConfidence = "structured" | "parsed" | "inferred";
+type UsageLimitKind = "quota" | "billing" | "transient";
+type UsageLimitConfidence = "structured" | "parsed" | "inferred";
 
 export type UsageLimitScope = {
   name: string;
@@ -37,7 +37,7 @@ export type UsageLimitScope = {
   exact?: boolean;
 };
 
-export const UsageLimitScopeSchema = obj(
+const UsageLimitScopeSchema = obj(
   { name: str(), models: arr(str()), exact: opt(bool()) },
   { open: true },
 );
@@ -54,7 +54,7 @@ export function scopeKey(scope: UsageLimitScope | undefined): string {
   return `${scope.name}\u0001${kind}\u0001${[...scope.models].sort().join("\u0001")}`;
 }
 
-export const UNCONFIRMED_SCOPE_NAME = "unconfirmed";
+const UNCONFIRMED_SCOPE_NAME = "unconfirmed";
 
 export function closureScopeFor(
   classification: UsageLimitClassification,
@@ -280,7 +280,7 @@ export function parseCodexUsageLimitEntry(value: RuntimeValue): CodexUsageLimitE
   return isCodexUsageLimitEntry(value) ? value : undefined;
 }
 
-export type SubagentUsageLimit = {
+type SubagentUsageLimit = {
   provider: string;
   accountId: string;
   kind: UsageLimitKind;
@@ -308,12 +308,6 @@ export function parseSubagentUsageLimit(value: RuntimeValue): SubagentUsageLimit
 }
 
 export const SUBAGENTS_USAGE_LIMIT_EVENT = "subagents:usage_limit";
-export type SubagentsUsageLimitEvent = {
-  agentId: string;
-  provider: string;
-  resetAt?: number;
-  status: SubagentUsageLimit["status"];
-};
 
 export type GoalRecoveryOwnership = {
   goalId: string;

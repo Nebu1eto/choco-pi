@@ -9,9 +9,8 @@ import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { normalizeFindingPath } from "./pane-view.ts";
 import { type Session, type DiffPaneController, errorText } from "./pane-state.ts";
 import { reportFailure } from "./pane-session.ts";
-import { followTurn } from "./checkpoint-nav.ts";
 
-export function findingPaths(
+function findingPaths(
   pane: DiffPaneController,
   session: Session,
   recorded: FindingsSummary,
@@ -27,7 +26,7 @@ export function findingPaths(
   return [...paths];
 }
 
-export async function changeTimesFor(
+async function changeTimesFor(
   pane: DiffPaneController,
   session: Session,
   recorded: FindingsSummary,
@@ -43,11 +42,7 @@ export async function changeTimesFor(
   return times;
 }
 
-export function recordedFailed(
-  pane: DiffPaneController,
-  session: Session,
-  error: RuntimeValue,
-): void {
+function recordedFailed(pane: DiffPaneController, session: Session, error: RuntimeValue): void {
   if (!session.alive || isStaleContextError(error)) return;
   const text = `Cannot read the review records: ${errorText(error)}`;
   const previous = session.recorded ?? EMPTY_FINDINGS;
@@ -112,16 +107,9 @@ export async function refreshChangeTimes(
   }
 }
 
-export function currentRevision(pane: DiffPaneController, session: Session): number | undefined {
+function currentRevision(pane: DiffPaneController, session: Session): number | undefined {
   const state = session.store?.getState();
   return state?.kind === "ready" ? state.snapshot.revision : undefined;
-}
-
-export function manualRefresh(pane: DiffPaneController, session: Session): void {
-  followTurn(pane, session);
-  session.store?.requestRefresh("manual");
-  void reloadRecorded(pane, session);
-  void reloadComments(pane, session);
 }
 
 export async function reloadComments(pane: DiffPaneController, session: Session): Promise<void> {

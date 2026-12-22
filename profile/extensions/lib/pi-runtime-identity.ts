@@ -1,6 +1,6 @@
 import { VERSION, getPackageDir } from "@earendil-works/pi-coding-agent";
 
-export type RuntimeVersionSource = "active-host" | "imported-sdk" | "launcher";
+type RuntimeVersionSource = "active-host" | "imported-sdk" | "launcher";
 
 export type RuntimeVersionObservation = {
   source: RuntimeVersionSource;
@@ -22,7 +22,7 @@ export type RunCommand = (
   options: { signal?: AbortSignal; timeoutMs: number },
 ) => Promise<CommandResult>;
 
-export type HostIdentityOwner = {
+type HostIdentityOwner = {
   sessionId: string;
   generation: number;
 };
@@ -102,59 +102,4 @@ export async function probeLauncherVersion(options: {
       error: error instanceof Error ? error.message : String(error),
     };
   }
-}
-
-type Semver = { major: string; minor: string; patch: string; prerelease: readonly string[] };
-
-function parseVersion(value: string): Semver | undefined {
-  const match =
-    /^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
-      value,
-    );
-  if (!match) return undefined;
-  const prerelease = match[4]?.split(".") ?? [];
-  if (prerelease.some((part) => /^\d+$/.test(part) && part.length > 1 && part.startsWith("0"))) {
-    return undefined;
-  }
-  return {
-    major: match[1],
-    minor: match[2],
-    patch: match[3],
-    prerelease,
-  };
-}
-
-function compareIdentifiers(a: string, b: string): -1 | 1 {
-  const aNumeric = /^\d+$/.test(a);
-  const bNumeric = /^\d+$/.test(b);
-  if (aNumeric && bNumeric && a.length !== b.length) return a.length < b.length ? -1 : 1;
-  if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
-  return a < b ? -1 : 1;
-}
-
-function comparePrerelease(left: readonly string[], right: readonly string[]): -1 | 0 | 1 {
-  if (left.length === 0 && right.length === 0) return 0;
-  if (left.length === 0) return 1;
-  if (right.length === 0) return -1;
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const a = left[index];
-    const b = right[index];
-    if (a === undefined || b === undefined) return a === undefined ? -1 : 1;
-    if (a !== b) return compareIdentifiers(a, b);
-  }
-  return 0;
-}
-
-export function compareVersion(a: string, b: string): -1 | 0 | 1 | undefined {
-  const left = parseVersion(a);
-  const right = parseVersion(b);
-  if (!left || !right) return undefined;
-  for (const key of ["major", "minor", "patch"] as const) {
-    if (left[key] === right[key]) continue;
-    if (left[key].length !== right[key].length) {
-      return left[key].length < right[key].length ? -1 : 1;
-    }
-    return left[key] < right[key] ? -1 : 1;
-  }
-  return comparePrerelease(left.prerelease, right.prerelease);
 }

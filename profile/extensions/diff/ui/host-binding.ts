@@ -1,6 +1,8 @@
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import type { DiffStore } from "../../lib/changes/git/model.ts";
 import type { DiffPaneWrap } from "../../lib/agent-preferences.ts";
+import { isStaleContextError } from "../../lib/lifecycle.ts";
+import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
 import { editorRendersMarkdown, markdownText } from "../../lib/changes/markdown.ts";
 import { createDockHost } from "../host/dock-host.ts";
@@ -26,13 +28,13 @@ import {
   FOCUS_SHORTCUT,
   DOUBLE_ESCAPE_MS,
 } from "./pane-state.ts";
-import { persist, ensureStore, say, reportFailure } from "./pane-session.ts";
-import { reloadRecorded, manualRefresh, reloadComments } from "./recorded-sync.ts";
-import { resetToSessionSource, cycleSource, stepTurn } from "./checkpoint-nav.ts";
+import { persist, say, reportFailure } from "./pane-session.ts";
+import { ensureStore, manualRefresh, resetToSessionSource } from "./pane-store.ts";
+import { reloadRecorded, reloadComments } from "./recorded-sync.ts";
+import { cycleSource, stepTurn } from "./checkpoint-nav.ts";
 import { ask, copy, notesFor, addNote, sendNotes, startReview } from "./pane-actions.ts";
-import { paneFailed } from "./refresh-lifecycle.ts";
 
-export function effectiveWidth(pane: DiffPaneController, session: Session): number {
+function effectiveWidth(pane: DiffPaneController, session: Session): number {
   const tui = session.tui;
   return tui ? clampPaneWidth(session.width, tui.terminal.columns) : session.width;
 }
@@ -82,7 +84,7 @@ export async function setWrapMode(
   say(pane, session, wrapModeStatus(mode));
 }
 
-export function ensureView(pane: DiffPaneController, session: Session, store: DiffStore): PaneView {
+function ensureView(pane: DiffPaneController, session: Session, store: DiffStore): PaneView {
   if (session.view) return session.view;
   const view = new PaneView({
     store,
@@ -150,7 +152,7 @@ export function ensureView(pane: DiffPaneController, session: Session, store: Di
   return view;
 }
 
-export function loadHeaderBox(pane: DiffPaneController, session: Session, view: PaneView): void {
+function loadHeaderBox(pane: DiffPaneController, session: Session, view: PaneView): void {
   const load = pane.deps.headerBox;
   if (!load) return;
   void (async () => {
@@ -275,7 +277,7 @@ export function openPane(
   return { opened: true };
 }
 
-export function closePane(pane: DiffPaneController, session: Session): void {
+function closePane(pane: DiffPaneController, session: Session): void {
   const host = session.host;
   if (!host) return;
   session.host = undefined;
@@ -290,6 +292,37 @@ export function closePane(pane: DiffPaneController, session: Session): void {
     session.view.hideRevealed();
   }
   resetToSessionSource(pane, session);
+}
+
+function paneFailed(
+  pane: DiffPaneController,
+  session: Session,
+  host: PaneHost,
+  kind: "render" | "input",
+  error: RuntimeValue,
+): void {
+  if (!session.alive || isStaleContextError(error)) return;
+  if (session.host !== host) return;
+  try {
+    if (kind === "input") {
+      host.unfocus();
+      reportFailure(pane, session, `A key in the diff pane failed: ${errorText(error)}`, error);
+      return;
+    }
+    session.autoFailed = true;
+    closePane(pane, session);
+  } catch (failure) {
+    if (isStaleContextError(failure)) return;
+  }
+  if (kind !== "render") return;
+  try {
+    session.ctx.ui.notify(
+      sanitizeTerminalText(
+        `The diff pane could not be drawn (${errorText(error)}) and was closed; it will not open by itself again in this session. /diff opens it.`,
+      ),
+      "warning",
+    );
+  } catch {}
 }
 
 export async function showInline(

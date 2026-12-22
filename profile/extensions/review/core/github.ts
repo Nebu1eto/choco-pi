@@ -36,7 +36,7 @@ import type {
 
 export type GhRunner = ExecRunner;
 
-export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
 
 export type SubmissionEvent = ReviewEvent | "DRAFT";
 
@@ -46,7 +46,7 @@ export type PullRequestRef = {
   number: number;
 };
 
-export type GithubReviewCommentPayload = {
+type GithubReviewCommentPayload = {
   path: string;
   body: string;
   line: number;
@@ -55,14 +55,14 @@ export type GithubReviewCommentPayload = {
   start_side?: DiffSide;
 };
 
-export type GithubReviewPayload = {
+type GithubReviewPayload = {
   commit_id: string;
   body?: string;
   event?: ReviewEvent;
   comments?: GithubReviewCommentPayload[];
 };
 
-export type PlannedComment = {
+type PlannedComment = {
   commentId: string;
   path: string;
   side: DiffSide;
@@ -74,7 +74,7 @@ export type PlannedComment = {
   rangeAdjusted: boolean;
 };
 
-export type DemotedComment = {
+type DemotedComment = {
   commentId: string;
   path: string;
   side: DiffSide;
@@ -102,21 +102,21 @@ export type ReviewSubmissionPlan = {
   confirmationReason?: string;
 };
 
-export type SubmittedReview = {
+type SubmittedReview = {
   id?: number;
   state?: string;
   htmlUrl?: string;
   draft: boolean;
 };
 
-export type PullRequestHead = {
+type PullRequestHead = {
   headSha: string;
   baseSha: string;
   headRef: string;
   state: string;
 };
 
-export type ReviewSubmissionErrorKind =
+type ReviewSubmissionErrorKind =
   | "unconfirmed"
   | "stale-head"
   | "invalid-plan"
@@ -125,7 +125,7 @@ export type ReviewSubmissionErrorKind =
   | "gh-failed"
   | "gh-response";
 
-export type GithubFieldError = {
+type GithubFieldError = {
   resource?: string;
   field?: string;
   code?: string;
@@ -322,7 +322,7 @@ async function runGh(
   });
 }
 
-export async function readPullRequestHead(
+async function readPullRequestHead(
   pullRequest: PullRequestRef,
   options: { cwd?: string; runner?: GhRunner } = {},
 ): Promise<PullRequestHead> {
@@ -589,7 +589,7 @@ function payloadComment(comment: PlannedComment, body: string): GithubReviewComm
   };
 }
 
-export type PlanReviewSubmissionInput = {
+type PlanReviewSubmissionInput = {
   record: ReviewRecord;
   pullRequest: PullRequestRef;
   event: RuntimeValue;
@@ -718,7 +718,7 @@ export function describeSubmissionPlan(plan: ReviewSubmissionPlan): string {
   return lines.join("\n");
 }
 
-export type SubmitReviewOptions = {
+type SubmitReviewOptions = {
   confirmed: boolean;
   cwd?: string;
   runner?: GhRunner;
@@ -777,7 +777,7 @@ export async function submitReviewPlan(
   };
 }
 
-export type PrepareReviewSubmissionDeps = {
+type PrepareReviewSubmissionDeps = {
   cwd?: string;
   runner?: GhRunner;
   loadHeadDiff?: (headSha: string) => Promise<DiffModel>;

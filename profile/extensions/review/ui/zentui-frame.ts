@@ -27,13 +27,13 @@ function hasCount(count: string | undefined): boolean {
   return count !== undefined && count !== "";
 }
 
-export type FrameModel = {
+type FrameModel = {
   label: string;
   provider?: string;
   thinkingLevel?: string;
 };
 
-export type FrameOptions = {
+type FrameOptions = {
   width: number;
   editorLines: string[];
   autocompleteLines?: string[];
@@ -103,7 +103,7 @@ export type ZentuiModules = {
 };
 
 export const FRAME_BORDER_WIDTH = 4;
-export const FRAME_BORDER_ROWS = 2;
+const FRAME_BORDER_ROWS = 2;
 
 function unframed(options: FrameOptions): string[] {
   return options.autocompleteLines?.length

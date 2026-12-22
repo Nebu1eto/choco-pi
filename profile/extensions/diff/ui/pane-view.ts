@@ -2,21 +2,16 @@ import { ChangesView, type ChangesViewOptions } from "../../lib/changes/view/cha
 import { COPY_KEY } from "../../lib/changes/view/keys.ts";
 
 export {
-  ChangesView,
-  findingKey,
   normalizeFindingPath,
   renderUnifiedBody,
-  terminalSafeFile,
   type AskTarget,
-  type ChangesViewOptions,
   type FileBodyRenderer,
-  type PaneActions,
 } from "../../lib/changes/view/changes-view.ts";
 
-export const KEY_HINT =
+const KEY_HINT =
   "j/k file · ↑↓ line · ⇧↑↓ range · f/F finding · e open all · c note · a ask · ←→ turn · tab editor · ? help";
 
-export const HELP_LINES: readonly string[] = [
+const HELP_LINES: readonly string[] = [
   "j/k       move between files     g/G      top/bottom",
   "↑/↓       move through file rows and the lines of open files",
   "⇧↑/⇧↓     select a range of lines (or drag over them with the mouse)",
@@ -38,7 +33,7 @@ export const HELP_LINES: readonly string[] = [
   "tab/esc/q/⇧←  back to the editor (⇧→ or a click comes back)   ?  close this list",
 ];
 
-export type PaneViewDependencies = Omit<ChangesViewOptions, "keyHint" | "helpLines">;
+type PaneViewDependencies = Omit<ChangesViewOptions, "keyHint" | "helpLines">;
 
 export class PaneView extends ChangesView {
   constructor(dependencies: PaneViewDependencies) {

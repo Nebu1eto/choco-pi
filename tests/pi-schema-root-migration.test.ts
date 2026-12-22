@@ -28,11 +28,67 @@ import {
   parseUsageLimitPendingEntry,
 } from "../profile/extensions/lib/usage-limit-contract.ts";
 
+const baseTable = {
+  tiers: { workhorse: { primary: ["anthropic/a"], secondary: ["openai-codex/b"] } },
+  lastResort: ["synthetic/c"],
+};
+
+const overridingTiers = { tiers: { fast: { primary: ["x/y"] } }, lastResort: ["z/w"] };
+const loaded: readonly {
+  name: string;
+  override?: FallbackFile;
+  expected: JsonObject;
+}[] = [
+  { name: "no override returns the base table unchanged", expected: baseTable },
+  {
+    name: "a valid override merges over the base table",
+    override: overridingTiers,
+    expected: { tiers: { ...baseTable.tiers, ...overridingTiers.tiers }, lastResort: ["z/w"] },
+  },
+  { name: "an empty override keeps the base", override: {}, expected: baseTable },
+  {
+    name: "an override tier replaces the base tier of that name",
+    override: { tiers: { workhorse: { primary: ["q/r"] } } },
+    expected: { ...baseTable, tiers: { workhorse: { primary: ["q/r"] } } },
+  },
+];
+
+const rejected: readonly {
+  name: string;
+  table: FallbackFile;
+  override?: FallbackFile;
+  error: RegExp;
+}[] = [
+  {
+    name: "an unknown table key",
+    table: { ...baseTable, surprise: 1 },
+    error: /Invalid model fallback table/,
+  },
+  {
+    name: "a table value of the wrong type",
+    table: { ...baseTable, lastResort: "synthetic/c" },
+    error: /Invalid model fallback table/,
+  },
+  {
+    name: "an unknown key inside a tier",
+    table: { ...baseTable, tiers: { workhorse: { primary: [], surprise: true } } },
+    error: /Invalid model fallback table/,
+  },
+  {
+    name: "an override value of the wrong type",
+    table: baseTable,
+    override: { lastResort: [1] },
+    error: /Invalid model fallback override/,
+  },
+  {
+    name: "an unknown override key",
+    table: baseTable,
+    override: { other: [] },
+    error: /Invalid model fallback override/,
+  },
+];
+
 describe("loadModelFallbacks (replaces three Value.Check + Value.Parse sites)", () => {
-  const base = {
-    tiers: { workhorse: { primary: ["anthropic/a"], secondary: ["openai-codex/b"] } },
-    lastResort: ["synthetic/c"],
-  };
   const directories: string[] = [];
 
   async function fixture(baseValue: FallbackFile, overrideValue?: FallbackFile) {
@@ -53,59 +109,19 @@ describe("loadModelFallbacks (replaces three Value.Check + Value.Parse sites)", 
     }
   });
 
-  it("returns the base table unchanged: Parse was a no-op after Check on a closed schema", async () => {
-    const { agentDir, basePath } = await fixture(base);
-    assert.deepEqual(await loadModelFallbacks(agentDir, basePath), base);
-  });
-
-  it("merges a valid override over the base table", async () => {
-    const override = { tiers: { fast: { primary: ["x/y"] } }, lastResort: ["z/w"] };
-    const { agentDir, basePath } = await fixture(base, override);
-    assert.deepEqual(await loadModelFallbacks(agentDir, basePath), {
-      tiers: { ...base.tiers, ...override.tiers },
-      lastResort: ["z/w"],
+  for (const { name, override, expected } of loaded) {
+    it(name, async () => {
+      const { agentDir, basePath } = await fixture(baseTable, override);
+      assert.deepEqual(await loadModelFallbacks(agentDir, basePath), expected);
     });
-  });
+  }
 
-  it("an empty override keeps the base; an override tier replaces the base tier of that name", async () => {
-    const empty = await fixture(base, {});
-    assert.deepEqual(await loadModelFallbacks(empty.agentDir, empty.basePath), base);
-    const replace = await fixture(base, { tiers: { workhorse: { primary: ["q/r"] } } });
-    assert.deepEqual((await loadModelFallbacks(replace.agentDir, replace.basePath)).tiers, {
-      workhorse: { primary: ["q/r"] },
+  for (const { name, table, override, error } of rejected) {
+    it(`rejects ${name}`, async () => {
+      const { agentDir, basePath } = await fixture(table, override);
+      await assert.rejects(loadModelFallbacks(agentDir, basePath), error);
     });
-  });
-
-  it("rejects an unknown key (closed objects), a wrong type, and a malformed override", async () => {
-    const extra = await fixture({ ...base, surprise: 1 });
-    await assert.rejects(
-      loadModelFallbacks(extra.agentDir, extra.basePath),
-      /Invalid model fallback table/,
-    );
-    const wrongType = await fixture({ ...base, lastResort: "synthetic/c" });
-    await assert.rejects(
-      loadModelFallbacks(wrongType.agentDir, wrongType.basePath),
-      /Invalid model fallback table/,
-    );
-    const nestedExtra = await fixture({
-      ...base,
-      tiers: { workhorse: { primary: [], surprise: true } },
-    });
-    await assert.rejects(
-      loadModelFallbacks(nestedExtra.agentDir, nestedExtra.basePath),
-      /Invalid model fallback table/,
-    );
-    const badOverride = await fixture(base, { lastResort: [1] });
-    await assert.rejects(
-      loadModelFallbacks(badOverride.agentDir, badOverride.basePath),
-      /Invalid model fallback override/,
-    );
-    const unknownOverride = await fixture(base, { other: [] });
-    await assert.rejects(
-      loadModelFallbacks(unknownOverride.agentDir, unknownOverride.basePath),
-      /Invalid model fallback override/,
-    );
-  });
+  }
 });
 
 describe("hostParams registration bridge", () => {

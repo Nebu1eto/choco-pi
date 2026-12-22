@@ -185,7 +185,7 @@ export function testTheme(): Theme {
   return hostRunner().getUIContext().theme;
 }
 
-const PLAIN_FOREGROUND = {
+export const PLAIN_FOREGROUND = {
   accent: "",
   border: "",
   borderAccent: "",
@@ -237,7 +237,7 @@ const PLAIN_FOREGROUND = {
   bashMode: "",
 } satisfies Record<ThemeColor, string>;
 
-const PLAIN_BACKGROUND = {
+export const PLAIN_BACKGROUND = {
   selectedBg: "",
   searchMatchBg: "",
   userMessageBg: "",

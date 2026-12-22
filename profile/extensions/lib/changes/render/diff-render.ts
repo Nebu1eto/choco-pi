@@ -9,14 +9,14 @@ import { splitRowPairs } from "./split-rows.ts";
 
 export const MIN_SPLIT_WIDTH = 96;
 
-export type DiffFileRenderOptions = DiffRenderOptions & {
+type DiffFileRenderOptions = DiffRenderOptions & {
   foldReason?: (hunkId: string) => string | undefined;
   intraline?: IntralineBudget;
 };
 
-export type DiffLineSpan = { start: number; end: number };
+type DiffLineSpan = { start: number; end: number };
 
-export type RenderedDiffHunk = {
+type RenderedDiffHunk = {
   lines: string[];
   lineSpans?: readonly DiffLineSpan[];
 };
@@ -62,7 +62,7 @@ export function withRenderBudget<T>(budget: IntralineBudget, render: () => T): T
   }
 }
 
-export type DiffStyleColor =
+type DiffStyleColor =
   | "accent"
   | "borderMuted"
   | "dim"
@@ -588,7 +588,7 @@ export function effectiveDiffMode(options: DiffRenderOptions): DiffRenderOptions
   return options.mode === "split" && options.width >= MIN_SPLIT_WIDTH ? "split" : "unified";
 }
 
-export function renderDiffFileHeader(file: DiffFile, styler: DiffStyler = plainStyler): string {
+function renderDiffFileHeader(file: DiffFile, styler: DiffStyler = plainStyler): string {
   const path =
     file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path;
   return [

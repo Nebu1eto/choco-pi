@@ -14,7 +14,7 @@ import {
 import { notify, type ReviewContext } from "./review-view-state.ts";
 import type { CoordinateWork, ReviewViewResult } from "./review-view-types.ts";
 
-export function close(ctx: ReviewContext, result: ReviewViewResult): boolean {
+function close(ctx: ReviewContext, result: ReviewViewResult): boolean {
   if (ctx.phase.kind === "closed" || ctx.closed) return false;
   if (ctx.phase.kind === "leaving") clearTimeout(ctx.phase.timer);
   ctx.phase = { kind: "closed" };
@@ -22,7 +22,7 @@ export function close(ctx: ReviewContext, result: ReviewViewResult): boolean {
   return true;
 }
 
-export function owns(ctx: ReviewContext, token: number): boolean {
+function owns(ctx: ReviewContext, token: number): boolean {
   return (
     !ctx.closed &&
     (ctx.phase.kind === "finishing" || ctx.phase.kind === "leaving") &&
@@ -30,7 +30,7 @@ export function owns(ctx: ReviewContext, token: number): boolean {
   );
 }
 
-export function hostNotice(ctx: ReviewContext, text: string, type: "warning" | "error"): void {
+function hostNotice(ctx: ReviewContext, text: string, type: "warning" | "error"): void {
   try {
     ctx.options.host.notify(safe(text), type);
   } catch {}
@@ -46,7 +46,7 @@ export async function withHostPrompt<T>(ctx: ReviewContext, prompt: () => Promis
   }
 }
 
-export function hiddenCommentPaths(ctx: ReviewContext): string[] {
+function hiddenCommentPaths(ctx: ReviewContext): string[] {
   const listed = new Set(ctx.changes.files().map((file) => file.path));
   const paths = new Set(hiddenPaths(ctx));
   for (const comment of ctx.record.comments) {
@@ -55,16 +55,13 @@ export function hiddenCommentPaths(ctx: ReviewContext): string[] {
   return [...paths];
 }
 
-export function prepareRecord(ctx: ReviewContext, unconfirmed: ReadonlySet<string>): ReviewRecord {
+function prepareRecord(ctx: ReviewContext, unconfirmed: ReadonlySet<string>): ReviewRecord {
   followComments(ctx, unconfirmed);
   ctx.record = { ...ctx.record, updatedAt: ctx.now() };
   return ctx.record;
 }
 
-export function pendingComments(
-  ctx: ReviewContext,
-  extra: readonly CoordinateWork[] = [],
-): Set<string> {
+function pendingComments(ctx: ReviewContext, extra: readonly CoordinateWork[] = []): Set<string> {
   const open = [...ctx.coordinateWork, ...extra];
   return new Set(
     ctx.record.comments
@@ -73,7 +70,7 @@ export function pendingComments(
   );
 }
 
-export async function settleCoordinateWork(
+async function settleCoordinateWork(
   ctx: ReviewContext,
   token: number,
 ): Promise<Set<string> | undefined> {
@@ -160,7 +157,7 @@ export function leave(ctx: ReviewContext): void {
   );
 }
 
-export function leaveSaveFailed(
+function leaveSaveFailed(
   ctx: ReviewContext,
   token: number,
   error: RuntimeValue,

@@ -10,12 +10,12 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 
-export type ReviewInputRender = {
+type ReviewInputRender = {
   editorLines: string[];
   autocompleteLines: string[];
 };
 
-export type ReviewInputOptions = {
+type ReviewInputOptions = {
   root: string;
   commands?: SlashCommand[];
   fdPath?: string | null;

@@ -6,7 +6,7 @@ import path from "node:path";
 const GITLINK_MODE = "160000";
 const SYMLINK_MODE = "120000";
 
-export type TreeEntry = { mode: string; oid: string };
+type TreeEntry = { mode: string; oid: string };
 
 export type TreeEntries = ReadonlyMap<string, TreeEntry>;
 
@@ -19,7 +19,7 @@ export type RestorePlan = {
   uncapturedPaths: string[];
 };
 
-export type RestorePlanOptions = {
+type RestorePlanOptions = {
   root: string;
   current: TreeEntries;
   target: TreeEntries;

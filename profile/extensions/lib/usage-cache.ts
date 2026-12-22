@@ -11,7 +11,7 @@ export function usageCachePath(env: PiPathEnv = process.env, home: string = home
   return join(piAgentDir(env, home), "choco-pi", "usage-cache.json");
 }
 
-export const DEFAULT_USAGE_CACHE_PATH = usageCachePath();
+const DEFAULT_USAGE_CACHE_PATH = usageCachePath();
 
 const CACHE_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 10_000;

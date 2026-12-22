@@ -32,7 +32,7 @@ const MAX_BUFFER = 128 * 1024 * 1024;
 
 const FULL_CHECKOUT = ["-c", "core.sparseCheckout=false"];
 
-export type CheckpointFailureKind = "unsupported" | "transient" | "blocked";
+type CheckpointFailureKind = "unsupported" | "transient" | "blocked";
 
 export class CheckpointError extends Error {
   readonly kind: CheckpointFailureKind;
@@ -44,7 +44,7 @@ export class CheckpointError extends Error {
   }
 }
 
-export type GitRepository = {
+type GitRepository = {
   root: string;
   gitDir: string;
   indexFile: string;
@@ -717,7 +717,7 @@ export async function summarizeChanges(
   return { added, deleted, files };
 }
 
-export type HeadDrift = {
+type HeadDrift = {
   commits: number;
 };
 
@@ -738,7 +738,7 @@ export async function headDriftSince(
   return { commits: Number(counted) || 0 };
 }
 
-export const CHECKPOINT_REF_PREFIX = "refs/choco-pi/checkpoints";
+const CHECKPOINT_REF_PREFIX = "refs/choco-pi/checkpoints";
 
 export function sessionCheckpointRef(sessionId: string): string {
   const segment = sessionId.replaceAll(/[^A-Za-z0-9._-]/g, "-").slice(0, 128) || "session";

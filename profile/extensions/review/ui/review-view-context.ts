@@ -42,7 +42,7 @@ export async function expandContext(ctx: ReviewContext): Promise<void> {
   setExpansion(ctx, hunk.id, { above: above.expansion.above, below: below.expansion.below });
 }
 
-export function setExpansion(ctx: ReviewContext, hunkId: string, next: HunkExpansion): void {
+function setExpansion(ctx: ReviewContext, hunkId: string, next: HunkExpansion): void {
   const before = ctx.expansions.get(hunkId)?.above.length ?? 0;
   if (next.above.length === 0 && next.below.length === 0) ctx.expansions.delete(hunkId);
   else ctx.expansions.set(hunkId, next);
@@ -166,7 +166,7 @@ async function restoreCommentExpansion(
   return "unrestored";
 }
 
-export async function readCommentContext(
+async function readCommentContext(
   ctx: ReviewContext,
   started: number,
   model: DiffModel,

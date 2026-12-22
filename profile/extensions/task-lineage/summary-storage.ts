@@ -295,7 +295,7 @@ function summaryLists(
   return participants ? { roles, participants } : undefined;
 }
 
-export function validateSummary(raw: JsonValue): TaskLineageSummary | undefined {
+function validateSummary(raw: JsonValue): TaskLineageSummary | undefined {
   const value = jsonObjectOf(raw);
   if (!value || value.schemaVersion !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
   const identity = summaryIdentity(value);

@@ -43,7 +43,7 @@ const COMMAND_USAGE =
 
 type CancelTimer = () => void;
 
-export interface HostBridgeEnvironment {
+interface HostBridgeEnvironment {
   host: string | undefined;
   requestedSchema: string | undefined;
 }
@@ -52,12 +52,12 @@ export function hostFramesEnabled(mode: string, host: string | undefined): boole
   return mode === "rpc" && host === "waku";
 }
 
-export interface HostBridgeClock {
+interface HostBridgeClock {
   now(): number;
   setTimeout(callback: () => void, ms: number): CancelTimer;
 }
 
-export interface HostBridgeDependencies {
+interface HostBridgeDependencies {
   sources: HostBridgeSources;
   environment: HostBridgeEnvironment;
   clock: HostBridgeClock;

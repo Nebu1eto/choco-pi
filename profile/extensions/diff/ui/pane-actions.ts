@@ -16,9 +16,10 @@ import {
 } from "../../lib/changes/references.ts";
 import { isSensitiveFile } from "../../lib/changes/sensitive.ts";
 import { type Session, type DiffPaneController, errorText } from "./pane-state.ts";
-import { ensureStore, say, reportFailure, insertIntoEditor } from "./pane-session.ts";
+import { say, reportFailure, insertIntoEditor } from "./pane-session.ts";
+import { ensureStore } from "./pane-store.ts";
 
-export function mentionFor(pane: DiffPaneController, session: Session, path: string): string {
+function mentionFor(pane: DiffPaneController, session: Session, path: string): string {
   const state = session.store?.getState();
   const root = state?.kind === "ready" ? state.snapshot.repoRoot : session.ctx.cwd;
   return fileMention(editorPath(root, session.ctx.cwd, path));
@@ -141,7 +142,7 @@ export function addNote(
   );
 }
 
-export async function noteHunks(
+async function noteHunks(
   pane: DiffPaneController,
   session: Session,
   store: DiffStore,

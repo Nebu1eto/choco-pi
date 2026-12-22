@@ -4,7 +4,7 @@ import { anchorStatus, type AnchorStatus } from "./annotations.ts";
 import type { DiffHunk } from "./types.ts";
 import type { RuntimeValue } from "../runtime-values.ts";
 
-export type NotesIo = {
+type NotesIo = {
   read(path: string): Promise<string | undefined>;
   write(path: string, contents: string): Promise<void>;
 };
@@ -25,7 +25,7 @@ const isNotesFile = compile(NotesFileSchema).check;
 
 export type DiffNote = Static<typeof NoteSchema>;
 
-export type NoteStatus = AnchorStatus;
+type NoteStatus = AnchorStatus;
 
 export function notesFilePath(scratchDir: string, sessionId: string): string {
   const safe = sessionId.replaceAll(/[^A-Za-z0-9_.-]/gu, "_");

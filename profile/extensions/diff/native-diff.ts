@@ -10,11 +10,11 @@ import { EDITOR_MARKDOWN_ENV, markdownFailure, markdownName } from "../lib/chang
 
 export const NATIVE_DIFF_ENV = EDITOR_MARKDOWN_ENV;
 export const NATIVE_DIFF_NOTIFY_PREFIX = "choco-pi-native-diff/v1\n";
-export const NATIVE_DIFF_MAX_FILES = 30;
-export const NATIVE_DIFF_MAX_TEXT_BYTES = 1024 * 1024;
-export const NATIVE_DIFF_MAX_SKIPPED = 200;
+const NATIVE_DIFF_MAX_FILES = 30;
+const NATIVE_DIFF_MAX_TEXT_BYTES = 1024 * 1024;
+const NATIVE_DIFF_MAX_SKIPPED = 200;
 
-export type NativeDiffFile = {
+type NativeDiffFile = {
   path: string;
   displayPath: string;
   oldPath?: string;
@@ -25,9 +25,9 @@ export type NativeDiffFile = {
   newText: string;
 };
 
-export type NativeDiffSkip = { path: string; reason: string };
+type NativeDiffSkip = { path: string; reason: string };
 
-export type NativeDiffPayload = {
+type NativeDiffPayload = {
   title: string;
   files: NativeDiffFile[];
   skipped: NativeDiffSkip[];
@@ -47,7 +47,7 @@ export type NativeDiffReaders = {
   countUncommitted?(): Promise<number | undefined>;
 };
 
-export type NativeDiffCaps = { maxFiles: number; maxTextBytes: number; maxSkipped: number };
+type NativeDiffCaps = { maxFiles: number; maxTextBytes: number; maxSkipped: number };
 
 const DEFAULT_CAPS: NativeDiffCaps = {
   maxFiles: NATIVE_DIFF_MAX_FILES,
@@ -191,7 +191,7 @@ export async function selectNativeDiff(
   }
   return { title: titleFor(snapshot), files, skipped, omitted };
 }
-export function createNativeDiffReaders(
+function createNativeDiffReaders(
   repoRoot: string,
   base: string | null,
   clock: DiffClock,
@@ -251,7 +251,7 @@ export function uncommittedHint(count: number): string {
   return `This session has changed no files yet, but the working tree has ${changes}: \`/diff source uncommitted\` shows ${count === 1 ? "it" : "them"}.`;
 }
 
-export type NativeDiffDeps = {
+type NativeDiffDeps = {
   env: Readonly<Partial<Record<string, string>>>;
   clock: DiffClock;
   alive: () => boolean;

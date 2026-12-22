@@ -9,7 +9,7 @@ import {
 } from "./review-records.ts";
 import type { CommentPlacement, PaneComment } from "./view/items.ts";
 
-export type CommentQuery = {
+type CommentQuery = {
   repoRoot: string;
   sessionId: string | undefined;
   branch: string | null;
@@ -17,7 +17,7 @@ export type CommentQuery = {
 
 export type CommentReader = (query: CommentQuery) => Promise<PaneComment[]>;
 
-export function isPaneTarget(target: ReviewTarget, query: CommentQuery): boolean {
+function isPaneTarget(target: ReviewTarget, query: CommentQuery): boolean {
   switch (target.kind) {
     case "session":
     case "session-turn":

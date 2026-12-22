@@ -29,7 +29,7 @@ import type { ModelNameLookup } from "./names.ts";
 const CHART_SERIES = 3;
 const TREND_SERIES = CHART_SERIES;
 
-export type TrendSeries = { model: string; values: (number | undefined)[] };
+type TrendSeries = { model: string; values: (number | undefined)[] };
 
 const trendMemo = new WeakMap<StatsReport, Map<string, TrendSeries[]>>();
 
@@ -111,7 +111,7 @@ export function timelineAxis(timeline: Timeline, span: number, now: number): str
   return `${left}${" ".repeat(gap)}${label}`;
 }
 
-export function chartModelKeys(report: StatsReport): string[] {
+function chartModelKeys(report: StatsReport): string[] {
   return report.byModel.slice(0, CHART_SERIES).map((row) => row.key);
 }
 
@@ -171,7 +171,7 @@ export function tokensPerDayChart(
   return lines;
 }
 
-export function throughputTrend(report: StatsReport, timeline: Timeline): TrendSeries[] {
+function throughputTrend(report: StatsReport, timeline: Timeline): TrendSeries[] {
   const memoKey = `${timeline.unit}:${timeline.keys.join(",")}`;
   const byWindow = trendMemo.get(report) ?? new Map<string, TrendSeries[]>();
   trendMemo.set(report, byWindow);

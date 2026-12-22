@@ -14,7 +14,7 @@ export const LOCK_STALE_MS = 30_000;
 export const LOCK_RETRY_MS = 10;
 export const LOCK_ATTEMPTS = 500;
 
-export type TaskLineageOperationalErrorCode =
+type TaskLineageOperationalErrorCode =
   | "audit-listing-truncated"
   | "root-session-unavailable"
   | "task-start-unavailable"
@@ -56,7 +56,7 @@ export type SessionJsonlHeader = {
   cursor: number;
 };
 
-export const WORKFLOW_KINDS = ["task", "task-inline", "task-hotfix", "task-dynamic"] as const;
+const WORKFLOW_KINDS = ["task", "task-inline", "task-hotfix", "task-dynamic"] as const;
 export type WorkflowKind = (typeof WORKFLOW_KINDS)[number] | "none";
 
 export type FindingCounts = {
@@ -139,17 +139,6 @@ export type TaskOutcomeRecord = {
   durationMs: number;
   retryCount: number;
   findings: FindingCounts;
-};
-
-export type LineageCustomRecord = {
-  type: "custom";
-  customType:
-    | typeof TASK_BOUNDARY_CUSTOM_TYPE
-    | typeof TASK_PARTICIPANT_CUSTOM_TYPE
-    | typeof TASK_OUTCOME_CUSTOM_TYPE;
-  data: TaskBoundaryRecord | TaskParticipantRecord | TaskOutcomeRecord;
-  id?: string;
-  timestamp?: string;
 };
 
 export type ParticipantSummary = {

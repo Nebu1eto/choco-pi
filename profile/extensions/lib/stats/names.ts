@@ -36,11 +36,7 @@ export function formatModelId(id: string): string {
   return out.join(" ");
 }
 
-export function modelDisplayName(
-  provider: string,
-  modelId: string,
-  lookup?: ModelNameLookup,
-): string {
+function modelDisplayName(provider: string, modelId: string, lookup?: ModelNameLookup): string {
   return lookup?.(provider, modelId) ?? formatModelId(modelId);
 }
 

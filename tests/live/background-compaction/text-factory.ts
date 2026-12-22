@@ -4,7 +4,7 @@ import {
   createModelSummarizer,
   createTextBackend,
   TEXT_BACKEND_ID,
-} from "../../../packages/choco-pi-compaction/src/background/text-backend.ts";
+} from "../../../packages/choco-pi-compaction/src/background/text-backend-factory.ts";
 import {
   getRegistry,
   registerBackendFactory,

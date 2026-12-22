@@ -33,7 +33,7 @@ export const OPENAI_SIGNED_IN_STATUS = "signed in; quota window not available on
 export const OPENAI_API_KEY_STATUS = "API key; no subscription quota window";
 const CODEX_RESET_SIGNED_OUT = "ChatGPT Codex login (openai-codex) is not signed in.";
 
-export function codexAccountId(token: string): string | undefined {
+function codexAccountId(token: string): string | undefined {
   const payload = parseJwtPayload(token);
   const auth = payload?.[OPENAI_AUTH_CLAIM];
   return isRuntimeRecord(auth) ? stringValue(auth.chatgpt_account_id) : undefined;
@@ -149,7 +149,7 @@ export function openaiUsage(ctx: ExtensionContext): ProviderUsage {
   };
 }
 
-export async function readCodexUsage(
+async function readCodexUsage(
   token: string,
   accountId: string,
   refresh = false,
@@ -168,7 +168,7 @@ export async function readCodexUsage(
   return withCacheNote(normalizeCodexUsage(usage.payload), usage);
 }
 
-export async function chatgptUsage(
+async function chatgptUsage(
   ctx: ExtensionContext,
   cache: UsageCache,
 ): Promise<ProviderUsage | undefined> {

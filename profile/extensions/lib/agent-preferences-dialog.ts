@@ -49,7 +49,7 @@ import {
   type Persona,
 } from "./agent-preferences.ts";
 
-export const AGENT_SECTION_ID = "agent";
+const AGENT_SECTION_ID = "agent";
 
 const MATCH_USER_LABEL = "Match user";
 const CUSTOM_LANGUAGE_LABEL = "Custom…";

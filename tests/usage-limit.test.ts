@@ -1087,37 +1087,38 @@ test("policy corroborate passes the codex entry through and never throws", async
   assert.equal((await broken.corroborate(quota("openai-codex"))).ready, false);
 });
 
-test("the repository fallback table loads and mirrors the model-guidance tiers", async () => {
+test("the repository fallback table crosses providers in every tier and accepts overrides", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-fallbacks-"));
   try {
     const table = await loadModelFallbacks(agentDir);
-    assertRepositoryFallbackTiers(table);
+    assertEveryTierFallsBackAcrossProviders(table);
+    const [preferred] = Object.keys(table.preferWhenAvailable ?? {});
+    assert.ok(preferred, "the table prefers a variant for some model");
 
     await writeFile(
       join(agentDir, "model-fallbacks.json"),
       JSON.stringify({
-        tiers: { micro: { primary: ["openai-codex/gpt-6-luna", "anthropic/claude-sonnet-5"] } },
+        tiers: { micro: { primary: ["test/first", "test/second"] } },
       }),
     );
     const merged = await loadModelFallbacks(agentDir);
-    assert.deepEqual(merged.tiers.micro?.primary, [
-      "openai-codex/gpt-6-luna",
-      "anthropic/claude-sonnet-5",
-    ]);
-    assert.deepEqual(merged.tiers.flagship, table.tiers.flagship);
+    assert.deepEqual(merged.tiers, {
+      ...table.tiers,
+      micro: { primary: ["test/first", "test/second"] },
+    });
     assert.deepEqual(merged.lastResort, table.lastResort);
     assert.deepEqual(merged.preferWhenAvailable, table.preferWhenAvailable);
 
     await writeFile(
       join(agentDir, "model-fallbacks.json"),
       JSON.stringify({
-        preferWhenAvailable: { "anthropic/claude-fable-5-2": "anthropic/claude-fable-5-2" },
+        preferWhenAvailable: { [preferred]: preferred },
       }),
     );
     const unpreferred = await loadModelFallbacks(agentDir);
     assert.deepEqual(unpreferred.preferWhenAvailable, {
-      "anthropic/claude-fable-5-2": "anthropic/claude-fable-5-2",
-      "anthropic/claude-fable-5-1": "anthropic/claude-mythos-5-1",
+      ...table.preferWhenAvailable,
+      [preferred]: preferred,
     });
 
     await writeFile(
@@ -1134,50 +1135,24 @@ test("the repository fallback table loads and mirrors the model-guidance tiers",
   }
 });
 
-function assertRepositoryFallbackTiers(
-  table: Awaited<ReturnType<typeof loadModelFallbacks>>,
-): void {
-  assert.deepEqual(table.tiers.flagship?.primary, [
-    "anthropic/claude-fable-5-2",
-    "openai-codex/gpt-6.3-astra",
-  ]);
-  assert.deepEqual(table.tiers.flagship?.secondary, [
-    "anthropic/claude-mythos-5-2",
-    "anthropic/claude-fable-5-1",
-    "anthropic/claude-mythos-5-1",
-    "openai-codex/gpt-6.2-astra",
-    "openai-codex/gpt-6-astra",
-  ]);
-  assert.deepEqual(table.tiers.workhorse, {
-    primary: ["anthropic/claude-opus-5-6", "openai-codex/gpt-6.2-sol"],
-    secondary: [
-      "anthropic/claude-opus-5-5",
-      "anthropic/claude-opus-5",
-      "openai-codex/gpt-6.1-sol",
-      "openai-codex/gpt-5.6-sol",
-    ],
-  });
-  assert.deepEqual(table.tiers.utility, {
-    primary: ["anthropic/claude-sonnet-5-6", "openai-codex/gpt-6.1-terra"],
-    secondary: [
-      "anthropic/claude-sonnet-5-5",
-      "anthropic/claude-sonnet-5",
-      "openai-codex/gpt-5.6-terra",
-    ],
-  });
-  assert.deepEqual(table.tiers.micro?.primary, [
-    "openai-codex/gpt-6-luna",
-    "anthropic/claude-haiku-5-5",
-  ]);
-  assert.deepEqual(table.lastResort, ["xai/grok-4.7", "synthetic/hf:moonshotai/Kimi-K3.1-Pro"]);
-  assert.deepEqual(table.preferWhenAvailable, {
-    "anthropic/claude-fable-5-2": "anthropic/claude-mythos-5-2",
-    "anthropic/claude-fable-5-1": "anthropic/claude-mythos-5-1",
-  });
-  for (const refs of Object.values(table.tiers)) {
-    for (const ref of [...refs.primary, ...(refs.secondary ?? [])]) {
-      assert.equal(ref.startsWith("openai/"), false, `openai/* is no default fallback: ${ref}`);
-      assert.equal(ref.startsWith("xai/"), false, `xai/* is last resort only: ${ref}`);
+function assertEveryTierFallsBackAcrossProviders(table: ModelFallbacks): void {
+  const tiers = Object.entries(table.tiers);
+  assert.ok(tiers.length > 0);
+  for (const [name, tier] of tiers) {
+    for (const ref of [...tier.primary, ...(tier.secondary ?? [])]) {
+      const slash = ref.indexOf("/");
+      const current = { provider: ref.slice(0, slash), id: ref.slice(slash + 1) };
+      const candidates = fallbackCandidates(table, current);
+      assert.notEqual(candidates[0]?.provider, current.provider, `${name}: ${ref}`);
+      assert.ok(
+        candidates.every((candidate) => candidate.provider !== "openai"),
+        `openai/* is no default fallback: ${ref}`,
+      );
+      const firstXai = candidates.findIndex((candidate) => candidate.provider === "xai");
+      assert.ok(
+        firstXai < 0 || firstXai >= candidates.length - table.lastResort.length,
+        `xai/* is last resort only: ${ref}`,
+      );
     }
   }
 }

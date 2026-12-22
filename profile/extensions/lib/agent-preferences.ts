@@ -107,7 +107,7 @@ export function parseAutoCompactionPoint(value: RuntimeValue): AutoCompactionPoi
 export const PERSONA_MESSAGE_TYPE = "choco-pi-agent-persona";
 export const LANGUAGE_MESSAGE_TYPE = "choco-pi-agent-language";
 export const DEFAULT_STYLE = "balanced";
-export const PERSONA_DEFINITIONS_HEADING = "## Agent persona";
+const PERSONA_DEFINITIONS_HEADING = "## Agent persona";
 export const SESSION_AUTO_NAME_KEY = "sessionAutoName";
 export const SESSION_AUTO_NAME_MODEL_KEY = "sessionAutoNameModel";
 export const DEFAULT_SESSION_AUTO_NAME_MODEL = "openai-codex/gpt-6-luna";
@@ -115,8 +115,8 @@ export const SESSION_AUTO_NAME_FALLBACK_MODEL = "openai-codex/gpt-5.6-luna";
 export const PROMPT_SUGGESTION_KEY = "promptSuggestion";
 export const AGENT_PREFERENCES_MARKER = "<choco_pi_agent_preferences>";
 export const AGENT_PREFERENCES_MARKER_END = "</choco_pi_agent_preferences>";
-export const USER_STYLES_DIR_NAME = "agent-styles";
-export const PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.preferences-provider");
+const USER_STYLES_DIR_NAME = "agent-styles";
+const PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.preferences-provider");
 
 export function renderPreferredLanguageLine(language: string): string {
   return `Preferred response language: ${language}`;
@@ -159,7 +159,7 @@ export interface AgentPreferences {
   promptSuggestion?: boolean;
 }
 
-export interface ResolvedAgentPreferences extends AgentPreferences {
+interface ResolvedAgentPreferences extends AgentPreferences {
   onUsageLimit: OnUsageLimit;
   daybreak: DaybreakPreference;
   diffPaneDefault: DiffPaneDefault;
@@ -511,7 +511,7 @@ export function flushAgentPreferenceWrites(): Promise<void> {
   return pendingWrites;
 }
 
-export interface AgentStyleDocument {
+interface AgentStyleDocument {
   name: string;
   description?: string;
   body: string;
@@ -631,12 +631,12 @@ export interface PreferencesExtraSection {
   handleChange: (id: string, newValue: string) => PreferencesSectionChange;
 }
 
-export interface PreferencesLayoutGroup {
+interface PreferencesLayoutGroup {
   label?: string;
   rows: readonly string[];
 }
 
-export interface PreferencesLayoutSubmenu {
+interface PreferencesLayoutSubmenu {
   id: string;
   label: string;
   description?: string;

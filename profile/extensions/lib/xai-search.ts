@@ -27,11 +27,11 @@ import {
 } from "../../../packages/choco-pi-web-search/index.ts";
 
 export const XAI_SEARCH_ADAPTER_ID = "xai.responses";
-export const XAI_SEARCH_TRANSPORT = "responses";
-export const XAI_PROVIDER_ID = "xai";
-export const XAI_DEFAULT_BASE_URL = "https://api.x.ai/v1";
+const XAI_SEARCH_TRANSPORT = "responses";
+const XAI_PROVIDER_ID = "xai";
+const XAI_DEFAULT_BASE_URL = "https://api.x.ai/v1";
 export const XAI_SEARCH_MODEL = "grok-4.3";
-export const XAI_SEARCH_TIMEOUT_MS = 60_000;
+const XAI_SEARCH_TIMEOUT_MS = 60_000;
 const XAI_MAX_DOMAINS = 5;
 const XAI_DEFAULT_RESULT_LIMIT = 20;
 const XAI_MAX_OUTPUT_TOKENS = 8192;
@@ -186,7 +186,7 @@ interface XaiDomainFilters {
   excluded_domains?: string[];
 }
 
-export function buildXaiDomainFilters(
+function buildXaiDomainFilters(
   domainFilter: readonly string[] | undefined,
 ): XaiDomainFilters | undefined {
   if (!domainFilter?.length) return undefined;
@@ -229,7 +229,7 @@ function instructionsFor(request: SearchRequest): string {
   return lines.join(" ");
 }
 
-export function buildXaiRequestBody(query: string, request: SearchRequest, modelId?: string) {
+function buildXaiRequestBody(query: string, request: SearchRequest, modelId?: string) {
   const filters = buildXaiDomainFilters(request.domainFilter);
   const tool = filters ? { type: "web_search", filters } : { type: "web_search" };
   return {
@@ -371,7 +371,7 @@ function collectSearchCall(
   }
 }
 
-export function parseXaiResponse(text: string, status?: number): ParsedXaiResponse {
+function parseXaiResponse(text: string, status?: number): ParsedXaiResponse {
   const value = readXaiResponse(text, status);
   const collector: ResultCollector = { results: [], seen: new Set() };
   const answers: string[] = [];
@@ -682,7 +682,7 @@ export function registerXaiSearchAdapter(
   return registerSearchAdapter(scope, createXaiSearchAdapter(options));
 }
 
-export interface XaiRegistrationGate {
+interface XaiRegistrationGate {
   sync(registry: Pick<XaiModelRegistry, "getProviderAuthStatus"> | undefined): boolean;
   dispose(): void;
 }

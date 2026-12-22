@@ -17,7 +17,7 @@ export type LoadDiffModelOptions = {
   onlyPath?: string;
 };
 
-export type LoadedDiffModel = {
+type LoadedDiffModel = {
   model: DiffModel;
   notices: DiffNotice[];
   omittedFiles: number;
@@ -33,7 +33,7 @@ export class DiffLoadCancelledError extends Error {
 const BODY_CONCURRENCY = 4;
 const OWNERSHIP_POLL_MS = 100;
 
-export function formatBytes(bytes: number): string {
+function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     const mebibytes = bytes / (1024 * 1024);
     return `${Number.isInteger(mebibytes) ? mebibytes : mebibytes.toFixed(1)} MiB`;
@@ -42,7 +42,7 @@ export function formatBytes(bytes: number): string {
   return `${bytes} bytes`;
 }
 
-export function noticeForBody(body: FileBody): string | undefined {
+function noticeForBody(body: FileBody): string | undefined {
   switch (body.kind) {
     case "text":
     case "binary":

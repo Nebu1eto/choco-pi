@@ -2,7 +2,7 @@ import { errorMessage } from "@choco-pi/shared/value-guards";
 
 export const SESSION_WAIT_LIMIT_MS = 5_000;
 
-export type SessionDeliveryMode = "queue" | "steer";
+type SessionDeliveryMode = "queue" | "steer";
 
 export function effectiveSessionDeliveryMode(_requested?: SessionDeliveryMode): "steer" {
   return "steer";

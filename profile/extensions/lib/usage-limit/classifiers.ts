@@ -20,13 +20,13 @@ const RETRY_DELAY_WRAPPER_PATTERN =
   /^Server requested (\d+)s retry delay \(max: \d+s\)\. ?([\s\S]*)$/;
 const SYNTHETIC_LIMIT_PATTERN = /^429\b/;
 const XAI_LIMIT_PATTERN = /^(?:xai API error \(429\)|429\b)/;
-export const OPENAI_SUBSCRIPTION_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
+const OPENAI_SUBSCRIPTION_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 const OPENAI_SUBSCRIPTION_UNAVAILABLE_PATTERN =
   /subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable/;
 const OPENAI_LIMIT_PATTERN =
   /OpenAI API error \(429\)|^429\b|rate_limit_exceeded|rate.?limit|too many requests|usage_limit_reached/i;
 
-export type ClassifyUsageLimitInput = UsageLimitClassifyInput & {
+type ClassifyUsageLimitInput = UsageLimitClassifyInput & {
   now?: number;
 };
 

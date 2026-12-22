@@ -41,7 +41,7 @@ type StatsWindow = { top: number; height: number; total: number };
 
 type TextFrame = { header: readonly string[]; bodyTop: number; body: readonly string[] };
 
-export type StatusDialogSetup = {
+type StatusDialogSetup = {
   ctx: ExtensionCommandContext;
   thinkingLevel: string;
   provider: PreferencesProvider | undefined;

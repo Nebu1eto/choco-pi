@@ -50,7 +50,7 @@ const RevokeSchema = obj({
   scope: oneOf(["all", "agent"]),
   agentRef: opt(str({ minLength: 1 })),
 });
-export type RevokePayload = Static<typeof RevokeSchema>;
+type RevokePayload = Static<typeof RevokeSchema>;
 
 const StopShellsSchema = obj({
   requestId: str({ minLength: 1 }),
@@ -58,7 +58,7 @@ const StopShellsSchema = obj({
   epoch: epochSchema,
   ownerSessionIds: arr(str({ minLength: 1 })),
 });
-export type StopShellsPayload = Static<typeof StopShellsSchema>;
+type StopShellsPayload = Static<typeof StopShellsSchema>;
 
 const ResumeSchema = obj({
   requestId: str({ minLength: 1 }),
@@ -66,7 +66,7 @@ const ResumeSchema = obj({
   epoch: epochSchema,
   stoppedEpoch: epochSchema,
 });
-export type ResumePayload = Static<typeof ResumeSchema>;
+type ResumePayload = Static<typeof ResumeSchema>;
 
 const ReportSchema = obj({
   requestId: str({ minLength: 1 }),
@@ -84,15 +84,15 @@ const ReportSchema = obj({
   detail: opt(str()),
 });
 export type ParticipantReport = Static<typeof ReportSchema>;
-export type ParticipantName = ParticipantReport["participant"];
+type ParticipantName = ParticipantReport["participant"];
 
 const ProtocolOnlySchema = obj({ protocol: lit(CODE_MODE_PREFLIGHT_PROTOCOL) }, { open: true });
 
-export const isStopState = compile(StopStateSchema).check;
+const isStopState = compile(StopStateSchema).check;
 export const isRevokePayload = compile(RevokeSchema).check;
 export const isStopShellsPayload = compile(StopShellsSchema).check;
 export const isResumePayload = compile(ResumeSchema).check;
-export const isParticipantReport = compile(ReportSchema).check;
+const isParticipantReport = compile(ReportSchema).check;
 const isProtocolRequest = compile(ProtocolOnlySchema).check;
 
 export type StopEventPayload = RevokePayload | StopShellsPayload | ResumePayload;
@@ -183,7 +183,7 @@ export function isRegisteredChildSession(sessionId: string): boolean {
   return probe.call(candidate, sessionId) === true;
 }
 
-export interface BranchEntryView {
+interface BranchEntryView {
   type: string;
   customType?: string;
   data?: unknown;
@@ -210,7 +210,7 @@ export function reopenedStateFor(state: StopState): StopState | undefined {
   return state.closed ? { epoch: state.epoch + 1, closed: false } : undefined;
 }
 
-export type StopCommand = { kind: "all" } | { kind: "agent"; ref: string } | { kind: "usage" };
+type StopCommand = { kind: "all" } | { kind: "agent"; ref: string } | { kind: "usage" };
 
 export function parseStopArguments(args: string): StopCommand {
   const trimmed = args.trim();
@@ -235,7 +235,7 @@ const INSPECTION_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 const CODE_MODE_TOOLS: ReadonlySet<string> = new Set(["exec", "wait"]);
 
-export function isToolAllowedWhileStopped(
+function isToolAllowedWhileStopped(
   toolName: string,
   options: { codeModeFenced: boolean },
 ): boolean {
@@ -248,7 +248,7 @@ export function blockedReason(epoch: number): string {
   return `Blocked: the user stopped this session's work (/stop, epoch ${epoch}). Only inspection tools are allowed until the user runs /resume-work.`;
 }
 
-export interface FenceResult {
+interface FenceResult {
   block: true;
   terminate: true;
   reason: string;
@@ -263,7 +263,7 @@ export function fenceToolCall(
   return { block: true, terminate: true, reason: blockedReason(state.epoch) };
 }
 
-export function fenceNestedToolCall(
+function fenceNestedToolCall(
   state: StopState,
   toolName: string,
 ): { block: true; reason: string } | undefined {
@@ -273,17 +273,17 @@ export function fenceNestedToolCall(
   return { block: true, reason: blockedReason(state.epoch) };
 }
 
-export interface PreflightCall {
+interface PreflightCall {
   toolName: string;
 }
 export type PreflightFn = (call: PreflightCall) => { block: true; reason: string } | undefined;
 
-export interface PreflightEvents {
+interface PreflightEvents {
   on(channel: string, handler: (data: RuntimeValue) => void): () => void;
   emit(channel: string, data: StopEventPayload | { protocol: string }): void;
 }
 
-export interface PreflightRegistration {
+interface PreflightRegistration {
   readonly available: boolean;
   dispose(): void;
 }
@@ -323,7 +323,7 @@ function readBroker(value: RuntimeValue): Broker | undefined {
   };
 }
 
-export function registerStopPreflight(
+function registerStopPreflight(
   events: PreflightEvents,
   preflight: PreflightFn,
 ): PreflightRegistration {
@@ -370,7 +370,7 @@ interface ParticipantRecord {
   failedDetail: string | undefined;
 }
 
-export interface StopRequest {
+interface StopRequest {
   requestId: string;
   scope: "all" | "agent";
   epoch: number;
@@ -380,7 +380,7 @@ export interface StopRequest {
   participants: Map<ParticipantName, ParticipantRecord>;
 }
 
-export function createStopRequest(input: {
+function createStopRequest(input: {
   scope: "all" | "agent";
   epoch: number;
   agentRef?: string;
@@ -396,7 +396,7 @@ export function createStopRequest(input: {
   };
 }
 
-export function applyParticipantReport(request: StopRequest, report: ParticipantReport): void {
+function applyParticipantReport(request: StopRequest, report: ParticipantReport): void {
   let record = request.participants.get(report.participant);
   if (!record) {
     record = {
@@ -424,22 +424,22 @@ export function applyParticipantReport(request: StopRequest, report: Participant
   if (report.phase === "failed") record.failedDetail = report.detail ?? "failed";
 }
 
-export function subagentOwnerSessionIds(request: StopRequest): string[] {
+function subagentOwnerSessionIds(request: StopRequest): string[] {
   return request.participants.get("subagents")?.ownerSessionIds ?? [];
 }
 
-export function shellOwnerSessionIds(request: StopRequest, rootSessionId: string): string[] {
+function shellOwnerSessionIds(request: StopRequest, rootSessionId: string): string[] {
   const owners = request.scope === "all" ? [rootSessionId] : [];
   for (const id of subagentOwnerSessionIds(request)) if (!owners.includes(id)) owners.push(id);
   return owners;
 }
 
-export function agentScopeFailure(request: StopRequest): string | undefined {
+function agentScopeFailure(request: StopRequest): string | undefined {
   const record = request.participants.get("subagents");
   return record?.phase === "failed" ? record.failedDetail : undefined;
 }
 
-export function isRequestSettled(request: StopRequest): boolean {
+function isRequestSettled(request: StopRequest): boolean {
   if (!request.emissionClosed) return false;
   for (const record of request.participants.values()) {
     if (record.phase === "acknowledged") return false;
@@ -447,7 +447,7 @@ export function isRequestSettled(request: StopRequest): boolean {
   return true;
 }
 
-export function formatAckNotice(request: StopRequest): string {
+function formatAckNotice(request: StopRequest): string {
   const subagents = request.participants.get("subagents");
   const shells = request.participants.get("shells");
   const segments: string[] = [];
@@ -468,7 +468,7 @@ export function formatAckNotice(request: StopRequest): string {
   return `Stop requested (epoch ${request.epoch}): ${summary} cancelling; goal ${goal}. New tool calls and automatic turns are blocked until /resume-work.`;
 }
 
-export function formatSettledNotice(request: StopRequest): string {
+function formatSettledNotice(request: StopRequest): string {
   const retained: string[] = [];
   const failures: string[] = [];
   for (const [name, record] of request.participants) {
@@ -479,13 +479,13 @@ export function formatSettledNotice(request: StopRequest): string {
   return failures.length > 0 ? `${base} Failures: ${failures.join("; ")}` : base;
 }
 
-export function formatNotStoppedNotice(epoch: number): string {
+function formatNotStoppedNotice(epoch: number): string {
   return epoch === 0
     ? "Work is not stopped; nothing to resume."
     : `Work is not stopped (already reopened at epoch ${epoch}); nothing to resume.`;
 }
 
-export interface ResumeCounts {
+interface ResumeCounts {
   agents?: number;
   workflows?: number;
 }
@@ -493,7 +493,7 @@ export interface ResumeCounts {
 const RESUME_TAIL =
   "Stopped shells do not restart, and a paused goal stays paused until /goal resume.";
 
-export function formatResumeNotice(
+function formatResumeNotice(
   epoch: number,
   stoppedEpoch: number,
   counts: ResumeCounts | undefined,
@@ -514,7 +514,7 @@ export function formatHeldMessageNotice(fromSessionId: string): string {
   return `Session bridge: message from ${fromSessionId} held while this session is stopped; it will be delivered after /resume-work.`;
 }
 
-export interface StopControlHost {
+interface StopControlHost {
   events: PreflightEvents;
   appendState(state: StopState): void;
   sendNotice(content: string): void;

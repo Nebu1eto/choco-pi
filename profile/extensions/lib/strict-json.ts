@@ -1,6 +1,6 @@
 import type { RuntimeValue } from "./runtime-values.ts";
 
-export type StrictJsonParse = { ok: true; value: RuntimeValue } | { ok: false; error: string };
+type StrictJsonParse = { ok: true; value: RuntimeValue } | { ok: false; error: string };
 
 type Frame = { keys: Set<string>; expectKey: boolean } | undefined;
 

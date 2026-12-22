@@ -9,10 +9,7 @@ export function thresholdForAgentStyle(styleName: string | undefined): number {
   return styleName === "concise" ? CONCISE_SILENT_TURN_THRESHOLD : DEFAULT_SILENT_TURN_THRESHOLD;
 }
 
-export function renderStatusCadenceNudge(
-  styleName: string | undefined,
-  silentTurns: number,
-): string {
+function renderStatusCadenceNudge(styleName: string | undefined, silentTurns: number): string {
   if (styleName === "concise") {
     return `[status-cadence: ${silentTurns} silent tool turns. If more work remains, include a one-line status update alongside your next tool call instead of stopping.]`;
   }

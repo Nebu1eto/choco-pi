@@ -308,6 +308,32 @@ test("summarizeStatusRows includes session and model essentials", async (context
   assert.match(rendered, /Skills:\s+none loaded/);
 });
 
+test("the Packages row counts package entries in string and object form", async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "choco-pi-status-packages-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = path.join(directory, "agent");
+  context.after(async () => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    await rm(directory, { recursive: true, force: true });
+  });
+  await mkdir(path.join(directory, "agent"));
+  await writeFile(
+    path.join(directory, "agent", "settings.json"),
+    JSON.stringify({
+      packages: [
+        "npm:plain@1.0.0",
+        { source: "npm:@scope/filtered@2.0.0", extensions: [] },
+        { source: "npm:plain@1.1.0" },
+        { extensions: [] },
+      ],
+    }),
+  );
+  const ctx = makeExtensionCommandContext({ cwd: directory, model: undefined });
+  const packages = summarizeStatusRows(ctx, "medium").find((row) => row.label === "Packages");
+  assert.match(packages?.value ?? "", /^2 configured · /);
+});
+
 test("condenseStatusRows keeps each row's headline and drops its inventory", () => {
   assert.deepEqual(
     condenseStatusRows([

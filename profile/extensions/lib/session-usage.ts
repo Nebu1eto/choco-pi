@@ -7,7 +7,7 @@ import { describePath } from "../session-status.ts";
 import { isRuntimeRecord, isNumber, isString, type RuntimeValue } from "./runtime-values.ts";
 import type { ReportRow } from "./host-bridge/report-schema.ts";
 
-export type UsageTotals = {
+type UsageTotals = {
   input: number;
   output: number;
   cacheRead: number;
@@ -15,9 +15,9 @@ export type UsageTotals = {
   cost: number;
 };
 
-export type CostEntry = { key: string; cost: number; tokens: number };
+type CostEntry = { key: string; cost: number; tokens: number };
 
-export type MessageCounts = {
+type MessageCounts = {
   total: number;
   user: number;
   assistant: number;
@@ -27,7 +27,7 @@ export type MessageCounts = {
 
 export type CacheWaste = { missedTokens: number; missedCost: number; missCount: number };
 
-export type CachePriceSource = {
+type CachePriceSource = {
   find(provider: string, modelId: string): { cost: { cacheRead: number } } | undefined;
 };
 
@@ -54,11 +54,11 @@ type UsageRecord = {
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 };
 
-export function createUsageTotals(): UsageTotals {
+function createUsageTotals(): UsageTotals {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 }
 
-export function addUsage(totals: UsageTotals, usage: UsageRecord): void {
+function addUsage(totals: UsageTotals, usage: UsageRecord): void {
   totals.input += usage.input;
   totals.output += usage.output;
   totals.cacheRead += usage.cacheRead;
@@ -343,9 +343,7 @@ export function summarizeSubagentUsage(sessionId: string): SubagentUsage {
   return { source: "transcripts", agents, totals, breakdown: toBreakdown(byKey), directories };
 }
 
-export function summarizeSubagentEntries(
-  entries: readonly SessionEntry[],
-): SubagentUsage | undefined {
+function summarizeSubagentEntries(entries: readonly SessionEntry[]): SubagentUsage | undefined {
   const totals = createUsageTotals();
   const byKey = new Map<string, UsageTotals>();
   const agents = new Set<string>();

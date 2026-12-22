@@ -13,14 +13,14 @@ import {
 
 export const REPORT_SCHEMA_VERSION = 1;
 
-export const ReportRowSchema = obj({
+const ReportRowSchema = obj({
   label: str(),
   value: str(),
   hint: opt(str()),
 });
 export type ReportRow = Static<typeof ReportRowSchema>;
 
-export const ReportSectionSchema = obj({
+const ReportSectionSchema = obj({
   title: str(),
   rows: arr(ReportRowSchema),
 });
@@ -28,7 +28,7 @@ export type ReportSection = Static<typeof ReportSectionSchema>;
 
 const TokenCount = num({ minimum: 0 });
 
-export const ContextReportSchema = obj({
+const ContextReportSchema = obj({
   model: str(),
   contextWindow: TokenCount,
   measuredTokens: nullable(TokenCount),
@@ -49,11 +49,10 @@ export const ContextReportSchema = obj({
   skills: obj({ count: TokenCount, tokens: TokenCount }),
   contextFiles: obj({ count: TokenCount, tokens: TokenCount }),
 });
-export type ContextReport = Static<typeof ContextReportSchema>;
 
 const Percent = num({ minimum: 0, maximum: 100 });
 
-export const UsageWindowReportSchema = obj({
+const UsageWindowReportSchema = obj({
   label: str(),
   percent: Percent,
   qualifier: oneOf(["used", "remaining"]),
@@ -70,7 +69,7 @@ export const UsageWindowReportSchema = obj({
 });
 export type UsageWindowReport = Static<typeof UsageWindowReportSchema>;
 
-export const UsageProviderReportSchema = obj({
+const UsageProviderReportSchema = obj({
   name: str(),
   plan: opt(str()),
   status: opt(str()),
@@ -79,11 +78,10 @@ export const UsageProviderReportSchema = obj({
 });
 export type UsageProviderReport = Static<typeof UsageProviderReportSchema>;
 
-export const UsageReportSchema = obj({
+const UsageReportSchema = obj({
   observedAt: str(),
   providers: arr(UsageProviderReportSchema),
 });
-export type UsageReport = Static<typeof UsageReportSchema>;
 
 export const ReportFrameSchema = obj({
   schema: lit(REPORT_SCHEMA_VERSION),

@@ -37,11 +37,11 @@ export function createFileBodyRenderer(config: ResolvedReviewConfig): FileBodyRe
     ).slice(1);
 }
 
-export function outdatedCount(ctx: ReviewContext): number {
+function outdatedCount(ctx: ReviewContext): number {
   return ctx.record.comments.filter((entry) => locationOf(ctx, entry).status === "outdated").length;
 }
 
-export function statusLine(ctx: ReviewContext): string {
+function statusLine(ctx: ReviewContext): string {
   const files = ctx.changes.files();
   const file = ctx.changes.selectedFile();
   const hunks = file ? (ctx.changes.visibleHunks(file) ?? []) : [];
@@ -66,7 +66,7 @@ export function statusLine(ctx: ReviewContext): string {
   return ctx.theme.fg("muted", parts.join(" · "));
 }
 
-export function commentTargetLine(ctx: ReviewContext): string {
+function commentTargetLine(ctx: ReviewContext): string {
   const position = ctx.commentDraft?.position ?? ctx.changes.commentPosition();
   if (!position) return ctx.theme.fg("dim", "No line selected · j/k or ↑/↓ line");
   return ctx.theme.fg(

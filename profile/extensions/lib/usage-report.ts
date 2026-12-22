@@ -1,8 +1,6 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   cachedLabel,
   describeUsageWindow,
-  readProviderUsages,
   type ProviderUsage,
   type ProviderUsageReading,
   type ProviderUsageReport,
@@ -96,9 +94,4 @@ export function usageReportFrame(
       providers: providers.map(providerReport),
     },
   };
-}
-
-export async function buildUsageReport(ctx: ExtensionContext): Promise<ReportFrame> {
-  const sessionId = ctx.sessionManager.getSessionId();
-  return usageReportFrame(sessionId, await readProviderUsages(ctx));
 }

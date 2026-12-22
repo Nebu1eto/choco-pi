@@ -45,7 +45,6 @@ export type {
   RevealedFile,
   RevealFile,
   ReviewFindings,
-  ReviewViewDependencies,
   ReviewViewHost,
   ReviewViewResult,
 } from "./review-view-types.ts";
@@ -59,7 +58,6 @@ export {
   REVIEW_CHROME_ROWS,
   reviewViewHeights,
   targetIncludesWorkingTree,
-  type ReviewViewHeights,
 } from "./review-view-format.ts";
 
 function paneStyler(session: ReviewSession, theme: Theme): PaneStyler {

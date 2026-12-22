@@ -26,7 +26,7 @@ export type QuotaReading = { exhausted: ExhaustedWindow[]; observedAt: number };
 
 export type SyntheticQuotaEvents = Pick<EventBus, "emit">;
 
-export type UsageLimitCorroborationContext = {
+type UsageLimitCorroborationContext = {
   usageSnapshot?: (provider: string) => Promise<ProviderUsageSnapshot | undefined>;
   extension?: ExtensionContext;
   events?: SyntheticQuotaEvents;
@@ -59,14 +59,14 @@ function windowReading(snapshot: ProviderUsageSnapshot): QuotaReading {
   };
 }
 
-export const KNOWN_LIMIT_SCOPES = new Map([["fable", ["claude-fable", "claude-mythos"]]]);
+const KNOWN_LIMIT_SCOPES = new Map([["fable", ["claude-fable", "claude-mythos"]]]);
 
 function knownScope(name: string): UsageLimitScope | undefined {
   const models = KNOWN_LIMIT_SCOPES.get(name);
   return models === undefined ? undefined : { name, models: [...models] };
 }
 
-export type ModelBlockingWindows = { blocking: ExhaustedWindow[]; scope?: UsageLimitScope };
+type ModelBlockingWindows = { blocking: ExhaustedWindow[]; scope?: UsageLimitScope };
 
 export function windowsBlockingModel(
   exhausted: readonly ExhaustedWindow[],
@@ -107,7 +107,7 @@ export function withScope(
   return copy;
 }
 
-export function syntheticExhaustedWindows(quotas: QuotasResponse): ExhaustedWindow[] {
+function syntheticExhaustedWindows(quotas: QuotasResponse): ExhaustedWindow[] {
   const exhausted: ExhaustedWindow[] = [];
   const rolling = quotas.rollingFiveHourLimit;
   if (rolling && (rolling.limited || rolling.remaining <= 0)) {

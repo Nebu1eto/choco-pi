@@ -22,7 +22,7 @@ import {
   normalizeSyntheticUsage,
   openaiUsage,
   providerAccountId,
-  providerUsageWindows,
+  providerUsageSnapshot,
   quotaHealth,
   readProviderUsages,
   refillPace,
@@ -827,7 +827,7 @@ test("signed-in openai reports no quota window and never resolves a token", asyn
   assert.doesNotMatch(formatUsageReport(report), /Not signed in/);
   assert.deepEqual(tokenRequests, []);
   assert.deepEqual(fetches, []);
-  assert.equal(await providerUsageWindows(ctx, "openai"), undefined);
+  assert.equal(await providerUsageSnapshot(ctx, "openai"), undefined);
   assert.equal(await providerAccountId(ctx, "openai"), undefined);
 });
 
@@ -926,10 +926,10 @@ test("the ChatGPT entry prefers the active twin, then Codex, then openai", async
   assert.equal(chatgptUsageProvider(openaiContext(undefined).ctx), undefined);
 });
 
-test("providerUsageWindows resolves undefined for disconnected or unknown providers", async () => {
+test("providerUsageSnapshot resolves undefined for disconnected or unknown providers", async () => {
   const ctx = registryContext({});
   for (const provider of ["anthropic", "openai-codex", "synthetic", "unknown"]) {
-    assert.equal(await providerUsageWindows(ctx, provider), undefined, provider);
+    assert.equal(await providerUsageSnapshot(ctx, provider), undefined, provider);
   }
 });
 

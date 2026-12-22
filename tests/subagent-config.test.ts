@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
 import type { AgentConfig } from "../packages/choco-pi-subagents/src/types.ts";
+import { fallbackCandidates, loadModelFallbacks } from "../profile/extensions/lib/usage-limit.ts";
 import { useProfileAgents } from "./helpers/profile-agents.ts";
 
 const READ_ONLY_ROLES = ["explore", "planner", "reviewer", "handoff"];
@@ -199,40 +200,24 @@ test("spawn results explain discarded overrides and unavailable role models", as
   );
 });
 
-test("fallbacks and role defaults route OpenAI through openai-codex only", async () => {
-  const fallbacks = await readFile(resolve("profile/model-fallbacks.json"), "utf8");
-  assert.doesNotMatch(fallbacks, /"openai\//u, "no openai/* fallback defaults");
-  for (const id of [
-    "gpt-6.3-astra",
-    "gpt-6.2-astra",
-    "gpt-6.2-sol",
-    "gpt-6-astra",
-    "gpt-6.1-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-luna",
-  ]) {
-    assert.ok(fallbacks.includes(`"openai-codex/${id}"`), id);
-  }
-  const files = (await readdir(resolve("profile/agents"))).filter((file) => file.endsWith(".md"));
-  assert.ok(files.length > 0);
-  const expectedOpenAI = new Map([
-    ["explore.md", "openai-codex/gpt-6.2-sol"],
-    ["handoff.md", "openai-codex/gpt-6.2-sol"],
-    ["reviewer.md", "openai-codex/gpt-6.3-astra"],
-    ["verifier.md", "openai-codex/gpt-6.2-sol"],
-  ]);
-  for (const file of expectedOpenAI.keys()) assert.ok(files.includes(file), file + " exists");
-  const general = await readFile(resolve("profile/agents/general.md"), "utf8");
-  assert.equal(/^model:\s*(\S+)$/mu.exec(general)?.[1], "anthropic/claude-opus-5-6", "general.md");
-  assert.equal(/^thinking:\s*(\S+)$/mu.exec(general)?.[1], "medium", "general.md thinking");
-  for (const file of files) {
-    const content = await readFile(resolve("profile/agents", file), "utf8");
-    const model = /^model:\s*(\S+)$/mu.exec(content)?.[1];
-    assert.doesNotMatch(content, /^default_(?:model|thinking):/mu, file + " uses model:/thinking:");
-    const expected = expectedOpenAI.get(file);
-    if (expected) assert.equal(model, expected, file);
-    if (model) assert.match(model, /^(?:openai-codex|anthropic)\//u, file);
+test("fallbacks and role defaults route OpenAI through openai-codex only", async (t) => {
+  await useProfileAgents(t);
+  const { loadCustomAgents } = await import("../packages/choco-pi-subagents/src/custom-agents.ts");
+  const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-default-fallbacks-"));
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  const table = await loadModelFallbacks(agentDir);
+  const roles = [...(await loadCustomAgents(process.cwd()))].filter(([, agent]) => agent.model);
+  assert.ok(roles.length > 0, "profile roles declare default models");
+  for (const [name, { model = "" }] of roles) {
+    assert.match(model, /^(?:openai-codex|anthropic)\//u, name);
+    const slash = model.indexOf("/");
+    const current = { provider: model.slice(0, slash), id: model.slice(slash + 1) };
+    const candidates = fallbackCandidates(table, current);
+    assert.notEqual(candidates[0]?.provider, current.provider, name + " falls back elsewhere");
+    assert.ok(
+      candidates.every((candidate) => candidate.provider !== "openai"),
+      name + " never falls back to openai/*",
+    );
   }
 });
 

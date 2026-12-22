@@ -122,7 +122,7 @@ export type LineCounts = {
   binary: boolean;
 };
 
-export type RawNumstat = {
+type RawNumstat = {
   changes: RawChange[];
   counts: Map<string, LineCounts>;
 };

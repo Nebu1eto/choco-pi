@@ -22,27 +22,27 @@ import { createHighlight, DEFAULT_HIGHLIGHT } from "../../lib/changes/render/hig
 import type { DiffFile, DiffHunk, DiffLine, ResolvedReviewConfig } from "../core/types.ts";
 import { normalizePatchPath } from "@choco-pi/code-mode/patch-paths";
 
-export type ToolDiffToolName = "write" | "edit" | "apply_patch";
+type ToolDiffToolName = "write" | "edit" | "apply_patch";
 
 export const TOOL_DIFF_TOOLS: readonly ToolDiffToolName[] = ["write", "edit", "apply_patch"];
 
-export const TOOL_DIFF_LABELS = {
+const TOOL_DIFF_LABELS = {
   write: "File: Writing",
   edit: "File: Editing",
   apply_patch: "File: Patching",
 } satisfies Readonly<Record<ToolDiffToolName, string>>;
 
-export const TOOL_DIFF_FINISHED_LABELS = {
+const TOOL_DIFF_FINISHED_LABELS = {
   write: "File: Wrote",
   edit: "File: Edited",
   apply_patch: "File: Patched",
 } satisfies Readonly<Record<ToolDiffToolName, string>>;
 
-export function toolDiffLabel(name: ToolDiffToolName, context: RenderContextLike): string {
+function toolDiffLabel(name: ToolDiffToolName, context: RenderContextLike): string {
   return context.isPartial === false ? TOOL_DIFF_FINISHED_LABELS[name] : TOOL_DIFF_LABELS[name];
 }
 
-export type ToolDiffRenderingOptions = {
+type ToolDiffRenderingOptions = {
   config?: () => ResolvedReviewConfig | undefined;
   mode?: "unified" | "split";
 };

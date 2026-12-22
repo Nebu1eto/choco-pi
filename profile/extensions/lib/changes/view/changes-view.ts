@@ -6,7 +6,6 @@ import { isSensitiveFile } from "../sensitive.ts";
 import { cursorRows, selectedLineIndexes, type CursorRow } from "./line-cursor.ts";
 import type { AskTarget, PinnedRow } from "./changes-view-state.ts";
 import { ChangesViewNavigation } from "./navigation.ts";
-export type { CommentPlacement, PaneComment } from "./items.ts";
 export {
   findingKey,
   HIDDEN_CONTENTS,
@@ -14,12 +13,10 @@ export {
   renderUnifiedBody,
   terminalSafeFile,
   type AskTarget,
-  type BodyLayout,
   type ChangesViewOptions,
   type FileBodyRenderer,
   type PaneActions,
   type RowDetail,
-  type ViewStore,
 } from "./changes-view-state.ts";
 
 type KeyAction = Exclude<ChangesAction, "back">;

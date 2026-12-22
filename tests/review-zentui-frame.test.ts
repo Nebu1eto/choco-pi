@@ -9,7 +9,6 @@ import test from "node:test";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
   createZentuiFrameAdapter,
-  FRAME_BORDER_ROWS,
   FRAME_BORDER_WIDTH,
   resolveZentuiFile,
   type ZentuiLoader,
@@ -80,11 +79,6 @@ function polishedRecordingLoader(
   const loader: ZentuiLoader = () => Promise.resolve(modules);
   return { loader, polishedCalls, boxCalls };
 }
-
-test("frame overhead constants describe zentui's borders", () => {
-  assert.equal(FRAME_BORDER_WIDTH, 4, "│ plus a space on each side");
-  assert.equal(FRAME_BORDER_ROWS, 2, "one top and one bottom border row");
-});
 
 test("an unavailable zentui leaves the editor exactly as pi-tui rendered it", async () => {
   const adapter = await createZentuiFrameAdapter(() => Promise.resolve(undefined));

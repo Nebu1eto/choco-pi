@@ -75,9 +75,9 @@ export function themedHeaderBox(box: HeaderBox, styler: Pick<PaneStyler, "fg">):
   ];
 }
 
-export type HeaderBoxModules = { renderLabeledBox: RuntimeValue; loadConfig: RuntimeValue };
+type HeaderBoxModules = { renderLabeledBox: RuntimeValue; loadConfig: RuntimeValue };
 
-export type HeaderBoxLoader = () => Promise<HeaderBoxModules | undefined>;
+type HeaderBoxLoader = () => Promise<HeaderBoxModules | undefined>;
 
 const defaultHeaderBoxLoader: HeaderBoxLoader = async () => {
   const [editor, config] = await Promise.all([
