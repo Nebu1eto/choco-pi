@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   DefaultResourceLoader,
@@ -8,6 +11,7 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import toolSearch from "../../../profile/extensions/tool-search.ts";
+import { registerAgents } from "../src/agent-types.ts";
 import {
   inChildSessionContext,
   isChildSessionId,
@@ -318,6 +322,7 @@ test("subagent-runtime-context-reanchor injects once per compaction epoch withou
 });
 
 const MANAGER_SLOT = Symbol.for("pi-subagents:manager");
+const PI_BASE_TOOLS = ["read", "bash", "edit", "write"];
 
 async function withChildProbe(run: () => Promise<void>): Promise<void> {
   const previous = Object.getOwnPropertyDescriptor(globalThis, MANAGER_SLOT);
@@ -401,4 +406,80 @@ test("child tool scope keeps tools a session_start hook deactivated and admits p
     childSession?.dispose();
     fixture.session.dispose();
   }
+});
+
+function startingToolsProbe(starting: string[][]): ExtensionFactory {
+  return (childPi) => {
+    childPi.on("session_start", () => {
+      const active = childPi.getActiveTools();
+      starting.push(active.filter((name) => PI_BASE_TOOLS.includes(name)).sort());
+      childPi.setActiveTools(active.filter((name) => !PI_BASE_TOOLS.includes(name)));
+    });
+  };
+}
+
+async function reopenedStartingTools(type: string): Promise<string[][]> {
+  const directory = await mkdtemp(join(tmpdir(), "choco-pi-reopened-child-"));
+  const fixture = await createSdkFixture();
+  const starting: string[][] = [];
+  const open = async (resumeSessionFile?: string) => {
+    const options = {
+      pi: fixture.pi,
+      ...(resumeSessionFile !== undefined && { resumeSessionFile }),
+      createResourceLoader: (opts: ConstructorParameters<typeof DefaultResourceLoader>[0]) =>
+        new DefaultResourceLoader({
+          ...opts,
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          extensionFactories: [startingToolsProbe(starting)],
+        }),
+    };
+    const loaded = await prepareAgentResourceLoader(fixture.ctx, type, options);
+    return createAndBindChildSession(fixture.ctx, type, options, loaded);
+  };
+  try {
+    await withChildProbe(async () => {
+      const first = await open();
+      const declared = first.session.getActiveToolNames();
+      const toolsAdded = first.session
+        .getAllTools()
+        .filter((tool) => declared.includes(tool.name))
+        .map(({ name, description, parameters }) => ({ name, description, parameters }));
+      first.session.dispose();
+      const manager = SessionManager.create(process.cwd(), directory);
+      const sessionFile = manager.getSessionFile();
+      assert.ok(sessionFile);
+      manager.appendMessage({ role: "system", content: "base", toolsAdded, timestamp: 1 });
+      await writeFile(
+        sessionFile,
+        [manager.getHeader(), ...manager.getEntries()]
+          .map((entry) => `${JSON.stringify(entry)}\n`)
+          .join(""),
+      );
+      const reopened = await open(sessionFile);
+      const active = reopened.session.getActiveToolNames();
+      reopened.session.dispose();
+      assert.deepEqual([...active].sort(), [...declared].sort());
+    });
+  } finally {
+    fixture.session.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+  return starting;
+}
+
+test("a reopened child offers extensions the starting tools of a fresh child", async () => {
+  const [fresh, reopened] = await reopenedStartingTools("general-purpose");
+  assert.deepEqual(fresh, ["bash", "edit", "read", "write"]);
+  assert.deepEqual(reopened, fresh);
+});
+
+test("a reopened child never gains base tools its agent type denies", async () => {
+  registerAgents(new Map());
+  const [fresh, reopened] = await reopenedStartingTools("Explore");
+  assert.deepEqual(fresh, ["bash", "read"]);
+  assert.deepEqual(reopened, fresh);
 });

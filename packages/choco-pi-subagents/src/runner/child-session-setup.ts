@@ -231,6 +231,18 @@ export function reconcileScratchDir(
   return notice;
 }
 
+const PI_DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];
+
+export function activateStartingTools(
+  session: AgentSession,
+  settingsManager: SettingsManager,
+): void {
+  const active = session.getActiveToolNames();
+  const startingTools = settingsManager.getDefaultTools() ?? PI_DEFAULT_TOOL_NAMES;
+  const missing = startingTools.filter((name) => !active.includes(name));
+  if (missing.length > 0) session.setActiveToolsByName([...active, ...missing]);
+}
+
 export function inactiveToolNames(session: AgentSession): Set<string> {
   const activeBeforeBind = new Set(session.getActiveToolNames());
   return new Set(

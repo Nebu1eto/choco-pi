@@ -53,6 +53,7 @@ import {
   type SubagentStatusSource,
 } from "./child-extensions.ts";
 import {
+  activateStartingTools,
   applyChildToolScope,
   bindChildExtensions,
   childSessionOptions,
@@ -577,6 +578,7 @@ export async function createAndBindChildSession(
   labelChildSession(ctx, session, type, options, agentConfig);
   const scratchNotice = reconcileScratchDir(session, childSessionId, loaded.scratchDir);
 
+  activateStartingTools(session, settingsManager);
   const inactiveBeforeBind = inactiveToolNames(session);
   await bindChildExtensions(session, childSessionId, options, loaded);
   reconcileChildRuntimeToggles(session, options);
