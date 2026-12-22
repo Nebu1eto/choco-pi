@@ -35,8 +35,10 @@ Keep both field names and channel names stable; the host bridge matches them lit
 
 ```bash
 cd packages/choco-pi-shells && ../../node_modules/.bin/tsrs --noEmit
-cd <repo-root> && node --test packages/choco-pi-shells/tests/*.test.ts
+cd <repo-root> && pnpm test packages/choco-pi-shells/tests/*.test.ts
 ```
+
+Run test files with `pnpm test <file>`, never `node --test <file>`: only the runner gives each file a temporary home and profile, and a direct run can write to the real one.
 
 Tests that start long-running shells must dispose the manager in `finally` so no
 process outlives the run.

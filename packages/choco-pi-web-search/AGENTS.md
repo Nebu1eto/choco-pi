@@ -16,5 +16,7 @@ Unified package combining the session-scoped search router (`index.ts` + `src/`)
 
 ```bash
 cd packages/choco-pi-web-search && ../../node_modules/.bin/tsrs --noEmit
-cd <repo-root> && node --test packages/choco-pi-web-search/tests/*.test.ts
+cd <repo-root> && pnpm test packages/choco-pi-web-search/tests/*.test.ts
 ```
+
+Run test files with `pnpm test <file>`, never `node --test <file>`: only the runner gives each file a temporary home and profile, and a direct run can write to the real one.

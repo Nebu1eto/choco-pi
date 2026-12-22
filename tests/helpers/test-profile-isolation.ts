@@ -1,6 +1,6 @@
 import { mkdtemp } from "node:fs/promises";
 import path from "node:path";
-import { linkSharedHostCache, PROFILE_ROOT_ENV, profileHomeEnv } from "../../scripts/test.ts";
+import { createProfileHome, linkSharedHostCache, PROFILE_ROOT_ENV } from "../../scripts/test.ts";
 
 const profileRoot = process.env[PROFILE_ROOT_ENV];
 
@@ -11,7 +11,7 @@ if (
 ) {
   Reflect.deleteProperty(process.env, PROFILE_ROOT_ENV);
   const home = await mkdtemp(path.join(profileRoot, "file-"));
-  const profileEnv = profileHomeEnv(home);
+  const profileEnv = await createProfileHome(home);
   await linkSharedHostCache(profileRoot, profileEnv.PI_CODING_AGENT_DIR);
   Object.assign(process.env, profileEnv);
 }

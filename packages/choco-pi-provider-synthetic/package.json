@@ -27,7 +27,7 @@
     "typecheck": "tsrs --noEmit",
     "lint": "TSRS_FAST=0 oxlint",
     "format": "oxfmt .",
-    "test": "vitest run extensions src && node --test tests/*.test.ts",
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-provider-synthetic/{extensions,src}/**/*.test.ts\" \"packages/choco-pi-provider-synthetic/tests/*.test.ts\"",
     "test:watch": "vitest",
     "changeset": "changeset",
     "version": "changeset version",

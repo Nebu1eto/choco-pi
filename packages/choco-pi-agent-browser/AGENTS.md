@@ -23,7 +23,9 @@ Run the read-only doctor manually with `node scripts/doctor.ts`. Manage package 
 
 ```bash
 cd packages/choco-pi-agent-browser && ../../node_modules/.bin/tsrs --noEmit
-cd <repo-root> && node --test packages/choco-pi-agent-browser/tests/*.test.ts
+cd <repo-root> && pnpm test packages/choco-pi-agent-browser/tests/*.test.ts
 ```
+
+Run test files with `pnpm test <file>`, never `node --test <file>`: only the runner gives each file a temporary home and profile, and a direct run can write to the real one.
 
 Also prove that relative `.js` specifiers are absent and the entrypoint imports under Node strip-types. Do not launch a browser or the external CLI for static package changes.

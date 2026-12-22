@@ -24,8 +24,10 @@ Independent hard fork of `@tintinweb/pi-subagents@0.17.1` maintained in choco-pi
 
 ```bash
 cd packages/choco-pi-subagents && ../../node_modules/.bin/tsrs --noEmit
-cd <repo root> && node --test tests/subagent-config.test.ts
+cd <repo root> && pnpm test tests/subagent-config.test.ts
 ```
+
+Run test files with `pnpm test <file>`, never `node --test <file>`: only the runner gives each file a temporary home and profile, and a direct run can write to the real one.
 
 Any change to `src/index.ts`, `src/agent-manager.ts` or `src/agent-runner.ts`
 also needs a real pi session to be trusted: their behavior only exists against a

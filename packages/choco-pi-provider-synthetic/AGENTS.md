@@ -17,7 +17,7 @@ pnpm typecheck    # Type check
 pnpm lint         # Lint
 pnpm format       # Format
 pnpm fmt:check    # Check formatting
-pnpm test         # Run tests
+pnpm test         # Run the Vitest and node:test files offline, in temporary profiles; SYNTHETIC_LIVE=1 adds the live API checks
 pnpm changeset    # Create changeset for versioning
 ```
 

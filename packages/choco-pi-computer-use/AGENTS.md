@@ -18,8 +18,12 @@ Static checks must not run the helper installer, codesign, register an app, inst
 
 ```bash
 cd packages/choco-pi-computer-use && ../../node_modules/.bin/tsrs --noEmit
-cd <repo root> && node --test packages/choco-pi-computer-use/tests/load.test.ts
+cd <repo root> && pnpm test packages/choco-pi-computer-use/tests/load.test.ts "packages/choco-pi-computer-use/e2e/**/*.test.ts"
 ```
+
+Run test files with `pnpm test <file>`, never `node --test <file>`: only the runner gives each file a temporary home and profile, and a direct run can write to the real one.
+
+The `e2e/**/*.test.ts` files check the harness without a desktop, browser, or permission, and `pnpm test` runs them. A new one must do the same, or be gated behind an explicit variable. `e2e/run.ts` and `e2e/safety/run.ts` still need explicit desktop authorization.
 
 To prove the build recipe without installing or signing anything, compile into a scratch directory:
 

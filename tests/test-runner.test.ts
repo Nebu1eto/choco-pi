@@ -17,12 +17,17 @@ import {
   isolatedProfileArgs,
   isolatedProfileEnv,
   NICENESS_ENV,
+  PROFILE_ISOLATION_MODULE,
   PROFILE_ROOT_ENV,
   shareHostCache,
   SHARED_HOST_CACHE_DIR,
+  SYNTHETIC_LIVE_NOTICE,
   testCommand,
+  testLanes,
   testNiceness,
   TEST_NICENESS,
+  VITEST_PACKAGE,
+  VITEST_TESTS,
 } from "../scripts/test.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -31,7 +36,7 @@ const execFileAsync = promisify(execFile);
 async function matched(patterns: readonly string[]): Promise<string[]> {
   const files: string[] = [];
   for (const pattern of patterns) {
-    for await (const file of glob(pattern, { cwd: ROOT }))
+    for await (const file of glob(pattern, { cwd: ROOT, exclude: ["**/node_modules/**"] }))
       files.push(file.split(path.sep).join("/"));
   }
   return files.sort();
@@ -93,9 +98,10 @@ test("the value of a flag is not a pattern, and flags reach node ahead of the pa
   ]);
 });
 
-test("every test file under tests/ is run by the default patterns or by --formal, and by one of them only", async () => {
+test("every test file is run by the default patterns, by Vitest or by --formal, and by one of them only", async () => {
   const standard = await matched(DEFAULT_TESTS);
   const formal = await matched(FORMAL_TESTS);
+  const vitest = await matched(VITEST_TESTS);
   assert.deepEqual(formal, [
     "tests/formal/formal-check-all.test.ts",
     "tests/formal/formal-drift.test.ts",
@@ -109,13 +115,109 @@ test("every test file under tests/ is run by the default patterns or by --formal
   );
   assert.ok(standard.includes("tests/test-runner.test.ts"));
   assert.ok(standard.some((file) => file.startsWith("packages/")));
-  const all = await matched(["tests/**/*.test.ts"]);
-  const run = new Set([...standard, ...formal]);
+  const all = await matched(["tests/**/*.test.ts", "packages/**/*.test.ts"]);
+  const run = [...standard, ...formal, ...vitest];
+  assert.equal(new Set(run).size, run.length);
   assert.deepEqual(
-    all.filter((file) => !run.has(file)),
+    all.filter((file) => !run.includes(file)),
     [],
   );
 });
+
+test("a run without files covers both lanes and names what it leaves out", async () => {
+  const lanes = await testLanes(ROOT, ["--test-timeout=5"], {});
+  assert.deepEqual(lanes.node, ["--test", "--test-timeout=5", ...DEFAULT_TESTS]);
+  assert.deepEqual(lanes.vitest, ["run", "--testTimeout=5"]);
+  assert.deepEqual(lanes.notices, [FORMAL_NOTICE, SYNTHETIC_LIVE_NOTICE]);
+  const everything = await testLanes(ROOT, [FORMAL_FLAG], { SYNTHETIC_LIVE: "1" });
+  assert.deepEqual(everything.notices, []);
+});
+
+test("named files go only to the lane that owns them", async () => {
+  const vitestFile = `${VITEST_PACKAGE}/src/utils/quotas.test.ts`;
+  const absolute = path.join(ROOT, vitestFile);
+  for (const name of [vitestFile, `./${vitestFile}`, absolute]) {
+    const lanes = await testLanes(ROOT, [name, "--test-name-pattern", "/quota/i"], {});
+    assert.deepEqual(lanes, {
+      node: undefined,
+      vitest: ["run", "--testNamePattern=(?i:quota)", absolute],
+      notices: [],
+    });
+  }
+  const nodeFile = `${VITEST_PACKAGE}/tests/settings-migration.test.ts`;
+  assert.deepEqual(await testLanes(ROOT, [nodeFile], {}), {
+    node: ["--test", nodeFile],
+    vitest: undefined,
+    notices: [],
+  });
+  const mixed = await testLanes(
+    ROOT,
+    [`${VITEST_PACKAGE}/**/{quotas,settings-migration}.test.ts`],
+    {},
+  );
+  assert.deepEqual(mixed.node, ["--test", nodeFile]);
+  assert.deepEqual(
+    mixed.vitest?.slice(1).sort(),
+    [path.join(ROOT, VITEST_PACKAGE, "src/types/quotas.test.ts"), absolute].sort(),
+  );
+});
+
+test("a failure in either lane fails the run, and the other lane still runs", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "choco-pi-test-lanes-"));
+  try {
+    const vitestFile = `${VITEST_PACKAGE}/src/x.test.ts`;
+    const fakeVitest = path.join(root, VITEST_PACKAGE, "node_modules/vitest/vitest.mjs");
+    const isolation = path.join(root, PROFILE_ISOLATION_MODULE);
+    const cli = path.join(root, "cli.mjs");
+    await Promise.all(
+      [fakeVitest, isolation].map((file) => mkdir(path.dirname(file), { recursive: true })),
+    );
+    const runner = JSON.stringify(new URL("../scripts/test.ts", import.meta.url).href);
+    await Promise.all([
+      writeFile(isolation, ""),
+      writeFile(
+        fakeVitest,
+        'console.log("VITEST"); process.exitCode = Number(process.env.FAKE_VITEST_EXIT);',
+      ),
+      writeFile(
+        cli,
+        `import { runTests } from ${runner}; process.exitCode = await runTests(${JSON.stringify(root)}, process.argv.slice(2));`,
+      ),
+      writeFile(path.join(root, "pass.test.mjs"), ""),
+      writeFile(path.join(root, "fail.test.mjs"), "process.exitCode = 1;"),
+    ]);
+    const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+    const run = async (file: string, vitestExit: string) =>
+      new Promise<{ code: number; stdout: string }>((resolve) => {
+        const child = execFile(
+          process.execPath,
+          [cli, file, vitestFile],
+          {
+            env: {
+              ...env,
+              PI_CODING_AGENT_DIR: path.join(root, "agent"),
+              FAKE_VITEST_EXIT: vitestExit,
+            },
+          },
+          (_error, stdout) => {
+            resolve({ code: child.exitCode ?? -1, stdout });
+          },
+        );
+      });
+    for (const [file, vitestExit, expected] of [
+      ["pass.test.mjs", "0", 0],
+      ["pass.test.mjs", "3", 3],
+      ["fail.test.mjs", "0", 1],
+    ] as const) {
+      const { code, stdout } = await run(file, vitestExit);
+      assert.equal(code, expected, stdout);
+      assert.match(stdout, /VITEST/);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a test run lowers its CPU priority and never raises it", () => {
   assert.equal(testNiceness(0, undefined), TEST_NICENESS);
   assert.equal(testNiceness(0, ""), TEST_NICENESS);
@@ -148,6 +250,10 @@ const LIVE_SESSION_VARIABLES = [
   "CHOCO_PI_HOOKS_PI_BIN",
   "CHOCO_PI_LEASE_DIR",
   "CHOCO_PI_SESSION_BRIDGE_LIVE_DIR",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
 ];
 
 function liveCallerEnv(): NodeJS.ProcessEnv {
@@ -158,16 +264,20 @@ function liveCallerEnv(): NodeJS.ProcessEnv {
     ...Object.fromEntries(LIVE_SESSION_VARIABLES.map((name) => [name, `${LIVE_ROOT}/${name}`])),
     PI_CODING_AGENT_DIR: `${LIVE_ROOT}/agent`,
     CHOCO_PI_HOME: LIVE_ROOT,
+    HOME: `${LIVE_ROOT}/home`,
     CHOCO_PI_LSP_HOME: `${LIVE_ROOT}/lsp`,
   };
 }
 
 function profileProbeSource(): string {
   return [
+    'import { homedir } from "node:os";',
+    'import { access } from "node:fs/promises";',
     'import test from "node:test";',
-    'test("probe", () => {',
+    'test("probe", async () => {',
+    "  await access(homedir());",
     `  const live = Object.entries(process.env).filter(([, value]) => value?.startsWith(${JSON.stringify(LIVE_ROOT)})).map(([name]) => name);`,
-    `  console.log(["PROFILE", process.env.PI_CODING_AGENT_DIR, process.env.CHOCO_PI_HOME, process.env.CHOCO_PI_LSP_HOME, process.env.${PROFILE_ROOT_ENV} ?? "unset", live.join(",")].join("\\t"));`,
+    `  console.log(["PROFILE", process.env.PI_CODING_AGENT_DIR, process.env.CHOCO_PI_HOME, process.env.CHOCO_PI_LSP_HOME, process.env.${PROFILE_ROOT_ENV} ?? "unset", live.join(","), homedir()].join("\\t"));`,
     "});",
     "",
   ].join("\n");
@@ -179,6 +289,7 @@ type ProbedProfile = {
   lspHome: string;
   root: string;
   live: string;
+  userHome: string;
 };
 
 function probedProfiles(stdout: string): ProbedProfile[] {
@@ -186,8 +297,9 @@ function probedProfiles(stdout: string): ProbedProfile[] {
     .split("\n")
     .filter((line) => line.startsWith("PROFILE\t"))
     .map((line) => {
-      const [, agentDir = "", home = "", lspHome = "", root = "", live = ""] = line.split("\t");
-      return { agentDir, home, lspHome, root, live };
+      const [, agentDir = "", home = "", lspHome = "", root = "", live = "", userHome = ""] =
+        line.split("\t");
+      return { agentDir, home, lspHome, root, live, userHome };
     });
 }
 
@@ -210,6 +322,7 @@ test("every test file runs against its own temporary profile and none of the cal
       assert.equal(path.dirname(profile.home), profileRoot);
       assert.equal(profile.agentDir, path.join(profile.home, "agent"));
       assert.equal(profile.lspHome, path.join(profile.home, "lsp"));
+      assert.equal(profile.userHome, path.join(profile.home, "user"));
       assert.equal(profile.live, "", "no variable points at the caller's live state");
     }
     assert.notEqual(seen[0]?.home, seen[1]?.home);

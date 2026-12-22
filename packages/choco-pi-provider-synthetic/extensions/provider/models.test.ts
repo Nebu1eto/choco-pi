@@ -282,7 +282,7 @@ const NEW_API_MODEL: SyntheticApiModel = {
   supported_features: ["reasoning"],
 };
 
-describe("Synthetic models against the live API", () => {
+describe.runIf(process.env.SYNTHETIC_LIVE === "1")("Synthetic models against the live API", () => {
   it("should match API model definitions", { timeout: 30000 }, async () => {
     const apiModels = await fetchApiModels();
     const discrepancies = compareModels(apiModels, SYNTHETIC_MODELS);
