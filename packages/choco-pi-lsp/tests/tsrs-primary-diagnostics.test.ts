@@ -18,7 +18,10 @@ import {
   resolveTsrsPlatformPackageName,
   resolveTypeScriptProtocolLaunch,
 } from "../clients/lsp/typescript-launch.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
 import { createLspDiagnosticsTool } from "../tools/lsp-diagnostics.ts";
+
+setProjectTrustState("trusted");
 
 const REPO_TSRS_PACKAGE = path.resolve(import.meta.dirname, "../../../node_modules/tsrs");
 const EXE_NAME = process.platform === "win32" ? "tsrs.exe" : "tsrs";

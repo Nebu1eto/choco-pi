@@ -1,5 +1,6 @@
 interface GitHubAssetSpec {
   repo: string;
+  releaseTag?: string;
   assetMatch: (platform: string, arch: string) => string | undefined;
   binaryInArchive?: string;
   hashiCorpReleaseProduct?: string;
@@ -15,7 +16,8 @@ export interface MavenJarSpec {
 }
 
 export interface ArchiveSpec {
-  url: string | ((platform: string, arch: string) => string | undefined);
+  version: string;
+  url: (platform: string, arch: string, version: string) => string | undefined;
   kind: "tgz" | "zip";
   launcher?: string;
   stripComponents?: number;
@@ -536,7 +538,9 @@ export const TOOLS: ToolDefinition[] = [
     installStrategy: "archive",
     binaryName: "spotbugs",
     archive: {
-      url: "https://github.com/spotbugs/spotbugs/releases/download/4.10.2/spotbugs-4.10.2.tgz",
+      version: "4.10.2",
+      url: (_platform, _arch, version) =>
+        `https://github.com/spotbugs/spotbugs/releases/download/${version}/spotbugs-${version}.tgz`,
       kind: "tgz",
       launcher: "bin/spotbugs",
     },
@@ -549,7 +553,9 @@ export const TOOLS: ToolDefinition[] = [
     installStrategy: "archive",
     binaryName: "powershell-editor-services",
     archive: {
-      url: "https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.6.0/PowerShellEditorServices.zip",
+      version: "4.6.0",
+      url: (_platform, _arch, version) =>
+        `https://github.com/PowerShell/PowerShellEditorServices/releases/download/v${version}/PowerShellEditorServices.zip`,
       kind: "zip",
       stripComponents: 0,
       treeMarker: "PowerShellEditorServices/Start-EditorServices.ps1",
@@ -563,8 +569,8 @@ export const TOOLS: ToolDefinition[] = [
     installStrategy: "archive",
     binaryName: "clangd",
     archive: {
-      url: (platform, arch) => {
-        const version = "22.1.0";
+      version: "22.1.0",
+      url: (platform, arch, version) => {
         const base = `https://github.com/clangd/clangd/releases/download/${version}`;
         if (platform === "linux")
           return arch === "x64" ? `${base}/clangd-linux-${version}.zip` : undefined;
@@ -585,8 +591,8 @@ export const TOOLS: ToolDefinition[] = [
     installStrategy: "archive",
     binaryName: "lua-language-server",
     archive: {
-      url: (platform, arch) => {
-        const version = "3.18.2";
+      version: "3.18.2",
+      url: (platform, arch, version) => {
         const base = `https://github.com/LuaLS/lua-language-server/releases/download/${version}`;
         if (platform === "linux")
           return arch === "arm64"
@@ -757,6 +763,7 @@ export const TOOLS: ToolDefinition[] = [
     binaryName: "vale",
     github: {
       repo: "vale-cli/vale",
+      releaseTag: "v3.14.2",
       assetMatch: (platform, arch) => {
         const version = "3.14.2";
         if (platform === "linux")

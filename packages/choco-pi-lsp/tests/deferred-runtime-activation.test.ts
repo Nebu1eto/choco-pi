@@ -64,7 +64,11 @@ test("the deferred runtime registers every handler before forwarding to it", asy
   assert.ok(context);
   const contextRun = context(
     { type: "context", messages: [] },
-    { cwd, sessionManager: { getSessionId: () => "s", getBranch: () => [] } },
+    {
+      cwd,
+      isProjectTrusted: () => true,
+      sessionManager: { getSessionId: () => "s", getBranch: () => [] },
+    },
   );
   assert.ok(contextRun instanceof Promise);
   assert.equal(await contextRun, undefined);

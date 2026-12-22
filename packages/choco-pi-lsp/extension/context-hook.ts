@@ -15,6 +15,8 @@ import {
   consumeTestFindingsAsync,
   consumeTurnEndFindingsAsync,
 } from "../clients/runtime-context.ts";
+import { BoundedLruCache } from "../clients/bounded-cache.ts";
+import { isProjectExecutionAllowed } from "../clients/project-trust.ts";
 import { classifyCurrentSessionEmission } from "../clients/session-lifecycle.ts";
 import {
   logCacheUsage,
@@ -22,11 +24,17 @@ import {
   observeCachePrefix,
 } from "../clients/cache-observability.ts";
 import type { ExtensionActivation } from "./activation.ts";
+import { runInSessionOf } from "./session-scope.ts";
 import { dbg, getStableSessionId, snapshotSessionOwner } from "./shared.ts";
 
 export const SESSION_GUIDANCE_CUSTOM_TYPE = "choco-pi-lsp:guidance";
 export const CONTEXT_ADVISORY_CUSTOM_TYPE = "choco-pi-lsp:context";
 export const INJECTED_ADVISORIES_CUSTOM_TYPE = "choco-pi-lsp:injected-advisories";
+
+export const UNTRUSTED_PROJECT_NOTICE =
+  "choco-pi-lsp: this project is not trusted, so its linters, formatters, tests and language servers are off. Built-in checks and ast-grep search still work.";
+
+const trustNoticeSessions = new BoundedLruCache<string, true>(256);
 
 type InjectedMessage = { role: string; content: unknown };
 
@@ -46,6 +54,8 @@ const isInjectedAdvisoriesEntry = compile(InjectedAdvisoriesEntrySchema).check;
 
 export interface ContextHookContext {
   readonly cwd?: string;
+  readonly isProjectTrusted?: () => boolean;
+
   readonly sessionManager?: {
     readonly getSessionId?: () => string;
     readonly getBranch?: () => ReadonlyArray<SessionEntry>;
@@ -159,6 +169,32 @@ function readInjectedRecords(ctx: ContextHookContext): ContextInjectionRecord<In
   return records;
 }
 
+function carriesTrustNotice(entry: SessionEntry): boolean {
+  if (entry.type === "custom_message") {
+    return isString(entry.content) && entry.content.includes(UNTRUSTED_PROJECT_NOTICE);
+  }
+  if (entry.type !== "custom" || entry.customType !== INJECTED_ADVISORIES_CUSTOM_TYPE) return false;
+  const messages = parseInjectedRecord(entry)?.messages ?? [];
+  return messages.some(({ content }) => content === UNTRUSTED_PROJECT_NOTICE);
+}
+
+function branchCarriesTrustNotice(ctx: ContextHookContext): boolean {
+  try {
+    return ctx.sessionManager?.getBranch?.().some(carriesTrustNotice) === true;
+  } catch {
+    return false;
+  }
+}
+
+function consumeTrustNotice(ctx: ContextHookContext): ConsumedInjection {
+  if (isProjectExecutionAllowed()) return undefined;
+  const sessionId = getStableSessionId(ctx) ?? "";
+  if (trustNoticeSessions.has(sessionId)) return undefined;
+  trustNoticeSessions.set(sessionId, true);
+  if (branchCarriesTrustNotice(ctx)) return undefined;
+  return { messages: [{ role: "user", content: UNTRUSTED_PROJECT_NOTICE }] };
+}
+
 function toUserMessage(message: {
   role: string;
   content: unknown;
@@ -180,10 +216,12 @@ export function registerCacheUsageHook(activation: ExtensionActivation): void {
       if (!activationState.lensEnabled) return;
       try {
         const sessionId = getStableSessionId(ctx);
-        logCacheUsage(readObjectProperty(event, "message"), dbg, {
-          sessionId,
-          sessionRole: classifyCurrentSessionEmission(ctx, sessionId),
-          turnIndex: runtime.turnIndex,
+        runtime.runInSession(sessionId, () => {
+          logCacheUsage(readObjectProperty(event, "message"), dbg, {
+            sessionId,
+            sessionRole: classifyCurrentSessionEmission(ctx, sessionId),
+            turnIndex: runtime.turnIndex,
+          });
         });
       } catch (err) {
         dbg(`message_end handler error: ${String(err)}`);
@@ -194,7 +232,12 @@ export function registerCacheUsageHook(activation: ExtensionActivation): void {
   }
 }
 
-type InjectionSource = "session-guidance" | "turn-findings" | "test-findings" | "agent-nudge";
+type InjectionSource =
+  | "session-guidance"
+  | "project-trust"
+  | "turn-findings"
+  | "test-findings"
+  | "agent-nudge";
 
 type ContextPlacement = "prepend" | "insert-before-final" | "append" | "none";
 
@@ -214,7 +257,7 @@ function consumeSessionGuidance(
 }
 
 type ConsumedInjection =
-  | { readonly messages: ReadonlyArray<{ readonly content: string }> }
+  | { readonly messages: ReadonlyArray<{ readonly role: string; readonly content: string }> }
   | undefined;
 
 function beforeAgentStartResult(
@@ -254,7 +297,12 @@ async function beforeAgentStartMessage(
   const testFindings = await consumeTestFindingsAsync(cacheManager, cwd, runtime);
   if (!isOwner()) return undefined;
   const agentNudge = consumeAgentNudge(dbg);
-  return beforeAgentStartResult(sessionGuidance, [turnEndFindings, testFindings, agentNudge]);
+  return beforeAgentStartResult(sessionGuidance, [
+    consumeTrustNotice(ctx),
+    turnEndFindings,
+    testFindings,
+    agentNudge,
+  ]);
 }
 
 function stampMessages<Message extends object>(
@@ -284,6 +332,10 @@ async function collectContextInjections(
     {
       source: "session-guidance" as const,
       messages: stampMessages(sessionGuidance?.messages, now),
+    },
+    {
+      source: "project-trust" as const,
+      messages: stampMessages(consumeTrustNotice(ctx)?.messages, now),
     },
     { source: "turn-findings" as const, messages: stampMessages(turnEndFindings?.messages, now) },
     { source: "test-findings" as const, messages: stampMessages(testFindings?.messages, now) },
@@ -454,7 +506,7 @@ async function handleContextEvent(
 }
 
 export function registerContextHook(activation: ContextHookActivation): void {
-  const { pi, contextInjectionHistory } = activation;
+  const { pi, runtime, contextInjectionHistory } = activation;
   pi.on("session_compact", (_event, ctx) => {
     contextInjectionHistory.clear(getStableSessionId(ctx));
   });
@@ -466,12 +518,14 @@ export function registerContextHook(activation: ContextHookActivation): void {
   pi.on("before_agent_start", async (_event, ctx) => {
     if (!isContextInjectionEnabled(activation)) return undefined;
     try {
-      return await beforeAgentStartMessage(activation, ctx);
+      return await runInSessionOf(runtime, ctx, () => beforeAgentStartMessage(activation, ctx));
     } catch (err) {
       dbg(`before_agent_start error: ${String(err)}`);
       return undefined;
     }
   });
 
-  pi.on("context", (event, ctx) => handleContextEvent(activation, event, ctx));
+  pi.on("context", (event, ctx) =>
+    runInSessionOf(runtime, ctx, () => handleContextEvent(activation, event, ctx)),
+  );
 }

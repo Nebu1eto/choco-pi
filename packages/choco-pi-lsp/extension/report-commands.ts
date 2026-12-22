@@ -10,6 +10,7 @@ import { countRecentSmellsAsync, formatSmellsHealthLine } from "../clients/smell
 import { t } from "../i18n.ts";
 import { getEventLoopStats } from "../clients/event-loop-monitor.ts";
 import type { ExtensionActivation } from "./activation.ts";
+import { registerSessionCommand } from "./session-scope.ts";
 import { processState } from "./process-state.ts";
 import { notifyUi, snapshotSessionOwner } from "./shared.ts";
 
@@ -364,32 +365,32 @@ async function showToolStatus(ctx: ReportCtx): Promise<void> {
 
 export function registerReportCommands(activation: ExtensionActivation): void {
   const { pi, runtime, activationState } = activation;
-  pi.registerCommand("lens-tdi", {
+  registerSessionCommand(pi, "lens-tdi", {
     description: "Show Technical Debt Index (TDI) and project health trend. Usage: /lens-tdi",
     handler: async (_args, ctx) =>
       showTechnicalDebtIndex(ctx, snapshotSessionOwner(activationState)),
   });
 
-  pi.registerCommand("lens-map", {
+  registerSessionCommand(pi, "lens-map", {
     description:
       "Render the review graph as a self-contained interactive HTML project map (pan/zoom/hover/click) and write it to disk. Usage: /lens-map",
     handler: async (_args, ctx) => writeProjectMap(ctx),
   });
 
-  pi.registerCommand("lens-health", {
+  registerSessionCommand(pi, "lens-health", {
     description:
       "Show choco-pi-lsp runtime health: pipeline crashes, slow runners, and last dispatch latency. Usage: /lens-health",
     handler: async (_args, ctx) =>
       showRuntimeHealth(runtime, ctx, snapshotSessionOwner(activationState)),
   });
 
-  pi.registerCommand("lens-perf", {
+  registerSessionCommand(pi, "lens-perf", {
     description:
       "Show the slowest latency-log phases by p50 and p99 for the current process session and machine-wide active log window. Usage: /lens-perf",
     handler: async (_args, ctx) => showPerformance(runtime, ctx),
   });
 
-  pi.registerCommand("lens-tools", {
+  registerSessionCommand(pi, "lens-tools", {
     description:
       "Show choco-pi-lsp tool installation status: globally installed, auto-installed, or npx fallback. Usage: /lens-tools",
     handler: async (_args, ctx) => showToolStatus(ctx),

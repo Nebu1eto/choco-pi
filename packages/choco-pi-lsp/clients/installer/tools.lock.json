@@ -1,0 +1,295 @@
+{
+  "schema_version": 1,
+  "tools": {
+    "actionlint": {
+      "version": "v1.7.12",
+      "assets": {
+        "actionlint_1.7.12_darwin_amd64.tar.gz": "sha256:5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644",
+        "actionlint_1.7.12_darwin_arm64.tar.gz": "sha256:aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f",
+        "actionlint_1.7.12_linux_amd64.tar.gz": "sha256:8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+        "actionlint_1.7.12_linux_arm64.tar.gz": "sha256:325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
+        "actionlint_1.7.12_windows_amd64.zip": "sha256:6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9",
+        "actionlint_1.7.12_windows_arm64.zip": "sha256:cadcf7ea4efe3a68728893813643cebe1185e5b1d4be5b96245f65c9a4d5ea41"
+      }
+    },
+    "clangd": {
+      "version": "22.1.0",
+      "assets": {
+        "clangd-linux-22.1.0.zip": "sha256:c54e57dbff3ccc9e8352367ddb7030ad3f624073ec58c7477424e7919f578572",
+        "clangd-mac-22.1.0.zip": "sha256:71eddc5303da9a5bc5e8b509488b5b2c5acf45f20e33b8394e71a12a56d67198",
+        "clangd-windows-22.1.0.zip": "sha256:e31e271fe11f6dcd7cf87ca74be4a12788ff8ce5a0b07762583e335c058e939a"
+      }
+    },
+    "clojure-lsp": {
+      "version": "2026.10.15-11.42.38",
+      "assets": {
+        "clojure-lsp-native-linux-aarch64.zip": "sha256:232ac0cd191070a3b7b5532135ec9f97217b82324de7e97da0b1bf81353a3c94",
+        "clojure-lsp-native-linux-amd64.zip": "sha256:d68acf630465cec9d3685fd958f914d9228d90a07222edd301f1a4740b8e8b76",
+        "clojure-lsp-native-macos-aarch64.zip": "sha256:84df57e51e27f4ecf20d0cd65aab3296e2ebf28dbaacca4fe216b6cf20485716",
+        "clojure-lsp-native-macos-amd64.zip": "sha256:468c261b48a7276c79cb92a82ddfce5474bc563ba6673df30cabf17a7f239ef3",
+        "clojure-lsp-native-windows-amd64.zip": "sha256:63bb6567a2280a563a8de22c3eb833a69159e054b6545a29d25ab588c1b749b1"
+      }
+    },
+    "cue": {
+      "version": "v0.18.1",
+      "assets": {
+        "cue_v0.18.1_darwin_amd64.tar.gz": "sha256:157a2c72234f8442eed708dd78c4494c51cab497fcf9fc93413c3fde2e41e8ae",
+        "cue_v0.18.1_darwin_arm64.tar.gz": "sha256:c12ca54c1badddea1422e14c5a1276abc38b107e1cf32b4aeb2df57403f78347",
+        "cue_v0.18.1_linux_amd64.tar.gz": "sha256:94ea726212617b7bcfaca76d93f4750828c5f4998e52f787d04f14ac159dde39",
+        "cue_v0.18.1_linux_arm64.tar.gz": "sha256:a1bf67ed18efb1d8ba1d76c15246bd8e948765860add6067b0bab383b1380be1",
+        "cue_v0.18.1_windows_amd64.zip": "sha256:90e90e51bdfdaa55922071b0df2ca40b9cef9f8b72d3e803c711b0b1368465e5",
+        "cue_v0.18.1_windows_arm64.zip": "sha256:72b8c53078c15f8d13c525aee30ba08390f26ff6d94fcb8e96fd7d651c0b9a25"
+      }
+    },
+    "deno": {
+      "version": "v2.9.9",
+      "assets": {
+        "deno-aarch64-apple-darwin.zip": "sha256:09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f",
+        "deno-aarch64-unknown-linux-gnu.zip": "sha256:038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1",
+        "deno-x86_64-apple-darwin.zip": "sha256:a9b39ef1fb1839eb3a5c37573f3967ce43be4ea0cc0592cacec7a924b2f9e6cb",
+        "deno-x86_64-pc-windows-msvc.zip": "sha256:efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade",
+        "deno-x86_64-unknown-linux-gnu.zip": "sha256:96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"
+      }
+    },
+    "expert": {
+      "version": "v0.2.6",
+      "assets": {
+        "expert_darwin_amd64": "sha256:9286116b7a5832f0610c1c13f9dfbc8d9768e209a4c28238c09c8ebbe4275ac0",
+        "expert_darwin_arm64": "sha256:df24bea6db68faee57b049bf881300a9481470b5f00134c28382a2cef4707edd",
+        "expert_linux_amd64": "sha256:e06c0c4b482582150475413cc2bd0a1bb3f2f1ec7b9a19cdda560d7b35f5e559",
+        "expert_linux_arm64": "sha256:862a89d360bbb158d0e4454f1c46ca95496ce586a54b53eeae313826bb2a5f6f",
+        "expert_windows_amd64.exe": "sha256:f5f47a4df091d94eb4e45dfa72b8574de624a1a00882651731252c174f799c87"
+      }
+    },
+    "gleam": {
+      "version": "v1.19.2",
+      "assets": {
+        "gleam-v1.19.2-aarch64-apple-darwin.tar.gz": "sha256:fa7c6113e162ab1d979f72e7dde3e907b87e4b30c518af178768e577d180324d",
+        "gleam-v1.19.2-aarch64-pc-windows-msvc.zip": "sha256:f9bb658ab191bb0f85e21045dcef36c2900ce83be50aef84dcf2a88c88cd5e32",
+        "gleam-v1.19.2-aarch64-unknown-linux-musl.tar.gz": "sha256:d1d1a9d53f6b317c0563a4806873c8ccace54291ead023373728af379402d4f1",
+        "gleam-v1.19.2-x86_64-apple-darwin.tar.gz": "sha256:c578192530507b868c4a6c8cb7ad5d2ab0830890257f41036f17c82853f19d05",
+        "gleam-v1.19.2-x86_64-pc-windows-msvc.zip": "sha256:21744a7fb040f64142c1b45b7a0149bf2c46b4aa46b435abd35848f9821ce729",
+        "gleam-v1.19.2-x86_64-unknown-linux-musl.tar.gz": "sha256:2ba2afb66ca9f6dcc01a4a6e9169b6942963bad6483bec9571ddc078cfe6f41f"
+      }
+    },
+    "golangci-lint": {
+      "version": "v2.16.0",
+      "assets": {
+        "golangci-lint-2.16.0-darwin-amd64.tar.gz": "sha256:7710ab59de86192b35ec8426689c2f872a76ee4bd9bb32d1b5250a46bcdbe073",
+        "golangci-lint-2.16.0-darwin-arm64.tar.gz": "sha256:8f3104e0d219eab74e020263cc3b7a19f5b8868bbf4778ccce2eaaa86bfe5bcf",
+        "golangci-lint-2.16.0-linux-amd64.tar.gz": "sha256:9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758",
+        "golangci-lint-2.16.0-linux-arm64.tar.gz": "sha256:528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066",
+        "golangci-lint-2.16.0-windows-amd64.zip": "sha256:56481aba18cd0c47d93598c85e369090375e83c0ee1da0b4e08f381d6cec8219",
+        "golangci-lint-2.16.0-windows-arm64.zip": "sha256:f0441ab6d2510278e337ef9e5d62ad4e5bcc3ffc52828016054a19750448e420"
+      }
+    },
+    "hadolint": {
+      "version": "v2.17.0",
+      "assets": {
+        "hadolint-macos-arm64": "sha256:bb33421eb8104943f62039656aeb8396a2fbc129a3f83f658217c54ca10c04f2",
+        "hadolint-macos-x86_64": "sha256:e72f0589bdc81a19cc83e4f5ca2f8c74be812fc6c158aacc04a3b56cfe944dc4",
+        "hadolint-windows-x86_64.exe": "sha256:c091485e4f0aff4756fb55162f47de3188e052f80dcc2faf01b456ab3bd0795a"
+      },
+      "unpublished": {
+        "linux-arm64": "linux.aarch64",
+        "linux-x64": "linux.x86_64"
+      }
+    },
+    "helm": {
+      "version": "v4.3.3",
+      "assets": {},
+      "unpublished": {
+        "darwin-arm64": "darwin-arm64.tar.gz",
+        "darwin-x64": "darwin-amd64.tar.gz",
+        "linux-arm64": "linux-arm64.tar.gz",
+        "linux-x64": "linux-amd64.tar.gz",
+        "win32-arm64": "windows-arm64.zip",
+        "win32-x64": "windows-amd64.zip"
+      }
+    },
+    "ktfmt": {
+      "version": "0.63",
+      "assets": {
+        "ktfmt-0.63-with-dependencies.jar": "sha256:a015521ddb1c7a80c41edb56b91b4a231439592ffd2e85ac866ff8134c37c112"
+      }
+    },
+    "ktlint": {
+      "version": "2.0.0",
+      "assets": {
+        "ktlint": "sha256:863fb449dff3d682a28eef9d00efec86e7da80228a413a11d235eda7472478e5",
+        "ktlint.bat": "sha256:c6cfee89efc4ba8fa0ddfd778687fbfd11231177510735c8f3ee7220d07ad927"
+      }
+    },
+    "lua-language-server": {
+      "version": "3.18.2",
+      "assets": {
+        "lua-language-server-3.18.2-darwin-arm64.tar.gz": "sha256:cec99d70b1f612acec4a10a79a03664e3aa0c229d4d8a586cb3f928ec37d509e",
+        "lua-language-server-3.18.2-darwin-x64.tar.gz": "sha256:e26cfefe423dd7326fc7c649539e4d4aaa4f35f34d2fefd8af2ed7090b72c556",
+        "lua-language-server-3.18.2-linux-arm64.tar.gz": "sha256:273af33f26f4a1143f27c96d9f9e1188aba619c71e0807042134f66b4bd27f24",
+        "lua-language-server-3.18.2-linux-x64.tar.gz": "sha256:ca71415dd19f19e30aaa35a4915aefca9fdb5fec31b98331cc3d77f778d539c5",
+        "lua-language-server-3.18.2-win32-x64.zip": "sha256:a4439a8f5e8e9e6505c11f045a7bf45db602124a1e246371c1dbe34924f3cf71"
+      }
+    },
+    "marksman": {
+      "version": "2026-12-18",
+      "assets": {
+        "marksman-linux-arm64": "sha256:63ee15f8e766cdc1dc9546a15755077af7adf02b46777eb3b579e9ad1b79e7d0",
+        "marksman-linux-x64": "sha256:17fefa47545f798cea8b92fe28a4a1e12c9bde016035c0f040a9cca363ca2f84",
+        "marksman-macos": "sha256:d4ac666180fa1489ac2a9018e0a767cea07805c0ffcb45890477abb4db66b7ab",
+        "marksman.exe": "sha256:549108489d30436c98e8a565707d8eea339375ad72b54109209b1d3e19398ae1"
+      }
+    },
+    "opengrep": {
+      "version": "v2.2.0",
+      "assets": {
+        "opengrep_osx_arm64": "sha256:d7883ca87e3f6370cf3c86719ac478c688bbc91a6a959b52ed513b4e55f26618",
+        "opengrep_osx_x86": "sha256:764387bef0eab6ce0ce211c4e7c515530a772c1bd08c28e6863963bbe77035fc"
+      },
+      "unpublished": {
+        "linux-arm64": "opengrep_manylinux_aarch64",
+        "linux-x64": "opengrep_manylinux_x86",
+        "win32-arm64": "opengrep_windows_x86.exe",
+        "win32-x64": "opengrep_windows_x86.exe"
+      }
+    },
+    "powershell-editor-services": {
+      "version": "4.6.0",
+      "assets": {
+        "PowerShellEditorServices.zip": "sha256:0d91898f73d4faeb64291336f6386f0c890a933df012827571adf7008480a04a"
+      }
+    },
+    "rust-analyzer": {
+      "version": "2026-12-21",
+      "assets": {
+        "rust-analyzer-aarch64-apple-darwin.gz": "sha256:eb71f5344cb3ab3c91ebd392390388d829c82fe2629a421871cc7247534aad7d",
+        "rust-analyzer-aarch64-unknown-linux-gnu.gz": "sha256:4f541d0f7a0d2960bceb84429d4bf572ae50bc5aca9dc05034cb5529e3ab257d",
+        "rust-analyzer-x86_64-apple-darwin.gz": "sha256:fab6a5fbfcfd6acfd5367de920f25b2cc48a2be6fb20eb3e6a15afdd1db04bd1",
+        "rust-analyzer-x86_64-pc-windows-msvc.zip": "sha256:7017954a289487bf62a7d72a95f122ad70278a24bbbb8914b30492bb73ab7138",
+        "rust-analyzer-x86_64-unknown-linux-gnu.gz": "sha256:bd94a6cf8f3487179a19b5d3f398670ea21054b0e27c75ca69fae6f2dbd6c84c"
+      }
+    },
+    "shellcheck": {
+      "version": "v0.12.0",
+      "assets": {
+        "shellcheck-v0.12.0.darwin.aarch64.tar.xz": "sha256:4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a",
+        "shellcheck-v0.12.0.darwin.x86_64.tar.xz": "sha256:31b90f7479ff233e612e5a30b8120bd16194bc7453e9dfdbec40328ad791850a",
+        "shellcheck-v0.12.0.linux.aarch64.tar.xz": "sha256:ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491",
+        "shellcheck-v0.12.0.linux.x86_64.tar.xz": "sha256:28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754",
+        "shellcheck-v0.12.0.zip": "sha256:42c9b96f4fe8a066c2895af28eb6ddfc95cc90ec17d0b7ddb8ced40237418507"
+      }
+    },
+    "shfmt": {
+      "version": "v3.15.0",
+      "assets": {
+        "shfmt_v3.15.0_darwin_amd64": "sha256:443074cbeda9421d3733e33f2600f918f92a0e3386dfd012379a7c933f06e89d",
+        "shfmt_v3.15.0_darwin_arm64": "sha256:f47c095e05b61181986ae2043ff5025b6b7232ac194a75f519ab3f8e364653a9",
+        "shfmt_v3.15.0_linux_amd64": "sha256:f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41",
+        "shfmt_v3.15.0_linux_arm64": "sha256:80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a",
+        "shfmt_v3.15.0_windows_amd64.exe": "sha256:78a8d36b2e43fb791f47e34a8185f0252da0111dba89f86bc66482d0815859a5"
+      },
+      "unpublished": {
+        "win32-arm64": "windows_arm64.exe"
+      }
+    },
+    "spotbugs": {
+      "version": "4.10.2",
+      "assets": {
+        "spotbugs-4.10.2.tgz": "sha256:63d7687c35fba12cbc8e55ec2a889a2bbf1b9be299dea91f2b0d351dc285308a"
+      }
+    },
+    "swiftlint": {
+      "version": "0.65.1",
+      "assets": {
+        "portable_swiftlint.zip": "sha256:c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0",
+        "swiftlint_linux_amd64.zip": "sha256:caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d",
+        "swiftlint_linux_arm64.zip": "sha256:9ffa52f478e6d8eb485d37d14715ffac90abc81c58f3370d598bf75be05605f8"
+      }
+    },
+    "taplo": {
+      "version": "0.10.0",
+      "assets": {
+        "taplo-darwin-aarch64.gz": "sha256:713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d",
+        "taplo-darwin-x86_64.gz": "sha256:898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2",
+        "taplo-linux-aarch64.gz": "sha256:033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3",
+        "taplo-linux-x86_64.gz": "sha256:8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156",
+        "taplo-windows-x86_64.gz": "sha256:550fdc955343f8a196447a05346ecf8827e391726e4ded577bb00a0a36cf220c"
+      }
+    },
+    "terraform-ls": {
+      "version": "v0.39.1",
+      "assets": {
+        "terraform-ls_0.39.1_darwin_amd64.zip": "sha256:25814afdbec9163de4ad8db58960195b9fc65ddc5405a5df7163bbdbd08b5325",
+        "terraform-ls_0.39.1_darwin_arm64.zip": "sha256:07748aa989fc3b9f6e4538ff83bc2e607ebc20c7587ce6556ae555d631e70b1b",
+        "terraform-ls_0.39.1_linux_amd64.zip": "sha256:fe2a158e4a1a8ec8047dae9e06c439b468412aa579929ba28b2e1258cedef9c0",
+        "terraform-ls_0.39.1_linux_arm64.zip": "sha256:a72a6d9f72580cfc30cc06d3c973fd5f55790f62e3ddb195998435070d9af36d",
+        "terraform-ls_0.39.1_windows_amd64.zip": "sha256:bb8523b2e109c2ad719dbf6245c4be035386e322cb44e8f01c74b1caa4680efb",
+        "terraform-ls_0.39.1_windows_arm64.zip": "sha256:0b6fe711414f29eeaaa09509fcb073e1f3269705e2de87a8b8ce7e77bc43fb6c"
+      }
+    },
+    "terragrunt": {
+      "version": "v1.2.4",
+      "assets": {
+        "terragrunt_darwin_amd64": "sha256:bfc94dfdc57952b01168aa533a4a3108b7ff59fbf24e3b715815583fb91e90b8",
+        "terragrunt_darwin_arm64": "sha256:6a61631afc9207326e34dc6eac2587f3ce4d20fa33d87f6c72a8d2e455b9ac2e",
+        "terragrunt_linux_amd64": "sha256:333353b0cf5de257062f8794028f6dafe3c321782776b3ae8462954afa740bf7",
+        "terragrunt_linux_arm64": "sha256:4dcd248653a7570030e2c8ef9df81473ed0fb22854cc792a39710a43567d5539",
+        "terragrunt_windows_amd64.exe": "sha256:abc2fe1a6969ea3649591a303e5296e98bfa5fa8bfd66c5ffe979635b6f4bc11"
+      }
+    },
+    "tflint": {
+      "version": "v0.66.0",
+      "assets": {
+        "tflint_darwin_amd64.zip": "sha256:e2d98b60adb2602a252ee9efb036e237edf13c8fda91f4d513d3357e1a01a889",
+        "tflint_darwin_arm64.zip": "sha256:859b26af07ead7e65cee7eec9d050b2e2571dc28395b7a39191cae088cd67803",
+        "tflint_linux_amd64.zip": "sha256:22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e",
+        "tflint_linux_arm64.zip": "sha256:1105a0a5ddee7cdac7957a3475571a946b839192ea1bc0c722c6c4686001067e",
+        "tflint_windows_amd64.zip": "sha256:e3acd1d89c735ce6e09108c9277f26076ebeb385c1f77a73c1cbf1826ed626a7"
+      },
+      "unpublished": {
+        "win32-arm64": "windows_arm64.zip"
+      }
+    },
+    "typos-lsp": {
+      "version": "v0.1.59",
+      "assets": {
+        "typos-lsp-v0.1.59-aarch64-apple-darwin.tar.gz": "sha256:89d6b148e58481d46a12ceb34777eb8025a2e0d1eca006cfe0f3d530776690cb",
+        "typos-lsp-v0.1.59-aarch64-pc-windows-msvc.zip": "sha256:f94a8a72f17fc1c13580416fe16099f9902e8a73add6e9475e7f090086735465",
+        "typos-lsp-v0.1.59-aarch64-unknown-linux-gnu.tar.gz": "sha256:494871f9d95e146ebf1ad2ccdd5f0149729c68f2124d548f25f1d225b5b56e05",
+        "typos-lsp-v0.1.59-x86_64-apple-darwin.tar.gz": "sha256:a2923290528e7ed3731d074d25693f7cca389b5c5f2325f7601df4976390ceb8",
+        "typos-lsp-v0.1.59-x86_64-pc-windows-msvc.zip": "sha256:1423b4846d137aaffdf1df3278cdc22786b0540d909d48578ec21a5d6b3744c3",
+        "typos-lsp-v0.1.59-x86_64-unknown-linux-gnu.tar.gz": "sha256:cdd113975772a51362b9a56a162c532ee75b73700bcb3c1205618ed9a4726d27"
+      }
+    },
+    "vale": {
+      "version": "v3.14.2",
+      "assets": {
+        "vale_3.14.2_Linux_64-bit.tar.gz": "sha256:469cf88ec58a374dca14b2564c4391d2c9a1c632210aa0b642758b794082e05f",
+        "vale_3.14.2_Linux_arm64.tar.gz": "sha256:b11fa9955b93814f993442568b9b922604cc4b574643037b84900e9514860802",
+        "vale_3.14.2_Windows_64-bit.zip": "sha256:2469b1635264cbe3ef2e5111270f03ec7583679ed76421155f4dd390fcc18874",
+        "vale_3.14.2_macOS_64-bit.tar.gz": "sha256:083d1494dd411ee65ce4e14106426d69908b4fe65d35cc0576cdd70e6c3c2dae",
+        "vale_3.14.2_macOS_arm64.tar.gz": "sha256:14305f4e5e0756351ffd4ff8dd1e561c5d49f6a27360834238d832d9e64ac70f"
+      }
+    },
+    "zizmor": {
+      "version": "v1.33.1",
+      "assets": {
+        "zizmor-aarch64-apple-darwin.tar.gz": "sha256:68516d45723aac36e9c87c47d56e8418009fcb919c6ceb44514d85b9d0c1c011",
+        "zizmor-aarch64-unknown-linux-gnu.tar.gz": "sha256:aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35",
+        "zizmor-x86_64-apple-darwin.tar.gz": "sha256:8b609d38243c6dd6ddd29bf93d02d886eb507383fe4735b1cde73e66e4de4f29",
+        "zizmor-x86_64-pc-windows-msvc.zip": "sha256:f02ebeedf651da468b4de19d31f0609050af74e11be41dc46d82e355cf44f68b",
+        "zizmor-x86_64-unknown-linux-gnu.tar.gz": "sha256:3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+      }
+    },
+    "zls": {
+      "version": "0.17.1",
+      "assets": {
+        "zls-aarch64-linux.tar.xz": "sha256:b3db1b59665c43843dd903c8212c325e140892cb61c474b36745e41129ed5ccc",
+        "zls-aarch64-macos.tar.xz": "sha256:0ffc17bb6192f510f44d0b3a9422928fce3845cf9160f9a4030bf1ddcc8fb459",
+        "zls-aarch64-windows.zip": "sha256:771b36aafadad3ce756b7c58e622b8ecbb04700e39f8b9a86a7e65ee2be6d4f5",
+        "zls-x86_64-linux.tar.xz": "sha256:ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183",
+        "zls-x86_64-macos.tar.xz": "sha256:66e6112111b96595c99798560afae25850eaaa0a8537535446c568e6303940ff",
+        "zls-x86_64-windows.zip": "sha256:4944ca5a49d77f9728ed3e30eb052e91e102daab4f70c8a2399e12fabe86533f"
+      }
+    }
+  }
+}

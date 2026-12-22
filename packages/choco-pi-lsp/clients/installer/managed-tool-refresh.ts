@@ -15,17 +15,31 @@ import {
 import { safeSpawnAsync, type SpawnResult } from "../safe-spawn.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import {
+  getInstallFailureReason,
   getManagedToolsDir,
   getRefreshableManagedNpmTools,
+  installTool,
   invalidateManagedToolResolution,
   npmToolNeedsPostinstall,
   resolveManagedNpmBinPath,
+  TOOLS,
   verifyToolBinary,
 } from "./index.ts";
 import {
   releaseManagedToolRefreshSlot,
   reserveManagedToolRefreshSlot,
 } from "./managed-tool-refresh-session.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
+import { installFailureReasons } from "./install-attempts.ts";
+import { acquireInstallLock } from "./install-lock.ts";
+import { matchesLock, readInstalledRelease } from "./staged-install.ts";
+import type { ToolDefinition } from "./tool-catalog.ts";
+import {
+  findGitHubToolPath,
+  getArchiveTreeBundlePath,
+  RELEASE_INSTALL_STRATEGIES,
+} from "./tool-resolution.ts";
+import { resolveLockedInstall, type LockedInstall } from "./tools-lock.ts";
 
 const STATE_FILENAME = ".refresh-state.json";
 const STATE_VERSION = 1;
@@ -177,20 +191,63 @@ export async function stampManagedToolInstalled(
   });
 }
 
-export interface RefreshCandidate {
+interface NpmRefreshCandidate {
+  kind: "npm";
   toolId: string;
   packageName: string;
   binaryName: string;
 }
 
-async function installedRefreshCandidates(): Promise<RefreshCandidate[]> {
+interface ReleaseRefreshCandidate {
+  kind: "release";
+  toolId: string;
+  locked: LockedInstall;
+  previousVersion: string | undefined;
+}
+
+export type RefreshCandidate = NpmRefreshCandidate | ReleaseRefreshCandidate;
+
+async function installedNpmCandidates(): Promise<RefreshCandidate[]> {
   const nodeModules = path.join(getManagedToolsDir(), "node_modules");
   const candidates: RefreshCandidate[] = [];
   for (const tool of getRefreshableManagedNpmTools()) {
     try {
       await fs.access(path.join(nodeModules, tool.packageName, "package.json"));
-      candidates.push(tool);
+      candidates.push({ kind: "npm", ...tool });
     } catch {}
+  }
+  return candidates;
+}
+
+async function hasManagedReleaseCopy(tool: ToolDefinition): Promise<boolean> {
+  const installed =
+    (await getArchiveTreeBundlePath(tool)) ??
+    (await findGitHubToolPath(tool.binaryName ?? tool.id));
+  if (!installed) return false;
+  return !(await fs.lstat(installed)).isSymbolicLink();
+}
+
+async function releaseCandidate(tool: ToolDefinition): Promise<RefreshCandidate | undefined> {
+  try {
+    if (!(await hasManagedReleaseCopy(tool))) return undefined;
+    const locked = await resolveLockedInstall(tool);
+    const installed = await readInstalledRelease(tool.id);
+    if (!locked || matchesLock(installed, locked)) return undefined;
+    return { kind: "release", toolId: tool.id, locked, previousVersion: installed?.version };
+  } catch (err) {
+    logSessionStart(`managed-tool-refresh ${tool.id}: kept as installed (${errorMessage(err)})`);
+    return undefined;
+  }
+}
+
+async function outdatedReleaseCandidates(): Promise<RefreshCandidate[]> {
+  if (process.env.CHOCO_PI_LSP_DISABLE_TOOL_INSTALL === "1") return [];
+  if (!isProjectExecutionAllowed()) return [];
+  const candidates: RefreshCandidate[] = [];
+  for (const tool of TOOLS) {
+    if (!RELEASE_INSTALL_STRATEGIES.has(tool.installStrategy)) continue;
+    const candidate = await releaseCandidate(tool);
+    if (candidate) candidates.push(candidate);
   }
   return candidates;
 }
@@ -205,6 +262,8 @@ export function selectStaleTools(
   const due = candidates.filter((candidate) => {
     const entry = state.tools[candidate.toolId];
     if (!entry) return true;
+    const lockMoved = candidate.kind === "release" && candidate.previousVersion !== undefined;
+    if (lockMoved && !entry.failed) return true;
     const cooldown = entry.failed ? retry : interval;
     return now - entry.checkedAt >= cooldown;
   });
@@ -238,7 +297,7 @@ export type ManagedToolRefreshSkipReason =
 
 export interface ManagedToolRefreshResult {
   toolId: string;
-  packageName: string;
+  packageName?: string;
   previousVersion?: string;
   currentVersion?: string;
   changed: boolean;
@@ -252,7 +311,7 @@ export interface ManagedToolRefreshOutcome {
 }
 
 interface RefreshRun {
-  candidate: RefreshCandidate;
+  candidate: NpmRefreshCandidate;
   now: number;
   pm: NodePackageManager;
   previousVersion: string | undefined;
@@ -282,7 +341,7 @@ function refreshResult(
 }
 
 async function runPackageUpdate(
-  candidate: RefreshCandidate,
+  candidate: NpmRefreshCandidate,
   pm: NodePackageManager,
   toolsDir: string,
 ): Promise<PackageUpdateOutcome> {
@@ -366,8 +425,65 @@ function verifiedUpdateMessage(
   return `managed-tool-refresh ${toolId}: unchanged at ${currentVersion ?? run.previousVersion ?? "unknown"} (${run.elapsedMs}ms)`;
 }
 
-async function refreshOne(
-  candidate: RefreshCandidate,
+async function installLockedRelease(candidate: ReleaseRefreshCandidate): Promise<boolean> {
+  const lock = await acquireInstallLock();
+  if (!lock.release) {
+    installFailureReasons.set(candidate.toolId, lock.reason ?? "install lock held");
+    return false;
+  }
+  try {
+    if (matchesLock(await readInstalledRelease(candidate.toolId), candidate.locked)) return true;
+    installFailureReasons.delete(candidate.toolId);
+    return await installTool(candidate.toolId);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function refreshRelease(
+  candidate: ReleaseRefreshCandidate,
+  now: number,
+): Promise<ManagedToolRefreshResult> {
+  const { toolId, locked, previousVersion } = candidate;
+  const installed = await installLockedRelease(candidate);
+  if (installed) invalidateManagedToolResolution(toolId);
+  const release = await readInstalledRelease(toolId);
+  const verified = installed && matchesLock(release, locked);
+  await writeRefreshStamp(toolId, {
+    checkedAt: now,
+    ...(release && { version: release.version }),
+    ...(!verified && { failed: true }),
+  });
+  const versions = `${previousVersion ?? "unknown"} → ${locked.version}`;
+  if (verified) {
+    logSessionStart(`managed-tool-refresh ${toolId}: ${versions}, matches tools.lock.json`);
+  } else {
+    const reason = installed
+      ? "the installed version could not be recorded"
+      : (getInstallFailureReason(toolId) ?? "install failed");
+    recordDegradationOnce({
+      kind: "managed-tool-refresh",
+      subject: toolId,
+      reason: `${versions} failed: ${reason}`,
+    });
+    logSessionStart(`managed-tool-refresh ${toolId}: ${versions} failed (${reason})`);
+  }
+  return {
+    toolId,
+    previousVersion,
+    currentVersion: release?.version,
+    changed: verified && previousVersion !== locked.version,
+    verified,
+    ok: verified,
+  };
+}
+
+function refreshOne(candidate: RefreshCandidate, now: number): Promise<ManagedToolRefreshResult> {
+  return candidate.kind === "npm" ? refreshNpm(candidate, now) : refreshRelease(candidate, now);
+}
+
+async function refreshNpm(
+  candidate: NpmRefreshCandidate,
   now: number,
 ): Promise<ManagedToolRefreshResult> {
   const toolsDir = getManagedToolsDir();
@@ -431,7 +547,10 @@ async function executeManagedToolRefresh(now: number): Promise<ManagedToolRefres
   };
 
   try {
-    const candidates = await installedRefreshCandidates();
+    const candidates = [
+      ...(await installedNpmCandidates()),
+      ...(await outdatedReleaseCandidates()),
+    ];
     if (candidates.length === 0) {
       releaseReservation();
       return { skipped: "no-candidates", refreshed: [] };

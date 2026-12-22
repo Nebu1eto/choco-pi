@@ -323,8 +323,7 @@ async function trackAutofixedFile(
     { start: 1, end: content.split("\n").length },
     /^import\s/m.test(content),
     record.turnStateCwd,
-    deps.currentSessionId ?? deps.runtime.telemetrySessionId,
-    "pi",
+    deps.currentSessionId ?? deps.runtime.turnSessionId,
   );
 }
 
@@ -559,8 +558,7 @@ async function trackFormattedFile(
       { start: 1, end: content.split("\n").length },
       /^import\s/m.test(content),
       bookkeepingCwd,
-      deps.currentSessionId ?? deps.runtime.telemetrySessionId,
-      "pi",
+      deps.currentSessionId ?? deps.runtime.turnSessionId,
     );
   } catch (err) {
     deps.dbg(

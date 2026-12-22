@@ -9,6 +9,7 @@ import {
   runScriptArgs,
 } from "../package-manager.ts";
 import { pathExists } from "../path-exists.ts";
+import { isProjectExecutionAllowed, projectTrustDenialReason } from "../project-trust.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import type { AnalyzeFileOptions, McpAnalyzeResult } from "./analyze.ts";
 import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
@@ -30,6 +31,8 @@ export function analyzeFileFresh(
   options: AnalyzeFileOptions = {},
   timeoutMs = 120_000,
 ): Promise<FreshAnalyzeOutcome> {
+  if (!isProjectExecutionAllowed()) return Promise.resolve({ error: projectTrustDenialReason() });
+
   return new Promise((resolve) => {
     const args = [workerPath, `--file=${file}`, `--cwd=${cwd}`];
     if (options.flags) args.push(`--flags=${JSON.stringify(options.flags)}`);

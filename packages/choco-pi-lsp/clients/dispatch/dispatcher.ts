@@ -13,6 +13,7 @@ import { isSpawnableCommand } from "../installer/index.ts";
 import { normalizeFilePathAsync, normalizeFilePath } from "../path-utils.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../project-lsp-config.ts";
 import { RUNTIME_CONFIG, getRunnerTimeoutFloorMsAsync } from "../runtime-config.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import { classifyDiagnostic } from "./diagnostic-taxonomy.ts";
 import {
@@ -99,6 +100,8 @@ function transientAttemptsKey(command: string): `session.toolCache.${string}.tra
 }
 
 export async function checkToolAvailability(command: string, facts: FactStore): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
+
   const key = toolAvailabilityKey(command);
   const cached = facts.getSessionFact(key);
   if (cached !== undefined) {
@@ -718,7 +721,9 @@ async function runGroup(
       continue;
     }
 
-    const shouldRun = runner.when ? await passesPrecondition(ctx, runner, runner.when) : true;
+    const permitted = runner.parsesTextOnly === true || isProjectExecutionAllowed();
+    const shouldRun =
+      permitted && (runner.when ? await passesPrecondition(ctx, runner, runner.when) : true);
     if (!shouldRun) {
       recordPreconditionSkip(ctx, latencies, runner, runnerStart);
       continue;

@@ -6,6 +6,7 @@ import path from "node:path";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { allAvailableGlobalBinDirs } from "../package-manager.ts";
 import { pathExists } from "../path-exists.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import {
   extractVersionToken,
   isCommandAvailable,
@@ -83,6 +84,8 @@ export function wasLastResolveTransient(toolId: string): boolean {
 }
 
 export async function getToolPath(toolId: string): Promise<string | undefined> {
+  if (!isProjectExecutionAllowed()) return undefined;
+
   let sawTransient = false;
   const markTransient = (): void => {
     sawTransient = true;
@@ -99,7 +102,7 @@ interface BinaryProbe {
   onTransient: () => void;
 }
 
-const RELEASE_INSTALL_STRATEGIES: ReadonlySet<ToolDefinition["installStrategy"]> = new Set([
+export const RELEASE_INSTALL_STRATEGIES: ReadonlySet<ToolDefinition["installStrategy"]> = new Set([
   "github",
   "maven",
   "archive",
@@ -357,6 +360,8 @@ export async function findPipUserToolPath(
 }
 
 async function getPythonUserBaseCandidates(): Promise<string[]> {
+  if (!isProjectExecutionAllowed()) return [];
+
   const candidates: string[] = [];
   const seen = new Set<string>();
 

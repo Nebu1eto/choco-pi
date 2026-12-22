@@ -7,6 +7,9 @@ import { createDispatchContext, loadDispatchFileInputs } from "../clients/dispat
 import { FactStore } from "../clients/dispatch/fact-store.ts";
 import credoRunner from "../clients/dispatch/runners/credo.ts";
 import type { RunnerResult } from "../clients/dispatch/types.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 const CREDO_REPORT = JSON.stringify({
   issues: [

@@ -1,6 +1,6 @@
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { logExtension } from "../clients/extension-log.ts";
-import { adoptProjectTrustFromPorts } from "../clients/project-trust.ts";
+import { endSessionTrust, getProjectTrustState } from "../clients/project-trust.ts";
 import { readExtensionMode } from "../clients/extension-mode.ts";
 import {
   releaseIdleEvictionTimers,
@@ -20,7 +20,7 @@ import { recordCrossProcessTouches } from "../clients/agent-nudge.ts";
 import { readCrossProcessTouchesForSessionStart } from "../clients/recent-touches.ts";
 import { resetLSPService } from "../clients/lsp/index.ts";
 import { warmLspService } from "../clients/lsp-lazy.ts";
-import { sweepOrphans, sweepUntrackedOrphans } from "../clients/instance-reaper.ts";
+import { sweepOrphans } from "../clients/instance-reaper.ts";
 import {
   deregisterInstanceAsync,
   readInstanceRegistry,
@@ -39,7 +39,6 @@ import {
 import { cancelLSPIdleReset } from "../clients/runtime-turn.ts";
 import {
   isFreshSessionStart,
-  planToolSet,
   recordToolSetMutation,
   supportsDeferredTools,
 } from "../clients/tool-set-policy.ts";
@@ -62,6 +61,7 @@ import {
   settleAsync,
   snapshotSessionOwner,
 } from "./shared.ts";
+import { runWithSessionTrust } from "./session-scope.ts";
 import type { LazyToolRegistration } from "./tool-registrations.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
 import { loadProjectLensConfig } from "../clients/project-lsp-config.ts";
@@ -103,16 +103,11 @@ function startBackgroundWarmups(): void {
   });
 }
 
-function logProjectTrust(activation: ExtensionActivation): void {
-  const trustState = adoptProjectTrustFromPorts(activation.hostPorts);
-  if (trustState !== "unknown") {
-    dbg(`session_start: project trust = ${trustState}`);
-  }
-  if (trustState === "untrusted") {
-    dbg(
-      "session_start: untrusted project — tool auto-install and LSP spawns are disabled for this session",
-    );
-  }
+function logProjectTrust(): void {
+  const trustState = getProjectTrustState();
+  dbg(
+    `session_start: project trust = ${trustState}${trustState === "trusted" ? "" : " — project tools, tool installs and language servers are off"}`,
+  );
 }
 
 function restoreLazyToolSet(
@@ -130,15 +125,18 @@ function restoreLazyToolSet(
     if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
     return;
   }
-  const freshSession = isFreshSessionStart(sessionReason);
-  if (freshSession) lazyTools.rememberedLazyTools.clear();
-  const plan = planToolSet(pi.getActiveTools(), new Set(lazyNames), lazyTools.rememberedLazyTools);
-  if (!plan.changed) return;
-  pi.setActiveTools(plan.desired);
+  if (isFreshSessionStart(sessionReason)) {
+    lazyTools.rememberedLazyTools.clear();
+    return;
+  }
+  const active = pi.getActiveTools();
+  const missing = [...lazyTools.rememberedLazyTools].filter((name) => !active.includes(name));
+  if (missing.length === 0) return;
+  pi.setActiveTools([...active, ...missing]);
   recordToolSetMutation({
-    addedCount: plan.addedCount,
-    removedCount: plan.removedCount,
-    reason: freshSession ? "fresh_session_lazy_deactivation" : "session_rebuild_restore",
+    addedCount: missing.length,
+    removedCount: 0,
+    reason: "session_rebuild_restore",
     deferralApplies: supportsDeferredTools(readObjectProperty(ctx, "model")),
   });
 }
@@ -153,7 +151,6 @@ function startCrossProcessHousekeeping(cwd: string): void {
     .finally(() => {
       void sweepOrphans();
     });
-  void sweepUntrackedOrphans();
   void checkCrossProcessLspBudget();
   void readCrossProcessTouchesForSessionStart({ cwd })
     .then((entries) => {
@@ -376,11 +373,61 @@ async function startPrimarySession(
   }
 }
 
+async function startSession(
+  activation: ExtensionActivation,
+  lazyTools: LazyToolRegistration,
+  sessionReason: string | undefined,
+  ctx: SessionStartCtx,
+): Promise<void> {
+  const { runtime } = activation;
+  resumeIdleEvictionTimers();
+  activation.contextInjectionHistory.clear(getStableSessionId(ctx));
+  warmDispatchAtSessionStart();
+  startBackgroundWarmups();
+  activation.rememberOwnEventCtx(ctx);
+  activation.refreshCtxDerivedPlumbing();
+  const sessionStartFiredAt = Date.now();
+  try {
+    dbg("session_start fired");
+    logProjectTrust();
+    const stableSessionId = getStableSessionId(ctx);
+    const sessionStartDecision = decideSessionStart(ctx, stableSessionId);
+    if (!sessionStartDecision.runFullSessionStart) {
+      runtime.adoptSecondarySession(stableSessionId);
+      dbg(
+        `session_start: concurrent secondary detected (count=${sessionStartDecision.secondaryCount}) — skipping handleSessionStart`,
+      );
+      logConcurrentSessionBind({
+        secondaryCount: sessionStartDecision.secondaryCount,
+        sessionReason,
+        sameCwd: ctx.cwd === process.cwd(),
+      });
+      return;
+    }
+    runtime.adoptPrimarySession(stableSessionId);
+    const ctxCwd: string | undefined = ctx.cwd;
+    const isOwner = claimSessionOwnership(activation);
+    await runtime.runInSession(stableSessionId, () =>
+      startPrimarySession(activation, lazyTools, ctx, {
+        sessionStartFiredAt,
+        sessionReason,
+        stableSessionId,
+        ctxCwd,
+        cwd: ctxCwd ?? process.cwd(),
+        isOwner,
+      }),
+    );
+  } catch (sessionErr) {
+    dbg(`session_start crashed: ${String(sessionErr)}`);
+    dbg(`session_start crash stack: ${errorStack(sessionErr)}`);
+  }
+}
+
 export function registerSessionStartHooks(
   activation: ExtensionActivation,
   lazyTools: LazyToolRegistration,
 ): void {
-  const { pi, runtime, contextInjectionHistory, activationState } = activation;
+  const { pi, runtime, activationState } = activation;
   pi.on("resources_discover", (_event, _ctx) =>
     settleAsync(() => {
       const skillsDir = resolvePackagePath(import.meta.url, "skills");
@@ -391,45 +438,9 @@ export function registerSessionStartHooks(
     }),
   );
 
-  pi.on("session_start", async (event, ctx) => {
-    resumeIdleEvictionTimers();
-    contextInjectionHistory.clear(getStableSessionId(ctx));
-    warmDispatchAtSessionStart();
-    startBackgroundWarmups();
-    activation.rememberOwnEventCtx(ctx);
-    activation.refreshCtxDerivedPlumbing();
-    const sessionStartFiredAt = Date.now();
-    try {
-      dbg("session_start fired");
-      const sessionReason: string | undefined = event.reason;
-      logProjectTrust(activation);
-      const stableSessionId = getStableSessionId(ctx);
-      const sessionStartDecision = decideSessionStart(ctx, stableSessionId);
-      if (!sessionStartDecision.runFullSessionStart) {
-        dbg(
-          `session_start: concurrent secondary detected (count=${sessionStartDecision.secondaryCount}) — skipping handleSessionStart`,
-        );
-        logConcurrentSessionBind({
-          secondaryCount: sessionStartDecision.secondaryCount,
-          sessionReason,
-          sameCwd: ctx.cwd === process.cwd(),
-        });
-        return;
-      }
-      const ctxCwd: string | undefined = ctx.cwd;
-      await startPrimarySession(activation, lazyTools, ctx, {
-        sessionStartFiredAt,
-        sessionReason,
-        stableSessionId,
-        ctxCwd,
-        cwd: ctxCwd ?? process.cwd(),
-        isOwner: claimSessionOwnership(activation),
-      });
-    } catch (sessionErr) {
-      dbg(`session_start crashed: ${String(sessionErr)}`);
-      dbg(`session_start crash stack: ${errorStack(sessionErr)}`);
-    }
-  });
+  pi.on("session_start", (event, ctx) =>
+    runWithSessionTrust(ctx, () => startSession(activation, lazyTools, event.reason, ctx)),
+  );
 
   pi.on("session_before_fork", () => {
     try {
@@ -443,16 +454,18 @@ export function registerSessionStartHooks(
     }
   });
 }
-
 export function registerSessionShutdown(activation: ExtensionActivation): void {
   const { pi, runtime, contextInjectionHistory } = activation;
   pi.on("session_shutdown", async (_event: RuntimeValue, ctx: RuntimeValue) => {
     const stableSessionId = getStableSessionId(ctx);
     contextInjectionHistory.clear(stableSessionId);
+    endSessionTrust(stableSessionId);
+    const sessionEnd = runtime.endSession(stableSessionId);
     const shutdownClassification = noteSessionShutdown(ctx, stableSessionId);
     if (shutdownClassification === "secondary") {
       decrementSecondarySessionCount();
       dbg("session_shutdown: concurrent secondary — skipping shared-infra teardown");
+      await sessionEnd;
       return;
     }
     invalidateSessionOwnership(activation);
@@ -469,6 +482,6 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
     releaseIdleEvictionTimers();
     emitBusEventRollupAtSessionEnd(runtime.projectRoot);
     dumpActiveHandles("session_shutdown");
-    await deregistration;
+    await Promise.all([deregistration, sessionEnd]);
   });
 }

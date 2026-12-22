@@ -14,6 +14,7 @@ import { findFirstExistingPath } from "./dispatch/path-probes.ts";
 import { detectFileRole } from "./file-role.ts";
 import { findGlobalBinary } from "./package-manager.ts";
 import { pathExists } from "./path-exists.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { isMeasuredDuration, toMeasuredDurationMs } from "./run-duration.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 
@@ -1053,6 +1054,8 @@ export class TestRunnerClient {
   }
 
   async getTestRunTargetAsync(sourceFilePath: string, cwd: string): Promise<TestRunTarget | null> {
+    if (!isProjectExecutionAllowed()) return null;
+
     const detected = await this.detectRunnerAsync(cwd, sourceFilePath);
     if (!detected) return null;
 

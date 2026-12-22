@@ -3,7 +3,10 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { setProjectTrustState } from "../clients/project-trust.ts";
 import { RUNNERS, TestRunnerClient } from "../clients/test-runner-client.ts";
+
+setProjectTrustState("trusted");
 
 const posixOnly = {
   skip: process.platform === "win32" ? "fake runner is a POSIX shell script" : false,

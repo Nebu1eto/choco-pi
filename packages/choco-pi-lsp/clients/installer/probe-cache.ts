@@ -8,6 +8,7 @@ import { BoundedLruCache } from "../bounded-cache.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { commitDurableStoreAsync } from "../durable-store.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { TRANSIENT_MAX_COOLDOWN_MS } from "../dispatch/runners/utils/availability-policy.ts";
 import { lastManagedInstallVersion, resetPathWalkMemo } from "./command-probe.ts";
 import {
@@ -242,6 +243,8 @@ function isAstGrepVersionOutput(output: string): boolean {
 }
 
 async function verifyAstGrepProbePath(binPath: string): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
+
   return new Promise((resolve) => {
     let proc: ReturnType<typeof spawn>;
     try {

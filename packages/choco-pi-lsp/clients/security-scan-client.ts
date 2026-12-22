@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { createSubsystemLogger } from "./extension-log.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import {
   type AvailabilityCause,
@@ -74,6 +75,8 @@ export abstract class SecurityScanClient<TResult> {
   }
 
   async ensureAvailable(): Promise<boolean> {
+    if (!isProjectExecutionAllowed()) return false;
+
     if (this.available !== null) return this.available;
     if (this.ensureInFlight) return this.ensureInFlight;
     this.ensureInFlight = this.doEnsureAvailable();

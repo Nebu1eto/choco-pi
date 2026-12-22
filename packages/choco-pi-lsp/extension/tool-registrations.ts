@@ -19,6 +19,7 @@ import { createProjectReportTool } from "../tools/project-report.ts";
 import { createSymbolSearchTool } from "../tools/symbol-search.ts";
 import { recordToolSetMutation, supportsDeferredTools } from "../clients/tool-set-policy.ts";
 import type { ExtensionActivation } from "./activation.ts";
+import { runInSessionOf } from "./session-scope.ts";
 import { dbg } from "./shared.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
 
@@ -148,8 +149,20 @@ function createActivationTool(
   });
 }
 
+type SessionBoundTool = Parameters<ExtensionActivation["codeExplorationGate"]["instrument"]>[0];
+
+function runInCallerSession(runtime: ExtensionActivation["runtime"], tool: SessionBoundTool): void {
+  const execute = tool.execute.bind(tool);
+  Object.defineProperty(tool, "execute", {
+    value: (...args: never[]) => runInSessionOf(runtime, args[4], () => execute(...args)),
+    configurable: true,
+    enumerable: true,
+    writable: true,
+  });
+}
+
 export function registerTools(activation: ExtensionActivation): LazyToolRegistration {
-  const { pi, codeExplorationGate: gate, getLensFlag } = activation;
+  const { pi, codeExplorationGate: gate, getLensFlag, runtime } = activation;
   const alwaysActiveTools = createAlwaysActiveTools(activation);
   const lazyTools = createLazyTools(activation);
   const LAZY_TOOL_CATALOG = lazyToolCatalog();
@@ -161,7 +174,10 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
   );
 
   const compactToolLineEnabled = getLensFlag("lens-compact-tool-line") === true;
-  for (const tool of [...alwaysActiveTools, ...lazyTools]) gate.instrument(tool);
+  for (const tool of [...alwaysActiveTools, ...lazyTools]) {
+    gate.instrument(tool);
+    runInCallerSession(runtime, tool);
+  }
   const toolsToRegister: Parameters<typeof wrapToolsForCompactLine>[0] = [
     ...alwaysActiveTools,
     activateToolsTool,

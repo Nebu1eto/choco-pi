@@ -113,7 +113,8 @@ export async function installTool(toolId: string): Promise<boolean> {
     logSessionStart(
       `auto-install ${tool.id}: exception ${errorMessage(err)} (${Date.now() - startedAt}ms)`,
     );
-    return false;
+    installFailureReasons.set(tool.id, errorMessage(err));
+    return finishInstallAttempt(tool.id, false, startedAt);
   }
 }
 
@@ -121,17 +122,10 @@ export async function ensureTool(
   toolId: string,
   opts?: EnsureOptions,
 ): Promise<string | undefined> {
-  if (opts?.allowInstall !== false && !assertInstallAllowed(`managed tool ensure: ${toolId}`)) {
-    logSessionStart(
-      `auto-install ensure ${toolId}: install gated — ${projectTrustDenialReason()}; discovery only`,
-    );
-    const denialReason = projectTrustDenialReason();
-    const discovered = await ensureToolResolved(toolId, {
-      ...opts,
-      allowInstall: false,
-    });
-    noteInstallAttempt(toolId, "declined", `project trust: ${denialReason}`);
-    return discovered;
+  if (!assertInstallAllowed(`managed tool ensure: ${toolId}`)) {
+    logSessionStart(`auto-install ensure ${toolId}: not resolved — ${projectTrustDenialReason()}`);
+    noteInstallAttempt(toolId, "declined", `project trust: ${projectTrustDenialReason()}`);
+    return undefined;
   }
   return ensureToolResolved(toolId, opts);
 }

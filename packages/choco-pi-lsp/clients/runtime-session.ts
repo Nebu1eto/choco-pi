@@ -7,7 +7,7 @@ import type { AstGrepClient } from "./ast-grep-client.ts";
 import type { BiomeClient } from "./biome-client.ts";
 import { callClient, type ClientSlot } from "./bootstrap.ts";
 import { resetBoundedTelemetry } from "./bounded-telemetry.ts";
-import type { CacheManager } from "./cache-manager.ts";
+import { type CacheManager, sweepAbandonedTurnStates } from "./cache-manager.ts";
 import { createDeadline, yieldIfOverBudget } from "./cooperative-budget.ts";
 import { resetDegradationLedger } from "./degradation-ledger.ts";
 import { getDiagnosticTracker } from "./diagnostic-tracker.ts";
@@ -1507,6 +1507,7 @@ async function sweepStaleAtomicWriteStages(cwd: string): Promise<void> {
     projectDataDir,
     path.join(projectDataDir, "cache"),
     path.join(projectDataDir, "sessions"),
+    path.join(projectDataDir, "turn-state"),
     globalDir,
     path.join(globalDir, "bin"),
     path.join(globalDir, "tools"),
@@ -2058,6 +2059,10 @@ export async function handleSessionStart(deps: SessionStartDeps): Promise<void> 
   resetLspForSession(deps);
 
   void sweepStaleAtomicWriteStages(owner.cwd).catch(() => {});
+  void sweepAbandonedTurnStates(
+    owner.cwd,
+    new Set([deps.runtime.turnSessionId, ...deps.runtime.secondarySessionIds]),
+  ).catch(() => {});
   if (startupMode === "quick") {
     await startQuickSession(deps, owner, { sessionStartMs, startupMode });
     return;

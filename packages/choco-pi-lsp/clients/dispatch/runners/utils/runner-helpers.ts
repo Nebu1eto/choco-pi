@@ -17,6 +17,7 @@ import {
 } from "../../../installer/index.ts";
 import { getServersForFileWithConfig, isServerDisabled } from "../../../lsp/config.ts";
 import { findGlobalBinary } from "../../../package-manager.ts";
+import { isProjectExecutionAllowed } from "../../../project-trust.ts";
 import { safeSpawnAsync } from "../../../safe-spawn.ts";
 import { pathExists } from "../../../path-exists.ts";
 import { FS_FAN_OUT_LIMIT, filterBounded } from "../../../bounded-map.ts";
@@ -744,6 +745,7 @@ async function isCheckerAvailable(
   state: AvailabilityCheckerState,
   cwd: string | undefined,
 ): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
   ensureCheckerGeneration(state);
   const resolvedCwd = nonEmpty(cwd) ?? process.cwd();
   const cache = checkerCache(state, resolvedCwd);
@@ -1043,6 +1045,7 @@ async function verifyOrInstallCommand(
   versionArgs: string[] = ["--version"],
   timeout = 5000,
 ): Promise<string | null> {
+  if (!isProjectExecutionAllowed()) return null;
   const spawnable = await isSpawnableCommand(command);
   if (spawnable) {
     const versionCheck = await safeSpawnAsync(command, versionArgs, {
@@ -1159,6 +1162,7 @@ export function resolveAvailableOrInstall(
   toolId: string,
   cwd: string,
 ): Promise<string | null> {
+  if (!isProjectExecutionAllowed()) return Promise.resolve(null);
   const key = normalizeEphemeralMapKey(cwd);
   let byTool = resolveInstallInFlightByCwd.get(key);
   if (!byTool) {
@@ -1263,6 +1267,8 @@ function ensureCurrentSgGeneration(): void {
 }
 
 export async function isSgAvailableAsync(): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
+
   ensureCurrentSgGeneration();
   const memo = sgLatch.read();
   if (memo !== null) return memo;

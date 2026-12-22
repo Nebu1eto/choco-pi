@@ -24,6 +24,9 @@ import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { handleToolResult } from "../clients/runtime-tool-result.ts";
 import { SgRunner } from "../clients/sg-runner.ts";
 import { resolveStartupScanContextAsync } from "../clients/startup-scan.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 const execFileAsync = promisify(execFile);
 

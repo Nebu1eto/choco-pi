@@ -1,13 +1,39 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { arr, compile, obj, opt, unknown } from "@earendil-works/pi-schema";
+import {
+  type ProjectSnapshot,
+  getSnapshotBodyReadCountForTests,
+  getProjectSnapshotPathsAsync,
+  resetSnapshotBodyReadCountForTests,
+  saveProjectSnapshotAsync,
+  waitForProjectSnapshotPersistsForTests,
+} from "../clients/project-snapshot.ts";
 import {
   deserializeWordIndex,
+  flushWordIndexPersistsForTests,
+  scheduleWordIndexPersist,
   serializeWordIndex,
   type SerializedWordIndex,
   type WordIndex,
 } from "../clients/word-index.ts";
 import { PathKeyedMap } from "../clients/path-keyed-map.ts";
+
+const isWordSnapshot = compile(
+  obj(
+    {
+      cachedExports: arr(unknown()),
+      wordIndex: opt(obj({ docLengths: arr(unknown()) }, { open: true })),
+    },
+    { open: true },
+  ),
+).check;
 
 function realisticIndex(fileCount = 1_000, tokenCount = 8_000): WordIndex {
   const files = Array.from({ length: fileCount }, (_, index) => `/repo/src/file-${index}.ts`);
@@ -76,4 +102,77 @@ test("hydrates a realistic snapshot well under 30ms", (context) => {
   assert.ok(size > 500_000, `benchmark fixture is only ${size} bytes`);
   assert.ok(elapsed < 30, `deserialized ${size} bytes in ${elapsed.toFixed(1)}ms`);
   context.diagnostic(`deserialized ${size} bytes in ${elapsed.toFixed(1)}ms`);
+});
+
+const persisted = (cwd: string): ProjectSnapshot => ({
+  version: 2,
+  projectRoot: cwd,
+  generatedAt: new Date().toISOString(),
+  seq: 1,
+  files: {},
+  symbols: {},
+  reverseDeps: {},
+  cachedExports: [],
+});
+
+test("word-index saves reuse the retained snapshot parts until another writer replaces the file", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "choco-pi-lsp-word-save-"));
+  const savedDataDir = process.env.PILENS_DATA_DIR;
+  const savedDebounce = process.env.CHOCO_PI_LSP_WORD_INDEX_PERSIST_DEBOUNCE_MS;
+  process.env.PILENS_DATA_DIR = path.join(root, "data");
+  process.env.CHOCO_PI_LSP_WORD_INDEX_PERSIST_DEBOUNCE_MS = "0";
+  try {
+    const cwd = path.join(root, "project");
+    await mkdir(cwd);
+    const { gzPath } = await getProjectSnapshotPathsAsync(cwd);
+    const onDisk = async () => {
+      try {
+        const parsed: unknown = JSON.parse(gunzipSync(await readFile(gzPath)).toString("utf-8"));
+        return isWordSnapshot(parsed) ? parsed : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const saveWordIndex = async (docCount: number, exportName: string) => {
+      scheduleWordIndexPersist(cwd, realisticIndex(docCount, 8));
+      flushWordIndexPersistsForTests();
+      for (let attempt = 0; attempt < 500; attempt++) {
+        const current = await onDisk();
+        if (current?.wordIndex?.docLengths.length === docCount) {
+          await waitForProjectSnapshotPersistsForTests();
+          assert.deepEqual(current.cachedExports, [[exportName, "a.ts"]]);
+          return;
+        }
+        await delay(10);
+      }
+      assert.fail("word index with " + docCount + " files was never saved");
+    };
+
+    await saveProjectSnapshotAsync(cwd, { ...persisted(cwd), cachedExports: [["first", "a.ts"]] });
+    await waitForProjectSnapshotPersistsForTests();
+    await saveWordIndex(2, "first");
+
+    resetSnapshotBodyReadCountForTests();
+    await saveWordIndex(3, "first");
+    await saveWordIndex(4, "first");
+    assert.equal(getSnapshotBodyReadCountForTests(), 0);
+
+    await saveProjectSnapshotAsync(cwd, { ...persisted(cwd), cachedExports: [["own", "a.ts"]] });
+    await saveWordIndex(5, "own");
+    assert.equal(getSnapshotBodyReadCountForTests(), 0);
+
+    const before = await stat(gzPath);
+    const replacement = { ...(await onDisk()), cachedExports: [["other", "a.ts"]] };
+    await writeFile(gzPath + ".other", gzipSync(JSON.stringify(replacement)));
+    await utimes(gzPath + ".other", before.atime, before.mtime);
+    await rename(gzPath + ".other", gzPath);
+    await saveWordIndex(6, "other");
+    assert.equal(getSnapshotBodyReadCountForTests(), 1);
+  } finally {
+    if (savedDataDir === undefined) delete process.env.PILENS_DATA_DIR;
+    else process.env.PILENS_DATA_DIR = savedDataDir;
+    if (savedDebounce === undefined) delete process.env.CHOCO_PI_LSP_WORD_INDEX_PERSIST_DEBOUNCE_MS;
+    else process.env.CHOCO_PI_LSP_WORD_INDEX_PERSIST_DEBOUNCE_MS = savedDebounce;
+    await rm(root, { recursive: true, force: true });
+  }
 });

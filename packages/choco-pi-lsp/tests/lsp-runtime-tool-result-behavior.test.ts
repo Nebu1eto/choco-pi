@@ -208,7 +208,10 @@ test("tool_result records diff ranges for an edit and defers its autofix and for
       input: { path: "c.txt" },
       details: { diff: "+2 two\n-2 old" },
     });
-    const turnState = await harness.cacheManager.readTurnStateAsync(harness.cwd);
+    const turnState = await harness.cacheManager.readTurnStateAsync(
+      harness.cwd,
+      harness.runtime.turnSessionId,
+    );
     assert.deepEqual(turnState.files["c.txt"]?.modifiedRanges, [{ start: 2, end: 2 }]);
     const [pending] = harness.runtime.consumeDeferredFormatFiles();
     assert.deepEqual([...pending.kinds].sort(), ["autofix", "format"]);

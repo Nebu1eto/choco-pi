@@ -6,6 +6,7 @@ import { getGlobalPiLensDir } from "./file-utils.ts";
 import { findGlobalBinary } from "./package-manager.ts";
 import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { createSingleFlight } from "./single-flight.ts";
 import { biomeConfigArgsAsync } from "./tool-policy.ts";
 import {
@@ -97,6 +98,8 @@ export class BiomeClient {
   }
 
   async ensureAvailable(): Promise<boolean> {
+    if (!isProjectExecutionAllowed()) return false;
+
     const memo = this.availabilityLatch.read();
     if (memo !== null) return memo;
     return this.ensureFlight.run("biome", () => this.doEnsureAvailable());

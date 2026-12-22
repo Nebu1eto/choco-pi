@@ -8,6 +8,7 @@ import {
 } from "../clients/lsp-config.ts";
 import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import type { ExtensionActivation } from "./activation.ts";
+import { registerSessionCommand } from "./session-scope.ts";
 import {
   dbg,
   normalizeCommandArgs,
@@ -143,7 +144,7 @@ function toggleLensWidget(activation: ExtensionActivation, ctx: CommandCtx): voi
 export function registerToggleCommands(activation: ExtensionActivation): void {
   const { pi, activationState } = activation;
 
-  pi.registerCommand("lens-toggle", {
+  registerSessionCommand(pi, "lens-toggle", {
     description: "Toggle choco-pi-lsp on/off for the current session. Usage: /lens-toggle",
     handler: (_args, ctx) =>
       settleAsync(() => {
@@ -158,13 +159,13 @@ export function registerToggleCommands(activation: ExtensionActivation): void {
       }),
   });
 
-  pi.registerCommand("lsp", {
+  registerSessionCommand(pi, "lsp", {
     description:
       "Turn choco-pi-lsp LSP usage on or off at runtime, or show its state. Usage: /lsp on|off|status",
     handler: (args, ctx) => handleLspCommand(activation, args, ctx),
   });
 
-  pi.registerCommand("lens-context-toggle", {
+  registerSessionCommand(pi, "lens-context-toggle", {
     description:
       "Toggle automatic context injection on/off for the current session (tools/LSP/read-guard/formatting stay active). Usage: /lens-context-toggle",
     handler: (_args, ctx) =>
@@ -180,7 +181,7 @@ export function registerToggleCommands(activation: ExtensionActivation): void {
       }),
   });
 
-  pi.registerCommand("lens-widget-toggle", {
+  registerSessionCommand(pi, "lens-widget-toggle", {
     description:
       "Show or hide the choco-pi-lsp diagnostics widget below the editor. Usage: /lens-widget-toggle",
     handler: (_args, ctx) =>
@@ -192,7 +193,7 @@ export function registerToggleCommands(activation: ExtensionActivation): void {
 
 export function registerReadGuardCommands(activation: ExtensionActivation): void {
   const { pi, runtime } = activation;
-  pi.registerCommand("lens-allow-edit", {
+  registerSessionCommand(pi, "lens-allow-edit", {
     description: "Allow one edit to a file without a prior read. Usage: /lens-allow-edit <path>",
     handler: (args, ctx) =>
       settleAsync(() => {

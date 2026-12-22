@@ -54,6 +54,7 @@ import type { MetricsClient } from "./metrics-client.ts";
 import { clearGraphCache } from "./review-graph/builder.ts";
 import { BoundedLruCache } from "./bounded-cache.ts";
 import type { RuffClient } from "./ruff-client.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
 import type { WordIndex } from "./word-index.ts";
 import { getAmbientAbortSignal, safeSpawnAsync } from "./safe-spawn.ts";
@@ -733,6 +734,10 @@ export async function runAutofix(
     const source = getFlagSource?.("no-autofix", filePath);
     dbg(`autofix: skipped for ${filePath} (--no-autofix${source ? `, source=${source}` : ""})`);
     return skippedAutofix("disabled_by_flag");
+  }
+  if (!isProjectExecutionAllowed()) {
+    dbg(`autofix: skipped for ${filePath} (project not trusted)`);
+    return skippedAutofix("project_not_trusted");
   }
   const selection = await selectAutofixTools(filePath, cwd, dbg);
   if (!Array.isArray(selection)) return selection;

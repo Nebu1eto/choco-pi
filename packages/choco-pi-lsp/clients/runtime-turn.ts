@@ -13,7 +13,7 @@ import {
   formatCodeQualityWarningsAdvisory,
   writeCodeQualityWarningsReportAsync,
 } from "./code-quality-warnings.ts";
-import type { CacheManager, TurnState, TurnStateOwner } from "./cache-manager.ts";
+import type { CacheManager, TurnState } from "./cache-manager.ts";
 import type { CascadeResult, CascadeRun, CascadeSkipReason } from "./cascade-types.ts";
 import {
   clearGitGuardTestFailure,
@@ -44,6 +44,7 @@ import { getLspBudgetIdleTimeoutMs, shouldShortenLspIdleTimeout } from "./lsp-bu
 import { updateHeartbeat } from "./instance-registry.ts";
 import { emitLensTurnFindings } from "./lsp-events.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { isSubagentSession } from "./subagent-mode.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { formatRunDurationMs } from "./run-duration.ts";
@@ -74,7 +75,8 @@ interface TurnEndDeps {
   runtime: RuntimeCoordinator;
   cacheManager: CacheManager;
   testRunnerClient: ClientSlot<TestRunnerClient>;
-  owner?: TurnStateOwner;
+  turnSessionId?: string;
+
   resetLSPService: () => void;
   resetFormatService: () => void;
 }
@@ -365,7 +367,7 @@ interface TurnEndFindings {
 interface TurnEndRun {
   readonly deps: TurnEndDeps;
   readonly cwd: string;
-  readonly currentOwner: TurnStateOwner;
+  readonly turnSessionId: string;
   readonly sessionGeneration: number;
   readonly turnState: TurnState;
   readonly files: string[];
@@ -420,48 +422,6 @@ function isCurrentRun(run: TurnEndRun): boolean {
 
 const ADVISORY_LABEL = "ℹ️ Advisory — no action required this turn:";
 
-function resolveTurnOwner(deps: TurnEndDeps): TurnStateOwner {
-  return (
-    deps.owner ?? {
-      kind: "pi",
-      id: deps.runtime.telemetrySessionId,
-      pid: process.pid,
-      lastSeen: new Date().toISOString(),
-    }
-  );
-}
-
-function isSameProcessPiSessionHandoff(owner: TurnStateOwner, turnState: TurnState): boolean {
-  return (
-    owner.kind === "pi" &&
-    turnState.owner?.kind === "pi" &&
-    turnState.owner.pid === process.pid &&
-    turnState.owner.id !== owner.id
-  );
-}
-
-async function claimTurnState(
-  deps: TurnEndDeps,
-  cwd: string,
-  owner: TurnStateOwner,
-): Promise<TurnState | undefined> {
-  const { cacheManager, dbg } = deps;
-  const turnState = await cacheManager.readTurnStateAsync(cwd);
-  const access = await cacheManager.getTurnStateAccessAsync(cwd, owner);
-  if (access === "foreign-live" && !isSameProcessPiSessionHandoff(owner, turnState)) {
-    dbg(
-      `turn_end: foreign live owner retained (${turnState.owner?.kind ?? "legacy"}:${turnState.owner?.id ?? turnState.sessionId})`,
-    );
-    return undefined;
-  }
-  if (access !== "available" || !(turnState.files || turnState.owner || turnState.sessionId)) {
-    return turnState;
-  }
-  dbg("turn_end: evicting stale turn-state owner");
-  await cacheManager.clearTurnStateAsync(cwd, owner);
-  return cacheManager.readTurnStateAsync(cwd);
-}
-
 function clearOwnGuardRecord(deps: TurnEndDeps, cwd: string): Promise<void> {
   const { cacheManager, runtime } = deps;
   const sessionId = runtime.telemetrySessionId;
@@ -507,11 +467,11 @@ function cancelIdleResetForActiveEditing(deps: TurnEndDeps): void {
 async function forceThroughMaxCycles(
   deps: TurnEndDeps,
   cwd: string,
-  owner: TurnStateOwner,
+  turnSessionId: string,
   sessionGeneration: number,
 ): Promise<void> {
   deps.dbg("turn_end: max cycles exceeded, clearing state and forcing through");
-  await deps.cacheManager.clearTurnStateAsync(cwd, owner);
+  await deps.cacheManager.clearTurnStateAsync(cwd, turnSessionId);
   if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
   deps.runtime.fixedThisTurn.clear();
   deps.resetFormatService();
@@ -1070,6 +1030,7 @@ async function fireTestRuns(
 }
 
 async function launchTestRuns(run: TurnEndRun, cascadeResults: CascadeResult[]): Promise<void> {
+  if (!isProjectExecutionAllowed()) return;
   if (run.deps.getFlag("no-tests") || run.files.length === 0) return;
   const candidates = await collectTestCandidates(run, cascadeResults);
   const targets = await resolveTestTargets(run, candidates);
@@ -1410,7 +1371,7 @@ async function suppressDuplicateFindings(run: TurnEndRun, content: string): Prom
     await refreshDuplicateGuardRecord(run, content);
     if (!isCurrentRun(run)) return;
   }
-  await deps.cacheManager.clearTurnStateAsync(cwd, run.currentOwner);
+  await deps.cacheManager.clearTurnStateAsync(cwd, run.turnSessionId);
   if (!isCurrentRun(run)) return;
   deps.runtime.fixedThisTurn.clear();
   deps.resetFormatService();
@@ -1585,7 +1546,7 @@ async function finishTurnEnd(run: TurnEndRun): Promise<void> {
   const { runtime, cacheManager, getFlag } = deps;
   const { blockerParts, advisoryParts } = run.findings;
   if (blockerParts.length === 0) {
-    await cacheManager.clearTurnStateAsync(cwd, run.currentOwner);
+    await cacheManager.clearTurnStateAsync(cwd, run.turnSessionId);
     if (!isCurrentRun(run)) return;
     if (getFlag("lens-guard") && advisoryParts.length === 0 && !runtime.gitGuardHasBlockers) {
       await clearOwnGuardRecord(deps, cwd);
@@ -1627,7 +1588,7 @@ async function runTurnEnd(run: TurnEndRun): Promise<void> {
   await writeProjectDiagnosticsDelta(run);
   await writeWarningReports(run);
   if (!isCurrentRun(run)) return;
-  await run.deps.cacheManager.incrementTurnCycleAsync(run.cwd, run.currentOwner);
+  await run.deps.cacheManager.incrementTurnCycleAsync(run.cwd, run.turnSessionId);
   if (!isCurrentRun(run)) return;
   if ((await persistFindings(run, cascadeResults)) === "duplicate") return;
   if (!isCurrentRun(run)) return;
@@ -1638,9 +1599,9 @@ export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
   void updateHeartbeat().catch(() => {});
   const cwd = deps.ctxCwd ?? process.cwd();
   const sessionGeneration = deps.runtime.sessionGeneration;
-  const currentOwner = resolveTurnOwner(deps);
-  const turnState = await claimTurnState(deps, cwd, currentOwner);
-  if (!turnState || !deps.runtime.isCurrentSession(sessionGeneration)) return;
+  const turnSessionId = deps.turnSessionId ?? deps.runtime.turnSessionId;
+  const turnState = await deps.cacheManager.readTurnStateAsync(cwd, turnSessionId);
+  if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
   const files = Object.keys(turnState.files);
   if (files.length === 0 && !deps.runtime.hasCascadeRuns()) {
     await endIdleTurn(deps, cwd, sessionGeneration);
@@ -1650,10 +1611,8 @@ export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
   deps.dbg(
     `turn_end: ${files.length} file(s) modified, cycles: ${turnState.turnCycles}/${turnState.maxCycles}`,
   );
-  const maxCyclesExceeded = await deps.cacheManager.isMaxCyclesExceededAsync(cwd);
-  if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
-  if (maxCyclesExceeded) {
-    await forceThroughMaxCycles(deps, cwd, currentOwner, sessionGeneration);
+  if (turnState.turnCycles >= turnState.maxCycles) {
+    await forceThroughMaxCycles(deps, cwd, turnSessionId, sessionGeneration);
     return;
   }
   let resolveCompletion = (): void => {};
@@ -1664,7 +1623,8 @@ export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
     await runTurnEnd({
       deps,
       cwd,
-      currentOwner,
+      turnSessionId,
+
       sessionGeneration,
       turnState,
       files,

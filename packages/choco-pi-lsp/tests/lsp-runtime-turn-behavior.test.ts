@@ -15,6 +15,9 @@ import {
 import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
 import { getEffectiveLspIdleResetMs, handleTurnEnd } from "../clients/runtime-turn.ts";
 import { RUNNERS, TestRunnerClient, type TestResult } from "../clients/test-runner-client.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 class ScriptedTestRunner extends TestRunnerClient {
   override getTestRunTargetAsync(sourceFilePath: string, cwd: string) {
@@ -99,7 +102,7 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
         { start: 1, end: 2 },
         false,
         cwd,
-        runtime.telemetrySessionId,
+        runtime.turnSessionId,
       );
       return filePath;
     },
@@ -123,7 +126,8 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
     testFindings: async () =>
       (await cacheManager.readCacheAsync("test-runner-findings", cwd, isTestRunnerFindingsCache))
         ?.data?.content,
-    turnFiles: async () => Object.keys((await cacheManager.readTurnStateAsync(cwd)).files),
+    turnFiles: async () =>
+      Object.keys((await cacheManager.readTurnStateAsync(cwd, runtime.turnSessionId)).files),
     takeDbg: () => dbg.splice(0),
     waitForDbg: (line) => waitForLine(dbg, line, Date.now() + 5000),
   };
@@ -167,14 +171,11 @@ test("turn_end without modified files schedules the idle reset and resets format
 test("turn_end clears state and forces through when the cycle limit is exceeded", async () => {
   await withTurnHarness(async (harness) => {
     await harness.modify();
-    const owner = {
-      kind: "pi" as const,
-      id: harness.runtime.telemetrySessionId,
-      pid: process.pid,
-      lastSeen: new Date().toISOString(),
-    };
     for (let cycle = 0; cycle < 5; cycle++)
-      await harness.cacheManager.incrementTurnCycleAsync(harness.cwd, owner);
+      await harness.cacheManager.incrementTurnCycleAsync(
+        harness.cwd,
+        harness.runtime.turnSessionId,
+      );
     const fixedPath = join(harness.cwd, "a.ts");
     harness.runtime.fixedThisTurn.add(fixedPath);
     await harness.run();

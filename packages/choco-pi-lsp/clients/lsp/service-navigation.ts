@@ -1,5 +1,6 @@
 import { normalizeFilePath, uriToPathAsync } from "../path-utils.ts";
 import { type LspMutationContext } from "../lsp-mutation.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { type LSPCapabilitySnapshot } from "./wait-policy/index.ts";
@@ -87,7 +88,8 @@ export async function workspaceSymbol(core: LSPServiceInternals, query: string, 
     return spawned.client.workspaceSymbol(query);
   }
 
-  const clients = Array.from(core.state.clients.values());
+  const clients = isProjectExecutionAllowed() ? Array.from(core.state.clients.values()) : [];
+
   if (clients.length === 0) return [];
   return clients[0].workspaceSymbol(query);
 }
@@ -119,6 +121,7 @@ export async function executeCommand(
     }
     return spawned.client.executeCommand(command, args, mutationContext);
   }
+  if (!isProjectExecutionAllowed()) return { executed: false, reason: "project is not trusted" };
   const first = core.state.clients.values().next().value;
   if (!first) return { executed: false, reason: "no active LSP server" };
   return first.executeCommand(command, args, mutationContext);

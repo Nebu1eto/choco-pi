@@ -64,6 +64,8 @@ export interface RunnerDefinition {
   appliesTo: readonly FileKind[];
   priority: number;
   enabledByDefault: boolean;
+  parsesTextOnly?: true;
+
   skipTestFiles?: boolean;
   timeoutMs?: number;
   when?: (ctx: DispatchContext) => Promise<boolean> | boolean;

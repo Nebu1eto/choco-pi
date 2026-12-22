@@ -5,6 +5,7 @@ import {
   type CodeModeNestedCall,
   type CodeModeNestedCompletion,
   type CodeModePreflightResult,
+  type CodeModeSessionRunner,
   type PreflightEventBus,
   subscribeCodeModeBroker,
 } from "./code-mode-broker.ts";
@@ -139,16 +140,20 @@ async function recordNestedWrites(
   }
 }
 
-export function createCodeModeReadGuardHooks(deps: CodeModeReadGuardDeps): CodeModeBrokerHooks {
+export function createCodeModeReadGuardHooks(
+  deps: CodeModeReadGuardDeps,
+  runInSession: CodeModeSessionRunner = (fn) => fn(),
+): CodeModeBrokerHooks {
   return {
-    preflight: (call) => guardNestedCall(deps, call),
-    observer: (completion) => recordNestedWrites(deps, completion),
+    preflight: (call) => runInSession(() => guardNestedCall(deps, call)),
+    observer: (completion) => runInSession(() => recordNestedWrites(deps, completion)),
   };
 }
 
 export function registerCodeModeReadGuard(
   events: PreflightEventBus,
   deps: CodeModeReadGuardDeps,
+  runInSession?: CodeModeSessionRunner,
 ): () => void {
-  return subscribeCodeModeBroker(events, createCodeModeReadGuardHooks(deps));
+  return subscribeCodeModeBroker(events, createCodeModeReadGuardHooks(deps, runInSession));
 }

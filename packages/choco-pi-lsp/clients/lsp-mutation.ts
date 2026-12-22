@@ -26,6 +26,7 @@ type CombineResultsResultContract = {
 export interface LspMutationRuntime {
   bumpFileSeq?: (filePath: string) => { projectSeq: number; fileSeq: number };
   telemetrySessionId?: string;
+  turnSessionId?: string;
   turnIndex?: number;
 }
 
@@ -35,7 +36,7 @@ export interface LspMutationCacheManager {
     range: { start: number; end: number },
     importsChanged: boolean,
     cwd: string,
-    sessionId?: string,
+    sessionId: string,
   ) => Promise<LspBoundaryValue>;
 }
 
@@ -235,14 +236,15 @@ async function trackMutationRangeAsync(
   filePath: string,
   detail: MutationFileDetail,
 ): Promise<void> {
-  if (!context.cacheManager) return;
+  const sessionId = context.runtime?.turnSessionId;
+  if (!context.cacheManager || !sessionId) return;
   try {
     await context.cacheManager.addModifiedRangeAsync(
       filePath,
       detail.range ?? { start: 1, end: 1 },
       detail.importsChanged ?? true,
       context.cwd,
-      context.runtime?.telemetrySessionId,
+      sessionId,
     );
   } catch (err) {
     reportTrackFailure(context, filePath, String(err));

@@ -12,7 +12,11 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { detectFileKind, isCodeKindFile } from "./file-kinds.ts";
-import { subscribeCodeModeBroker, type PreflightEventBus } from "./code-mode-broker.ts";
+import {
+  subscribeCodeModeBroker,
+  type CodeModeSessionRunner,
+  type PreflightEventBus,
+} from "./code-mode-broker.ts";
 import { resolveHostToolPathVariantsAsync } from "./path-utils.ts";
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -1085,9 +1089,10 @@ async function targetIsCode(request: SearchRequest, target: string): Promise<boo
 export function registerCodeExplorationPreflight(
   events: PreflightEventBus,
   gate: CodeExplorationGate,
+  runInSession: CodeModeSessionRunner = (fn) => fn(),
 ): () => void {
   const preflight: CodeExplorationPreflight = async (call) => {
-    const verdict = await gate.check(call);
+    const verdict = await runInSession(() => gate.check(call));
     return verdict.action === "block" ? { block: true, reason: verdict.reason } : undefined;
   };
   return subscribeCodeModeBroker(events, { preflight });

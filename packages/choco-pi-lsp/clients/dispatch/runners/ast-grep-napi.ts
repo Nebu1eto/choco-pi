@@ -14,6 +14,7 @@ import { minimatch } from "../../deps/minimatch.ts";
 import { nativeRuleConfig } from "./native-rule-config.ts";
 import { type AstGrepRuleSource, getAstGrepRuleSourcesAsync } from "../../sgconfig.ts";
 import { logLatency } from "../../latency-logger.ts";
+import { isProjectExecutionAllowed } from "../../project-trust.ts";
 import { hasEslintConfigAsync } from "../../tool-policy.ts";
 import { enabledAuxiliaryLspServerIds } from "../auxiliary-lsp.ts";
 import { classifyDefect } from "../diagnostic-taxonomy.ts";
@@ -557,6 +558,8 @@ function skippedResult(): RunnerResult {
 }
 
 async function astGrepLspHandlesFile(ctx: DispatchContext): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
+
   const astGrepLspEnabled = enabledAuxiliaryLspServerIds((f) => ctx.pi?.getFlag?.(f)).includes(
     "ast-grep",
   );
@@ -603,6 +606,8 @@ const astGrepNapiRunner: RunnerDefinition = {
   appliesTo: ["jsts"],
   priority: PRIORITY.SPECIALIZED_ANALYSIS,
   enabledByDefault: true,
+  parsesTextOnly: true,
+
   skipTestFiles: true,
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {

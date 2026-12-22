@@ -5,7 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { parentPort } from "node:worker_threads";
 import { createGzip } from "node:zlib";
 import { stagePathFor } from "./atomic-write-staging.ts";
-import { compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { opt, str, unknown } from "@earendil-works/pi-schema";
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export interface GzipStageWriteMetrics {
@@ -30,10 +30,6 @@ export const GZIP_STAGE_WORKER_REQUEST_FIELDS = {
   data: unknown(),
   testDelayMs: opt(finite()),
 };
-
-export const isGzipStageWorkerRequest = compile(
-  obj(GZIP_STAGE_WORKER_REQUEST_FIELDS, { open: true }),
-).check;
 
 export interface GzipStageWorkerResult {
   id: number;

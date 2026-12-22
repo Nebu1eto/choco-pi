@@ -2,6 +2,7 @@ import { errorCode } from "@choco-pi/shared/value-guards";
 import { compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as nodeCrypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -151,14 +152,6 @@ interface InFlightPipeline {
 }
 
 const inFlightPipelines = new PathKeyedMap<Map<string, InFlightPipeline>>(normalizeEphemeralMapKey);
-const lastAnalyzedStateByFile = new PathKeyedMap<{
-  turnIndex: number;
-  stateHash: string;
-}>(normalizeEphemeralMapKey);
-
-export function clearLastAnalyzedStateCache(): void {
-  lastAnalyzedStateByFile.clear();
-}
 
 type ToolResultReturn = {
   content: ToolResultContent;
@@ -206,6 +199,7 @@ interface DebouncedEntry {
 
   reject: (err: LspBoundaryValue) => void;
   latestDeps: ToolResultDeps;
+  runAsCaller: ReturnType<typeof AsyncLocalStorage.snapshot>;
   scheduledAt: number;
   coalescedCount: number;
 }
@@ -229,15 +223,18 @@ function selectDebouncedEntries(
   return selectedEntry ? [[filePath, selectedEntry] as const] : [];
 }
 
+function runDebounced(entry: DebouncedEntry): void {
+  entry
+    .runAsCaller(() => handleToolResult({ ...entry.latestDeps, _bypassDebounce: true }))
+    .then(entry.resolve, entry.reject);
+}
+
 export async function flushDebouncedToolResults(filePath?: string): Promise<void> {
   const entries = selectDebouncedEntries(filePath);
   for (const [key, entry] of entries) {
     clearTimeout(entry.timer);
     debouncedPipelines.delete(key);
-    handleToolResult({ ...entry.latestDeps, _bypassDebounce: true }).then(
-      entry.resolve,
-      entry.reject,
-    );
+    runDebounced(entry);
   }
   if (entries.length > 0) {
     await Promise.all(entries.map(([, entry]) => entry.promise.catch(() => undefined)));
@@ -260,6 +257,7 @@ function scheduleDebounced(
       _telemetryParticipantTotal:
         (existing.latestDeps._telemetryParticipantTotal ?? priorIds.length) + 1,
     };
+    existing.runAsCaller = AsyncLocalStorage.snapshot();
     existing.coalescedCount += 1;
     existing.timer = setTimeout(() => {
       debouncedPipelines.delete(filePath);
@@ -268,10 +266,7 @@ function scheduleDebounced(
           existing.coalescedCount
         } coalesced calls for ${filePath}`,
       );
-      handleToolResult({ ...existing.latestDeps, _bypassDebounce: true }).then(
-        existing.resolve,
-        existing.reject,
-      );
+      runDebounced(existing);
     }, debounceMs);
     deps.dbg(
       `tool_result: coalesced into pending debounce for ${filePath} (count=${existing.coalescedCount})`,
@@ -292,10 +287,7 @@ function scheduleDebounced(
   const entry: DebouncedEntry = {
     timer: setTimeout(() => {
       debouncedPipelines.delete(filePath);
-      handleToolResult({ ...entry.latestDeps, _bypassDebounce: true }).then(
-        entry.resolve,
-        entry.reject,
-      );
+      runDebounced(entry);
     }, debounceMs),
     promise,
     resolve: resolveFn,
@@ -305,6 +297,7 @@ function scheduleDebounced(
       _telemetryParticipantIds: initialParticipantIds.slice(0, 100),
       _telemetryParticipantTotal: deps._telemetryParticipantTotal ?? initialParticipantIds.length,
     },
+    runAsCaller: AsyncLocalStorage.snapshot(),
     scheduledAt: Date.now(),
     coalescedCount: 1,
   };
@@ -804,7 +797,7 @@ async function joinInFlightPipeline(run: MutationRun, inFlight: InFlightPipeline
 }
 
 function wasAnalyzedThisTurn(run: MutationRun, stateHash: string): boolean {
-  const lastAnalyzed = lastAnalyzedStateByFile.get(run.filePath);
+  const lastAnalyzed = run.deps.runtime.analyzedFiles.get(run.filePath);
   if (lastAnalyzed?.turnIndex !== run.deps.runtime.turnIndex) return false;
   if (lastAnalyzed.stateHash !== stateHash) return false;
   run.deps.dbg(`tool_result: skipping already-analyzed file state this turn for ${run.filePath}`);
@@ -860,10 +853,10 @@ async function trackDiffRanges(
       range,
       importsChanged,
       turnStateCwd,
-      runtime.telemetrySessionId,
+      runtime.turnSessionId,
     );
   }
-  const turnState = await cacheManager.readTurnStateAsync(turnStateCwd);
+  const turnState = await cacheManager.readTurnStateAsync(turnStateCwd, runtime.turnSessionId);
   dbg(`tool_result: turn state after add: ${JSON.stringify(turnState)}`);
 }
 
@@ -881,7 +874,7 @@ async function trackWholeFileRange(
     { start: 1, end: lineCount },
     hasImports,
     turnStateCwd,
-    run.deps.runtime.telemetrySessionId,
+    run.deps.runtime.turnSessionId,
   );
 }
 
@@ -1307,6 +1300,7 @@ async function trackSideEffectChange(
       { start: 1, end: lineCount },
       hasImports,
       turnStateCwd,
+      run.deps.runtime.turnSessionId,
     );
     dbg(`tool_result: tracking choco-pi-lsp side-effect change for ${changedPath}`);
   } catch (err) {
@@ -1489,7 +1483,7 @@ async function settleAnalysis(
     if (result.isError) logPostEditPipelineFailed(run);
     logCommittedBatchSummary(run, analysis, telemetry, result.isError ? "failed" : "succeeded");
   }
-  lastAnalyzedStateByFile.set(filePath, {
+  deps.runtime.analyzedFiles.set(filePath, {
     turnIndex: deps.runtime.turnIndex,
     stateHash: fileState.stateHash,
   });

@@ -1,8 +1,10 @@
 import { finite, hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
-import { arr, bool, compile, map, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, compile, map, obj, opt, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
+import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { getProjectDataDirAsync } from "./file-utils.ts";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { readJsonCacheAsync } from "./json-cache-read.ts";
@@ -39,13 +41,8 @@ const TurnStateSchema = obj(
     turnCycles: finite(),
     maxCycles: finite(),
     lastUpdated: str(),
-    sessionId: opt(str()),
-    owner: opt(
-      obj(
-        { kind: oneOf(["pi", "mcp"]), id: str(), pid: finite(), lastSeen: str() },
-        { open: true },
-      ),
-    ),
+    sessionId: str(),
+    pid: finite(),
   },
   { open: true },
 );
@@ -70,36 +67,22 @@ export interface TurnFileState {
   lastEdit: string;
 }
 
-export type TurnStateOwnerKind = "pi" | "mcp";
-
-export interface TurnStateOwner {
-  kind: TurnStateOwnerKind;
-  id: string;
-  pid: number;
-  lastSeen: string;
-}
-
-export type TurnStateAccess = "owned" | "available" | "foreign-live";
-
 export interface TurnState {
   files: Record<string, TurnFileState>;
   turnCycles: number;
   maxCycles: number;
   lastUpdated: string;
-  sessionId?: string;
-  owner?: TurnStateOwner;
+  sessionId: string;
+  pid: number;
 }
 
 const DEFAULT_MAX_AGE_MS = 30 * 60 * 1000;
-const DEFAULT_TURN_STATE: TurnState = {
-  files: {},
-  turnCycles: 0,
-  maxCycles: 3,
-  lastUpdated: "",
-};
+const MAX_TURN_CYCLES = 3;
+const TURN_STATE_DIRECTORY = "turn-state";
+const LEGACY_TURN_STATE_FILE = "turn-state.json";
+const ABANDONED_TURN_STATE_MS = 24 * 60 * 60 * 1000;
 
-export const MCP_TURN_STATE_OWNER_ID = `mcp-${process.pid}`;
-const TURN_OWNER_STALE_MS = 30 * 60 * 1000;
+export const MCP_TURN_SESSION_ID = `mcp-${process.pid}`;
 
 interface ScannerCachePaths {
   cacheDir: string;
@@ -120,8 +103,27 @@ async function scannerCachePathsAsync(cwd: string, scanner: string): Promise<Sca
   return scannerCachePathsIn(await getProjectDataDirAsync(cwd), scanner);
 }
 
-function freshTurnState(): TurnState {
-  return { ...DEFAULT_TURN_STATE, files: {}, lastUpdated: new Date().toISOString() };
+function freshTurnState(sessionId: string): TurnState {
+  return {
+    files: {},
+    turnCycles: 0,
+    maxCycles: MAX_TURN_CYCLES,
+    lastUpdated: new Date().toISOString(),
+    sessionId,
+    pid: process.pid,
+  };
+}
+
+async function turnStateDirectory(cwd: string): Promise<string> {
+  return path.join(await getProjectDataDirAsync(cwd), TURN_STATE_DIRECTORY);
+}
+
+function turnStateFileName(sessionId: string): string {
+  return `${createHash("sha256").update(sessionId).digest("hex").slice(0, 32)}.json`;
+}
+
+async function turnStatePath(cwd: string, sessionId: string): Promise<string> {
+  return path.join(await turnStateDirectory(cwd), turnStateFileName(sessionId));
 }
 
 function parseCacheMeta(parsed: LspBoundaryValue): CacheMeta | undefined {
@@ -143,20 +145,13 @@ function inspectMeta(meta: CacheMeta | undefined, maxAgeMs: number): CacheInspec
 
 const turnStateChains = new Map<string, Promise<void>>();
 
-function jscpdFilesOf(state: TurnState): string[] {
-  return Object.keys(state.files).filter((f) =>
-    /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|cs|php|cpp|c|h|hpp|swift|kt)$/.test(f),
-  );
-}
+function runTurnStateExclusive<T>(
+  cwd: string,
+  sessionId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const key = `${normalizeMapKey(path.resolve(cwd))}\0${sessionId}`;
 
-function madgeFilesOf(state: TurnState): string[] {
-  return Object.entries(state.files)
-    .filter(([, f]) => f.importsChanged)
-    .map(([p]) => p);
-}
-
-function runTurnStateExclusive<T>(cwd: string, task: () => Promise<T>): Promise<T> {
-  const key = normalizeMapKey(path.resolve(cwd));
   const run = (turnStateChains.get(key) ?? Promise.resolve()).then(task);
   const settled = run
     .then(() => {})
@@ -166,6 +161,47 @@ function runTurnStateExclusive<T>(cwd: string, task: () => Promise<T>): Promise<
     });
   turnStateChains.set(key, settled);
   return run;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return hasErrorCode(err) && err.code === "EPERM";
+  }
+}
+
+async function isAbandonedTurnState(
+  statePath: string,
+  liveSessionIds: ReadonlySet<string>,
+): Promise<boolean> {
+  const { mtimeMs } = await fsp.stat(statePath);
+  if (Date.now() - mtimeMs < ABANDONED_TURN_STATE_MS) return false;
+  const state = await readJsonCacheAsync<TurnState>(statePath, parseTurnState);
+  if (!state) return true;
+  if (state.pid === process.pid) return !liveSessionIds.has(state.sessionId);
+  return !isProcessAlive(state.pid);
+}
+
+export async function sweepAbandonedTurnStates(
+  cwd: string,
+  liveSessionIds: ReadonlySet<string>,
+): Promise<void> {
+  const directory = await turnStateDirectory(cwd);
+  await fsp.rm(path.join(path.dirname(directory), LEGACY_TURN_STATE_FILE), { force: true });
+  const entries = await fsp.readdir(directory).catch(() => []);
+  const statePaths = entries
+    .filter((entry) => entry.endsWith(".json"))
+    .map((entry) => path.join(directory, entry));
+  await mapBounded(statePaths, FS_FAN_OUT_LIMIT, async (statePath) => {
+    try {
+      if (await isAbandonedTurnState(statePath, liveSessionIds)) {
+        await fsp.rm(statePath, { force: true });
+      }
+    } catch {}
+  });
 }
 
 export class CacheManager {
@@ -182,11 +218,6 @@ export class CacheManager {
     if (!rel || rel === ".") return fileNorm;
     if (rel === ".." || rel.startsWith("../")) return fileNorm;
     return rel;
-  }
-
-  async getTurnFileStateAsync(filePath: string, cwd: string): Promise<TurnFileState | undefined> {
-    const state = await this.readTurnStateAsync(cwd);
-    return state.files[this.toTurnStateKey(filePath, cwd)];
   }
 
   async readCacheAsync<T extends RuntimeValue>(
@@ -291,54 +322,20 @@ export class CacheManager {
     }
   }
 
-  async readTurnStateAsync(cwd: string): Promise<TurnState> {
-    const statePath = path.join(await getProjectDataDirAsync(cwd), "turn-state.json");
-    if (!(await pathExists(statePath))) return freshTurnState();
-    return (await readJsonCacheAsync<TurnState>(statePath, parseTurnState)) ?? freshTurnState();
-  }
-
-  async writeTurnStateAsync(state: TurnState, cwd: string): Promise<void> {
-    const lensDir = await getProjectDataDirAsync(cwd);
-    await fsp.mkdir(lensDir, { recursive: true });
-    state.lastUpdated = new Date().toISOString();
-    await writeFileAtomicAsync(
-      path.join(lensDir, "turn-state.json"),
-      JSON.stringify(state, null, 2),
+  async readTurnStateAsync(cwd: string, sessionId: string): Promise<TurnState> {
+    const statePath = await turnStatePath(cwd, sessionId);
+    if (!(await pathExists(statePath))) return freshTurnState(sessionId);
+    return (
+      (await readJsonCacheAsync<TurnState>(statePath, parseTurnState)) ?? freshTurnState(sessionId)
     );
   }
 
-  async getTurnStateAccessAsync(
-    cwd: string,
-    owner: Pick<TurnStateOwner, "kind" | "id">,
-  ): Promise<TurnStateAccess> {
-    return this.turnStateAccessOf(await this.readTurnStateAsync(cwd), owner);
-  }
-
-  private turnStateAccessOf(
-    state: TurnState,
-    owner: Pick<TurnStateOwner, "kind" | "id">,
-  ): TurnStateAccess {
-    if (!state.owner) {
-      if (!state.sessionId || state.sessionId === owner.id) return "owned";
-      return "available";
-    }
-    if (state.owner.kind === owner.kind && state.owner.id === owner.id) {
-      return "owned";
-    }
-    return this.isTurnStateOwnerStale(state.owner) ? "available" : "foreign-live";
-  }
-
-  private isTurnStateOwnerStale(owner: TurnStateOwner): boolean {
-    if (owner.pid > 0 && owner.pid !== process.pid) {
-      try {
-        process.kill(owner.pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    }
-    const lastSeen = Date.parse(owner.lastSeen);
-    return !Number.isFinite(lastSeen) || Date.now() - lastSeen > TURN_OWNER_STALE_MS;
+  private async writeTurnStateAsync(state: TurnState, cwd: string): Promise<void> {
+    const statePath = await turnStatePath(cwd, state.sessionId);
+    await fsp.mkdir(path.dirname(statePath), { recursive: true });
+    state.lastUpdated = new Date().toISOString();
+    state.pid = process.pid;
+    await writeFileAtomicAsync(statePath, JSON.stringify(state, null, 2));
   }
 
   addModifiedRangeAsync(
@@ -346,25 +343,14 @@ export class CacheManager {
     range: ModifiedRange,
     importsChanged: boolean,
     cwd: string,
-    sessionId?: string | null,
-    ownerKind: TurnStateOwnerKind = "pi",
+    sessionId: string,
   ): Promise<TurnState> {
-    return runTurnStateExclusive(cwd, async () => {
-      const state = await this.readTurnStateAsync(cwd);
-      if (sessionId) {
-        const owner = this.currentOwner(sessionId, ownerKind);
-        if (this.turnStateAccessOf(state, owner) === "foreign-live") return state;
-        state.sessionId = sessionId;
-        state.owner = owner;
-      }
+    return runTurnStateExclusive(cwd, sessionId, async () => {
+      const state = await this.readTurnStateAsync(cwd, sessionId);
       this.recordModifiedRange(state, this.toTurnStateKey(filePath, cwd), range, importsChanged);
       await this.writeTurnStateAsync(state, cwd);
       return state;
     });
-  }
-
-  private currentOwner(sessionId: string, ownerKind: TurnStateOwnerKind): TurnStateOwner {
-    return { kind: ownerKind, id: sessionId, pid: process.pid, lastSeen: new Date().toISOString() };
   }
 
   private recordModifiedRange(
@@ -387,41 +373,19 @@ export class CacheManager {
     }
   }
 
-  clearTurnStateAsync(cwd: string, owner: Pick<TurnStateOwner, "kind" | "id">): Promise<boolean> {
-    return runTurnStateExclusive(cwd, async () => {
-      const currentState = await this.readTurnStateAsync(cwd);
-      const isCurrentOwner = this.turnStateAccessOf(currentState, owner) !== "foreign-live";
-      if (!isCurrentOwner && process.pid !== currentState.owner?.pid) return false;
-      await this.writeTurnStateAsync(freshTurnState(), cwd);
-      return true;
-    });
+  clearTurnStateAsync(cwd: string, sessionId: string): Promise<void> {
+    return runTurnStateExclusive(cwd, sessionId, async () =>
+      fsp.rm(await turnStatePath(cwd, sessionId), { force: true }),
+    );
   }
 
-  incrementTurnCycleAsync(
-    cwd: string,
-    owner: Pick<TurnStateOwner, "kind" | "id">,
-  ): Promise<TurnState> {
-    return runTurnStateExclusive(cwd, async () => {
-      const state = await this.readTurnStateAsync(cwd);
-      const isCurrentOwner = this.turnStateAccessOf(state, owner) !== "foreign-live";
-      if (!isCurrentOwner && process.pid !== state.owner?.pid) return state;
+  incrementTurnCycleAsync(cwd: string, sessionId: string): Promise<TurnState> {
+    return runTurnStateExclusive(cwd, sessionId, async () => {
+      const state = await this.readTurnStateAsync(cwd, sessionId);
       state.turnCycles++;
       await this.writeTurnStateAsync(state, cwd);
       return state;
     });
-  }
-
-  async isMaxCyclesExceededAsync(cwd: string): Promise<boolean> {
-    const state = await this.readTurnStateAsync(cwd);
-    return state.turnCycles >= state.maxCycles;
-  }
-
-  async getFilesForJscpdAsync(cwd: string): Promise<string[]> {
-    return jscpdFilesOf(await this.readTurnStateAsync(cwd));
-  }
-
-  async getFilesForMadgeAsync(cwd: string): Promise<string[]> {
-    return madgeFilesOf(await this.readTurnStateAsync(cwd));
   }
 
   mergeRanges(ranges: ModifiedRange[]): ModifiedRange[] {

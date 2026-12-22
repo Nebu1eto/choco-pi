@@ -185,6 +185,9 @@ export function classifyProbeFailure(
   if (result.spawnFailure?.kind === "tool-not-found") {
     return { outcome: "missing", cause: "not-found", evidence };
   }
+  if (result.spawnFailure?.kind === "untrusted-project") {
+    return { outcome: "transient", cause: "policy-denied", evidence };
+  }
   if (isTransientProbeFailure(result, errorCode)) {
     const stalled = (options.hostStallMs ?? 0) >= HOST_STALL_EVIDENCE_MS;
     return {

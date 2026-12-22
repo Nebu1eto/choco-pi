@@ -4,8 +4,8 @@ import { logLatency } from "../latency-logger.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { recordDegradationOnce } from "../degradation-ledger.ts";
 import {
-  isLspSpawnAllowedByTrust,
   assertInstallAllowed,
+  isProjectExecutionAllowed,
   projectTrustDenialReason,
 } from "../project-trust.ts";
 import { normalizeFilePath } from "../path-utils.ts";
@@ -340,7 +340,7 @@ export async function spawnClient(
   filePath: string,
   allowInstall: boolean,
 ): Promise<SpawnedServer | undefined> {
-  if (!isLspSpawnAllowedByTrust()) {
+  if (!isProjectExecutionAllowed()) {
     logSessionStart(`lsp spawn ${server.id}: refused — ${projectTrustDenialReason()}`);
     return undefined;
   }

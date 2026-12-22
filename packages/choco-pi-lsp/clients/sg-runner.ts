@@ -7,7 +7,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadProjectIgnoreGlobs } from "./file-utils.ts";
 import { findGlobalBinary } from "./package-manager.ts";
+import {
+  type AstGrepInvocation,
+  isIsolatedAstGrepAvailable,
+  isolatedAstGrepInvocation,
+} from "./isolated-ast-grep.ts";
 import { pathExists } from "./path-exists.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { safeSpawnAsync, type SpawnResult } from "./safe-spawn.ts";
 import { createSingleFlight } from "./single-flight.ts";
 import {
@@ -179,6 +185,13 @@ interface SgSpawnTarget {
   readonly args: string[];
 }
 
+async function sgScanInvocation(scanArgs: readonly string[]): Promise<AstGrepInvocation> {
+  if (!isProjectExecutionAllowed()) return isolatedAstGrepInvocation(scanArgs);
+  const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
+  const { cmd, args } = getSgCommand();
+  return { cmd, args: [...args, ...scanArgs], isolated: false };
+}
+
 function sgSpawnTarget(cmd: string, allArgs: string[]): SgSpawnTarget {
   const isWindows = process.platform === "win32";
   const hasBash = Boolean((process.env.MSYSTEM ?? "") || process.env.GIT_SHELL);
@@ -244,6 +257,8 @@ export class SgRunner {
   }
 
   async ensureAvailable(): Promise<boolean> {
+    if (!isProjectExecutionAllowed()) return isIsolatedAstGrepAvailable();
+
     const memo = this.availabilityLatch.read();
     if (memo !== null) return memo;
     return this.ensureFlight.run("ast-grep", () => this.doEnsureAvailable());
@@ -520,6 +535,12 @@ export class SgRunner {
     return undefined;
   }
 
+  private async invocation(args: string[]): Promise<AstGrepInvocation> {
+    if (!isProjectExecutionAllowed()) return isolatedAstGrepInvocation(args);
+    const { cmd, argsPrefix } = this.getSgCommand();
+    return { cmd, args: [...argsPrefix, ...args], isolated: false };
+  }
+
   private getSgCommand(): GetSgCommandResultContract {
     return {
       cmd: (this.sgPath ?? "") || "ast-grep",
@@ -542,6 +563,8 @@ export class SgRunner {
         return result.failure === "aborted" ? "aborted" : "cli-failure";
       case "cwd-unresolvable":
       case "permission-denied":
+      case "untrusted-project":
+
       case "spawn-failed":
       case undefined:
         return result.error ? "cli-failure" : undefined;
@@ -578,9 +601,10 @@ export class SgRunner {
     timeout = DEFAULT_EXEC_TIMEOUT_MS,
     options: SgExecutionOptions = {},
   ): Promise<SgRawResult> {
-    const command = this.getSgCommand();
-    const result = await safeSpawnAsync(command.cmd, [...command.argsPrefix, ...args], {
+    const command = await this.invocation(args);
+    const result = await safeSpawnAsync(command.cmd, command.args, {
       timeout,
+      withoutProjectTrust: command.isolated,
       deadlineAt: options.deadlineAt,
       signal: options.signal,
       maxOutputBytes: MAX_SG_OUTPUT_BYTES,
@@ -600,9 +624,11 @@ export class SgRunner {
   }
 
   async exec(args: string[], options: SgExecutionOptions = {}): Promise<SgResult> {
-    const command = this.getSgCommand();
-    const target = sgSpawnTarget(command.cmd, [...command.argsPrefix, ...args]);
+    const command = await this.invocation(args);
+    const target = command.isolated ? command : sgSpawnTarget(command.cmd, command.args);
     const result = await safeSpawnAsync(target.cmd, target.args, {
+      withoutProjectTrust: command.isolated,
+
       timeout: DEFAULT_EXEC_TIMEOUT_MS,
       deadlineAt: options.deadlineAt,
       signal: options.signal,
@@ -695,19 +721,17 @@ export class SgRunner {
   ): Promise<SgScanResult> {
     const { sessionDir, configFile } = await this.prepareTempScan(ruleId, ruleYaml);
     try {
-      const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
-      const { cmd: sgCmd, args: sgPre } = getSgCommand();
       const excludeArgs = await sgExcludeArgsForProject(dir);
-      const result = await safeSpawnAsync(
-        sgCmd,
-        [...sgPre, "scan", "--config", configFile, "--json", ...excludeArgs, dir],
-        {
-          timeout,
-          deadlineAt: options.deadlineAt,
-          signal: options.signal,
-          maxOutputBytes: MAX_SG_OUTPUT_BYTES,
-        },
-      );
+      const scanArgs = ["scan", "--config", configFile, "--json", ...excludeArgs, dir];
+      const scan = await sgScanInvocation(scanArgs);
+      const result = await safeSpawnAsync(scan.cmd, scan.args, {
+        timeout,
+        deadlineAt: options.deadlineAt,
+        signal: options.signal,
+        maxOutputBytes: MAX_SG_OUTPUT_BYTES,
+        withoutProjectTrust: scan.isolated,
+      });
+
       return this.interpretScanResult(result, ["scan"]);
     } finally {
       await this.cleanupTempScan(sessionDir);
@@ -735,34 +759,47 @@ export class SgRunner {
   ): Promise<{ matches: SgMatch[]; error?: string }> {
     const { sessionDir, configFile } = await this.prepareTempScan(ruleId, ruleYaml);
     try {
-      const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
-      const { cmd: sgCmd, args: sgPre } = getSgCommand();
       const excludeArgs = await sgExcludeArgsForProject(dir);
-      const scanArgs = [...sgPre, "scan", "--config", configFile, "--json", ...excludeArgs, dir];
+      const preview = await sgScanInvocation([
+        "scan",
+        "--config",
+        configFile,
+        "--json",
+        ...excludeArgs,
+        dir,
+      ]);
       const spawnOptions = {
         timeout,
         deadlineAt: options.deadlineAt,
         signal: options.signal,
         maxOutputBytes: MAX_SG_OUTPUT_BYTES,
+        withoutProjectTrust: preview.isolated,
       };
       if (!applyFixes) {
-        const result = await safeSpawnAsync(sgCmd, scanArgs, spawnOptions);
+        const result = await safeSpawnAsync(preview.cmd, preview.args, spawnOptions);
         const scan = this.interpretScanResult(result, ["scan"]);
         return scan.failure || scan.error
           ? { matches: [], error: scan.error }
           : { matches: scan.matches };
       }
-      const jsonResult = await safeSpawnAsync(sgCmd, scanArgs, spawnOptions);
+      const jsonResult = await safeSpawnAsync(preview.cmd, preview.args, spawnOptions);
       const scan = this.interpretScanResult(jsonResult, ["scan"]);
       if (scan.failure || scan.error) {
         return { matches: [], error: scan.error };
       }
       const applyExcludeArgs = await sgExcludeArgsForProject(dir);
-      const applyResult = await safeSpawnAsync(
-        sgCmd,
-        [...sgPre, "scan", "--config", configFile, "--update-all", ...applyExcludeArgs, dir],
-        spawnOptions,
-      );
+      const apply = await sgScanInvocation([
+        "scan",
+        "--config",
+        configFile,
+        "--update-all",
+        ...applyExcludeArgs,
+        dir,
+      ]);
+      const applyResult = await safeSpawnAsync(apply.cmd, apply.args, {
+        ...spawnOptions,
+        withoutProjectTrust: apply.isolated,
+      });
       if (applyResult.error || applyResult.failure || applyResult.status !== 0) {
         return {
           matches: [],

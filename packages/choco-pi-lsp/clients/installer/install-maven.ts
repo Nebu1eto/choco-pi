@@ -1,18 +1,14 @@
-import { errorMessage } from "@choco-pi/shared/value-guards";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { writeFileAtomicAsync } from "../atomic-write.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { isCommandAvailable } from "./command-probe.ts";
-import { httpsGet } from "./download.ts";
-import { GITHUB_BIN_DIR, debugLog } from "./installer-env.ts";
+import { debugLog } from "./installer-env.ts";
+import { commitStagedFiles, withStagedFiles } from "./staged-install.ts";
 import type { ToolDefinition } from "./tool-catalog.ts";
-
-const MAVEN_CENTRAL_BASE = "https://repo1.maven.org/maven2";
+import { downloadLockedAsset, resolveLockedInstall } from "./tools-lock.ts";
 
 export async function installMavenTool(tool: ToolDefinition): Promise<string | undefined> {
-  const spec = tool.maven;
-  if (!spec) return undefined;
+  if (!tool.maven) return undefined;
   const binaryName = tool.binaryName ?? tool.id;
   const isWindows = process.platform === "win32";
 
@@ -23,50 +19,26 @@ export async function installMavenTool(tool: ToolDefinition): Promise<string | u
     return undefined;
   }
 
-  let base = spec.repoBaseUrl ?? MAVEN_CENTRAL_BASE;
-  while (base.endsWith("/")) base = base.slice(0, -1);
-  const groupPath = spec.groupId.replace(/\./g, "/");
-  const jarFile = `${spec.artifactId}-${spec.version}${
-    spec.classifier ? `-${spec.classifier}` : ""
-  }.jar`;
-  const url = `${base}/${groupPath}/${spec.artifactId}/${spec.version}/${jarFile}`;
+  const locked = await resolveLockedInstall(tool);
+  if (!locked) return undefined;
+  const jarBuffer = await downloadLockedAsset(tool, locked.main);
+  const jarName = `${tool.id}.jar`;
+  const launcherName = isWindows ? `${binaryName}.bat` : binaryName;
+  const launcher = isWindows
+    ? `@echo off\r\njava -jar "%~dp0${jarName}" %*\r\n`
+    : `#!/bin/sh\nexec java -jar "$(dirname "$0")/${jarName}" "$@"\n`;
 
-  logSessionStart(`maven-install ${tool.id}: downloading ${url}`);
-  let jarBuffer: Buffer;
-  try {
-    jarBuffer = await httpsGet(url);
-  } catch (err) {
-    logSessionStart(`maven-install ${tool.id}: download failed: ${errorMessage(err)}`);
-    return undefined;
-  }
-
-  try {
-    await fs.mkdir(GITHUB_BIN_DIR, { recursive: true });
-    const jarPath = path.join(GITHUB_BIN_DIR, `${tool.id}.jar`);
-    await writeFileAtomicAsync(jarPath, jarBuffer, { bestEffort: false });
-
-    const launcherName = isWindows ? `${binaryName}.bat` : binaryName;
-    const launcherPath = path.join(GITHUB_BIN_DIR, launcherName);
-    if (isWindows) {
-      await writeFileAtomicAsync(
-        launcherPath,
-        `@echo off\r\njava -jar "%~dp0${tool.id}.jar" %*\r\n`,
-        { bestEffort: false },
-      );
-    } else {
-      await writeFileAtomicAsync(
-        launcherPath,
-        `#!/bin/sh\nexec java -jar "$(dirname "$0")/${tool.id}.jar" "$@"\n`,
-        { bestEffort: false, mode: 0o750 },
-      );
-    }
+  return withStagedFiles(tool.id, async (stagingDir) => {
+    await fs.writeFile(path.join(stagingDir, jarName), jarBuffer);
+    await fs.writeFile(path.join(stagingDir, launcherName), launcher, { mode: 0o750 });
+    const launcherPath = await commitStagedFiles(tool, locked, stagingDir, {
+      main: launcherName,
+      support: [jarName],
+    });
     logSessionStart(
-      `maven-install ${tool.id}: installed → ${launcherPath} (${jarBuffer.length} bytes)`,
+      `maven-install ${tool.id}: installed ${locked.version} → ${launcherPath} (${jarBuffer.length} bytes)`,
     );
     debugLog(`[maven] installed ${tool.name} → ${launcherPath}`);
     return launcherPath;
-  } catch (err) {
-    logSessionStart(`maven-install ${tool.id}: install failed: ${errorMessage(err)}`);
-    return undefined;
-  }
+  });
 }

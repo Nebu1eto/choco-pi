@@ -32,6 +32,7 @@ async function runChild(source: string, root: string): Promise<void> {
       ...process.env,
       CHOCO_PI_LSP_HOME: path.join(root, "home"),
       PILENS_DATA_DIR: path.join(root, "data"),
+      CHOCO_PI_LSP_TEST_MODE: "0",
     },
   });
 }
@@ -60,6 +61,28 @@ test("a snapshot body still being written asynchronously is flushed when the pro
     ].join("\n");
     await runChild(source, root);
     assert.equal(await persistedSeq(root), 7);
+  });
+});
+
+test("saves queued behind an unfinished write collapse into the newest one", async () => {
+  await withRoot(async (root, cwd) => {
+    const source = [
+      `const snapshots = await import(${JSON.stringify(snapshotModuleUrl)});`,
+      `const snapshot = ${snapshotLiteral(cwd)};`,
+      "const gate = Promise.withResolvers();",
+      "snapshots.setProjectSnapshotPromotionSeamForTests(() => gate.promise);",
+      "for (const seq of [1, 2, 3])",
+      `  await snapshots.saveProjectSnapshotAsync(${JSON.stringify(cwd)}, snapshot(seq));`,
+      "gate.resolve();",
+      "await snapshots.waitForProjectSnapshotPersistsForTests();",
+    ].join("\n");
+    await runChild(source, root);
+    assert.equal(await persistedSeq(root), 3);
+    const log = await readFile(path.join(root, "home", "latency.log"), "utf-8");
+    const persists = log
+      .split("\n")
+      .filter((line) => line.includes('"phase":"project_snapshot_persist"'));
+    assert.equal(persists.length, 1);
   });
 });
 

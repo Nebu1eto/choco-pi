@@ -12,6 +12,7 @@ import {
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { BoundedLruCache } from "../bounded-cache.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { launchLSP } from "./launch.ts";
 import { createRootDetector, LSP_SERVERS, type LSPServerInfo } from "./server.ts";
 
@@ -295,6 +296,8 @@ export function isServerDisabled(serverId: string, filePath?: string): boolean {
 }
 
 export function getServersForFileWithConfig(filePath: string): LSPServerInfo[] {
+  if (!isProjectExecutionAllowed()) return [];
+
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath).toLowerCase();
   return getAllServers(filePath).filter((server) => {

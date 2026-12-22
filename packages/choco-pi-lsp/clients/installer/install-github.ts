@@ -1,170 +1,76 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { arr, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
-import { errorMessage } from "@choco-pi/shared/value-guards";
-import { writeFileAtomicAsync } from "../atomic-write.ts";
 import { createGunzip } from "node:zlib";
 import { logSessionStart } from "../sessionstart-logger.ts";
-import { githubApiAuthHeaders, httpsGet, runCommand } from "./download.ts";
-import { deriveHashiCorpReleaseAsset, pickReleaseAsset } from "./github-assets.ts";
+import { runCommand } from "./download.ts";
 import { GITHUB_BIN_DIR, debugLog } from "./installer-env.ts";
+import { commitStagedFiles, withStagedFiles } from "./staged-install.ts";
 import type { ToolDefinition } from "./tool-catalog.ts";
 import { getArchiveBinaryCandidates, getGitHubInstalledBinaryName } from "./tool-resolution.ts";
+import { downloadLockedAsset, resolveLockedInstall } from "./tools-lock.ts";
 
-const GitHubReleaseSchema = obj(
-  {
-    tag_name: opt(str()),
-    assets: arr(obj({ name: str(), browser_download_url: str() }, { open: true })),
-  },
-  { open: true },
-);
-const isGitHubRelease = compile(GitHubReleaseSchema).check;
-
-type GitHubRelease = Static<typeof GitHubReleaseSchema>;
-type GitHubSpec = NonNullable<ToolDefinition["github"]>;
-type ReleaseAsset = GitHubRelease["assets"][number];
-
-interface AssetInstallTarget {
+interface StagedAsset {
   tool: ToolDefinition;
-  spec: GitHubSpec;
   assetName: string;
   assetBuffer: Buffer;
-  destPath: string;
-  binaryName: string;
-  platform: NodeJS.Platform;
+  stagingDir: string;
+  stagedPath: string;
 }
 
 export async function installGitHubTool(tool: ToolDefinition): Promise<string | undefined> {
-  const spec = tool.github;
-  if (!spec) return undefined;
+  if (!tool.github) return undefined;
 
-  const platform = process.platform;
-  const arch = process.arch;
-  const assetSubstring = spec.assetMatch(platform, arch);
-  if (!assetSubstring) {
-    logSessionStart(`github-install ${tool.id}: unsupported platform=${platform} arch=${arch}`);
-    return undefined;
-  }
-
-  const release = await fetchLatestRelease(tool, spec);
-  if (!release) return undefined;
-
-  const asset =
-    pickReleaseAsset(release.assets, assetSubstring) ??
-    deriveHashiCorpReleaseAsset(tool, release.tag_name, assetSubstring);
-  if (!asset) {
-    logSessionStart(`github-install ${tool.id}: no asset matched "${assetSubstring}"`);
-    return undefined;
-  }
-
-  const assetBuffer = await downloadReleaseAsset(tool, asset);
-  if (!assetBuffer) return undefined;
-
-  await fs.mkdir(GITHUB_BIN_DIR, { recursive: true });
-
-  const binaryName = tool.binaryName ?? tool.id;
-  const finalBinaryName = getGitHubInstalledBinaryName(binaryName, platform, asset.name);
-  const destPath = path.join(GITHUB_BIN_DIR, finalBinaryName);
-
-  const installed = await installAssetBinary({
-    tool,
-    spec,
-    assetName: asset.name,
-    assetBuffer,
-    destPath,
-    binaryName,
-    platform,
-  });
-  if (!installed) return undefined;
-
-  const extrasInstalled = await installExtraAssets(
-    tool,
-    release,
-    spec.extraAssets?.(platform, arch) ?? [],
-  );
-  if (!extrasInstalled) return undefined;
-
-  debugLog(`[github] installed ${tool.name} → ${destPath}`);
-  logSessionStart(`github-install ${tool.id}: installed → ${destPath}`);
-  return destPath;
-}
-
-async function fetchLatestRelease(
-  tool: ToolDefinition,
-  spec: GitHubSpec,
-): Promise<GitHubRelease | undefined> {
-  logSessionStart(`github-install ${tool.id}: fetching release metadata from ${spec.repo}`);
-  let releaseJson: unknown;
-  try {
-    const body = await httpsGet(
-      `https://api.github.com/repos/${spec.repo}/releases/latest`,
-      5,
-      githubApiAuthHeaders(),
-    );
-    releaseJson = JSON.parse(body.toString("utf8"));
-  } catch (err) {
-    logSessionStart(`github-install ${tool.id}: release fetch failed: ${errorMessage(err)}`);
-    return undefined;
-  }
-  if (!isGitHubRelease(releaseJson)) {
-    logSessionStart(`github-install ${tool.id}: release metadata had an unexpected shape`);
-    return undefined;
-  }
-  return releaseJson;
-}
-
-async function downloadReleaseAsset(
-  tool: ToolDefinition,
-  asset: ReleaseAsset,
-): Promise<Buffer | undefined> {
-  logSessionStart(`github-install ${tool.id}: downloading ${asset.name}`);
-  debugLog(`[github] downloading ${asset.name} from ${asset.browser_download_url}`);
-
-  const downloadStart = Date.now();
-  try {
-    const assetBuffer = await httpsGet(asset.browser_download_url);
+  const locked = await resolveLockedInstall(tool);
+  if (!locked) {
     logSessionStart(
-      `github-install ${tool.id}: downloaded ${asset.name} (${assetBuffer.length} bytes, ${Date.now() - downloadStart}ms)`,
+      `github-install ${tool.id}: unsupported platform=${process.platform} arch=${process.arch}`,
     );
-    return assetBuffer;
-  } catch (err) {
-    logSessionStart(`github-install ${tool.id}: download failed: ${errorMessage(err)}`);
     return undefined;
   }
-}
 
-async function installAssetBinary(target: AssetInstallTarget): Promise<boolean> {
-  try {
-    return await writeAssetBinary(target);
-  } catch (err) {
-    logSessionStart(`github-install ${target.tool.id}: install failed: ${errorMessage(err)}`);
-    return false;
+  const assetBuffer = await downloadLockedAsset(tool, locked.main);
+  const extras: Array<{ name: string; data: Buffer }> = [];
+  for (const extra of locked.extras) {
+    extras.push({ name: extra.name, data: await downloadLockedAsset(tool, extra) });
   }
-}
 
-async function writeAssetBinary(target: AssetInstallTarget): Promise<boolean> {
-  const { assetName, assetBuffer, destPath } = target;
-  if (assetName.endsWith(".gz") && !assetName.endsWith(".tar.gz")) {
-    await writeFileAtomicAsync(destPath, await gunzipBuffer(assetBuffer), {
-      bestEffort: false,
-      mode: 0o750,
+  const main = getGitHubInstalledBinaryName(
+    tool.binaryName ?? tool.id,
+    process.platform,
+    locked.main.name,
+  );
+  return withStagedFiles(tool.id, async (stagingDir) => {
+    const staged = await stageAssetBinary({
+      tool,
+      assetName: locked.main.name,
+      assetBuffer,
+      stagingDir,
+      stagedPath: path.join(stagingDir, main),
     });
-    return true;
-  }
+    if (!staged) return undefined;
+    for (const { name, data } of extras) {
+      await fs.writeFile(path.join(stagingDir, name), data, { mode: 0o750 });
+    }
+    const support = extras.map(({ name }) => name);
+    const destPath = await commitStagedFiles(tool, locked, stagingDir, { main, support });
+    debugLog(`[github] installed ${tool.name} → ${destPath}`);
+    logSessionStart(`github-install ${tool.id}: installed ${locked.version} → ${destPath}`);
+    return destPath;
+  });
+}
+
+async function stageAssetBinary(target: StagedAsset): Promise<boolean> {
+  const { assetName, assetBuffer, stagedPath } = target;
   if (assetName.endsWith(".tar.gz") || assetName.endsWith(".tar.xz")) {
-    return extractArchiveBinary(target, "tar", (archivePath, extractDir) =>
+    return stageArchiveBinary(target, "tar", (archivePath, extractDir) =>
       runCommand("tar", ["xf", archivePath, "-C", extractDir], GITHUB_BIN_DIR),
     );
   }
   if (assetName.endsWith(".zip")) {
-    return extractArchiveBinary(target, "zip", (archivePath, extractDir) =>
-      extractZip(target.platform, archivePath, extractDir),
-    );
+    return stageArchiveBinary(target, "zip", extractZip);
   }
-  await writeFileAtomicAsync(destPath, assetBuffer, {
-    bestEffort: false,
-    mode: 0o750,
-  });
+  const binary = assetName.endsWith(".gz") ? await gunzipBuffer(assetBuffer) : assetBuffer;
+  await fs.writeFile(stagedPath, binary, { mode: 0o750 });
   return true;
 }
 
@@ -181,12 +87,8 @@ function gunzipBuffer(compressed: Buffer): Promise<Buffer> {
   });
 }
 
-function extractZip(
-  platform: NodeJS.Platform,
-  archivePath: string,
-  extractDir: string,
-): Promise<boolean> {
-  if (platform === "win32") {
+function extractZip(archivePath: string, extractDir: string): Promise<boolean> {
+  if (process.platform === "win32") {
     return runCommand(
       "powershell",
       [
@@ -200,33 +102,29 @@ function extractZip(
   return runCommand("unzip", ["-q", "-o", archivePath, "-d", extractDir], GITHUB_BIN_DIR);
 }
 
-async function extractArchiveBinary(
-  target: AssetInstallTarget,
+async function stageArchiveBinary(
+  target: StagedAsset,
   archiveLabel: "tar" | "zip",
   extract: (archivePath: string, extractDir: string) => Promise<boolean>,
 ): Promise<boolean> {
-  const { tool, spec, assetName, platform } = target;
-  const tmpArchive = path.join(GITHUB_BIN_DIR, `_tmp_${assetName}`);
-  await fs.writeFile(tmpArchive, target.assetBuffer);
-  const tmpDir = path.join(GITHUB_BIN_DIR, `_tmp_extract_${tool.id}`);
-  await fs.mkdir(tmpDir, { recursive: true });
+  const { tool, assetName, stagingDir, stagedPath } = target;
+  const downloadDir = path.join(stagingDir, "download");
+  const extractDir = path.join(stagingDir, "extract");
+  await Promise.all([fs.mkdir(downloadDir), fs.mkdir(extractDir)]);
+  const archivePath = path.join(downloadDir, assetName);
+  await fs.writeFile(archivePath, target.assetBuffer);
 
-  const extracted = await extract(tmpArchive, tmpDir);
-  await fs.rm(tmpArchive, { force: true });
-
-  if (!extracted) {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+  if (!(await extract(archivePath, extractDir))) {
     logSessionStart(
       `github-install ${tool.id}: ${archiveLabel} extraction failed for ${assetName}`,
     );
     return false;
   }
 
-  const archiveBinaryName = spec.binaryInArchive ?? target.binaryName;
-  const candidates = getArchiveBinaryCandidates(archiveBinaryName, platform, assetName);
-  const srcBinary = await findFirstFileRecursive(tmpDir, candidates);
+  const binaryName = tool.github?.binaryInArchive ?? tool.binaryName ?? tool.id;
+  const candidates = getArchiveBinaryCandidates(binaryName, process.platform, assetName);
+  const srcBinary = await findFirstFileRecursive(extractDir, candidates);
   if (!srcBinary) {
-    await fs.rm(tmpDir, { recursive: true, force: true });
     logSessionStart(
       `github-install ${tool.id}: binary candidates ${JSON.stringify(
         candidates,
@@ -234,50 +132,9 @@ async function extractArchiveBinary(
     );
     return false;
   }
-  await fs.rename(srcBinary, target.destPath);
-  await fs.rm(tmpDir, { recursive: true, force: true });
-  if (platform !== "win32") await fs.chmod(target.destPath, 0o750);
+  await fs.rename(srcBinary, stagedPath);
+  if (process.platform !== "win32") await fs.chmod(stagedPath, 0o750);
   return true;
-}
-
-async function installExtraAssets(
-  tool: ToolDefinition,
-  release: GitHubRelease,
-  extraNames: readonly string[],
-): Promise<boolean> {
-  for (const extraName of extraNames) {
-    const extraAsset = release.assets.find((a) => a.name === extraName);
-    if (!extraAsset) {
-      logSessionStart(`github-install ${tool.id}: required extra asset "${extraName}" not found`);
-      return false;
-    }
-    const installed = await installExtraAsset(tool, extraName, extraAsset);
-    if (!installed) return false;
-  }
-  return true;
-}
-
-async function installExtraAsset(
-  tool: ToolDefinition,
-  extraName: string,
-  extraAsset: ReleaseAsset,
-): Promise<boolean> {
-  try {
-    const extraBuffer = await httpsGet(extraAsset.browser_download_url);
-    await writeFileAtomicAsync(path.join(GITHUB_BIN_DIR, extraName), extraBuffer, {
-      bestEffort: false,
-      mode: 0o750,
-    });
-    logSessionStart(
-      `github-install ${tool.id}: installed extra asset ${extraName} (${extraBuffer.length} bytes)`,
-    );
-    return true;
-  } catch (err) {
-    logSessionStart(
-      `github-install ${tool.id}: extra asset ${extraName} download failed: ${errorMessage(err)}`,
-    );
-    return false;
-  }
 }
 
 async function findFirstFileRecursive(dir: string, names: string[]): Promise<string | undefined> {

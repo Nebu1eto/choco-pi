@@ -3,9 +3,7 @@ import * as fs from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
-import { fileURLToPath } from "node:url";
 import { writeFileAtomicAsync } from "../../atomic-write.ts";
-import { pathExists } from "../../path-exists.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import {
@@ -65,6 +63,7 @@ export const _mainThreadWrites = new Map<number, { key: string; pending: Pending
 const _promotionTails = new Map<string, Promise<void>>();
 const _promotingCheckpointIds = new Set<number>();
 const _retiredPersistWorkers = new WeakSet<Worker>();
+const _loggedUnavailableReasons = new Set<string>();
 
 interface PendingCheckpointWrite {
   cwd: string;
@@ -336,6 +335,16 @@ export function writePendingOnMainThread(
   );
 }
 
+function isRepeatedUnavailableFallback(
+  reason: string,
+  workerState: MainThreadWorkerState,
+): boolean {
+  if (workerState.started) return false;
+  if (_loggedUnavailableReasons.has(reason)) return true;
+  _loggedUnavailableReasons.add(reason);
+  return false;
+}
+
 async function writePendingNow(
   key: string,
   pending: PendingPersist,
@@ -376,6 +385,7 @@ async function writePendingNow(
     );
     if (reason) {
       reviewGraphBuilderState._lastWorkerFallbackReasonForTests = reason;
+      if (isRepeatedUnavailableFallback(reason, workerState)) return;
       logReviewGraph({
         cwd: key,
         phase: "worker_fallback",
@@ -598,32 +608,17 @@ function handleWorkerDeath(reason: string): void {
   }
 }
 
-async function resolvePersistWorkerPath(): Promise<string | undefined> {
-  const candidates = [
-    new URL("../persist-worker.js", import.meta.url),
-    new URL("../clients/review-graph/persist-worker.js", import.meta.url),
-  ];
-  for (const url of candidates) {
-    try {
-      const resolved = fileURLToPath(url);
-      if (await pathExists(resolved)) return resolved;
-    } catch {}
-  }
-  return undefined;
+export function getPersistWorker(): Promise<Worker | undefined> {
+  return Promise.resolve(startPersistWorker());
 }
 
-export async function getPersistWorker(): Promise<Worker | undefined> {
+function startPersistWorker(): Worker | undefined {
   if (reviewGraphBuilderState._workerDisabled) return undefined;
   if (reviewGraphBuilderState._persistWorker) return reviewGraphBuilderState._persistWorker;
   try {
-    const workerPath = await resolvePersistWorkerPath();
-    if (reviewGraphBuilderState._workerDisabled) return undefined;
-    if (reviewGraphBuilderState._persistWorker) return reviewGraphBuilderState._persistWorker;
-    if (workerPath === undefined) {
-      handleWorkerDeath("persist worker script not found in any layout");
-      return undefined;
-    }
-    const worker = new Worker(workerPath);
+    const worker = new Worker(new URL("../persist-worker.ts", import.meta.url), {
+      execArgv: [],
+    });
     worker.on("message", (result: ReviewGraphPersistWorkerResult) => {
       handleWorkerResult(result);
       settleReviewGraphPersistQueue();
@@ -700,7 +695,17 @@ async function writePendingWhenWorkerKnown(key: string): Promise<void> {
         : undefined,
   };
   _workerRequests.set(id, { key, pending });
-  worker.postMessage(request);
+  try {
+    worker.postMessage(request);
+  } catch (err) {
+    _workerRequests.delete(id);
+    const message = err instanceof Error ? err.message : String(err);
+    await writePendingOnMainThread(key, pending, message, {
+      started: true,
+      completed: false,
+      fallbackReason: "post_failed",
+    });
+  }
 }
 
 let _persistExitHookRegistered = false;

@@ -4,7 +4,7 @@ import { isRuntimeFunction, isRuntimeUndefined } from "../tools/runtime-values.t
 import { readObjectProperty } from "../clients/runtime-guards.ts";
 import { logExtension } from "../clients/extension-log.ts";
 import { recordDegradation } from "../clients/degradation-ledger.ts";
-import { assertInstallAllowed, readProjectTrustFromContext } from "../clients/project-trust.ts";
+import { assertInstallAllowed } from "../clients/project-trust.ts";
 import {
   modeSuppressionNote,
   readExtensionMode,
@@ -48,7 +48,6 @@ export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOption
         context()?.ui?.notify?.(message, level ?? "warning");
       },
     },
-    trust: { isProjectTrusted: () => readProjectTrustFromContext(context()) },
     mode: {
       current: currentMode,
       supportsTuiWidget: () => supportsTuiWidget(currentMode()),

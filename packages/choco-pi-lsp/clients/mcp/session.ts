@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { AstGrepClient } from "../ast-grep-client.ts";
 import { type BootstrapClients, loadBootstrapClients } from "../bootstrap.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
-import { CacheManager, MCP_TURN_STATE_OWNER_ID, type TurnStateOwner } from "../cache-manager.ts";
+import { CacheManager, MCP_TURN_SESSION_ID } from "../cache-manager.ts";
 import { resetDispatchBaselines } from "../dispatch/integration.ts";
 import { resetFormatService } from "../format-service.ts";
 import { getLSPService, resetLSPService } from "../lsp/index.ts";
@@ -229,18 +229,10 @@ async function runTurnEndNow(
       { start: 1, end: lineCount },
       true,
       cwd,
-      MCP_TURN_STATE_OWNER_ID,
-      "mcp",
+      MCP_TURN_SESSION_ID,
     );
     registered++;
   }
-
-  const owner: TurnStateOwner = {
-    kind: "mcp",
-    id: MCP_TURN_STATE_OWNER_ID,
-    pid: process.pid,
-    lastSeen: new Date().toISOString(),
-  };
 
   await handleTurnEnd({
     ctxCwd: cwd,
@@ -249,7 +241,7 @@ async function runTurnEndNow(
     runtime: ctx.runtime,
     cacheManager: ctx.cacheManager,
     testRunnerClient: ctx.clients.testRunnerClient,
-    owner,
+    turnSessionId: MCP_TURN_SESSION_ID,
     resetLSPService,
     resetFormatService,
   });

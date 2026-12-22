@@ -1,18 +1,21 @@
 import * as path from "node:path";
 import type {
   ExtensionContext,
+  ToolCallEvent,
+  ToolCallEventResult,
   ToolResultEvent,
   ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { resetLSPService } from "../clients/lsp/index.ts";
 import { codeModeMutationToolResults } from "../clients/code-mode-tool-results.ts";
+import type { CodeModeSessionRunner } from "../clients/code-mode-broker.ts";
 import { registerCodeModeReadGuard } from "../clients/code-mode-read-guard.ts";
 import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "../clients/runtime-tool-result.ts";
 import { isString } from "../clients/runtime-guards.ts";
 import { loadProjectLensConfig } from "../clients/project-lsp-config.ts";
-import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
+import { runWithAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
 import {
   publishCodeExplorationGateActive,
@@ -20,6 +23,7 @@ import {
 } from "../clients/code-exploration-gate.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { ensureLSPConfigInitialized } from "./process-state.ts";
+import { bindSessionOf, runInSessionOf } from "./session-scope.ts";
 import { dbg, getStableSessionId } from "./shared.ts";
 
 type ToolResultDispatchEvent = ToolResultEvent;
@@ -60,14 +64,22 @@ interface NestedToolResults {
   nestedIsError: boolean;
 }
 
+function replaceContent(
+  event: ToolResultDispatchEvent,
+  content: NonNullable<ToolResultEventResult["content"]>,
+): ToolResultEventResult {
+  const { structuredContent } = event;
+  return structuredContent === undefined ? { content } : { content, structuredContent };
+}
+
 function mergeToolResults(
   event: ToolResultDispatchEvent,
   results: NestedToolResults,
-): ToolResultOutcome | ToolResultEventResult {
+): ToolResultEventResult | undefined {
   const { outerResult, nestedContent, nestedIsError } = results;
-  if (nestedContent.length === 0) return outerResult;
+  if (!outerResult && nestedContent.length === 0) return undefined;
   return {
-    content: [...(outerResult?.content ?? event.content), ...nestedContent],
+    ...replaceContent(event, [...(outerResult?.content ?? event.content), ...nestedContent]),
     isError: outerResult?.isError === true || nestedIsError || undefined,
   };
 }
@@ -77,7 +89,7 @@ async function dispatchToolResults(
   event: ToolResultDispatchEvent,
   dispatchEvents: DispatchedToolResult[],
   ctx: ExtensionContext,
-): Promise<ToolResultOutcome | ToolResultEventResult> {
+): Promise<ToolResultEventResult | undefined> {
   const { runtime, cacheManager, getLensFlag, getLensFlagSource } = activation;
   const { biomeClient, ruffClient, metricsClient, agentBehaviorClient } =
     await loadBootstrapClients();
@@ -114,12 +126,65 @@ async function dispatchToolResults(
   return mergeToolResults(event, results);
 }
 
-function registerNestedToolGuards(activation: ExtensionActivation): () => void {
+function registerNestedToolGuards(
+  activation: ExtensionActivation,
+  runInOwnSession: CodeModeSessionRunner,
+): () => void {
   const { pi, runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } =
     activation;
-  const disposeExplorationGate = registerCodeExplorationPreflight(pi.events, codeExplorationGate);
-  const disposeReadGuard = registerCodeModeReadGuard(pi.events, {
-    isLensEnabled: () => activationState.lensEnabled,
+  const disposeExplorationGate = registerCodeExplorationPreflight(
+    pi.events,
+    codeExplorationGate,
+    runInOwnSession,
+  );
+  const disposeReadGuard = registerCodeModeReadGuard(
+    pi.events,
+    {
+      isLensEnabled: () => activationState.lensEnabled,
+      getFlag: (name: string) => getLensFlag(name),
+      dbg,
+      runtime,
+      cacheManager,
+      ensureLSPConfigInitialized,
+      updateLspStatus: activation.updateLspStatus,
+      resetLSPService,
+      noteEditBlocked: (toolName, input, cwd) => {
+        codeExplorationGate.recordEditBlocked(toolName, input, cwd);
+      },
+    },
+    runInOwnSession,
+  );
+  return () => {
+    disposeExplorationGate();
+    disposeReadGuard();
+  };
+}
+
+async function handleToolCallEvent(
+  activation: ExtensionActivation,
+  gateWarnings: Map<string, string>,
+  event: ToolCallEvent,
+  ctx: ExtensionContext,
+): Promise<ToolCallEventResult | void> {
+  const { runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } = activation;
+  const generation = codeExplorationGate.generation;
+  const toolName = event.toolName;
+  const toolInput = event.input;
+  const callCwd = ctx.cwd;
+  const verdict = await codeExplorationGate.check({
+    toolName,
+    input: toolInput,
+    cwd: callCwd,
+  });
+  if (verdict.action === "block") return { block: true, reason: verdict.reason };
+  if (verdict.action === "warn") {
+    if (gateWarnings.size >= 256) gateWarnings.clear();
+    gateWarnings.set(event.toolCallId, verdict.reason);
+  }
+  const result = await handleToolCall({
+    event,
+    ctx,
+    lensEnabled: activationState.lensEnabled,
     getFlag: (name: string) => getLensFlag(name),
     dbg,
     runtime,
@@ -127,30 +192,24 @@ function registerNestedToolGuards(activation: ExtensionActivation): () => void {
     ensureLSPConfigInitialized,
     updateLspStatus: activation.updateLspStatus,
     resetLSPService,
-    noteEditBlocked: (toolName, input, cwd) => {
-      codeExplorationGate.recordEditBlocked(toolName, input, cwd);
-    },
   });
-  return () => {
-    disposeExplorationGate();
-    disposeReadGuard();
-  };
+  if (result && codeExplorationGate.generation === generation)
+    codeExplorationGate.recordEditBlocked(toolName, toolInput, callCwd, generation);
+  return result;
 }
 
 export function registerToolHooks(activation: ExtensionActivation): void {
   const {
     pi,
     runtime,
-    cacheManager,
     codeExplorationGate,
     activationState,
-    getLensFlag,
     rememberOwnEventCtx,
-    updateLspStatus,
     updateRuntimeIdentityFromCtx,
   } = activation;
   const gateWarnings = new Map<string, string>();
-  const disposeNestedGuards = registerNestedToolGuards(activation);
+  let runInOwnSession = runtime.bindCurrentSession();
+  const disposeNestedGuards = registerNestedToolGuards(activation, (fn) => runInOwnSession(fn));
   const unpublishGate = publishCodeExplorationGateActive(codeExplorationGate);
   pi.on("session_start", () => {
     codeExplorationGate.reset();
@@ -162,58 +221,32 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     disposeNestedGuards();
     unpublishGate();
   });
-  pi.on("tool_call", async (event, ctx) => {
-    const generation = codeExplorationGate.generation;
-    const toolName = event.toolName;
-    const toolInput = event.input;
-    const callCwd = ctx.cwd;
-    const verdict = await codeExplorationGate.check({
-      toolName,
-      input: toolInput,
-      cwd: callCwd,
-    });
-    if (verdict.action === "block") return { block: true, reason: verdict.reason };
-    if (verdict.action === "warn") {
-      if (gateWarnings.size >= 256) gateWarnings.clear();
-      gateWarnings.set(event.toolCallId, verdict.reason);
-    }
-    const result = await handleToolCall({
-      event,
-      ctx,
-      lensEnabled: activationState.lensEnabled,
-      getFlag: (name: string) => getLensFlag(name),
-      dbg,
-      runtime,
-      cacheManager,
-      ensureLSPConfigInitialized,
-      updateLspStatus,
-      resetLSPService,
-    });
-    if (result && codeExplorationGate.generation === generation)
-      codeExplorationGate.recordEditBlocked(toolName, toolInput, callCwd, generation);
-    return result;
-  });
+  pi.on("tool_call", (event, ctx) =>
+    runInSessionOf(runtime, ctx, () => {
+      runInOwnSession = bindSessionOf(runtime, ctx);
+      return handleToolCallEvent(activation, gateWarnings, event, ctx);
+    }),
+  );
 
   pi.on("tool_result", async (event, ctx) => {
     rememberOwnEventCtx(ctx);
-    if (!activationState.lensEnabled) return;
+    if (!activationState.lensEnabled) return undefined;
     updateRuntimeIdentityFromCtx(ctx);
-    setAmbientAbortSignal(ctx?.signal);
     const nestedMutations = codeModeMutationToolResults(
       event,
       ctx?.cwd ?? runtime.projectRoot ?? process.cwd(),
     );
     const dispatchEvents = [event, ...nestedMutations];
-    try {
-      return await dispatchToolResults(activation, event, dispatchEvents, ctx);
-    } finally {
-      setAmbientAbortSignal(undefined);
-    }
+    return runInSessionOf(runtime, ctx, () =>
+      runWithAmbientAbortSignal(ctx?.signal, () =>
+        dispatchToolResults(activation, event, dispatchEvents, ctx),
+      ),
+    );
   });
   pi.on("tool_result", (event) => {
     const warning = gateWarnings.get(event.toolCallId);
     if (warning === undefined) return undefined;
     gateWarnings.delete(event.toolCallId);
-    return { content: [...event.content, { type: "text", text: warning }] };
+    return replaceContent(event, [...event.content, { type: "text", text: warning }]);
   });
 }

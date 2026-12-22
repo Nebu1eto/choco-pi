@@ -183,6 +183,8 @@ function createContextHarness(options: {
   const sessionId = options.sessionId ?? "owner";
   const makeCtx = (): ContextHookContext => ({
     cwd: options.cwd,
+    isProjectTrusted: () => true,
+
     sessionManager: {
       getSessionId: () => sessionId,
       getBranch: branch.get,

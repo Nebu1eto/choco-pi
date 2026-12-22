@@ -1,4 +1,5 @@
 import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import type { ActionableWarningRecord } from "./actionable-warnings.ts";
@@ -8,7 +9,7 @@ import type { CascadeRun } from "./cascade-types.ts";
 import { logCascade } from "./cascade-logger.ts";
 import type { CodeQualityWarningRecord } from "./code-quality-warnings.ts";
 import type { FileComplexity } from "./complexity-client.ts";
-import { normalizeMapKey, pathsEqual } from "./path-utils.ts";
+import { normalizeEphemeralMapKey, normalizeMapKey, pathsEqual } from "./path-utils.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { pathExists } from "./path-exists.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
@@ -16,6 +17,7 @@ import { BoundedLruCache } from "./bounded-cache.ts";
 import { ReadGuard } from "./read-guard.ts";
 import type { RuleScanResult } from "./rules-scanner.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
+import { runWithSpawnOwner, terminateSpawnsOwnedBy } from "./safe-spawn.ts";
 import { TurnSummaryCollector } from "./turn-summary.ts";
 import { deriveProviderFromModelId } from "./model-provider.ts";
 
@@ -89,7 +91,84 @@ const TOOL_CALL_ATTRIBUTION_CAPACITY = 256;
 
 const TOOL_CALL_ATTRIBUTION_TTL_MS = 5 * 60_000;
 
+export interface AnalyzedFileState {
+  turnIndex: number;
+  stateHash: string;
+}
+
+class TurnState {
+  readonly spawnOwner = Symbol("choco-pi-lsp session");
+  turnIndex = 0;
+  writeIndex = 0;
+  turnStartProjectSeq: number;
+  cascadeRuns: CascadeRun[] = [];
+  pendingCascadeRuns: Promise<CascadeRun>[] = [];
+  readonly turnEndCascadeSettleStarts = new Map<number, number>();
+  readonly fixed = new PathKeyedMap<true>(normalizeMapKey);
+  readonly written = new PathKeyedMap<true>(normalizeMapKey);
+  readonly autofixDemoted = new PathKeyedMap<true>(normalizeMapKey);
+  readonly reported = new Set<string>();
+  readonly actionableWarnings = new Map<string, ActionableWarningRecord>();
+  readonly codeQualityWarnings = new Map<string, CodeQualityWarningRecord>();
+  readonly analyzedFiles = new PathKeyedMap<AnalyzedFileState>(normalizeEphemeralMapKey);
+  readonly summary = new TurnSummaryCollector();
+
+  readonly sessionId: string | undefined;
+
+  constructor(projectSeq: number, sessionId?: string) {
+    this.sessionId = sessionId;
+    this.turnStartProjectSeq = projectSeq;
+  }
+
+  reset(projectSeq: number): void {
+    this.turnIndex = 0;
+    this.cascadeRuns = [];
+    this.pendingCascadeRuns = [];
+    this.turnEndCascadeSettleStarts.clear();
+    this.fixed.clear();
+    this.summary.clear();
+    this.clearTurnCollections(projectSeq);
+  }
+
+  begin(projectSeq: number): void {
+    this.cascadeRuns = this.cascadeRuns.flatMap((run) => {
+      const carriedTurns = (run.carriedTurns ?? 0) + 1;
+      if (carriedTurns > 1) {
+        logCascade({
+          phase: "cascade_carry_over_drop",
+          filePath: run.filePath,
+          neighborCount: run.neighborCount,
+          diagnosticCount: run.diagnosticCount,
+          metadata: { carriedTurns, turnIndex: this.turnIndex },
+        });
+        return [];
+      }
+      return [{ ...run, carriedTurns }];
+    });
+    this.turnIndex += 1;
+    this.clearTurnCollections(projectSeq);
+  }
+
+  private clearTurnCollections(projectSeq: number): void {
+    this.turnStartProjectSeq = projectSeq;
+    this.writeIndex = 0;
+    this.actionableWarnings.clear();
+    this.codeQualityWarnings.clear();
+    this.reported.clear();
+    this.written.clear();
+    this.autofixDemoted.clear();
+    this.analyzedFiles.clear();
+  }
+}
+
+const ENDED_SESSION_CAPACITY = 256;
+
 export class RuntimeCoordinator {
+  private readonly _turnScope = new AsyncLocalStorage<TurnState>();
+  private readonly _secondaryTurns = new Map<string, TurnState>();
+  private readonly _endedSessionIds = new BoundedLruCache<string, true>(ENDED_SESSION_CAPACITY);
+  private _primarySessionId: string | undefined;
+  private _primaryTurn = new TurnState(0);
   private _projectRoot = normalizeMapKey(process.cwd());
   private _sessionGeneration = 0;
   private _sessionStartedAt = Date.now();
@@ -97,20 +176,13 @@ export class RuntimeCoordinator {
   private readonly _pipelineCrashCounts = new Map<string, number>();
   private readonly _cachedExports = new Map<string, string>();
   private readonly _startupScansInFlight = new Map<string, number>();
-  private _cascadeRuns: CascadeRun[] = [];
-  private readonly _turnEndCascadeSettleStarts = new Map<number, number>();
   private _nextCascadeSettleToken = 0;
-  private _pendingCascadeRuns: Promise<CascadeRun>[] = [];
   private _cascadeSessionStats: CascadeSessionStats = {
     runs: 0,
     diagnosticsSurfaced: 0,
     coldSnapshotTouches: 0,
   };
   private readonly _complexityBaselines = new Map<string, FileComplexity>();
-  private readonly _fixedThisTurn = new PathKeyedMap<true>(normalizeMapKey);
-  private readonly _writtenThisTurn = new PathKeyedMap<true>(normalizeMapKey);
-  private readonly _autofixDemotedThisTurn = new PathKeyedMap<true>(normalizeMapKey);
-  private readonly _reportedThisTurn = new Set<string>();
   private _projectRulesScan: RuleScanResult = {
     rules: [],
     hasCustomRules: false,
@@ -122,10 +194,7 @@ export class RuntimeCoordinator {
   private _telemetryModelId = "";
   private _telemetryProvider = "";
   private _telemetryProviderIsExplicit = false;
-  private _turnIndex = 0;
-  private _writeIndex = 0;
   private _projectSeq = 0;
-  private _turnStartProjectSeq = 0;
   private readonly _fileSeq = new Map<string, number>();
   private readonly _fileLastProjectSeq = new Map<string, number>();
   private _gitGuardHasBlockers = false;
@@ -145,9 +214,67 @@ export class RuntimeCoordinator {
     { status: "warming" | "ready"; ts: number }
   >();
   private readonly _pendingInlineBlockers = new PathKeyedMap<InlineBlockerRecord>(normalizeMapKey);
-  private readonly _actionableWarningsThisTurn = new Map<string, ActionableWarningRecord>();
-  private readonly _codeQualityWarningsThisTurn = new Map<string, CodeQualityWarningRecord>();
-  private readonly _turnSummary = new TurnSummaryCollector();
+
+  runInSession<T>(sessionId: string | undefined, fn: () => T): T {
+    return this.runInTurn(this.turnOf(sessionId), fn);
+  }
+
+  bindCurrentSession(): <T>(fn: () => T) => T {
+    const turn = this.turn;
+    return (fn) => this.runInTurn(turn, fn);
+  }
+
+  adoptPrimarySession(sessionId: string | undefined): void {
+    this._primarySessionId = sessionId;
+    this._primaryTurn = new TurnState(this._projectSeq, sessionId);
+    if (sessionId === undefined) return;
+    this._secondaryTurns.delete(sessionId);
+    this._endedSessionIds.delete(sessionId);
+  }
+
+  adoptSecondarySession(sessionId: string | undefined): void {
+    if (sessionId !== undefined) this._endedSessionIds.delete(sessionId);
+  }
+
+  async endSession(sessionId: string | undefined): Promise<void> {
+    const turn = this.trackedTurnOf(sessionId);
+    if (sessionId !== undefined) {
+      this._secondaryTurns.delete(sessionId);
+      this._endedSessionIds.set(sessionId, true);
+    }
+    if (turn) await terminateSpawnsOwnedBy(turn.spawnOwner);
+  }
+
+  get secondarySessionIds(): string[] {
+    return [...this._secondaryTurns.keys()];
+  }
+
+  private get turn(): TurnState {
+    return this._turnScope.getStore() ?? this._primaryTurn;
+  }
+
+  private trackedTurnOf(sessionId: string | undefined): TurnState | undefined {
+    if (sessionId === undefined || sessionId === this._primarySessionId) return this._primaryTurn;
+    return this._secondaryTurns.get(sessionId);
+  }
+
+  private turnOf(sessionId: string | undefined): TurnState {
+    const tracked = this.trackedTurnOf(sessionId);
+    if (tracked || sessionId === undefined) return tracked ?? this._primaryTurn;
+    const created = new TurnState(this._projectSeq, sessionId);
+    if (!this._endedSessionIds.has(sessionId)) this._secondaryTurns.set(sessionId, created);
+    return created;
+  }
+
+  private runInTurn<T>(turn: TurnState, fn: () => T): T {
+    return this._turnScope.run(turn, () => runWithSpawnOwner(turn.spawnOwner, fn));
+  }
+
+  private rebaseTurnStarts(): void {
+    for (const turn of [this._primaryTurn, ...this._secondaryTurns.values()]) {
+      turn.turnStartProjectSeq = this._projectSeq;
+    }
+  }
 
   resetForSession(startedAt = Date.now()): void {
     this._sessionGeneration += 1;
@@ -157,28 +284,20 @@ export class RuntimeCoordinator {
     this._cachedExports.clear();
     this.wordIndex = null;
     this._startupScansInFlight.clear();
-    this._cascadeRuns = [];
-    this._pendingCascadeRuns = [];
-    this._turnEndCascadeSettleStarts.clear();
     this._cascadeSessionStats = {
       runs: 0,
       diagnosticsSurfaced: 0,
       coldSnapshotTouches: 0,
     };
-    this._fixedThisTurn.clear();
-    this._writtenThisTurn.clear();
-    this._autofixDemotedThisTurn.clear();
-    this._reportedThisTurn.clear();
     this._telemetrySessionId = `lens-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
     this._hasStableSessionId = false;
     this._telemetryModel = "unknown";
     this._telemetryModelId = "";
     this._telemetryProvider = "";
     this._telemetryProviderIsExplicit = false;
-    this._turnIndex = 0;
-    this._writeIndex = 0;
     this._projectSeq = 0;
-    this._turnStartProjectSeq = 0;
+    this._primaryTurn.reset(0);
+    this.rebaseTurnStarts();
     this._fileSeq.clear();
     this._fileLastProjectSeq.clear();
     this._gitGuardHasBlockers = false;
@@ -189,9 +308,6 @@ export class RuntimeCoordinator {
     this._toolCallAttributions.clear();
     this._lspReadWarmState.clear();
     this._pendingInlineBlockers.clear();
-    this._actionableWarningsThisTurn.clear();
-    this._codeQualityWarningsThisTurn.clear();
-    this._turnSummary.clear();
   }
 
   get sessionStartedAt(): number {
@@ -256,60 +372,42 @@ export class RuntimeCoordinator {
   }
 
   beginTurn(): void {
-    this._cascadeRuns = this._cascadeRuns.flatMap((run) => {
-      const carriedTurns = (run.carriedTurns ?? 0) + 1;
-      if (carriedTurns > 1) {
-        logCascade({
-          phase: "cascade_carry_over_drop",
-          filePath: run.filePath,
-          neighborCount: run.neighborCount,
-          diagnosticCount: run.diagnosticCount,
-          metadata: { carriedTurns, turnIndex: this._turnIndex },
-        });
-        return [];
-      }
-      return [{ ...run, carriedTurns }];
-    });
-    this._actionableWarningsThisTurn.clear();
-    this._codeQualityWarningsThisTurn.clear();
-    this._turnStartProjectSeq = this._projectSeq;
-    this._turnIndex += 1;
-    this._writeIndex = 0;
-    this._reportedThisTurn.clear();
-    this._writtenThisTurn.clear();
-    this._autofixDemotedThisTurn.clear();
+    this.turn.begin(this._projectSeq);
   }
 
   recordMutationToolReceipt(
     filePath: string,
     toolName: "write" | "edit",
   ): RecordMutationToolReceiptResultContract {
+    const { written, autofixDemoted, fixed } = this.turn;
     if (toolName === "write") {
-      this._writtenThisTurn.set(filePath, true);
-    } else if (this._writtenThisTurn.has(filePath)) {
-      this._autofixDemotedThisTurn.set(filePath, true);
-      this._fixedThisTurn.delete(filePath);
+      written.set(filePath, true);
+    } else if (written.has(filePath)) {
+      autofixDemoted.set(filePath, true);
+      fixed.delete(filePath);
     }
 
     return {
-      autofixMode:
-        toolName === "edit" || this._autofixDemotedThisTurn.has(filePath)
-          ? "deferred"
-          : "immediate",
+      autofixMode: toolName === "edit" || autofixDemoted.has(filePath) ? "deferred" : "immediate",
     };
   }
 
   get reportedThisTurn(): Set<string> {
-    return this._reportedThisTurn;
+    return this.turn.reported;
+  }
+
+  get analyzedFiles(): PathKeyedMap<AnalyzedFileState> {
+    return this.turn.analyzedFiles;
   }
 
   nextWriteIndex(): number {
-    this._writeIndex += 1;
-    return this._writeIndex;
+    const { turn } = this;
+    turn.writeIndex += 1;
+    return turn.writeIndex;
   }
 
   peekWriteIndex(): number {
-    return this._writeIndex;
+    return this.turn.writeIndex;
   }
 
   setTelemetryIdentity(identity: { sessionId?: string; model?: string; provider?: string }): void {
@@ -332,6 +430,10 @@ export class RuntimeCoordinator {
     } else if (model && !this._telemetryProviderIsExplicit) {
       this._telemetryProvider = deriveProviderFromModelId(model);
     }
+  }
+
+  get turnSessionId(): string {
+    return this.turn.sessionId ?? this._telemetrySessionId;
   }
 
   get telemetrySessionId(): string {
@@ -367,7 +469,7 @@ export class RuntimeCoordinator {
   }
 
   get turnIndex(): number {
-    return this._turnIndex;
+    return this.turn.turnIndex;
   }
 
   get projectSeq(): number {
@@ -375,12 +477,12 @@ export class RuntimeCoordinator {
   }
 
   get turnStartProjectSeq(): number {
-    return this._turnStartProjectSeq;
+    return this.turn.turnStartProjectSeq;
   }
 
   seedProjectSequence(projectSeq: number, fileSeqByPath?: Map<string, number>): void {
     this._projectSeq = Math.max(0, Math.floor(projectSeq));
-    this._turnStartProjectSeq = this._projectSeq;
+    this.rebaseTurnStarts();
     this._fileSeq.clear();
     this._fileLastProjectSeq.clear();
     for (const [filePath, seq] of fileSeqByPath ?? []) {
@@ -482,16 +584,16 @@ export class RuntimeCoordinator {
   }
 
   appendCascadeRun(run: CascadeRun): void {
-    this._cascadeRuns.push(run);
+    this.turn.cascadeRuns.push(run);
   }
 
   appendCascadePromise(p: Promise<CascadeRun>): void {
-    this._pendingCascadeRuns.push(p);
+    this.turn.pendingCascadeRuns.push(p);
   }
 
   getTurnEndCascadeSettleStart(): number | undefined {
     let latest: number | undefined;
-    for (const start of this._turnEndCascadeSettleStarts.values()) latest = start;
+    for (const start of this.turn.turnEndCascadeSettleStarts.values()) latest = start;
     return latest;
   }
 
@@ -499,14 +601,15 @@ export class RuntimeCoordinator {
     maxWaitMs: number,
     settleOptions: { trackTurnEndClock?: boolean } = {},
   ): Promise<{ settled: number; timedOut: number }> {
-    const pending = this._pendingCascadeRuns;
+    const { turn } = this;
+    const pending = turn.pendingCascadeRuns;
     if (pending.length === 0) return { settled: 0, timedOut: 0 };
-    this._pendingCascadeRuns = [];
+    turn.pendingCascadeRuns = [];
     const settleToken = settleOptions.trackTurnEndClock
       ? ++this._nextCascadeSettleToken
       : undefined;
     if (settleToken !== undefined) {
-      this._turnEndCascadeSettleStarts.set(settleToken, Date.now());
+      turn.turnEndCascadeSettleStarts.set(settleToken, Date.now());
     }
 
     try {
@@ -537,29 +640,30 @@ export class RuntimeCoordinator {
       let timedOut = 0;
       for (const entry of tracked) {
         if (entry.done && entry.run) {
-          this.appendCascadeRun(entry.run);
+          turn.cascadeRuns.push(entry.run);
           settled += 1;
         } else {
-          this._pendingCascadeRuns.push(entry.promise);
+          turn.pendingCascadeRuns.push(entry.promise);
           timedOut += 1;
         }
       }
       return { settled, timedOut };
     } finally {
       if (settleToken !== undefined) {
-        this._turnEndCascadeSettleStarts.delete(settleToken);
+        turn.turnEndCascadeSettleStarts.delete(settleToken);
       }
     }
   }
 
   consumeCascadeRuns(): CascadeRun[] {
-    const runs = this._cascadeRuns;
-    this._cascadeRuns = [];
+    const { turn } = this;
+    const runs = turn.cascadeRuns;
+    turn.cascadeRuns = [];
     return runs;
   }
 
   hasCascadeRuns(): boolean {
-    return this._cascadeRuns.length > 0;
+    return this.turn.cascadeRuns.length > 0;
   }
 
   recordInlineBlockers(
@@ -661,34 +765,34 @@ export class RuntimeCoordinator {
 
   recordActionableWarnings(warnings: ActionableWarningRecord[]): void {
     for (const warning of warnings) {
-      this._actionableWarningsThisTurn.set(warning.id, warning);
+      this.turn.actionableWarnings.set(warning.id, warning);
     }
   }
 
   peekActionableWarnings(): ActionableWarningRecord[] {
-    return [...this._actionableWarningsThisTurn.values()];
+    return [...this.turn.actionableWarnings.values()];
   }
 
   clearActionableWarnings(): void {
-    this._actionableWarningsThisTurn.clear();
+    this.turn.actionableWarnings.clear();
   }
 
   recordCodeQualityWarnings(warnings: CodeQualityWarningRecord[]): void {
     for (const warning of warnings) {
-      this._codeQualityWarningsThisTurn.set(warning.id, warning);
+      this.turn.codeQualityWarnings.set(warning.id, warning);
     }
   }
 
   peekCodeQualityWarnings(): CodeQualityWarningRecord[] {
-    return [...this._codeQualityWarningsThisTurn.values()];
+    return [...this.turn.codeQualityWarnings.values()];
   }
 
   clearCodeQualityWarnings(): void {
-    this._codeQualityWarningsThisTurn.clear();
+    this.turn.codeQualityWarnings.clear();
   }
 
   get turnSummary(): TurnSummaryCollector {
-    return this._turnSummary;
+    return this.turn.summary;
   }
 
   get complexityBaselines(): Map<string, FileComplexity> {
@@ -696,15 +800,16 @@ export class RuntimeCoordinator {
   }
 
   get fixedThisTurn(): PathSetLike {
+    const { fixed } = this.turn;
     const facade: PathSetLike = {
       add: (filePath) => {
-        this._fixedThisTurn.set(filePath, true);
+        fixed.set(filePath, true);
         return facade;
       },
-      has: (filePath) => this._fixedThisTurn.has(filePath),
-      delete: (filePath) => this._fixedThisTurn.delete(filePath),
+      has: (filePath) => fixed.has(filePath),
+      delete: (filePath) => fixed.delete(filePath),
       clear: () => {
-        this._fixedThisTurn.clear();
+        fixed.clear();
       },
     };
     return facade;
@@ -763,7 +868,7 @@ export class RuntimeCoordinator {
       existing.turnStateCwd = turnStateCwd;
       existing.toolNames.add(toolName);
       existing.kinds.add(kind);
-      existing.queuedTurnIndex = this._turnIndex;
+      existing.queuedTurnIndex = this.turnIndex;
       existing.ownerSessionId = ownerSessionId;
       existing.originCwd = resolvedOriginCwd;
       return addedKind;
@@ -776,7 +881,7 @@ export class RuntimeCoordinator {
       lastTouchedAt: now,
       toolNames: new Set([toolName]),
       kinds: new Set([kind]),
-      queuedTurnIndex: this._turnIndex,
+      queuedTurnIndex: this.turnIndex,
       ownerSessionId,
       originCwd: resolvedOriginCwd,
     });

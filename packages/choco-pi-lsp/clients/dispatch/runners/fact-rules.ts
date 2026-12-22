@@ -7,6 +7,7 @@ const factRulesRunner: RunnerDefinition = {
   appliesTo: ["jsts", "python", "go", "rust", "ruby", "shell", "cmake"],
   priority: PRIORITY.GENERAL_ANALYSIS + 1,
   enabledByDefault: true,
+  parsesTextOnly: true,
 
   run(ctx: DispatchContext): Promise<RunnerResult> {
     return new Promise((resolve) => {

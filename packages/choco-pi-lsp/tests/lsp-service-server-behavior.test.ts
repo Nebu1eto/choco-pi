@@ -13,6 +13,9 @@ import {
 } from "../clients/lsp/server.ts";
 import { flushSessionStartLog, SESSIONSTART_LOG_FILE } from "../clients/sessionstart-logger.ts";
 import { flushLatencyLog, getLatencyLogPath } from "../clients/latency-logger.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 interface LaunchFixture {
   dir: string;

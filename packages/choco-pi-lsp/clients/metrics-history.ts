@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { getProjectDataDirAsync } from "./file-utils.ts";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { pathExists } from "./path-exists.ts";
-import { safeSpawnAsync } from "./safe-spawn.ts";
+import { runReadOnlyGit } from "./read-only-git.ts";
 import { arr, compile, map, obj, oneOf, str } from "@earendil-works/pi-schema";
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -86,7 +86,7 @@ async function isInsideGitRepoAsync(startDir: string): Promise<boolean> {
 
 async function getCurrentCommitAsync(): Promise<string> {
   if (!(await isInsideGitRepoAsync(process.cwd()))) return "unknown";
-  const result = await safeSpawnAsync("git", ["rev-parse", "--short", "HEAD"], {
+  const result = await runReadOnlyGit(["rev-parse", "--short", "HEAD"], {
     timeout: 5000,
   });
   if (result.error || result.status !== 0) return "unknown";

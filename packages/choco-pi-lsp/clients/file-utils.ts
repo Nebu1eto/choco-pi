@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,15 +25,19 @@ export async function getProjectDataDirAsync(cwd: string): Promise<string> {
   return sharedProjectDataDir(configuredBase, await normalizeFilePathAsync(path.resolve(cwd)));
 }
 
+const MAX_READABLE_SLUG_LENGTH = 120;
+
 function sharedProjectDataDir(configuredBase: string | undefined, normalized: string): string {
   const base = (configuredBase ?? "") || path.join(getGlobalPiLensDir(), "projects");
-  const slug = normalized
+  const readable = normalized
     .replace(/^[a-z]:/i, "")
     .replace(/\/+/g, "-")
     .replace(/[^A-Za-z0-9-]/g, "")
+    .slice(-MAX_READABLE_SLUG_LENGTH)
     .replace(/^-+/, "")
     .replace(/-+$/, "");
-  return path.join(base.trim(), slug || "default");
+  const identity = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  return path.join(base.trim(), `${readable || "project"}-${identity}`);
 }
 
 export function getGlobalPiLensDir(): string {

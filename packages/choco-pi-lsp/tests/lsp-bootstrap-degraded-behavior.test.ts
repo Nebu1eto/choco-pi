@@ -21,6 +21,9 @@ import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
 import { scanTodoDirectory } from "../clients/runtime-session.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "../clients/runtime-tool-result.ts";
 import { handleTurnEnd } from "../clients/runtime-turn.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 const LOAD_FAILURE = new Error("analyzer module failed to load");
 
@@ -170,7 +173,7 @@ async function runTurnWithDegradedTestRunner(root: string) {
     { start: 1, end: 2 },
     false,
     root,
-    runtime.telemetrySessionId,
+    runtime.turnSessionId,
   );
   runtime.appendCascadePromise(
     Promise.resolve(erroringNeighborCascade(filePath, join(root, "n.ts"))),

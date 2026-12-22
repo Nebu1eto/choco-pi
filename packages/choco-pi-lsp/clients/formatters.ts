@@ -21,7 +21,7 @@ import {
 } from "./dispatch/runners/utils/availability-policy.ts";
 import { findGlobalBinary, findLocalBinUpwardsAsync } from "./package-manager.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
-import { assertInstallAllowed } from "./project-trust.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { tryLazyInstallForFormatter } from "./dispatch/runners/utils/lazy-installer.ts";
 import {
   findPSScriptAnalyzerConfigPathAsync,
@@ -287,6 +287,8 @@ function recordWhichUnavailable(
 }
 
 async function which(command: string): Promise<string | null> {
+  if (!isProjectExecutionAllowed()) return null;
+
   probedCommandsStorage.getStore()?.add(command);
   const entry = whichLatchEntry(command);
   const memo = entry.latch.read();
@@ -1421,6 +1423,8 @@ export async function getFormattersForFile(
   filePath: string,
   cwd: string,
 ): Promise<FormatterInfo[]> {
+  if (!isProjectExecutionAllowed()) return [];
+
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath).toLowerCase();
   const normalizedCwd = normalizeFilePath(cwd);
@@ -1475,15 +1479,14 @@ async function resolveFormatterCommand(
   absolutePath: string,
   cwd: string,
 ): Promise<string[] | typeof SKIP_FORMATTING> {
+  if (!isProjectExecutionAllowed()) return SKIP_FORMATTING;
+
   const resolved = formatter.resolveCommand
     ? await formatter.resolveCommand(absolutePath, cwd)
     : null;
   if (resolved === SKIP_FORMATTING) return SKIP_FORMATTING;
   if (resolved !== null) return resolved;
   const fallback = formatter.command.map((c) => c.replace("$FILE", absolutePath));
-  if (fallback[0] === "npx" && !assertInstallAllowed(`formatter npx fallback: ${formatter.name}`)) {
-    return SKIP_FORMATTING;
-  }
   return fallback;
 }
 

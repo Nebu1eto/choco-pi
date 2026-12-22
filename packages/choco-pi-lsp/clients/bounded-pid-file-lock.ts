@@ -138,7 +138,7 @@ async function tryAcquireQuarantineLock(
       try {
         stale = Date.now() - (await fsp.stat(lockPath)).mtimeMs > staleMs;
       } catch {
-        stale = true;
+        continue;
       }
     }
     if (!stale || !(await reclaimQuarantineLock(lockPath, staleMs))) return null;

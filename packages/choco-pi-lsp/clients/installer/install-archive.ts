@@ -1,36 +1,22 @@
-import { isRuntimeFunction } from "../../tools/runtime-values.ts";
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomicAsync } from "../atomic-write.ts";
+import { pathExists } from "../path-exists.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
-import { httpsGet } from "./download.ts";
 import { TOOLS_DIR } from "./install-lock.ts";
 import { GITHUB_BIN_DIR, debugLog } from "./installer-env.ts";
+import { assertReplacementRuns, recordInstalledRelease } from "./staged-install.ts";
 import type { ArchiveSpec, ToolDefinition } from "./tool-catalog.ts";
-
-function isArchiveUrlResolver(
-  value: ArchiveSpec["url"],
-): value is (platform: string, arch: string) => string | undefined {
-  return isRuntimeFunction(value);
-}
-
-export function resolveArchiveUrl(
-  spec: ArchiveSpec,
-  platform: string = process.platform,
-  arch: string = process.arch,
-): string | undefined {
-  return isArchiveUrlResolver(spec.url) ? spec.url(platform, arch) : spec.url;
-}
+import { downloadLockedAsset, resolveLockedInstall } from "./tools-lock.ts";
 
 interface ArchiveInstall {
   tool: ToolDefinition;
   spec: ArchiveSpec;
   archiveBuffer: Buffer;
   archiveName: string;
-  extractDir: string;
-  tmpArchive: string;
+  stagingName: string;
 }
 
 function isWindowsHost(): boolean {
@@ -41,65 +27,83 @@ export async function installArchiveTool(tool: ToolDefinition): Promise<string |
   const spec = tool.archive;
   if (!spec) return undefined;
 
-  const url = resolveArchiveUrl(spec);
-  if (!url) {
+  const locked = await resolveLockedInstall(tool);
+  if (!locked) {
     logSessionStart(
       `archive-install ${tool.id}: no archive for ${process.platform}/${process.arch} — unsupported, skipping`,
     );
     return undefined;
   }
 
-  const archiveBuffer = await downloadArchive(tool, url);
-  if (!archiveBuffer) return undefined;
-
-  const archiveName = `${tool.id}.download.${spec.kind === "zip" ? "zip" : "tgz"}`;
   const install: ArchiveInstall = {
     tool,
     spec,
-    archiveBuffer,
-    archiveName,
-    extractDir: path.join(TOOLS_DIR, tool.id),
-    tmpArchive: path.join(TOOLS_DIR, archiveName),
+    archiveBuffer: await downloadLockedAsset(tool, locked.main),
+    archiveName: `${tool.id}.download.${spec.kind === "zip" ? "zip" : "tgz"}`,
+    stagingName: `.staging-${tool.id}`,
   };
   try {
-    return await extractAndInstall(install);
-  } catch (err) {
-    await fs.rm(install.tmpArchive, { force: true }).catch(() => {});
-    logSessionStart(`archive-install ${tool.id}: install failed: ${errorMessage(err)}`);
-    return undefined;
+    const installedPath = await extractAndInstall(install);
+    if (installedPath) await recordInstalledRelease(tool.id, locked);
+    return installedPath;
+  } finally {
+    await removeQuietly(path.join(TOOLS_DIR, install.archiveName));
+    await removeQuietly(path.join(TOOLS_DIR, install.stagingName));
   }
 }
 
-async function downloadArchive(tool: ToolDefinition, url: string): Promise<Buffer | undefined> {
-  logSessionStart(`archive-install ${tool.id}: downloading ${url}`);
-  try {
-    return await httpsGet(url);
-  } catch (err) {
-    logSessionStart(`archive-install ${tool.id}: download failed: ${errorMessage(err)}`);
-    return undefined;
-  }
+async function removeQuietly(target: string): Promise<void> {
+  await fs.rm(target, { recursive: true, force: true }).catch(() => {});
 }
 
 async function extractAndInstall(install: ArchiveInstall): Promise<string | undefined> {
-  const extracted = await extractArchive(install);
-  if (!extracted) return undefined;
-  if (!install.spec.launcher) return installTreeBundle(install);
-  return installLauncherShim(install, install.spec.launcher);
+  const { tool, spec } = install;
+  if (!(await extractArchive(install))) return undefined;
+
+  const stagingDir = path.join(TOOLS_DIR, install.stagingName);
+  const required = requiredRelativePath(spec);
+  if (!(await pathExists(path.join(stagingDir, required)))) {
+    logSessionStart(`archive-install ${tool.id}: "${required}" not found after extraction`);
+    return undefined;
+  }
+  if (spec.launcher && !isWindowsHost()) await fs.chmod(path.join(stagingDir, required), 0o750);
+
+  const extractDir = path.join(TOOLS_DIR, tool.id);
+  const probe = spec.launcher ? required : treeBinaryRelativePath(tool, required);
+  await assertReplacementRuns(tool, path.join(extractDir, probe), path.join(stagingDir, probe));
+  await swapDirectory(stagingDir, extractDir, path.join(TOOLS_DIR, `.previous-${tool.id}`));
+  const installedPath = spec.launcher
+    ? await installLauncherShim(tool, path.join(extractDir, required))
+    : extractDir;
+  logSessionStart(
+    `archive-install ${tool.id}: installed ${spec.version} → ${installedPath} (extracted ${install.archiveBuffer.length} bytes)`,
+  );
+  debugLog(`[archive] installed ${tool.name} → ${installedPath}`);
+  return installedPath;
+}
+
+function requiredRelativePath(spec: ArchiveSpec): string {
+  const relative = path.normalize(spec.launcher ?? spec.treeMarker ?? ".");
+  return spec.launcher && isWindowsHost() ? `${relative}.bat` : relative;
+}
+
+function treeBinaryRelativePath(tool: ToolDefinition, marker: string): string {
+  return path.join(marker, `${tool.binaryName ?? tool.id}${isWindowsHost() ? ".exe" : ""}`);
 }
 
 async function extractArchive(install: ArchiveInstall): Promise<boolean> {
-  const { tool, spec, extractDir, tmpArchive } = install;
-  await fs.mkdir(TOOLS_DIR, { recursive: true });
-  await fs.rm(extractDir, { recursive: true, force: true });
-  await fs.mkdir(extractDir, { recursive: true });
-  await fs.writeFile(tmpArchive, install.archiveBuffer);
+  const { tool, spec, archiveName, stagingName } = install;
+  const stagingDir = path.join(TOOLS_DIR, stagingName);
+  await fs.rm(stagingDir, { recursive: true, force: true });
+  await fs.mkdir(stagingDir, { recursive: true });
+  await fs.writeFile(path.join(TOOLS_DIR, archiveName), install.archiveBuffer);
 
   const stripComponents = spec.stripComponents ?? 1;
   const tarArgs = [
     spec.kind === "tgz" ? "-xzf" : "-xf",
-    install.archiveName,
+    archiveName,
     "-C",
-    tool.id,
+    stagingName,
     ...(stripComponents > 0 ? [`--strip-components=${stripComponents}`] : []),
   ];
   const tarBin = isWindowsHost()
@@ -111,77 +115,37 @@ async function extractArchive(install: ArchiveInstall): Promise<boolean> {
     ignoreAmbientSignal: true,
     lifetimeCoupled: true,
   });
-  await fs.rm(tmpArchive, { force: true });
-  if (extractResult.status !== 0) {
-    const stderr = extractResult.error?.message ?? extractResult.stderr;
-    logSessionStart(`archive-install ${tool.id}: extraction failed: ${stderr}`);
-    return false;
-  }
-  return true;
+  if (extractResult.status === 0) return true;
+  const stderr = extractResult.error?.message ?? extractResult.stderr;
+  logSessionStart(`archive-install ${tool.id}: extraction failed: ${stderr}`);
+  return false;
 }
 
-async function pathExists(target: string): Promise<boolean> {
+async function swapDirectory(source: string, target: string, previous: string): Promise<void> {
+  const hadTarget = await pathExists(target);
+  if (hadTarget) {
+    await fs.rm(previous, { recursive: true, force: true });
+    await fs.rename(target, previous);
+  }
   try {
-    await fs.access(target);
-    return true;
-  } catch {
-    return false;
+    await fs.rename(source, target);
+  } catch (err) {
+    if (hadTarget) await fs.rename(previous, target);
+    throw new Error(`could not place ${target}: ${errorMessage(err)}`, { cause: err });
   }
+  await removeQuietly(previous);
 }
 
-async function installTreeBundle(install: ArchiveInstall): Promise<string | undefined> {
-  const { tool, spec, extractDir } = install;
-  const marker = spec.treeMarker
-    ? path.join(extractDir, ...spec.treeMarker.split("/"))
-    : extractDir;
-  if (!(await pathExists(marker))) {
-    logSessionStart(
-      `archive-install ${tool.id}: tree marker not found at ${marker} after extraction`,
-    );
-    return undefined;
-  }
-  logSessionStart(
-    `archive-install ${tool.id}: installed tree bundle → ${extractDir} (extracted ${install.archiveBuffer.length} bytes)`,
-  );
-  debugLog(`[archive] installed ${tool.name} bundle → ${extractDir}`);
-  return extractDir;
-}
-
-async function installLauncherShim(
-  install: ArchiveInstall,
-  launcher: string,
-): Promise<string | undefined> {
-  const { tool } = install;
-  const innerLauncher = path.join(install.extractDir, ...launcher.split("/"));
-  const resolvedInner = isWindowsHost() ? `${innerLauncher}.bat` : innerLauncher;
-  if (!(await pathExists(resolvedInner))) {
-    logSessionStart(
-      `archive-install ${tool.id}: launcher not found at ${resolvedInner} after extraction`,
-    );
-    return undefined;
-  }
-  if (!isWindowsHost()) await fs.chmod(resolvedInner, 0o750).catch(() => {});
-
+async function installLauncherShim(tool: ToolDefinition, launcher: string): Promise<string> {
   await fs.mkdir(GITHUB_BIN_DIR, { recursive: true });
   const binaryName = tool.binaryName ?? tool.id;
   const shimPath = path.join(GITHUB_BIN_DIR, isWindowsHost() ? `${binaryName}.bat` : binaryName);
-  await writeLauncherShim(shimPath, resolvedInner);
-  logSessionStart(
-    `archive-install ${tool.id}: installed → ${shimPath} (extracted ${install.archiveBuffer.length} bytes)`,
-  );
-  debugLog(`[archive] installed ${tool.name} → ${shimPath}`);
-  return shimPath;
-}
-
-async function writeLauncherShim(shimPath: string, resolvedInner: string): Promise<void> {
-  if (isWindowsHost()) {
-    await writeFileAtomicAsync(shimPath, `@echo off\r\ncall "${resolvedInner}" %*\r\n`, {
-      bestEffort: false,
-    });
-    return;
-  }
-  await writeFileAtomicAsync(shimPath, `#!/bin/sh\nexec "${resolvedInner}" "$@"\n`, {
+  const shim = isWindowsHost()
+    ? `@echo off\r\ncall "${launcher}" %*\r\n`
+    : `#!/bin/sh\nexec "${launcher}" "$@"\n`;
+  await writeFileAtomicAsync(shimPath, shim, {
     bestEffort: false,
-    mode: 0o750,
+    ...(!isWindowsHost() && { mode: 0o750 }),
   });
+  return shimPath;
 }

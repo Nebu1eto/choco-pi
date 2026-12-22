@@ -1,6 +1,6 @@
 import { logExtension } from "../clients/extension-log.ts";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { warmDispatchIntegration, loadDispatchIntegration } from "../clients/dispatch/lazy.ts";
 import { initLSPConfig } from "../clients/lsp/config.ts";
 
@@ -15,13 +15,6 @@ export interface ProcessState {
   readBridgeRegistered: boolean;
   readBridgeGetFlag: ((name: string) => boolean | string | undefined) | undefined;
   turnSummaryEmitRegistered: boolean;
-  turnSummaryEmitCtx:
-    | {
-        pi: ExtensionAPI;
-        getLensFlag: (name: string) => boolean | string | undefined;
-        isLensEnabled: () => boolean;
-      }
-    | undefined;
 }
 
 export const processState: ProcessState = {
@@ -33,7 +26,6 @@ export const processState: ProcessState = {
   readBridgeRegistered: false,
   readBridgeGetFlag: undefined,
   turnSummaryEmitRegistered: false,
-  turnSummaryEmitCtx: undefined,
 };
 
 export function warmDispatchAtSessionStart(): void {

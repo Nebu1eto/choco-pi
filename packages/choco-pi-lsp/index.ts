@@ -61,7 +61,7 @@ interface RegistrationManifest {
 interface CapturedRuntime {
   tools: Map<string, HostTool>;
   commands: Map<string, HostCommandHandler>;
-  events: Map<string, DeferredEventHandler>;
+  events: Map<string, DeferredEventHandler[]>;
 }
 
 const ManifestFlagDescriptionSchema = { description: opt(str()) } as const;
@@ -189,7 +189,9 @@ function createRegistrationAdapter(pi: ExtensionAPI, captured: CapturedRuntime):
     [
       "on",
       (channel: string, handler: DeferredEventHandler): void => {
-        captured.events.set(channel, handler);
+        const handlers = captured.events.get(channel);
+        if (handlers) handlers.push(handler);
+        else captured.events.set(channel, [handler]);
       },
     ],
   ]);
@@ -287,10 +289,13 @@ export default function chocoPiLspExtension(pi: ExtensionAPI): void {
 
   const hostOn = readObjectProperty(pi, "on");
   if (!isRuntimeFunction(hostOn)) throw new Error("choco-pi-lsp host API has no on() registration");
+  const registeredChannels = new Map<string, number>();
   for (const channel of manifest.events) {
+    const ordinal = registeredChannels.get(channel) ?? 0;
+    registeredChannels.set(channel, ordinal + 1);
     const forwardEvent: DeferredEventHandler = async (event, ctx) => {
       const captured = await getRuntime();
-      const handler = captured.events.get(channel);
+      const handler = captured.events.get(channel)?.[ordinal];
       if (!handler) throw new Error(`choco-pi-lsp runtime did not register ${channel}`);
       return handler(event, ctx);
     };

@@ -43,7 +43,7 @@ export {
   resolveManagedNpmBinPath,
   invalidateManagedToolResolution,
 } from "./managed-npm.ts";
-export { resolveArchiveUrl } from "./install-archive.ts";
+export { resolveArchiveUrl } from "./tools-lock.ts";
 export {
   installTool,
   ensureTool,

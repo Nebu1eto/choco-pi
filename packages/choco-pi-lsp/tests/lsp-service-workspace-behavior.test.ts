@@ -17,6 +17,9 @@ import type {
 import { runWorkspaceDiagnosticsSwept } from "../clients/lsp/service-workspace.ts";
 import { latencyRecords, type LatencyRecord } from "./lsp-client-fake-server.ts";
 import { createFakeClient, FakeLspService } from "./lsp-sub-lsp-fakes.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 type TouchPlan =
   | "diags"

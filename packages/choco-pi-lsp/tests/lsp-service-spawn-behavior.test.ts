@@ -11,10 +11,12 @@ import { OPTIONAL_LSP_SERVER_IDS } from "../clients/lsp/service-tunables.ts";
 import type { SpawnedServer } from "../clients/lsp/service-types.ts";
 import { normalizeMapKey } from "../clients/path-utils.ts";
 import { compile, num } from "@earendil-works/pi-schema";
-import { resetProjectTrust, setProjectTrustState } from "../clients/project-trust.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
 import { flushSessionStartLog, SESSIONSTART_LOG_FILE } from "../clients/sessionstart-logger.ts";
 import { createFakeLspPair, latencyRecords, type FakeLspPair } from "./lsp-client-fake-server.ts";
 import { createFakeClient, createFakeLspCore } from "./lsp-sub-lsp-fakes.ts";
+
+setProjectTrustState("trusted");
 
 type SpawnBehavior = "unavailable" | "throw" | "launch" | "destroy-mid-spawn" | "destroy-mid-init";
 
@@ -304,7 +306,7 @@ async function spawnUntrusted(harness: SpawnHarness): Promise<Array<SpawnedServe
   try {
     return await spawnDirect(true)(harness);
   } finally {
-    resetProjectTrust();
+    setProjectTrustState("trusted");
   }
 }
 

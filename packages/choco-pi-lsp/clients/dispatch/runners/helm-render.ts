@@ -8,7 +8,7 @@ import { logLatency } from "../../latency-logger.ts";
 import { PathKeyedMap } from "../../path-keyed-map.ts";
 import { normalizeFilePath } from "../../path-utils.ts";
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../../project-lsp-config.ts";
-import { getProjectTrustState, projectTrustDenialReason } from "../../project-trust.ts";
+import { isProjectExecutionAllowed, projectTrustDenialReason } from "../../project-trust.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { findNearestDirWithMarker } from "../../workspace-topology.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -589,6 +589,8 @@ const helmRenderRunner: RunnerDefinition = {
   appliesTo: ["yaml", "helm-template"],
   priority: PRIORITY.GENERAL_ANALYSIS,
   enabledByDefault: true,
+  parsesTextOnly: true,
+
   skipTestFiles: false,
   timeoutMs: RENDER_TIMEOUT_MS + 10_000,
 
@@ -605,7 +607,7 @@ const helmRenderRunner: RunnerDefinition = {
     const chartRoot = path.resolve(discovered);
     if (!isWithin(workspaceRoot, chartRoot)) return SKIPPED;
 
-    if (getProjectTrustState() === "untrusted") {
+    if (!isProjectExecutionAllowed()) {
       logRenderPass(ctx.filePath, chartRoot, Date.now(), {
         outcome: "refused-untrusted",
       });

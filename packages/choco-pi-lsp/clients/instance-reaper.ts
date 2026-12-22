@@ -1,131 +1,31 @@
 export const STALE_HEARTBEAT_MS = 6 * 60 * 60 * 1000;
 
-import { spawn as nodeSpawn } from "node:child_process";
+import { execFile, spawn as nodeSpawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { type AtomicStageSweepResult, sweepOwnStagingFiles } from "./atomic-write-staging.ts";
-import { spawnCollectStdout, unrefChildAndPipes } from "./child-unref.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
+import { unrefChildAndPipes } from "./child-unref.ts";
 import {
   type InstanceEntry,
   isInstanceRegistryEnabled,
+  type LspChildEntry,
+  pruneInstances,
   readInstanceRegistry,
 } from "./instance-registry.ts";
 import { logLatency } from "./latency-logger.ts";
 import { pathExists } from "./path-exists.ts";
-import { isFiniteNumber, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 const isWindows = process.platform === "win32";
+const PROCESS_QUERY_TIMEOUT_MS = isWindows ? 5000 : 2000;
+const PROCESS_QUERY_MAX_BYTES = 16 * 1024 * 1024;
 
-export interface ChildToKill {
-  pid: number;
-  serverId: string;
-  command: string;
+export interface ProcessEvidence {
+  startIdentity: string;
+  commandLine: string;
 }
 
-export interface MarkerSearch {
-  marker: string;
-  serverId: string;
-}
-
-export interface OrphanReapDecision {
-  deadInstances: InstanceEntry[];
-  staleInstances: InstanceEntry[];
-  childrenToKill: ChildToKill[];
-  markerSearches: MarkerSearch[];
-}
-
-function isInstanceKillEligible(
-  instance: InstanceEntry,
-  isPidAlive: (pid: number) => boolean,
-): boolean {
-  return !isPidAlive(instance.pid);
-}
-
-function isInstanceEntryStale(instance: InstanceEntry, now: number): boolean {
-  const heartbeatMs = Date.parse(instance.heartbeatAt);
-  if (Number.isNaN(heartbeatMs)) return true;
-  return now - heartbeatMs > STALE_HEARTBEAT_MS;
-}
-
-function collectLiveMarkers(
-  registry: InstanceEntry[],
-  isPidAlive: (pid: number) => boolean,
-): Set<string> {
-  const liveMarkers = new Set<string>();
-  for (const instance of registry) {
-    if (!isPidAlive(instance.pid)) continue;
-    for (const child of instance.lspChildren) {
-      if (child.marker) liveMarkers.add(child.marker);
-    }
-  }
-  return liveMarkers;
-}
-
-function classifyDeadInstanceChildren(
-  instance: InstanceEntry,
-  isPidAlive: (pid: number) => boolean,
-  matchProcess:
-    | ((pid: number, expected: { command: string; marker?: string }) => boolean)
-    | undefined,
-  liveMarkers: Set<string>,
-  out: { childrenToKill: ChildToKill[]; markerSearches: MarkerSearch[] },
-): void {
-  for (const child of instance.lspChildren) {
-    const childAlive = isPidAlive(child.pid);
-    if (childAlive) {
-      const identityOk = matchProcess
-        ? matchProcess(child.pid, {
-            command: child.command,
-            marker: child.marker,
-          })
-        : true;
-      if (identityOk) {
-        out.childrenToKill.push({
-          pid: child.pid,
-          serverId: child.serverId,
-          command: child.command,
-        });
-        continue;
-      }
-    }
-    if (child.marker && !liveMarkers.has(child.marker)) {
-      out.markerSearches.push({
-        marker: child.marker,
-        serverId: child.serverId,
-      });
-    }
-  }
-}
-
-export function decideOrphanReaping(
-  registry: InstanceEntry[],
-  isPidAlive: (pid: number) => boolean,
-  matchProcess?: (pid: number, expected: { command: string; marker?: string }) => boolean,
-  now: number = Date.now(),
-): OrphanReapDecision {
-  const deadInstances: InstanceEntry[] = [];
-  const staleInstances: InstanceEntry[] = [];
-  const childrenToKill: ChildToKill[] = [];
-  const markerSearches: MarkerSearch[] = [];
-
-  const liveMarkers = collectLiveMarkers(registry, isPidAlive);
-
-  for (const instance of registry) {
-    if (isInstanceKillEligible(instance, isPidAlive)) {
-      deadInstances.push(instance);
-      classifyDeadInstanceChildren(instance, isPidAlive, matchProcess, liveMarkers, {
-        childrenToKill,
-        markerSearches,
-      });
-    } else if (isInstanceEntryStale(instance, now)) {
-      staleInstances.push(instance);
-    }
-  }
-
-  return { deadInstances, staleInstances, childrenToKill, markerSearches };
-}
+type OwnerState = "alive" | "gone" | "unknown";
 
 export function realIsPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
@@ -170,281 +70,217 @@ async function posixPsPath(): Promise<string> {
   return "/bin/ps";
 }
 
-function escapeWqlLikeValue(value: string): string {
-  return value.replaceAll("'", "''").replaceAll(/[%_]/g, (ch) => `[${ch}]`);
-}
-
-async function findPidsByMarkerWindows(marker: string): Promise<number[]> {
-  if (!isWindows || !marker) return [];
-  const escaped = escapeWqlLikeValue(marker);
-  const psScript =
-    `Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${escaped}%'" ` +
-    `| Where-Object { $_.ProcessId -ne $PID } ` +
-    `| Select-Object -ExpandProperty ProcessId`;
-  const powershell = windowsExe("WindowsPowerShell\\v1.0\\powershell.exe");
-  const out = await spawnCollectStdout(
-    powershell,
-    ["-NoProfile", "-NonInteractive", "-Command", psScript],
-    { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
-  );
-  return out
-    .split(/\r?\n/)
-    .map((line) => Number(line.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-function digitRunEnd(text: string, start: number): number {
-  let end = start;
-  while (end < text.length && text.charAt(end) >= "0" && text.charAt(end) <= "9") end++;
-  return end;
-}
-
-function blankRunEnd(text: string, start: number): number {
-  let end = start;
-  while (end < text.length && (text.charAt(end) === " " || text.charAt(end) === "\t")) end++;
-  return end;
-}
-
-function isPositivePid(pid: number): boolean {
-  return Number.isFinite(pid) && pid > 0;
-}
-
-function windowsCommandLines(out: string): Map<number, string> {
-  const map = new Map<number, string>();
-  for (const line of out.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab <= 0) continue;
-    const pid = Number(line.slice(0, tab).trim());
-    if (isPositivePid(pid)) map.set(pid, line.slice(tab + 1));
-  }
-  return map;
-}
-
-function posixCommandLines(out: string): Map<number, string> {
-  const map = new Map<number, string>();
-  for (const line of out.split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    const pidEnd = digitRunEnd(trimmed, 0);
-    if (pidEnd === 0) continue;
-    const pid = Number(trimmed.slice(0, pidEnd));
-    if (isPositivePid(pid)) map.set(pid, trimmed.slice(blankRunEnd(trimmed, pidEnd)));
-  }
-  return map;
-}
-
-async function queryCommandLines(pids: number[]): Promise<Map<number, string>> {
-  const valid = [...new Set(pids.filter((p) => Number.isFinite(p) && p > 0))];
-  if (valid.length === 0) return new Map<number, string>();
-  if (isWindows) {
-    const filter = valid.map((p) => `ProcessId=${p}`).join(" OR ");
-    const psScript =
-      `Get-CimInstance Win32_Process -Filter "${filter}" ` +
-      `| ForEach-Object { "$($_.ProcessId)\t$($_.CommandLine)" }`;
-    const powershell = windowsExe("WindowsPowerShell\\v1.0\\powershell.exe");
-    const out = await spawnCollectStdout(
-      powershell,
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+function queryOutput(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(
+      file,
+      args,
+      {
+        env,
+        windowsHide: true,
+        timeout: PROCESS_QUERY_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        maxBuffer: PROCESS_QUERY_MAX_BYTES,
+      },
+      (error, stdout) => {
+        const incomplete =
+          error !== null && (error.killed === true || !Number.isInteger(error.code));
+        resolve(incomplete ? "" : stdout);
+      },
     );
-    return windowsCommandLines(out);
+  });
+}
+
+export function parsePsEvidence(out: string): Map<number, ProcessEvidence> {
+  const evidence = new Map<number, ProcessEvidence>();
+  for (const line of out.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d [\d:]{8} \d{4})\s+(.*)$/.exec(
+      line,
+    );
+    const startedAt = Date.parse(`${match?.[2] ?? ""} UTC`);
+    if (!match || !Number.isFinite(startedAt)) continue;
+    evidence.set(Number(match[1]), {
+      startIdentity: `ps-v1:${startedAt}`,
+      commandLine: match[3] ?? "",
+    });
   }
-  const out = await spawnCollectStdout(
-    await posixPsPath(),
-    ["-p", valid.join(","), "-o", "pid=,args="],
-    {
-      shell: false,
-      stdio: ["ignore", "pipe", "ignore"],
-    },
-  );
-  return posixCommandLines(out);
+  return evidence;
 }
 
-export function buildIdentityMatcher(
-  cmdlines: Map<number, string>,
-): (pid: number, expected: { command: string; marker?: string }) => boolean {
-  return (pid, expected) => {
-    const cmdline = cmdlines.get(pid);
-    if (cmdline === undefined) return false;
-    if (expected.marker && cmdline.includes(expected.marker)) return true;
-    const basename = path.basename(expected.command ?? "").toLowerCase();
-    if (!basename) return false;
-    return cmdline.toLowerCase().includes(basename);
-  };
+export function parseWindowsEvidence(out: string): Map<number, ProcessEvidence> {
+  const evidence = new Map<number, ProcessEvidence>();
+  for (const line of out.split(/\r?\n/)) {
+    const match = /^(\d+)\t(\d+)\t(.*)$/.exec(line);
+    if (!match) continue;
+    evidence.set(Number(match[1]), {
+      startIdentity: `cim-v1:${match[2] ?? ""}`,
+      commandLine: match[3] ?? "",
+    });
+  }
+  return evidence;
 }
 
-async function killPidTree(pid: number): Promise<void> {
-  if (!Number.isFinite(pid) || pid <= 0) return;
-  if (isWindows) {
+export function parseLinuxStartTicks(stat: string): string | undefined {
+  const startTicks = stat
+    .slice(stat.lastIndexOf(")") + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
+}
+
+async function readLinuxEvidence(pids: number[]): Promise<Map<number, ProcessEvidence>> {
+  const evidence = new Map<number, ProcessEvidence>();
+  const bootId = (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+  if (!bootId) return evidence;
+  await mapBounded(pids, FS_FAN_OUT_LIMIT, async (pid) => {
     try {
-      const taskkill = windowsExe("taskkill.exe");
-      const killer = nodeSpawn(taskkill, ["/F", "/T", "/PID", String(pid)], {
+      const [stat, commandLine] = await Promise.all([
+        fs.readFile(`/proc/${pid}/stat`, "utf8"),
+        fs.readFile(`/proc/${pid}/cmdline`, "utf8"),
+      ]);
+      const startTicks = parseLinuxStartTicks(stat);
+      if (!startTicks) return;
+      evidence.set(pid, {
+        startIdentity: `proc-v1:${bootId}:${startTicks}`,
+        commandLine: commandLine.replaceAll("\0", " ").trim(),
+      });
+    } catch {}
+  });
+  return evidence;
+}
+
+async function readWindowsEvidence(pids: number[]): Promise<Map<number, ProcessEvidence>> {
+  const filter = pids.map((pid) => `ProcessId=${pid}`).join(" OR ");
+  const script =
+    `Get-CimInstance Win32_Process -Filter "${filter}" ` +
+    `| Where-Object { $_.CreationDate } ` +
+    `| ForEach-Object { "$($_.ProcessId)\t$($_.CreationDate.ToUniversalTime().Ticks)\t$($_.CommandLine)" }`;
+  return parseWindowsEvidence(
+    await queryOutput(windowsExe("WindowsPowerShell\\v1.0\\powershell.exe"), [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      script,
+    ]),
+  );
+}
+
+export async function readProcessEvidence(
+  pids: readonly number[],
+): Promise<Map<number, ProcessEvidence>> {
+  const live = [...new Set(pids)].filter((pid) => Number.isSafeInteger(pid) && realIsPidAlive(pid));
+  if (live.length === 0) return new Map();
+  try {
+    if (isWindows) return await readWindowsEvidence(live);
+    if (process.platform === "linux" || process.platform === "android") {
+      return await readLinuxEvidence(live);
+    }
+    return parsePsEvidence(
+      await queryOutput(
+        await posixPsPath(),
+        ["-ww", "-p", live.join(","), "-o", "pid=", "-o", "lstart=", "-o", "args="],
+        { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      ),
+    );
+  } catch {
+    return new Map();
+  }
+}
+
+export async function readProcessStartIdentity(pid: number): Promise<string | undefined> {
+  return (await readProcessEvidence([pid])).get(pid)?.startIdentity;
+}
+
+function identityFormat(identity: string): string {
+  return identity.slice(0, identity.indexOf(":"));
+}
+
+export function provesDifferentProcess(
+  recorded: string | undefined,
+  current: string | undefined,
+): boolean {
+  if (!recorded || !current) return false;
+  return identityFormat(recorded) === identityFormat(current) && recorded !== current;
+}
+
+function ownerState(
+  instance: InstanceEntry,
+  evidence: ReadonlyMap<number, ProcessEvidence>,
+): OwnerState {
+  if (!Number.isSafeInteger(instance.pid) || instance.pid <= 0) return "unknown";
+  if (!realIsPidAlive(instance.pid)) return "gone";
+  const current = evidence.get(instance.pid)?.startIdentity;
+  if (provesDifferentProcess(instance.startIdentity, current)) return "gone";
+  return current !== undefined && current === instance.startIdentity ? "alive" : "unknown";
+}
+
+function isRecordedServer(child: LspChildEntry, evidence: ProcessEvidence): boolean {
+  if (!child.startIdentity || child.startIdentity !== evidence.startIdentity) return false;
+  if (child.marker && evidence.commandLine.includes(child.marker)) return true;
+  const executable = path.basename(child.command).toLowerCase();
+  return executable !== "" && evidence.commandLine.toLowerCase().includes(executable);
+}
+
+function hasStaleHeartbeat(instance: InstanceEntry, now: number): boolean {
+  const heartbeatMs = Date.parse(instance.heartbeatAt);
+  return Number.isNaN(heartbeatMs) || now - heartbeatMs > STALE_HEARTBEAT_MS;
+}
+
+async function killPidTree(pid: number): Promise<boolean> {
+  if (isWindows) {
+    return new Promise<boolean>((resolve) => {
+      const killer = nodeSpawn(windowsExe("taskkill.exe"), ["/F", "/T", "/PID", String(pid)], {
         shell: false,
         windowsHide: true,
         stdio: "ignore",
       });
       unrefChildAndPipes(killer);
-      await new Promise<void>((resolve) => {
-        killer.once("close", () => {
-          resolve();
-        });
-        killer.once("error", () => {
-          resolve();
-        });
+      killer.once("close", (code) => {
+        resolve(code === 0);
       });
-    } catch {}
-    return;
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {}
-  }
-}
-
-export const MANAGED_BINARY_NAMES: readonly string[] = [
-  "ast-grep",
-  "opengrep-core",
-  "opengrep",
-  "marksman",
-  "zizmor",
-  "typos-lsp",
-  "yaml-language-server",
-  "typescript-language-server",
-];
-
-export interface OsProcessInfo {
-  pid: number;
-  parentPid: number;
-  command: string;
-}
-
-export function decideBackstopOrphanReaping(
-  processes: OsProcessInfo[],
-  registry: InstanceEntry[],
-  isPidAlive: (pid: number) => boolean,
-): OsProcessInfo[] {
-  const trackedPids = new Set<number>();
-  for (const instance of registry) {
-    for (const child of instance.lspChildren) trackedPids.add(child.pid);
-  }
-
-  const out: OsProcessInfo[] = [];
-  for (const proc of processes) {
-    if (trackedPids.has(proc.pid)) continue;
-    if (!Number.isFinite(proc.parentPid) || proc.parentPid <= 0) continue;
-    if (proc.parentPid === proc.pid) continue;
-    if (isPidAlive(proc.parentPid)) continue;
-    out.push(proc);
-  }
-  return out;
-}
-
-function parseWindowsProcessLine(line: string): OsProcessInfo | undefined {
-  const firstTab = line.indexOf("\t");
-  if (firstTab <= 0) return undefined;
-  const secondTab = line.indexOf("\t", firstTab + 1);
-  if (secondTab <= 0) return undefined;
-  const pid = Number(line.slice(0, firstTab).trim());
-  const parentPid = Number(line.slice(firstTab + 1, secondTab).trim());
-  const command = line.slice(secondTab + 1);
-  return isPositivePid(pid) ? { pid, parentPid, command } : undefined;
-}
-
-function parsePosixProcessLine(line: string): OsProcessInfo | undefined {
-  const trimmed = line.trimStart();
-  const pidEnd = digitRunEnd(trimmed, 0);
-  if (pidEnd === 0) return undefined;
-  const pid = Number(trimmed.slice(0, pidEnd));
-  const rest = trimmed.slice(blankRunEnd(trimmed, pidEnd));
-  const parentPidEnd = digitRunEnd(rest, 0);
-  if (parentPidEnd === 0) return undefined;
-  const parentPid = Number(rest.slice(0, parentPidEnd));
-  const command = rest.slice(blankRunEnd(rest, parentPidEnd));
-  return isPositivePid(pid) ? { pid, parentPid, command } : undefined;
-}
-
-function isManagedCommand(command: string): boolean {
-  const lowerArgs = command.toLowerCase();
-  return MANAGED_BINARY_NAMES.some((name) => lowerArgs.includes(name.toLowerCase()));
-}
-
-function parsedProcesses(
-  out: string,
-  parseLine: (line: string) => OsProcessInfo | undefined,
-): OsProcessInfo[] {
-  const results: OsProcessInfo[] = [];
-  for (const line of out.split(/\r?\n/)) {
-    const info = parseLine(line);
-    if (info) results.push(info);
-  }
-  return results;
-}
-
-async function enumerateManagedProcesses(): Promise<OsProcessInfo[]> {
-  if (isWindows) {
-    const clauses = MANAGED_BINARY_NAMES.map(
-      (name) => `CommandLine LIKE '%${escapeWqlLikeValue(name)}%'`,
-    ).join(" OR ");
-    const psScript =
-      `Get-CimInstance Win32_Process -Filter "${clauses}" ` +
-      `| ForEach-Object { "$($_.ProcessId)\t$($_.ParentProcessId)\t$($_.CommandLine)" }`;
-    const powershell = windowsExe("WindowsPowerShell\\v1.0\\powershell.exe");
-    const out = await spawnCollectStdout(
-      powershell,
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    return parsedProcesses(out, parseWindowsProcessLine);
-  }
-  const out = await spawnCollectStdout(await posixPsPath(), ["-eo", "pid=,ppid=,args="], {
-    shell: false,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  return parsedProcesses(out, parsePosixProcessLine).filter((info) =>
-    isManagedCommand(info.command),
-  );
-}
-
-async function killMarkerProcesses(marker: string, onKilled: () => void): Promise<void> {
-  for (const pid of await findPidsByMarkerWindows(marker)) {
-    await killPidTree(pid);
-    onKilled();
-  }
-}
-
-export async function sweepUntrackedOrphans(): Promise<void> {
-  if (!isInstanceRegistryEnabled()) return;
-  const startedAt = Date.now();
-  try {
-    const [registry, processes] = await Promise.all([
-      readInstanceRegistry(),
-      enumerateManagedProcesses(),
-    ]);
-    if (processes.length === 0) return;
-
-    const candidates = decideBackstopOrphanReaping(processes, registry, realIsPidAlive);
-
-    let killedCount = 0;
-    for (const proc of candidates) {
-      await killPidTree(proc.pid);
-      killedCount++;
-    }
-
-    try {
-      logLatency({
-        type: "phase",
-        phase: "orphan_backstop_reaped",
-        filePath: "",
-        durationMs: Date.now() - startedAt,
-        metadata: {
-          scanned: processes.length,
-          killed: killedCount,
-        },
+      killer.once("error", () => {
+        resolve(false);
       });
+    });
+  }
+  for (const target of [-pid, pid]) {
+    try {
+      process.kill(target, "SIGKILL");
+      return true;
     } catch {}
-  } catch {}
+  }
+  return false;
+}
+
+type ServerOutcome = "killed" | "settled" | "unresolved";
+
+async function reapServer(child: LspChildEntry): Promise<ServerOutcome> {
+  if (!Number.isSafeInteger(child.pid) || child.pid <= 1 || child.pid === process.pid) {
+    return "settled";
+  }
+  if (!child.startIdentity || !realIsPidAlive(child.pid)) return "settled";
+  const evidence = (await readProcessEvidence([child.pid])).get(child.pid);
+  if (!evidence) return "unresolved";
+  if (!isRecordedServer(child, evidence)) return "settled";
+  return (await killPidTree(child.pid)) ? "killed" : "unresolved";
+}
+
+interface SweepResult {
+  settledInstances: InstanceEntry[];
+  killedServerIds: string[];
+  deadInstances: number;
+  staleInstances: number;
+}
+
+async function reapServers(instance: InstanceEntry, result: SweepResult): Promise<void> {
+  result.deadInstances++;
+  const outcomes: ServerOutcome[] = [];
+  for (const child of instance.lspChildren) {
+    const outcome = await reapServer(child);
+    outcomes.push(outcome);
+    if (outcome === "killed") result.killedServerIds.push(child.serverId);
+  }
+  if (!outcomes.includes("unresolved")) result.settledInstances.push(instance);
 }
 
 export async function sweepOrphans(): Promise<void> {
@@ -454,72 +290,40 @@ export async function sweepOrphans(): Promise<void> {
     const registry = await readInstanceRegistry();
     if (registry.length === 0) return;
 
-    const candidatePids = registry.flatMap((instance) =>
-      instance.lspChildren.map((child) => child.pid),
-    );
-    const cmdlines = await queryCommandLines(candidatePids);
-    const matchProcess = buildIdentityMatcher(cmdlines);
+    const evidence = await readProcessEvidence(registry.map((instance) => instance.pid));
+    const result: SweepResult = {
+      settledInstances: [],
+      killedServerIds: [],
+      deadInstances: 0,
+      staleInstances: 0,
+    };
 
-    const decision = decideOrphanReaping(registry, realIsPidAlive, matchProcess);
-
-    let killedCount = 0;
-    const killedServerIds: string[] = [];
-
-    for (const child of decision.childrenToKill) {
-      await killPidTree(child.pid);
-      killedCount++;
-      killedServerIds.push(child.serverId);
+    for (const instance of registry) {
+      const owner = ownerState(instance, evidence);
+      if (owner === "gone") {
+        await reapServers(instance, result);
+        continue;
+      }
+      const hasProvenServers = owner === "alive" && instance.lspChildren.length > 0;
+      if (hasStaleHeartbeat(instance, startedAt) && !hasProvenServers) {
+        result.staleInstances++;
+        result.settledInstances.push(instance);
+      }
     }
 
-    for (const search of decision.markerSearches) {
-      try {
-        await killMarkerProcesses(search.marker, () => {
-          killedCount++;
-          killedServerIds.push(search.serverId);
-        });
-      } catch {}
-    }
+    await pruneInstances(result.settledInstances).catch(() => {});
 
-    if (decision.deadInstances.length > 0 || decision.staleInstances.length > 0) {
-      try {
-        const prunePids = new Set([
-          ...decision.deadInstances.map((i) => i.pid),
-          ...decision.staleInstances.map((i) => i.pid),
-        ]);
-        await pruneDeadInstances(prunePids);
-      } catch {}
-    }
-
-    try {
-      logLatency({
-        type: "phase",
-        phase: "orphan_lsp_reaped",
-        filePath: "",
-        durationMs: Date.now() - startedAt,
-        metadata: {
-          deadInstances: decision.deadInstances.length,
-          staleInstances: decision.staleInstances.length,
-          killed: killedCount,
-          serverIds: killedServerIds,
-          markerSearches: decision.markerSearches.length,
-        },
-      });
-    } catch {}
-  } catch {}
-}
-
-export async function pruneDeadInstances(deadPids: Set<number>): Promise<void> {
-  const target = path.join(getGlobalPiLensDir(), "instances.json");
-  try {
-    const raw = await fs.readFile(target, "utf-8");
-    const parsed: LspBoundaryValue = JSON.parse(raw);
-    if (!isObjectRecord(parsed) || !Array.isArray(parsed.instances)) return;
-    const instances: LspBoundaryValue[] = parsed.instances;
-    const remaining = instances.filter(
-      (entry) => !(isObjectRecord(entry) && isFiniteNumber(entry.pid) && deadPids.has(entry.pid)),
-    );
-    if (remaining.length === instances.length) return;
-    await fs.mkdir(getGlobalPiLensDir(), { recursive: true });
-    await writeFileAtomicAsync(target, JSON.stringify({ instances: remaining }));
+    logLatency({
+      type: "phase",
+      phase: "orphan_lsp_reaped",
+      filePath: "",
+      durationMs: Date.now() - startedAt,
+      metadata: {
+        deadInstances: result.deadInstances,
+        staleInstances: result.staleInstances,
+        killed: result.killedServerIds.length,
+        serverIds: result.killedServerIds,
+      },
+    });
   } catch {}
 }

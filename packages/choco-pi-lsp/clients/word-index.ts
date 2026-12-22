@@ -1274,13 +1274,10 @@ export function triggerBackgroundWordIndexBuild(
   void (async () => {
     const startMs = Date.now();
     try {
-      const { projectSnapshotWithWordIndex, updateProjectSnapshotAsync } =
-        await import("./project-snapshot.ts");
+      const { updateProjectSnapshotWordIndexAsync } = await import("./project-snapshot.ts");
       const docs = await collectWordIndexDocs(key);
       const index = await buildWordIndexAsync(docs);
-      await updateProjectSnapshotAsync(key, (existing) =>
-        projectSnapshotWithWordIndex(existing, key, serializeWordIndex(index)),
-      );
+      await updateProjectSnapshotWordIndexAsync(key, () => serializeWordIndex(index));
       dbg?.(
         `word-index cold-build: ${index.docCount} files, ${index.postings.size} tokens (${Date.now() - startMs}ms)`,
       );
@@ -1343,11 +1340,8 @@ async function writeWordIndexSnapshot(
   dbg?: (msg: string) => void,
 ): Promise<void> {
   try {
-    const { projectSnapshotWithWordIndex, updateProjectSnapshotAsync } =
-      await import("./project-snapshot.ts");
-    await updateProjectSnapshotAsync(cwd, (existing) =>
-      projectSnapshotWithWordIndex(existing, path.resolve(cwd), serializeWordIndex(index)),
-    );
+    const { updateProjectSnapshotWordIndexAsync } = await import("./project-snapshot.ts");
+    await updateProjectSnapshotWordIndexAsync(cwd, () => serializeWordIndex(index));
     dbg?.(`word-index persist: ${index.docCount} files, ${index.postings.size} tokens`);
     logWordIndex({
       phase: "persist_succeeded",

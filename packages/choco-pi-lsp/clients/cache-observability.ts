@@ -49,6 +49,7 @@ function hostNumber(value: HostValue): number | undefined {
 
 export type CacheContextInjectionSource =
   | "session-guidance"
+  | "project-trust"
   | "turn-findings"
   | "test-findings"
   | "agent-nudge";

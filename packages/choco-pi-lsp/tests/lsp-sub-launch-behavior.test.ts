@@ -3,6 +3,9 @@ import path from "node:path";
 import test from "node:test";
 import { launchLSP } from "../clients/lsp/launch.ts";
 import { SpawnFailureError } from "../clients/safe-spawn.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 async function launchFailure(command: string, args: string[]): Promise<Error | undefined> {
   try {

@@ -3,10 +3,16 @@ import { arr, compile, num, obj, opt, str, unknown } from "@earendil-works/pi-sc
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
+import { acquireQuarantinePidFileLock } from "./bounded-pid-file-lock.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
-import { realIsPidAlive } from "./instance-reaper.ts";
+import {
+  provesDifferentProcess,
+  readProcessStartIdentity,
+  realIsPidAlive,
+} from "./instance-reaper.ts";
 import { normalizeFilePathAsync } from "./path-utils.ts";
 import { getSubagentIdentity, isSubagentSession } from "./subagent-mode.ts";
 
@@ -15,6 +21,7 @@ export interface LspChildEntry {
   serverId: string;
   command: string;
   marker?: string;
+  startIdentity?: string;
   spawnedAt: string;
   rssBytes?: number;
   cpuPercent?: number;
@@ -22,6 +29,7 @@ export interface LspChildEntry {
 
 export interface InstanceEntry {
   pid: number;
+  startIdentity?: string;
   startedAt: string;
   projectRoot: string;
   lspChildren: LspChildEntry[];
@@ -50,6 +58,7 @@ const LspChildEntrySchema = obj(
     serverId: str(),
     command: str(),
     marker: opt(str()),
+    startIdentity: opt(str()),
     spawnedAt: str(),
     rssBytes: opt(num()),
     cpuPercent: opt(num()),
@@ -61,6 +70,7 @@ const isInstanceEntry: RuntimeGuard<InstanceEntry> = compile(
   obj(
     {
       pid: num(),
+      startIdentity: opt(str()),
       startedAt: str(),
       projectRoot: str(),
       lspChildren: arr(LspChildEntrySchema),
@@ -108,45 +118,140 @@ function recordCorruptRegistryRead(reasonCode: string): void {
   });
 }
 
-async function readRegistryAsync(): Promise<RegistryFile> {
+function parseRegistryText(text: string): InstanceEntry[] {
+  let parsed: LspBoundaryValue;
   try {
-    const registry = parseRegistryFile(
-      JSON.parse(await fs.promises.readFile(registryPath(), "utf-8")),
-    );
-    if (registry) return registry;
-    recordCorruptRegistryRead("invalid shape");
-    return { instances: [] };
-  } catch (err) {
-    const code = hasErrorCode(err) ? err.code : undefined;
-    if (code !== "ENOENT") recordCorruptRegistryRead(code ?? "invalid");
-    return { instances: [] };
+    parsed = JSON.parse(text);
+  } catch {
+    recordCorruptRegistryRead("invalid");
+    return [];
   }
+  const registry = parseRegistryFile(parsed);
+  if (registry) return registry.instances;
+  recordCorruptRegistryRead("invalid shape");
+  return [];
+}
+
+async function loadInstances(): Promise<InstanceEntry[]> {
+  let text: string;
+  try {
+    text = await fs.promises.readFile(registryPath(), "utf-8");
+  } catch (err) {
+    if (hasErrorCode(err) && err.code === "ENOENT") return [];
+    throw err;
+  }
+  return parseRegistryText(text);
 }
 
 export async function readInstanceRegistry(): Promise<InstanceEntry[]> {
-  const file = await readRegistryAsync();
-  return file.instances;
-}
-
-async function writeRegistryAsync(file: RegistryFile): Promise<void> {
-  const dir = getGlobalPiLensDir();
-  const target = registryPath();
   try {
-    await fs.promises.mkdir(dir, { recursive: true });
-  } catch {
-    return;
+    return await loadInstances();
+  } catch (err) {
+    recordCorruptRegistryRead(hasErrorCode(err) ? String(err.code) : "unreadable");
+    return [];
   }
-  await writeFileAtomicAsync(target, JSON.stringify(file));
 }
 
-export async function registerInstance(projectRoot: string): Promise<void> {
-  if (!isInstanceRegistryEnabled()) return;
-  const pid = process.pid;
+const LOCK_WAIT_MS = 15_000;
+const LOCK_STALE_MS = 10_000;
+const LOCK_RETRY_MS = 10;
+const SHUTDOWN_LOCK_WAIT_MS = 1500;
+
+type RegistryMutation = (instances: InstanceEntry[]) => InstanceEntry[] | undefined;
+
+interface MutationBatch {
+  prepares: Array<() => Promise<RegistryMutation>>;
+  done: Promise<void>;
+}
+
+let batchTail: Promise<void> = Promise.resolve();
+let openBatch: MutationBatch | undefined;
+let shutdownLockDeadline = Number.POSITIVE_INFINITY;
+
+function queueRegistryMutation(prepare: () => Promise<RegistryMutation>): Promise<void> {
+  if (!isInstanceRegistryEnabled()) return Promise.resolve();
+  openBatch ??= startMutationBatch();
+  openBatch.prepares.push(prepare);
+  return openBatch.done;
+}
+
+function startMutationBatch(): MutationBatch {
+  const prepares: MutationBatch["prepares"] = [];
+  const done = batchTail.then(async () => {
+    openBatch = undefined;
+    const mutations: RegistryMutation[] = [];
+    for (const prepare of prepares) mutations.push(await prepare());
+    await commitRegistryMutation((instances) => applyMutations(mutations, instances));
+  });
+  batchTail = done.catch(() => {});
+  return { prepares, done };
+}
+
+function applyMutations(
+  mutations: readonly RegistryMutation[],
+  instances: InstanceEntry[],
+): InstanceEntry[] | undefined {
+  let changed: InstanceEntry[] | undefined;
+  for (const mutate of mutations) changed = mutate(changed ?? instances) ?? changed;
+  return changed;
+}
+
+async function acquireRegistryLock(): Promise<() => Promise<void>> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    const release = await acquireQuarantinePidFileLock(`${registryPath()}.lock`, {
+      waitMs: 0,
+      retryMs: LOCK_RETRY_MS,
+      staleMs: LOCK_STALE_MS,
+      timeoutMessage: "",
+      onContention: "skip-log",
+      logContention: () => {},
+    });
+    if (release) return release;
+    if (Date.now() >= Math.min(deadline, shutdownLockDeadline)) {
+      throw new Error("Timed out waiting for the instance registry lock");
+    }
+    await delay(LOCK_RETRY_MS);
+  }
+}
+
+async function commitRegistryMutation(mutate: RegistryMutation): Promise<void> {
+  if (mutate(await loadInstances()) === undefined) return;
+  await fs.promises.mkdir(getGlobalPiLensDir(), { recursive: true });
+  const release = await acquireRegistryLock();
+  try {
+    const instances = mutate(await loadInstances());
+    if (instances === undefined) return;
+    await writeFileAtomicAsync(registryPath(), JSON.stringify({ instances }), {
+      bestEffort: false,
+    });
+  } finally {
+    await release();
+  }
+}
+
+let ownStartIdentityRead: Promise<string | undefined> | undefined;
+
+function ownStartIdentity(): Promise<string | undefined> {
+  ownStartIdentityRead ??= readProcessStartIdentity(process.pid);
+  return ownStartIdentityRead;
+}
+
+async function ownEntryMatcher(): Promise<(entry: InstanceEntry) => boolean> {
+  const startIdentity = await ownStartIdentity();
+  return (entry) =>
+    entry.pid === process.pid && !provesDifferentProcess(entry.startIdentity, startIdentity);
+}
+
+export function registerInstance(projectRoot: string): Promise<void> {
+  return queueRegistryMutation(() => registerInstanceNow(projectRoot));
+}
+
+async function registerInstanceNow(projectRoot: string): Promise<RegistryMutation> {
   const normalizedRoot = await normalizeFilePathAsync(projectRoot);
-  const file = await readRegistryAsync();
+  const startIdentity = await ownStartIdentity();
+  const isOwn = await ownEntryMatcher();
   const now = new Date().toISOString();
-  const others = file.instances.filter((entry) => entry.pid !== pid);
-  const existing = file.instances.find((entry) => entry.pid === pid);
   const identity = isSubagentSession() ? getSubagentIdentity() : undefined;
   const subagent = identity
     ? {
@@ -156,18 +261,21 @@ export async function registerInstance(projectRoot: string): Promise<void> {
         runId: identity.runId,
       }
     : undefined;
-  const entry: InstanceEntry = {
-    pid,
-    startedAt: existing?.startedAt ?? now,
-    projectRoot: normalizedRoot,
-    lspChildren: existing?.lspChildren ?? [],
-    lspChildCount: existing?.lspChildren?.length ?? 0,
-    rssBytes: process.memoryUsage().rss,
-    heartbeatAt: now,
+  return (instances) => {
+    const existing = instances.find(isOwn);
+    const entry: InstanceEntry = {
+      pid: process.pid,
+      startIdentity,
+      startedAt: existing?.startedAt ?? now,
+      projectRoot: normalizedRoot,
+      lspChildren: existing?.lspChildren ?? [],
+      lspChildCount: existing?.lspChildren.length ?? 0,
+      rssBytes: process.memoryUsage().rss,
+      heartbeatAt: now,
+    };
+    if (subagent) entry.subagent = subagent;
+    return [...instances.filter((instance) => !isOwn(instance)), entry];
   };
-  if (subagent) entry.subagent = subagent;
-  others.push(entry);
-  await writeRegistryAsync({ instances: others });
 }
 
 export interface HeartbeatPatch {
@@ -176,36 +284,39 @@ export interface HeartbeatPatch {
   childUsage?: Record<number, { rssBytes?: number; cpuPercent?: number }>;
 }
 
-export async function updateHeartbeat(patch: HeartbeatPatch = {}): Promise<void> {
-  if (!isInstanceRegistryEnabled()) return;
-  const pid = process.pid;
-  const file = await readRegistryAsync();
-  const idx = file.instances.findIndex((entry) => entry.pid === pid);
-  if (idx === -1) {
-    return;
-  }
+export function updateHeartbeat(patch: HeartbeatPatch = {}): Promise<void> {
+  return queueRegistryMutation(() => updateHeartbeatNow(patch));
+}
+
+async function updateHeartbeatNow(patch: HeartbeatPatch): Promise<RegistryMutation> {
+  const isOwn = await ownEntryMatcher();
   const now = new Date().toISOString();
-  const current = file.instances[idx];
-  const lspChildren = patch.childUsage
-    ? current.lspChildren.map((child) => {
-        const usage = patch.childUsage?.[child.pid];
-        if (!usage) return child;
-        return {
-          ...child,
-          rssBytes: usage.rssBytes ?? child.rssBytes,
-          cpuPercent: usage.cpuPercent ?? child.cpuPercent,
-        };
-      })
-    : current.lspChildren;
-  file.instances[idx] = {
-    ...current,
+  return (instances) => {
+    if (!instances.some(isOwn)) return undefined;
+    return instances.map((instance) =>
+      isOwn(instance) ? withHeartbeat(instance, patch, now) : instance,
+    );
+  };
+}
+
+function withHeartbeat(instance: InstanceEntry, patch: HeartbeatPatch, now: string): InstanceEntry {
+  const lspChildren = instance.lspChildren.map((child) => {
+    const usage = patch.childUsage?.[child.pid];
+    if (!usage) return child;
+    return {
+      ...child,
+      rssBytes: usage.rssBytes ?? child.rssBytes,
+      cpuPercent: usage.cpuPercent ?? child.cpuPercent,
+    };
+  });
+  return {
+    ...instance,
     rssBytes: patch.rssBytes ?? process.memoryUsage().rss,
-    cpuPercent: patch.cpuPercent ?? current.cpuPercent,
+    cpuPercent: patch.cpuPercent ?? instance.cpuPercent,
     lspChildren,
     lspChildCount: lspChildren.length,
     heartbeatAt: now,
   };
-  await writeRegistryAsync(file);
 }
 
 export interface RecordLspChildInput {
@@ -215,93 +326,121 @@ export interface RecordLspChildInput {
   marker?: string;
 }
 
-let registryChildMutationTail: Promise<void> = Promise.resolve();
-
-function queueRegistryChildMutation(op: () => Promise<void>): Promise<void> {
-  const run = registryChildMutationTail.then(op);
-  registryChildMutationTail = run.catch(() => {});
-  return run;
-}
-
-export function recordLspChild(entry: RecordLspChildInput): Promise<void> {
-  return queueRegistryChildMutation(() => recordLspChildNow(entry));
-}
-
-async function recordLspChildNow(entry: RecordLspChildInput): Promise<void> {
+export async function recordLspChild(entry: RecordLspChildInput): Promise<void> {
   if (!isInstanceRegistryEnabled()) return;
-  const pid = process.pid;
+  const spawnedAt = new Date().toISOString();
+  const identityRead = readProcessStartIdentity(entry.pid);
+  await queueRegistryMutation(() => recordLspChildNow(entry, spawnedAt));
+  const startIdentity = await identityRead;
+  if (!startIdentity) return;
+  await queueRegistryMutation(() => identifyLspChildNow(entry.pid, spawnedAt, startIdentity));
+}
+
+async function recordLspChildNow(
+  entry: RecordLspChildInput,
+  spawnedAt: string,
+): Promise<RegistryMutation> {
   const projectRoot = await normalizeFilePathAsync(process.cwd());
-  const file = await readRegistryAsync();
-  const idx = file.instances.findIndex((inst) => inst.pid === pid);
-  const now = new Date().toISOString();
+  const startIdentity = await ownStartIdentity();
+  const isOwn = await ownEntryMatcher();
   const childEntry: LspChildEntry = {
     pid: entry.pid,
     serverId: entry.serverId,
     command: entry.command,
     marker: entry.marker,
-    spawnedAt: now,
+    spawnedAt,
   };
-  if (idx === -1) {
-    file.instances.push({
-      pid,
-      startedAt: now,
-      projectRoot,
-      lspChildren: [childEntry],
-      lspChildCount: 1,
-      rssBytes: process.memoryUsage().rss,
-      heartbeatAt: now,
-    });
-  } else {
-    const current = file.instances[idx];
-    const filtered = current.lspChildren.filter((child) => child.pid !== entry.pid);
-    filtered.push(childEntry);
-    file.instances[idx] = {
-      ...current,
-      lspChildren: filtered,
-      lspChildCount: filtered.length,
-    };
-  }
-  await writeRegistryAsync(file);
+  return (instances) => {
+    if (!instances.some(isOwn)) {
+      const created: InstanceEntry = {
+        pid: process.pid,
+        startIdentity,
+        startedAt: spawnedAt,
+        projectRoot,
+        lspChildren: [childEntry],
+        lspChildCount: 1,
+        rssBytes: process.memoryUsage().rss,
+        heartbeatAt: spawnedAt,
+      };
+      return [...instances, created];
+    }
+    return instances.map((instance) =>
+      isOwn(instance)
+        ? withChildren(instance, [
+            ...instance.lspChildren.filter((child) => child.pid !== entry.pid),
+            childEntry,
+          ])
+        : instance,
+    );
+  };
+}
+
+function withChildren(instance: InstanceEntry, lspChildren: LspChildEntry[]): InstanceEntry {
+  return { ...instance, lspChildren, lspChildCount: lspChildren.length };
+}
+
+async function identifyLspChildNow(
+  pid: number,
+  spawnedAt: string,
+  startIdentity: string,
+): Promise<RegistryMutation> {
+  const isOwn = await ownEntryMatcher();
+  const isRecorded = (child: LspChildEntry) => child.pid === pid && child.spawnedAt === spawnedAt;
+  return (instances) => {
+    if (!instances.some((instance) => isOwn(instance) && instance.lspChildren.some(isRecorded))) {
+      return undefined;
+    }
+    return instances.map((instance) =>
+      isOwn(instance)
+        ? withChildren(
+            instance,
+            instance.lspChildren.map((child) =>
+              isRecorded(child) ? { ...child, startIdentity } : child,
+            ),
+          )
+        : instance,
+    );
+  };
 }
 
 export function removeLspChild(pid: number, expectedMarker?: string): Promise<void> {
-  return queueRegistryChildMutation(() => removeLspChildNow(pid, expectedMarker));
+  return queueRegistryMutation(() => removeLspChildNow(pid, expectedMarker));
 }
 
-async function removeLspChildNow(pid: number, expectedMarker?: string): Promise<void> {
-  if (!isInstanceRegistryEnabled()) return;
-  const selfPid = process.pid;
-  const file = await readRegistryAsync();
-  const idx = file.instances.findIndex((inst) => inst.pid === selfPid);
-  if (idx === -1) return;
-  const current = file.instances[idx];
-  const filtered = current.lspChildren.filter((child) => {
-    if (child.pid !== pid) return true;
-    if (expectedMarker && child.marker && child.marker !== expectedMarker) {
-      return true;
+async function removeLspChildNow(pid: number, expectedMarker?: string): Promise<RegistryMutation> {
+  const isOwn = await ownEntryMatcher();
+  const isRemoved = (child: LspChildEntry) =>
+    child.pid === pid && !(expectedMarker && child.marker && child.marker !== expectedMarker);
+  return (instances) => {
+    if (!instances.some((instance) => isOwn(instance) && instance.lspChildren.some(isRemoved))) {
+      return undefined;
     }
-    return false;
-  });
-  if (filtered.length === current.lspChildren.length) return;
-  file.instances[idx] = {
-    ...current,
-    lspChildren: filtered,
-    lspChildCount: filtered.length,
+    return instances.map((instance) =>
+      isOwn(instance)
+        ? withChildren(
+            instance,
+            instance.lspChildren.filter((child) => !isRemoved(child)),
+          )
+        : instance,
+    );
   };
-  await writeRegistryAsync(file);
 }
 
-async function deregisterInstanceNow(): Promise<void> {
-  if (!isInstanceRegistryEnabled()) return;
-  const pid = process.pid;
-  const file = await readRegistryAsync();
-  const remaining = file.instances.filter((entry) => entry.pid !== pid);
-  if (remaining.length === file.instances.length) return;
-  await writeRegistryAsync({ instances: remaining });
+async function deregisterInstanceNow(): Promise<RegistryMutation> {
+  const isOwn = await ownEntryMatcher();
+  return (instances) =>
+    instances.some(isOwn) ? instances.filter((instance) => !isOwn(instance)) : undefined;
 }
 
-export function deregisterInstanceAsync(): Promise<void> {
-  return queueRegistryChildMutation(deregisterInstanceNow);
+export async function deregisterInstanceAsync(): Promise<void> {
+  const lockDeadline = Date.now() + SHUTDOWN_LOCK_WAIT_MS;
+  shutdownLockDeadline = lockDeadline;
+  try {
+    await queueRegistryMutation(deregisterInstanceNow);
+  } catch {
+  } finally {
+    if (shutdownLockDeadline === lockDeadline) shutdownLockDeadline = Number.POSITIVE_INFINITY;
+  }
 }
 
 export interface InstanceFootprint {
@@ -371,18 +510,23 @@ export async function getResourceFootprint(
   isPidAlive: (pid: number) => boolean = realIsPidAlive,
 ): Promise<ResourceFootprint> {
   const instances = await readInstanceRegistry();
-  const deadPids = new Set(
-    instances.filter((instance) => !isPidAlive(instance.pid)).map((instance) => instance.pid),
+  const deadWithoutServers = instances.filter(
+    (instance) => instance.lspChildren.length === 0 && !isPidAlive(instance.pid),
   );
-  if (deadPids.size > 0) {
-    prunePids(deadPids).catch(() => {});
-  }
+  void pruneInstances(deadWithoutServers).catch(() => {});
   return computeResourceFootprint(instances, isPidAlive);
 }
 
-async function prunePids(deadPids: Set<number>): Promise<void> {
-  const file = await readRegistryAsync();
-  const remaining = file.instances.filter((entry) => !deadPids.has(entry.pid));
-  if (remaining.length === file.instances.length) return;
-  await writeRegistryAsync({ instances: remaining });
+function snapshotKey(entry: InstanceEntry): string {
+  return JSON.stringify([entry.pid, entry.startIdentity, entry.startedAt, entry.heartbeatAt]);
+}
+
+export async function pruneInstances(snapshots: readonly InstanceEntry[]): Promise<void> {
+  if (snapshots.length === 0) return;
+  const pruned = new Set(snapshots.map(snapshotKey));
+  const prune: RegistryMutation = (instances) => {
+    const remaining = instances.filter((instance) => !pruned.has(snapshotKey(instance)));
+    return remaining.length === instances.length ? undefined : remaining;
+  };
+  await queueRegistryMutation(() => Promise.resolve(prune));
 }

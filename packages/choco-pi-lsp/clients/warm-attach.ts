@@ -24,6 +24,7 @@ import {
 } from "./mcp/ipc.ts";
 import { diagnosticsIpcEndpoint, preparePrivateSocketDirectory } from "./mcp/warm-socket-path.ts";
 import { normalizeFilePathAsync } from "./path-utils.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 interface AttachState {
@@ -264,6 +265,8 @@ export async function tryWarmAttachedDiagnostics(
   timeoutMs: number,
   source: "per-edit" | "sweep" = "per-edit",
 ): Promise<WarmDiagnosticsResult | undefined> {
+  if (!isProjectExecutionAllowed()) return undefined;
+
   if (state.local || !state.cwd || !state.projectRoot || !state.incumbentPid) return undefined;
   const { projectRoot, generation } = state;
   const entries = await readInstanceRegistry();
@@ -294,6 +297,8 @@ export async function tryWarmAttachedCodeActions(
   ranges: WarmCodeActionRange[],
   timeoutMs: number,
 ): Promise<WarmCodeActionsResult | undefined> {
+  if (!isProjectExecutionAllowed()) return undefined;
+
   if (state.local || !state.cwd || !state.incumbentPid) return undefined;
   const result = await requestWarmCodeActions(
     state.cwd,

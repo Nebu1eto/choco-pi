@@ -6,7 +6,7 @@ import {
   normalizeFilePathAsync,
   normalizeFilePath,
 } from "./path-utils.ts";
-import { safeSpawnAsync } from "./safe-spawn.ts";
+import { runReadOnlyGit } from "./read-only-git.ts";
 
 function includedRelativePaths(stdout: string): string[] {
   const included: string[] = [];
@@ -32,8 +32,7 @@ export async function parseUntrackedIgnoredOutput(
 
 async function fetchUntrackedIgnoredIds(cwd: string): Promise<ReadonlySet<string> | undefined> {
   try {
-    const result = await safeSpawnAsync(
-      "git",
+    const result = await runReadOnlyGit(
       ["ls-files", "--others", "--ignored", "--exclude-standard"],
       { cwd, timeout: 10_000, resourceLabel: "git-tracked-ignore" },
     );
@@ -75,7 +74,7 @@ export async function parseTrackedFilesOutput(stdout: string, cwd: string): Prom
 
 async function fetchTrackedFiles(cwd: string): Promise<ReadonlySet<string> | undefined> {
   try {
-    const result = await safeSpawnAsync("git", ["ls-files"], {
+    const result = await runReadOnlyGit(["ls-files"], {
       cwd,
       timeout: 10_000,
       resourceLabel: "git-tracked-ignore",

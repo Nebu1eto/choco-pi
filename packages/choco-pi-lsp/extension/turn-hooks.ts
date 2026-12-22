@@ -1,4 +1,3 @@
-import { adoptProjectTrustFromPorts } from "../clients/project-trust.ts";
 import { readExtensionMode } from "../clients/extension-mode.ts";
 import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { exportWidgetState } from "../clients/widget-state.ts";
@@ -13,12 +12,9 @@ import {
   countRecentSmellsAsync,
   shouldCheckSmellsThisTurn,
 } from "../clients/smells-rollup.ts";
-import {
-  clearLastAnalyzedStateCache,
-  flushDebouncedToolResults,
-} from "../clients/runtime-tool-result.ts";
+import { flushDebouncedToolResults } from "../clients/runtime-tool-result.ts";
 import { handleTurnEnd } from "../clients/runtime-turn.ts";
-import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
+import { runWithAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import {
   getLastLoggedPhase,
   getRecentLoggedPhases,
@@ -39,6 +35,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
+import { runInSessionOf } from "./session-scope.ts";
 import { dbg, errorStack, notifyUi, snapshotSessionOwner } from "./shared.ts";
 
 const LOOP_BLOCK_IDENTITY = "<choco-pi-lsp>";
@@ -141,7 +138,6 @@ async function noteSmellsIfDue(
 function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void {
   const { activationState, runtime } = activation;
   activation.rememberOwnEventCtx(ctx);
-  adoptProjectTrustFromPorts(activation.hostPorts);
   if (
     activationState.lensWidgetVisible &&
     ctx?.ui &&
@@ -151,7 +147,6 @@ function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void
     activation.mountLensWidget(ctx.ui, readExtensionMode(ctx));
   }
   runtime.beginTurn();
-  clearLastAnalyzedStateCache();
 
   const cwd = ctx?.cwd ?? process.cwd();
   void readCrossProcessTouchesForTurnStart({ cwd })
@@ -205,41 +200,47 @@ async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext
   }
 }
 
+async function finishAgentRun(
+  activation: TurnHooksActivation,
+  ctx: AgentEndHookContext,
+): Promise<void> {
+  await flushDebouncedToolResults();
+  if (!ctx.ui) return;
+  const ui = ctx.ui;
+  activation.updateLspStatus((key, text) => {
+    ui.setStatus(key, text);
+  }, ui.theme);
+}
+
 export function registerTurnHooks(activation: TurnHooksActivation): void {
-  const { pi, activationState, updateLspStatus } = activation;
+  const { pi, activationState, runtime } = activation;
   pi.on("turn_start", (_event, ctx) => {
-    startTurn(activation, ctx);
+    runInSessionOf(runtime, ctx, () => {
+      startTurn(activation, ctx);
+    });
   });
 
   pi.on("agent_end", async (_event, ctx) => {
     if (!activationState.lensEnabled) return;
-    setAmbientAbortSignal(ctx?.signal);
     try {
-      await flushDebouncedToolResults();
-      if (ctx.ui) {
-        const ui = ctx.ui;
-        updateLspStatus((key, text) => {
-          ui.setStatus(key, text);
-        }, ui.theme);
-      }
+      await runInSessionOf(runtime, ctx, () =>
+        runWithAmbientAbortSignal(ctx?.signal, () => finishAgentRun(activation, ctx)),
+      );
     } catch (agentEndErr) {
       dbg(`agent_end crashed: ${String(agentEndErr)}`);
       dbg(`agent_end crash stack: ${errorStack(agentEndErr)}`);
-    } finally {
-      setAmbientAbortSignal(undefined);
     }
   });
 
   pi.on("turn_end", async (_event, ctx) => {
     if (!activationState.lensEnabled) return;
-    setAmbientAbortSignal(ctx?.signal);
     try {
-      await finishTurn(activation, ctx);
+      await runInSessionOf(runtime, ctx, () =>
+        runWithAmbientAbortSignal(ctx?.signal, () => finishTurn(activation, ctx)),
+      );
     } catch (turnEndErr) {
       dbg(`turn_end crashed: ${String(turnEndErr)}`);
       dbg(`turn_end crash stack: ${errorStack(turnEndErr)}`);
-    } finally {
-      setAmbientAbortSignal(undefined);
     }
   });
 }

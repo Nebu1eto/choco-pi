@@ -4,6 +4,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 import { pathExists } from "../path-exists.ts";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { debugLog, installerPlatform } from "./installer-env.ts";
 
@@ -104,7 +105,11 @@ export async function verifyToolBinary(
   onTransient?: () => void,
   timeoutMs = 10000,
 ): Promise<boolean> {
+  if (!isProjectExecutionAllowed()) return false;
+
   const { execPath, useShell } = await versionProbeTarget(binPath);
+  if (!isProjectExecutionAllowed()) return false;
+
   return new Promise((resolve) => {
     const spawnCmd = useShell ? `"${execPath}" --version` : execPath;
     let proc: ReturnType<typeof spawn>;

@@ -14,6 +14,11 @@ import { getGlobalPiLensDir } from "../file-utils.ts";
 import { isFullyQualified } from "../path-utils.ts";
 import { pathExists } from "../path-exists.ts";
 import { findGlobalBinary } from "../package-manager.ts";
+import {
+  isProjectExecutionAllowed,
+  noteTrustRefusal,
+  projectTrustDenialReason,
+} from "../project-trust.ts";
 import { classifySpawnFailure, SpawnFailureError } from "../safe-spawn.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { getRubyVersionDirNamesAsync } from "./ruby-drive-dirs.ts";
@@ -539,6 +544,12 @@ async function awaitStartupWindow(
   }
 }
 
+function assertLaunchTrusted(command: string): void {
+  if (isProjectExecutionAllowed()) return;
+  noteTrustRefusal(`lsp launch: ${command}`);
+  throw new Error(`LSP server ${command} not started: ${projectTrustDenialReason()}`);
+}
+
 export async function launchLSP(
   command: string,
   args: string[] = [],
@@ -546,8 +557,11 @@ export async function launchLSP(
     startupFailureWindowMs?: number;
   } = {},
 ): Promise<LSPProcess> {
+  assertLaunchTrusted(command);
   const { cwd, env } = await resolveLaunchEnv(options);
   const target = await resolveSpawnTarget(command, args, cwd, env);
+  assertLaunchTrusted(command);
+
   const { spawnCommand, needsShell } = target;
   const proc = await spawnWithGlobalFallback(command, target, cwd, env);
   const { stdin, stdout, stderr } = proc;

@@ -9,6 +9,8 @@ process.env.CHOCO_PI_LSP_HOME = path.join(scratch, "lsp-home");
 const { launchViaNode, stopLSP } = await import("../clients/lsp/launch.ts");
 const { getToolEnvironment } = await import("../clients/installer/index.ts");
 const { analyzeFileFresh } = await import("../clients/mcp/review.ts");
+const { setProjectTrustState } = await import("../clients/project-trust.ts");
+setProjectTrustState("trusted");
 
 test.after(() => rm(scratch, { recursive: true, force: true }));
 

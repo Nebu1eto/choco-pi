@@ -9,6 +9,9 @@ import type { DiagnosticBinding, TouchFileResult } from "../clients/lsp/diagnost
 import type { LSPDiagnostic } from "../clients/lsp/client.ts";
 import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import { normalizeMapKey } from "../clients/path-utils.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 interface SnapshotEntry {
   diags: LSPDiagnostic[];

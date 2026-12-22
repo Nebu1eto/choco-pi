@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeFunction } from "../tools/runtime-values.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
@@ -15,7 +16,7 @@ import {
   registerQuietWindowTask,
   runQuietWindow,
 } from "../clients/quiet-window.ts";
-import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
+import { runWithAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
 import { toRunnerDisplayPathAsync } from "../clients/dispatch/runner-context.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../clients/bounded-map.ts";
@@ -23,6 +24,7 @@ import { formatTurnSummaryLine, TURN_SUMMARY_CUSTOM_TYPE } from "../clients/turn
 import { renderTurnSummaryMessage } from "../clients/turn-summary-render.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
+import { runInSessionOf } from "./session-scope.ts";
 import { dbg, getStableSessionId, isStaleExtensionCtxError, notifyUi } from "./shared.ts";
 import type { LspStatusTheme } from "./widget-status.ts";
 
@@ -111,7 +113,13 @@ function registerCascadeReconcile(runtime: Runtime): void {
   });
 }
 
-type TurnSummaryEmitCtx = NonNullable<typeof processState.turnSummaryEmitCtx>;
+interface TurnSummaryEmitCtx {
+  readonly pi: ExtensionActivation["pi"];
+  readonly getLensFlag: (name: string) => boolean | string | undefined;
+  readonly isLensEnabled: () => boolean;
+}
+
+const turnSummaryEmitScope = new AsyncLocalStorage<TurnSummaryEmitCtx>();
 
 function isTurnSummaryEnabled(emitCtx: TurnSummaryEmitCtx): boolean | string | undefined {
   try {
@@ -185,15 +193,14 @@ async function resolveTurnSummaryDisplayPaths(
 }
 
 async function emitTurnSummary(runtime: Runtime): Promise<void> {
-  const emitCtx = processState.turnSummaryEmitCtx;
+  const emitCtx = turnSummaryEmitScope.getStore();
   if (!emitCtx || !emitCtx.isLensEnabled()) return;
   if (!isTurnSummaryEnabled(emitCtx)) return;
   if (runtime.turnSummary.isEmpty()) return;
   const summaryStart = Date.now();
   const cwd = runtime.projectRoot || process.cwd();
   const generation = runtime.sessionGeneration;
-  const isCurrent = () =>
-    processState.turnSummaryEmitCtx === emitCtx && runtime.isCurrentSession(generation);
+  const isCurrent = () => runtime.isCurrentSession(generation);
   const displayPaths = await resolveTurnSummaryDisplayPaths(runtime, cwd, isCurrent);
   if (!displayPaths || runtime.turnSummary.isEmpty()) return;
   const details = runtime.turnSummary.consume(
@@ -216,11 +223,31 @@ async function emitTurnSummary(runtime: Runtime): Promise<void> {
   });
 }
 
+async function settleAgentRun(
+  activation: ExtensionActivation,
+  turnSummaryEmitCtx: TurnSummaryEmitCtx,
+  ctx: DeferredDrainCtx,
+): Promise<void> {
+  try {
+    await runWithAmbientAbortSignal(ctx?.signal, () => runDeferredMutationDrain(activation, ctx));
+  } catch (drainErr) {
+    dbg(`agent_settled deferred_mutation_drain crashed: ${String(drainErr)}`);
+  }
+  void turnSummaryEmitScope
+    .run(turnSummaryEmitCtx, () =>
+      runQuietWindow({ runtime: activation.runtime, dbg, cwd: ctx?.cwd }),
+    )
+    .catch((cause: unknown) => {
+      dbg(`quiet_window crashed: ${String(cause)}`);
+    });
+  dumpActiveHandles("agent_settled");
+}
+
 export function registerQuietWindowHooks(activation: ExtensionActivation): void {
   const { pi, runtime, activationState, getLensFlag } = activation;
   registerBuiltinQuietWindowTasks(() => runtime);
   registerCascadeReconcile(runtime);
-  processState.turnSummaryEmitCtx = {
+  const turnSummaryEmitCtx: TurnSummaryEmitCtx = {
     pi,
     getLensFlag: (name: string) => getLensFlag(name),
     isLensEnabled: () => activationState.lensEnabled,
@@ -232,22 +259,7 @@ export function registerQuietWindowHooks(activation: ExtensionActivation): void 
   try {
     pi.on("agent_settled", async (_event: RuntimeValue, ctx: DeferredDrainCtx) => {
       if (!activationState.lensEnabled) return;
-      setAmbientAbortSignal(ctx?.signal);
-      try {
-        await runDeferredMutationDrain(activation, ctx);
-      } catch (drainErr) {
-        dbg(`agent_settled deferred_mutation_drain crashed: ${String(drainErr)}`);
-      } finally {
-        setAmbientAbortSignal(undefined);
-      }
-      void runQuietWindow({
-        runtime,
-        dbg,
-        cwd: ctx?.cwd,
-      }).catch((cause: unknown) => {
-        dbg(`quiet_window crashed: ${String(cause)}`);
-      });
-      dumpActiveHandles("agent_settled");
+      await runInSessionOf(runtime, ctx, () => settleAgentRun(activation, turnSummaryEmitCtx, ctx));
     });
   } catch (registerErr) {
     dbg(`agent_settled registration failed (older pi host?): ${String(registerErr)}`);

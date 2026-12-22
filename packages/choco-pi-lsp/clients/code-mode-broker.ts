@@ -32,6 +32,9 @@ export type CodeModePreflight = (call: CodeModeNestedCall) => Promise<CodeModePr
 /** Nested-tool observer the broker awaits after a nested tool completes. */
 export type CodeModeObserver = (completion: CodeModeNestedCompletion) => Promise<void>;
 
+/** Runs a nested-tool hook as the session whose Code Mode call triggered it. */
+export type CodeModeSessionRunner = <T>(fn: () => T) => T;
+
 /** Hooks one extension registers with the Code Mode broker. */
 export interface CodeModeBrokerHooks {
   readonly preflight: CodeModePreflight;

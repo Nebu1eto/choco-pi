@@ -1,6 +1,5 @@
 import type { ExtensionLogEntry } from "./extension-log.ts";
 import type { ExtensionRunMode } from "./extension-mode.ts";
-import type { ProjectTrustState } from "./project-trust.ts";
 import type { UserNotifyLevel } from "./user-notify.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 
@@ -17,9 +16,6 @@ export type HostLogSink = (entry: Record<string, HostLogValue>) => void;
 export interface HostPorts {
   readonly notify: {
     user(message: string, level?: UserNotifyLevel): void;
-  };
-  readonly trust: {
-    isProjectTrusted(): ProjectTrustState;
   };
   readonly mode: {
     current(): ExtensionRunMode;
@@ -69,7 +65,6 @@ export function createDefaultHostPorts(overrides: HostPortsOverrides = {}): Host
   const unknownMode = (): ExtensionRunMode => "unknown";
   const defaults: HostPorts = {
     notify: { user: () => {} },
-    trust: { isProjectTrusted: () => "unknown" },
     mode: {
       current: unknownMode,
       supportsTuiWidget: () => true,
@@ -87,7 +82,6 @@ export function createDefaultHostPorts(overrides: HostPortsOverrides = {}): Host
   };
   return {
     notify: { ...defaults.notify, ...overrides.notify },
-    trust: { ...defaults.trust, ...overrides.trust },
     mode: { ...defaults.mode, ...overrides.mode },
     log: { ...defaults.log, ...overrides.log },
     emit: { ...defaults.emit, ...overrides.emit },

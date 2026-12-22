@@ -11,6 +11,9 @@ import {
   fakeRunner,
   registryOf,
 } from "./lsp-sub-dispatch-support.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 function succeeded(diagnostics: RunnerResult["diagnostics"]): Promise<RunnerResult> {
   return Promise.resolve({ status: "succeeded", semantic: "warning", diagnostics });

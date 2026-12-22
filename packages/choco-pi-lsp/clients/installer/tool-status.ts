@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { isCommandAvailable, verifyToolBinary } from "./command-probe.ts";
 import { TOOLS_DIR } from "./install-lock.ts";
 import { installerPlatform } from "./installer-env.ts";
@@ -47,6 +48,8 @@ function markInstalled(status: ToolStatus, location: ToolLocation): void {
 }
 
 function readCommandVersion(command: string): Promise<string> {
+  if (!isProjectExecutionAllowed()) return Promise.resolve("");
+
   return new Promise<string>((resolve) => {
     let proc: ReturnType<typeof spawn>;
     try {

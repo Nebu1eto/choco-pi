@@ -651,6 +651,8 @@ const treeSitterRunner: RunnerDefinition = {
   appliesTo: ["jsts", "python", "go", "rust", "ruby", "cxx", "csharp", "php", "css"],
   priority: PRIORITY.STRUCTURAL_ANALYSIS,
   enabledByDefault: true,
+  parsesTextOnly: true,
+
   skipTestFiles: false,
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {

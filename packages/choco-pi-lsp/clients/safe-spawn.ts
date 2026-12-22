@@ -1,15 +1,24 @@
 import { errorCode } from "@choco-pi/shared/value-guards";
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isBoolean, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { logLatency } from "./latency-logger.ts";
 import { recordDegradation } from "./degradation-ledger.ts";
 import { logExtension } from "./extension-log.ts";
 import { isFullyQualifiedWin32 } from "./path-utils.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { pathExists } from "./path-exists.ts";
+import { resolveCommandOutsideProject } from "./project-boundary.ts";
+import {
+  currentProjectDir,
+  isProjectExecutionAllowed,
+  noteTrustRefusal,
+  projectTrustDenialReason,
+} from "./project-trust.ts";
 import { startSpawnUsageSampler } from "./resource-sampler.ts";
 
 export interface SpawnResourceUsage {
@@ -30,6 +39,7 @@ export type SpawnFailureType =
   | "tool-not-found"
   | "cwd-unresolvable"
   | "permission-denied"
+  | "untrusted-project"
   | "spawn-failed"
   | "timeout"
   | "killed";
@@ -184,17 +194,23 @@ export interface SafeSpawnOptions {
   resourceLabel?: string;
   maxOutputBytes?: number;
   lifetimeCoupled?: boolean;
+  withoutProjectTrust?: boolean;
+}
+
+interface TrackedSpawn {
+  readonly owner: symbol | undefined;
+  readonly terminate: () => Promise<void>;
 }
 
 interface LifetimeCleanupState {
-  pids: Set<number>;
+  spawns: Map<number, TrackedSpawn>;
   installed: boolean;
 }
 
 const lifetimeStateKey = Symbol.for("choco-pi-lsp.safe-spawn.lifetime-state");
 
 function isLifetimeCleanupState(value: LspBoundaryValue): value is LifetimeCleanupState {
-  return isObjectRecord(value) && value.pids instanceof Set && isBoolean(value.installed);
+  return isObjectRecord(value) && value.spawns instanceof Map && isBoolean(value.installed);
 }
 
 function adoptLifetimeState(): LifetimeCleanupState {
@@ -203,7 +219,7 @@ function adoptLifetimeState(): LifetimeCleanupState {
     lifetimeStateKey,
   )?.value;
   if (isLifetimeCleanupState(existing)) return existing;
-  const created: LifetimeCleanupState = { pids: new Set<number>(), installed: false };
+  const created: LifetimeCleanupState = { spawns: new Map(), installed: false };
   Object.defineProperty(process, lifetimeStateKey, {
     value: created,
     writable: true,
@@ -214,6 +230,14 @@ function adoptLifetimeState(): LifetimeCleanupState {
 }
 
 const lifetimeState = adoptLifetimeState();
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    return process.kill(-pid, signal);
+  } catch {
+    return false;
+  }
+}
 
 function killPidTreeSync(pid: number): void {
   if (process.platform === "win32") {
@@ -226,9 +250,7 @@ function killPidTreeSync(pid: number): void {
     } catch {}
     return;
   }
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {}
+  signalProcessGroup(pid, "SIGKILL");
 }
 
 function windowsTaskkillPath(): string {
@@ -256,39 +278,64 @@ async function killPidTree(pid: number): Promise<void> {
     await runToCompletion(windowsTaskkillPath(), ["/F", "/T", "/PID", String(pid)]);
     return;
   }
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {}
+  signalProcessGroup(pid, "SIGKILL");
 }
 
-async function killLifetimePidsThenReraise(signal: NodeJS.Signals): Promise<void> {
-  await Promise.all([...lifetimeState.pids].map(killPidTree));
-  process.kill(process.pid, signal);
+function armTerminationSignal(signal: NodeJS.Signals): void {
+  const onSignal = (): void => {
+    process.off(signal, onSignal);
+    const killed = Promise.all([...lifetimeState.spawns.keys()].map(killPidTree));
+    if (process.listenerCount(signal) > 0) {
+      setImmediate(armTerminationSignal, signal);
+      return;
+    }
+    void killed.then(() => process.kill(process.pid, signal));
+  };
+  process.prependListener(signal, onSignal);
 }
 
 function installLifetimeCleanup(): void {
   if (lifetimeState.installed) return;
   lifetimeState.installed = true;
   process.once("exit", () => {
-    for (const pid of lifetimeState.pids) killPidTreeSync(pid);
+    for (const pid of lifetimeState.spawns.keys()) killPidTreeSync(pid);
   });
 
-  const forwardedSignals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-  for (const signal of forwardedSignals) {
-    process.once(signal, () => {
-      void killLifetimePidsThenReraise(signal);
-    });
+  const terminationSignals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of terminationSignals) armTerminationSignal(signal);
+}
+
+const spawnOwnerScope = new AsyncLocalStorage<symbol>();
+
+export function runWithSpawnOwner<T>(owner: symbol, fn: () => T): T {
+  return spawnOwnerScope.run(owner, fn);
+}
+
+export async function terminateSpawnsOwnedBy(owner: symbol): Promise<void> {
+  const owned = [...lifetimeState.spawns.values()].filter((entry) => entry.owner === owner);
+  await Promise.all(owned.map((entry) => entry.terminate()));
+}
+
+interface AmbientAbortScope {
+  signal: AbortSignal | undefined;
+}
+
+const ambientAbortScope = new AsyncLocalStorage<AmbientAbortScope>();
+
+export async function runWithAmbientAbortSignal<T>(
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const scope: AmbientAbortScope = { signal };
+  try {
+    return await ambientAbortScope.run(scope, fn);
+  } finally {
+    scope.signal = undefined;
   }
 }
 
-let ambientAbortSignal: AbortSignal | undefined;
-
-export function setAmbientAbortSignal(signal: AbortSignal | undefined): void {
-  ambientAbortSignal = signal;
-}
-
 export function getAmbientAbortSignal(): AbortSignal | undefined {
-  return ambientAbortSignal;
+  return ambientAbortScope.getStore()?.signal;
 }
 
 function cmdEscapeArg(arg: string): string {
@@ -660,6 +707,8 @@ export function resetUtf8ConsoleCodePageStateForTests(): void {
 
 const EXIT_PIPE_IDLE_GRACE_MS = 100;
 const EXIT_PIPE_IDLE_MAX_WAIT_MS = 2000;
+const TERMINATION_GRACE_MS = 1000;
+const GROUP_POLL_MS = 25;
 
 function effectiveSpawnTimeout(options: SafeSpawnOptions | undefined): number {
   const configuredTimeout =
@@ -766,6 +815,38 @@ async function classifiedSpawnFailureResult(
   };
 }
 
+function untrustedSpawnResult(command: string): SpawnResult {
+  noteTrustRefusal(`run ${path.basename(command)}`);
+  const cause = new Error(
+    `Refusing to run ${command}: ${projectTrustDenialReason() ?? "project trust denied"}`,
+  );
+  return {
+    stdout: "",
+    stderr: "",
+    status: null,
+    error: cause,
+    failure: "spawn",
+    spawnFailure: new SpawnFailureError("untrusted-project", cause.message, cause),
+  };
+}
+
+interface OutsideSpawn {
+  command: string;
+  options: SafeSpawnOptions;
+}
+
+async function resolveOutsideSpawn(
+  command: string,
+  options: SafeSpawnOptions,
+): Promise<OutsideSpawn | undefined> {
+  const env = getSpawnEnvironment(options.env);
+  const searchPath = env.PATH ?? env.Path ?? "";
+  const outside = await resolveCommandOutsideProject(command, searchPath, currentProjectDir());
+  if (!outside) return undefined;
+  const outsideEnv = { ...options.env, PATH: outside.searchPath };
+  return { command: outside.command, options: { ...options, env: outsideEnv } };
+}
+
 interface SpawnRunContext {
   readonly command: string;
   readonly options: SafeSpawnOptions | undefined;
@@ -785,14 +866,12 @@ class SpawnRun {
   private stderr = "";
   private timedOut = false;
   private aborted = false;
-  private killed = false;
   private outputTruncated = false;
   private resolved = false;
   private closed = false;
   private closeSeen = false;
   private settled = false;
   private pendingSpawnError: Error | undefined;
-  private escalationTimer: ReturnType<typeof setTimeout> | undefined;
   private timeoutId: ReturnType<typeof setTimeout> | undefined;
   private rearmIdleGrace: (() => void) | undefined;
   private killPromise: Promise<void> | undefined;
@@ -801,10 +880,7 @@ class SpawnRun {
     this.child = child;
     this.context = context;
     this.maxOutputBytes = boundedOutputBytes(context.options);
-    if (context.options?.lifetimeCoupled && child.pid) {
-      installLifetimeCleanup();
-      lifetimeState.pids.add(child.pid);
-    }
+    this.trackLifetime();
     let usageSampler: SpawnUsageSampler;
     try {
       usageSampler = startSpawnUsageSampler(child.pid);
@@ -813,6 +889,25 @@ class SpawnRun {
     }
     this.usageSampler = usageSampler;
     this.resourceLabel = context.options?.resourceLabel ?? context.command;
+  }
+
+  private trackLifetime(): void {
+    const { options, isWindows } = this.context;
+    if (!this.child.pid || (isWindows && !options?.lifetimeCoupled)) return;
+    installLifetimeCleanup();
+    const outlivesSession =
+      options?.lifetimeCoupled === true || options?.ignoreAmbientSignal === true;
+    lifetimeState.spawns.set(this.child.pid, {
+      owner: outlivesSession ? undefined : spawnOwnerScope.getStore(),
+      terminate: () => {
+        this.aborted = true;
+        return this.stop();
+      },
+    });
+  }
+
+  private untrackLifetime(): void {
+    if (this.child.pid) lifetimeState.spawns.delete(this.child.pid);
   }
 
   attach(): void {
@@ -854,15 +949,36 @@ class SpawnRun {
     return current + Buffer.from(text).subarray(0, remaining).toString();
   }
 
+  private stop(): Promise<void> {
+    if (!this.closed) this.killPromise ??= this.killTree();
+    return this.killPromise ?? Promise.resolve();
+  }
+
   private async killTree(): Promise<void> {
-    const { child } = this;
-    if (!this.context.isWindows || !child.pid || child.pid <= 0) {
-      child.kill("SIGTERM");
-      this.escalationTimer = setTimeout(() => {
-        if (!this.closed) child.kill("SIGKILL");
-      }, 1000);
-      return;
+    const { pid } = this.child;
+    if (!pid) return;
+    await (this.context.isWindows ? this.killWindowsTree() : this.killGroup(pid));
+    this.untrackLifetime();
+  }
+
+  private signalGroup(pid: number, signal: NodeJS.Signals): void {
+    if (!signalProcessGroup(pid, signal) && !this.closed) this.child.kill(signal);
+  }
+
+  private async killGroup(pid: number): Promise<void> {
+    this.signalGroup(pid, "SIGTERM");
+    const escalateAt = performance.now() + TERMINATION_GRACE_MS;
+    while (signalProcessGroup(pid, 0) || !this.closed) {
+      if (performance.now() >= escalateAt) {
+        this.signalGroup(pid, "SIGKILL");
+        return;
+      }
+      await delay(GROUP_POLL_MS);
     }
+  }
+
+  private async killWindowsTree(): Promise<void> {
+    const { child } = this;
     const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
     try {
       await new Promise<void>((done) => {
@@ -886,25 +1002,16 @@ class SpawnRun {
 
   private readonly onAbort = (): void => {
     this.aborted = true;
-    if (!this.killed && !this.child.killed) {
-      this.killed = true;
-      void this.killTree();
-    }
+    void this.stop();
   };
 
   private stopForOutputLimit(): void {
-    if (this.outputTruncated && !this.killed && !this.child.killed) {
-      this.killed = true;
-      this.killPromise = this.killTree();
-    }
+    if (this.outputTruncated) void this.stop();
   }
 
   private readonly onTimeout = (): void => {
     this.timedOut = true;
-    if (!this.killed && !this.child.killed) {
-      this.killed = true;
-      this.killPromise = this.killTree();
-    }
+    void this.stop();
   };
 
   private finishResourceUsage(): SpawnResourceUsage | undefined {
@@ -959,7 +1066,7 @@ class SpawnRun {
     this.closed = true;
     clearTimeout(this.timeoutId);
     this.context.abortSignal?.removeEventListener("abort", this.onAbort);
-    if (this.child.pid) lifetimeState.pids.delete(this.child.pid);
+    if (!this.killPromise) this.untrackLifetime();
     void this.finalize(code, signal);
   };
 
@@ -1035,7 +1142,6 @@ class SpawnRun {
   private async finalize(code: number | null, signal: NodeJS.Signals | null): Promise<void> {
     await this.killPromise;
     if (this.resolved) return;
-    if (this.escalationTimer) clearTimeout(this.escalationTimer);
     this.resolved = true;
     await this.waitForPipeIdle();
     const resourceUsage = this.finishResourceUsage();
@@ -1064,8 +1170,7 @@ class SpawnRun {
     this.closed = true;
     clearTimeout(this.timeoutId);
     this.context.abortSignal?.removeEventListener("abort", this.onAbort);
-    if (this.escalationTimer) clearTimeout(this.escalationTimer);
-    if (this.child.pid) lifetimeState.pids.delete(this.child.pid);
+    if (!this.killPromise) this.untrackLifetime();
     const resourceUsage = this.finishResourceUsage();
     const failure = this.errorFailureKind();
     const finish = (spawnFailure: SpawnFailureError): void => {
@@ -1102,9 +1207,21 @@ export async function safeSpawnAsync(
   args: string[],
   options?: SafeSpawnOptions,
 ): Promise<SpawnResult> {
+  if (isProjectExecutionAllowed()) return spawnToResult(command, args, options);
+  if (!options?.withoutProjectTrust) return untrustedSpawnResult(command);
+  const outside = await resolveOutsideSpawn(command, options);
+  if (outside) return spawnToResult(outside.command, args, outside.options);
+  return classifiedSpawnFailureResult(synthesizeEnoentError(command), command, options.cwd);
+}
+
+async function spawnToResult(
+  command: string,
+  args: string[],
+  options?: SafeSpawnOptions,
+): Promise<SpawnResult> {
   const timeout = effectiveSpawnTimeout(options);
   const abortSignal =
-    options?.signal ?? (options?.ignoreAmbientSignal ? undefined : ambientAbortSignal);
+    options?.signal ?? (options?.ignoreAmbientSignal ? undefined : getAmbientAbortSignal());
 
   const early = preStartFailure(abortSignal, timeout);
   if (early) return early;
@@ -1114,6 +1231,10 @@ export async function safeSpawnAsync(
     : posixSpawnLaunch(command, args, options);
   const abortedDuringPlan = preStartFailure(abortSignal, timeout);
   if (abortedDuringPlan) return abortedDuringPlan;
+  if (!options?.withoutProjectTrust && !isProjectExecutionAllowed()) {
+    return untrustedSpawnResult(command);
+  }
+
   if (plan instanceof Error) return classifiedSpawnFailureResult(plan, command, options?.cwd);
 
   return new Promise((resolve) => {
@@ -1124,6 +1245,7 @@ export async function safeSpawnAsync(
         env: spawnEnv,
         windowsHide: true,
         shell: false,
+        detached: !isWindows,
         windowsVerbatimArguments: plan.verbatimArguments,
       });
     } catch (err) {

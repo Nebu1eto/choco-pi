@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import pidusage from "pidusage";
 import { spawnCollectStdout } from "./child-unref.ts";
+import { isProjectExecutionAllowed } from "./project-trust.ts";
 
 type StartSpawnUsageSamplerResultContract = { stop: () => SpawnUsageSummary | null };
 
@@ -156,6 +157,7 @@ export async function sampleProcesses(pids: number[]): Promise<Map<number, Proce
   if (runningOnWindows()) {
     return sampleProcessesWindows(valid);
   }
+  if (!isProjectExecutionAllowed()) return result;
 
   try {
     const stats = await pidusage(valid);

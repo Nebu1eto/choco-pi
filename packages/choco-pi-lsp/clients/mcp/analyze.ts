@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CacheManager, MCP_TURN_STATE_OWNER_ID } from "../cache-manager.ts";
+import { CacheManager, MCP_TURN_SESSION_ID } from "../cache-manager.ts";
 import {
   CASCADE_GRAPH_KINDS,
   dispatchLintWithResult,
@@ -303,8 +303,7 @@ async function registerAnalyzedRange(
       { start: 1, end: lineCount },
       true,
       cwd,
-      ownerId ?? MCP_TURN_STATE_OWNER_ID,
-      "mcp",
+      ownerId ?? MCP_TURN_SESSION_ID,
     );
   } catch {}
 }

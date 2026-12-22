@@ -10,7 +10,10 @@ import { FormatService, type FormatSummary } from "../clients/format-service.ts"
 import { RuffClient } from "../clients/ruff-client.ts";
 import { handleAgentEnd, type AgentEndFormatSummary } from "../clients/runtime-agent-end.ts";
 import { RuntimeCoordinator, type DeferredMutationKind } from "../clients/runtime-coordinator.ts";
-import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
+import { runWithAmbientAbortSignal } from "../clients/safe-spawn.ts";
+import { setProjectTrustState } from "../clients/project-trust.ts";
+
+setProjectTrustState("trusted");
 
 type FormatOutcome = "changed" | "unchanged" | "failed";
 
@@ -126,7 +129,6 @@ async function withHarness(body: (harness: Harness) => Promise<void>): Promise<v
   try {
     await body(harness);
   } finally {
-    setAmbientAbortSignal(undefined);
     await rm(cwd, { recursive: true, force: true });
   }
 }
@@ -292,8 +294,7 @@ test("agent_end requeues every pending mutation when the turn is aborted", async
     harness.queue("a.ts", "format");
     const controller = new AbortController();
     controller.abort();
-    setAmbientAbortSignal(controller.signal);
-    const summary = await harness.run();
+    const summary = await runWithAmbientAbortSignal(controller.signal, () => harness.run());
     assert.equal(relativeSummary(summary, harness.cwd).formatted, 0);
     assert.equal(harness.runtime.pendingDeferredMutationCount, 1);
     const [pending] = harness.runtime.consumeDeferredFormatFiles();
