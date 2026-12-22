@@ -28,7 +28,7 @@
 | `/sessions`, `/session-new`                       | 프로젝트 대화 목록 보기 또는 독립된 새 대화 시작                         |
 | `/session-read`, `/session-send`, `/session-wait` | 다른 대화의 내용 읽기, 지시 보내기, 완료 대기                            |
 | `/goal [objective]`                               | 지속형 goal 생성, 확인, 관리                                             |
-| `/hooks`, `/add-dir`                              | 훅 살펴보기 또는 작업 디렉터리 추가                                      |
+| `/hooks [trust\|untrust]`, `/add-dir`             | 훅 살펴보기, 프로젝트 훅 허용·차단, 작업 디렉터리 추가                   |
 | `/mcp`                                            | MCP 서버 확인, 로그인·로그아웃, 재연결, 노출 방식 변경                   |
 | `/search`                                         | 저장된 검색 결과 보기 (검색 우선순위 설정은 `/pref` → Tools)             |
 | `/lsp`                                            | LSP 사용 켜기·끄기 또는 상태 표시                                        |

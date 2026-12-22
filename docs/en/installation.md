@@ -12,8 +12,8 @@ This page covers what choco-pi needs, the two ways to install it, and how to upd
 
 Each [installation method](#installation) has further requirements:
 
-- **Standalone `choco-pi` command**: macOS on arm64 or x64, or Linux with glibc on x64 or arm64; `tar`; `curl` or `wget`; and a SHA-256 tool (`shasum`, `sha256sum`, or `openssl`). The installer uses Node.js 24 or later and pnpm `12.21.0` when they are on `PATH`, and otherwise downloads pinned copies. Windows and musl-based Linux, such as Alpine, are not supported; on Windows, use WSL2 with a glibc distribution.
-- **Profile installed into Pi**: Node.js 24 or later, exactly pnpm `12.21.0`, and Pi `1.11.0` or a later `1.11.x` release (`>=1.11.0 <1.12.0`), which matches this checkout's `~1.11.0` SDK range. [Development environment](development.md#development-environment) shows how to install the pinned Node.js and pnpm, with or without mise.
+- **Standalone `choco-pi` command**: macOS on arm64 or x64, or Linux with glibc on x64 or arm64; `tar`; `curl` or `wget`; and a SHA-256 tool (`shasum`, `sha256sum`, or `openssl`). The installer uses Node.js 24 or later and pnpm `12.30.1` when they are on `PATH`, and otherwise downloads pinned copies. Windows and musl-based Linux, such as Alpine, are not supported; on Windows, use WSL2 with a glibc distribution.
+- **Profile installed into Pi**: Node.js 24 or later, exactly pnpm `12.30.1`, and Pi `1.11.0` or a later `1.11.x` release (`>=1.11.0 <1.12.0`), which matches this checkout's `~1.11.0` SDK range. [Development environment](development.md#development-environment) shows how to install the pinned Node.js and pnpm, with or without mise.
 
 ## Installation
 
@@ -38,7 +38,7 @@ choco-pi
 The installer clones its own copy of the repository into `~/.choco-pi/app`, so you need the first clone only to run the script. The installer:
 
 - Uses Node.js 24 or later from `PATH`. If there is none, it downloads the pinned Node.js into `~/.choco-pi/runtime/node` and checks its SHA-256 against `scripts/standalone/runtime-pins.txt` before extracting it.
-- Uses pnpm from `PATH` only when it is exactly `12.21.0`. Otherwise, on macOS or glibc Linux on arm64 or x64, it downloads the native pnpm binary from `@pnpm/exe.<platform>`, checks it against the pinned integrity hash, and stores it as `~/.choco-pi/runtime/pnpm/pnpm`; pnpm never runs through Node.js. On other platforms, put pnpm `12.21.0` on `PATH` first.
+- Uses pnpm from `PATH` only when it is exactly `12.30.1`. Otherwise, on macOS or glibc Linux on arm64 or x64, it downloads the native pnpm binary from `@pnpm/exe.<platform>`, checks it against the pinned integrity hash, and stores it as `~/.choco-pi/runtime/pnpm/pnpm`; pnpm never runs through Node.js. On other platforms, put pnpm `12.30.1` on `PATH` first.
 - Keeps all pnpm data in `pnpm-store`, `pnpm-cache`, `pnpm-state`, and `pnpm-home` under `~/.choco-pi/runtime`. It sets `PNPM_HOME` for pnpm, so pnpm writes nothing to `~/Library/pnpm` or the XDG directories.
 - Installs the production dependencies from the lockfile, installs the profile into `~/.choco-pi/agent`, and records what it created in `~/.choco-pi/install.json`.
 - Links `~/.local/bin/choco-pi` to the launcher. If that directory is not on `PATH`, it prints the `export PATH=...` line to add to your shell configuration.
@@ -57,6 +57,8 @@ It never uses `sudo` or a global npm install. If Git is missing, it prints how t
 `sh install.sh --help` also lists the mirror variables `CHOCO_PI_NODE_MIRROR`, `CHOCO_PI_NPM_REGISTRY`, and `CHOCO_PI_BUN_MIRROR`. Downloads from a mirror are still checked against the pins.
 
 The launcher finds its install home from its own path, so you do not need to set `CHOCO_PI_HOME`; if you do set it, your value takes precedence. When `choco-pi` opens, run `/login`: the standalone command does not use `pi`'s login.
+
+The first start compiles the extensions and stores the result inside `~/.choco-pi/app`. Later starts reuse it, even after the system temporary folder has been emptied, and `self uninstall` removes it with the app.
 
 #### First-run settings
 
@@ -161,7 +163,7 @@ npm run install:profile
 pi
 ```
 
-`mise install` installs the Node.js and pnpm versions that `mise.toml` pins, and `pnpm --version` must then print `12.21.0`. To set them up without mise, see [Development environment](development.md#development-environment).
+`mise install` installs the Node.js and pnpm versions that `mise.toml` pins, and `pnpm --version` must then print `12.30.1`. To set them up without mise, see [Development environment](development.md#development-environment).
 
 The checkout ships no `.pi/settings.json`; the installer reads the profile policy from `~/.pi/agent/settings.json`. On a new machine, where that file is missing or lists no bundled packages, the installer writes the bundled package list and the built-in policy itself. Afterward, add any other keys you want from [Example global settings](configuration.md#example-global-settings).
 
@@ -186,7 +188,7 @@ Pi's `cli.js` launcher turns on Node's compile cache. If you are diagnosing unus
 
 When Pi opens, run `/login` and select a provider. The installation scripts do not authenticate, open a login flow, or copy credentials into the repository.
 
-The repository is one pnpm workspace: `pnpm install --frozen-lockfile` installs the root and all 18 packages under `packages/` from the single root `pnpm-lock.yaml`. Dependency build scripts never run, because `pnpm-workspace.yaml` sets each one to `false` under `allowBuilds`.
+The repository is one pnpm workspace: `pnpm install --frozen-lockfile` installs the root and all 20 packages under `packages/` from the single root `pnpm-lock.yaml`. Dependency build scripts never run, because `pnpm-workspace.yaml` sets each one to `false` under `allowBuilds`.
 
 A checkout installed before the profile moved from `.pi/` to `profile/` and `packages/` upgrades in place: after pulling, rerun `pnpm install --frozen-lockfile` and `npm run install:profile`. The profile installer rewrites this checkout's old paths in your settings without changing their order, keeps your own entries, and relinks the profile files. A profile file you replaced yourself still needs `--backup`. Git leaves the old, ignored `node_modules` directories under `.pi/` in place; delete them once the new install works.
 

@@ -51,7 +51,8 @@ definitions. Without the contract, every default below is unchanged.
 
 When the Pi child exits, the adapter gives pending editor updates at most 100 ms
 to drain and then settles the active prompt, so an unresponsive client cannot
-leave the turn hanging.
+leave the turn hanging. The next prompt resumes the stored session in a new Pi
+child, whether the old one was closed as idle or crashed.
 
 ## Command reference
 
@@ -81,13 +82,13 @@ described in the setup guide.
 Set these in the agent's environment (the `env` block of Zed's agent entry) or
 in the shell that starts the adapter.
 
-| Variable                         | Default                 | Effect                                                                                                              |
-| -------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `PI_ACP_PI_COMMAND`              | `pi` resolved on `PATH` | Executable path of the Pi CLI to spawn in RPC mode. In standalone mode the default is `CHOCO_PI_LAUNCHER`.          |
-| `PI_ACP_ENABLE_EMBEDDED_CONTEXT` | unset (disabled)        | Exactly `true` advertises the ACP embedded-context capability; otherwise resource blocks are discarded. See below.  |
-| `PI_ACP_MAX_LIVE_SESSIONS`       | `8`                     | Live Pi children retained per adapter connection, 1 through 32; the least recently used beyond the bound is closed. |
-| `PI_ACP_SESSION_IDLE_MS`         | `600000` (10 minutes)   | Idle timeout before an otherwise idle Pi child is reaped, clamped to 60,000 through 7,200,000 ms.                   |
-| `PI_ACP_REAL_PI`                 | unset                   | Test-only: `1` opts the package test suite into tests that spawn a real Pi process.                                 |
+| Variable                         | Default                 | Effect                                                                                                                                                                                                   |
+| -------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PI_ACP_PI_COMMAND`              | `pi` resolved on `PATH` | Executable path of the Pi CLI to spawn in RPC mode. In standalone mode the default is `CHOCO_PI_LAUNCHER`.                                                                                               |
+| `PI_ACP_ENABLE_EMBEDDED_CONTEXT` | unset (disabled)        | Exactly `true` advertises the ACP embedded-context capability; otherwise resource blocks are discarded. See below.                                                                                       |
+| `PI_ACP_MAX_LIVE_SESSIONS`       | `8`                     | Live Pi children retained per adapter connection, 1 through 32; beyond the bound the least recently opened idle one is closed. Busy sessions are never closed, so the bound can be exceeded for a while. |
+| `PI_ACP_SESSION_IDLE_MS`         | `600000` (10 minutes)   | Time without a prompt, an agent run, or a live subagent or background shell before a Pi child is closed, clamped to 60,000 through 7,200,000 ms.                                                         |
+| `PI_ACP_REAL_PI`                 | unset                   | Test-only: `1` opts the package test suite into tests that spawn a real Pi process.                                                                                                                      |
 
 ## Embedded editor context
 
@@ -130,12 +131,10 @@ Run the package suite from the repository root:
 pnpm --dir packages/choco-pi-acp test
 ```
 
-Real-Pi tests are skipped by default. Opt in only when a working `pi`
-executable and disposable test environment are available:
-
-```sh
-PI_ACP_REAL_PI=1 pnpm --dir packages/choco-pi-acp test
-```
+Real-Pi tests are skipped by default. They need a working `pi` executable and a
+disposable profile with choco-pi installed, which the test runner would replace
+with an empty one. The [verification map](../../docs/verification-map.md#acp-real-pi-suites)
+shows how to run them.
 
 The repository-wide gates also cover this package:
 

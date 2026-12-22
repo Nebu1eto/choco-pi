@@ -21,9 +21,11 @@ A subagent follows the main session's decision inside the project, its Git workt
 
 ## Cancellation and file watching
 
-Esc cancels the hooks of the running turn. A cancelled or timed-out command hook has its whole process group stopped with `SIGTERM`, then `SIGKILL` after two seconds. A tool call whose `PreToolUse` hooks were cancelled does not run. Tool-result hooks for an already interrupted call still run, for at most five seconds.
+Esc cancels the hooks of the running turn. A cancelled or timed-out command hook has its whole process group stopped with `SIGTERM`, then `SIGKILL` after two seconds. A tool call whose `PreToolUse` hooks were cancelled does not run. Tool-result hooks for an already interrupted call still run, for at most five seconds. Esc does not cancel asynchronous hooks (`async` or `asyncRewake`); they are cancelled when the session ends.
 
 When Pi ends, hooks that are still running or were just stopped are killed at once with everything in their process group. A process that a normally finished hook left in the background, with its output redirected, is left alone and can outlive Pi.
+
+On macOS and Linux, command hooks run without a controlling terminal, so `/dev/tty` does not work in them. Return `terminalSequence` output to send a sequence to the terminal.
 
 On macOS and Windows the project is watched recursively. On Linux only the project folder itself, its settings folders and their `skills` trees, and the folders of paths returned in `watchPaths` are watched, so a `FileChanged` matcher there names files relative to the project folder.
 

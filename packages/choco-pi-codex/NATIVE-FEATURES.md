@@ -108,7 +108,8 @@ Protocol/config regressions run in the baseline suite. The opt-in suite below
 uses a fresh Pi SDK host with production provider/input/Code Mode components,
 synthetic delayed work, temporary state, and an existing unexpired credential.
 It requires an already installed Code Mode host and never installs or refreshes
-credentials:
+credentials. Run it with `node --test`, because `pnpm test` gives each file an empty
+profile without that credential:
 
 ```sh
 CHOCO_PI_NATIVE_LIVE=1 node --test packages/choco-pi-codex/tests/native-features.e2e.ts

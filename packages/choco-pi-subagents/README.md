@@ -123,6 +123,28 @@ counts as shown only once a live session displays it, so a session that ends
 first leaves it for the next one. Project agent definitions in
 `.pi/agents/*.md` are unchanged.
 
+## Worktree isolation
+
+With `isolation: "worktree"`, a subagent works in a Git worktree created in the
+system temporary folder as `pi-agent-<id>-<suffix>`. When the run ends:
+
+- without changes, the worktree is removed;
+- with changes, they are committed as `pi-agent: <description>` on the branch
+  `pi-agent-<id>`, and the worktree is removed. The commit is unsigned and made
+  with `--no-verify`;
+- if saving fails, or removing the worktree would lose work (for example a nested
+  repository created there), the worktree is kept, and the result and the
+  completion notification give its path and the Git error;
+- if the run was cancelled, the worktree is kept with nothing committed.
+
+A kept worktree is never removed automatically. Commit or copy what you need soon,
+because the operating system may clean its temporary folder, then run
+`git worktree remove --force <path>`.
+
+Background shells that a subagent started keep running after it stops. They end
+when its record is removed, about ten minutes after it finished, or when the
+session ends.
+
 ## Scheduling and daylight saving time
 
 Cron jobs run in the host's local time zone (croner 11). Around DST changes:
@@ -135,6 +157,9 @@ Cron jobs run in the host's local time zone (croner 11). Around DST changes:
 
 Interval (`5m`) and one-shot (`+10m`, ISO) schedules use elapsed time and are
 not affected. `tests/schedule-dst.test.ts` pins this behavior.
+
+Intervals, one-shot delays, `timeout_ms`, `idle_timeout_ms`, and workflow step
+timeouts can span months; `30d`, for example, runs every 30 days.
 
 ## Layout
 
@@ -153,15 +178,21 @@ There is no build step and no `dist/`. Pi loads `src/index.ts` through jiti.
 # typecheck against the @earendil-works 1.0.4 types in the repo root
 cd packages/choco-pi-subagents && ../../node_modules/.bin/tsrs --noEmit
 
+# back to the repository root for the commands below
+cd ../..
+
 # focused transcript/editor takeover regression
-node --experimental-strip-types --test tests/focus-mode.test.ts
+pnpm test packages/choco-pi-subagents/tests/focus-mode.test.ts
 
 # the repository's regression test for the fixed role system
-node --test tests/subagent-config.test.ts
+pnpm test tests/subagent-config.test.ts
 
 # opt-in real Pi 1.0.4 check of durable revival (scripted faux model, no credit spent)
-node tests/e2e-revival/run.ts --scenario S1,S2,S3,S4,S5
+node packages/choco-pi-subagents/tests/e2e-revival/run.ts --scenario S1,S2,S3,S4,S5
 ```
+
+Run test files with `pnpm test <file>`, not `node --test <file>`: only the runner
+gives each file a temporary home and profile.
 
 Every source file is erasable-syntax-only and every relative import carries an
 explicit `.ts` extension, so `node` can load any module directly without a

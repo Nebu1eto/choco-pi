@@ -12,10 +12,10 @@ These guides explain how to install, configure, and use choco-pi. For an overvie
 - [Features](features.md): what each group of features does.
 - [Common commands](commands.md): the main slash commands and what they do.
 - [Installed packages](packages.md): the bundled packages and what each provides.
-- [Configuration and customization](configuration.md): profile files, global settings, advisor settings, built-in extensions, and MCP configuration.
+- [Configuration and customization](configuration.md): profile files, global settings, advisor settings, hooks and project trust, automatic code checks, built-in extensions, and MCP configuration.
 - [Use choco-pi in Zed](zed-setup.md): running choco-pi as a Zed ACP agent from a checkout or a standalone install.
 - [Web search](web-search.md): `web_search` routing, backends, privacy, and billing.
-- [Development](development.md): the pinned toolchain and the verification gates.
+- [Development](development.md): the pinned toolchain, the verification gates, and the pinned code-check tools.
 
 ## Project records (English only)
 

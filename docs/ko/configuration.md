@@ -2,7 +2,7 @@
 
 [English](../en/configuration.md)
 
-이 페이지는 choco-pi를 설정하는 파일을 정리하고, 완성된 전역 `settings.json` 예시와 함께 choco-pi 확장 설정, advisor, Pi 내장 확장, MCP 서버 설정을 설명합니다. 독립 실행형 설치에서는 `~/.pi/agent` 아래의 경로가 모두 `~/.choco-pi/agent` 아래에 있습니다([자세히](installation.md#pi와의-분리)).
+이 페이지는 choco-pi를 설정하는 파일을 정리하고, 완성된 전역 `settings.json` 예시와 함께 choco-pi 확장 설정, advisor, 훅과 프로젝트 신뢰, 자동 코드 검사, Pi 내장 확장, MCP 서버 설정을 설명합니다. 독립 실행형 설치에서는 `~/.pi/agent` 아래의 경로가 모두 `~/.choco-pi/agent` 아래에 있습니다([자세히](installation.md#pi와의-분리)).
 
 | 파일 또는 디렉터리                                                                                                                                | 용도                                                                                                                        |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -31,7 +31,7 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
 
 이 파일에 번들 패키지가 하나도 없으면 설치 프로그램은 `scripts/install-profile.ts`에 정의된 프로필 기본값에서 시작합니다. 이 기본값에는 모델별 thinking 수준(`modelThinkingLevels`)이 들어 있고, Pi에 프로필을 설치할 때는 관리자가 쓰는 모델 범위(`enabledModels`)도 들어갑니다. 독립 실행형 `choco-pi self setup`은 `enabledModels` 범위를 기록하지 않습니다([이유](installation.md#첫-실행-설정)). 처음 설치할 때도 이미 설정해 둔 `enabledModels`는 유지하며, 기본 thinking 수준은 사용자 항목이 우선하도록 합칩니다. 설치 프로그램은 실행할 때마다 다음과 같이 처리합니다.
 
-- `packages`, `skills`, `prompts`를 체크아웃 절대 경로로 기록하고, `extensions`에는 [내장 확장 정책](#내장-확장)도 넣습니다. 사용자가 추가한 항목은 choco-pi 항목 뒤에 남지만, 번들 패키지로 대체된 패키지는 제거됩니다.
+- `packages`, `skills`, `prompts`를 체크아웃 절대 경로로 기록하고, `extensions`에는 [내장 확장 정책](#내장-확장)도 넣습니다. 사용자가 추가한 항목은 choco-pi 항목 뒤에 남지만, 번들 패키지로 대체된 패키지는 제거됩니다. `{ "source": "/path/to/package", "skills": [] }`처럼 객체로 쓴 항목은 번들 패키지라도 필터를 그대로 유지합니다.
 - `theme`, `tuiMode`, `fullscreenExitOutput`, `fuzzyFileMentions`, `compaction`, `modelThinkingLevels`는 전역 파일에 설정된 값을 그대로 둡니다. 값을 바꾸려면 전역 파일을 고치거나 `/preferences`를 쓰세요.
 - 그 밖의 키는 건드리지 않습니다. 직접 쓰거나 `/preferences`로 설정하세요.
 
@@ -106,7 +106,7 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
     "anthropic/claude-fable-5-2": "high",
     "anthropic/claude-mythos-5-2": "high",
     "synthetic/hf:moonshotai/Kimi-K3.1-Pro": "high",
-    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017": "high"
+    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": "high"
   },
   "compaction": {
     "enabled": true,
@@ -133,7 +133,7 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
     "openai-codex/gpt-5.6-sol",
     "openai-codex/gpt-6-luna",
     "synthetic/hf:moonshotai/Kimi-K3.1-Pro",
-    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "synthetic/hf:zai-org/GLM-5.3",
     "synthetic/hf:zai-org/GLM-5.3-Flash",
     "xai/grok-4.6",
@@ -171,7 +171,7 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
 | `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `enabledModels`                                                        | 사용자                     | 시작할 때 쓸 모델과 thinking 수준입니다. `enabledModels`는 모델을 차례로 전환할 때 고를 수 있는 대상을 제한합니다.                                                                                                                                                                                                                                                       |
 | `cacheWarming`, `transport`, `httpIdleTimeoutMs`, `quietStartup`, `markdown`, `terminal`                                          | 사용자                     | Pi 런타임 설정입니다. `cacheWarming`은 전역 파일에서만 읽으며, `off`, `streaming`, `idle`(기본값) 중 하나를 씁니다.                                                                                                                                                                                                                                                      |
 | `agentLanguage`, `agentStyle`, `agentPersona`, `agentOnUsageLimit`, `sessionAutoName`, `sessionAutoNameModel`, `promptSuggestion` | 사용자 또는 `/preferences` | choco-pi는 이 키들을 전역 파일에서만 읽습니다. `agentStyle`에는 `balanced`(기본값), `concise`, `explanatory`, 또는 `~/.pi/agent/agent-styles/`에 둔 스타일 파일 이름을 씁니다. 기본값은 `agentPersona`가 `pessimistic`, `agentOnUsageLimit`이 `none`(`fallback`, `auto-resume`도 가능), `sessionAutoNameModel`이 `openai/gpt-6-luna`, `promptSuggestion`이 `true`입니다. |
-| `hooks`                                                                                                                           | 사용자                     | Claude Code 훅 형식입니다. choco-pi-hooks는 `.claude`, `.agents` 설정 파일의 훅도 읽습니다. 자세한 내용은 이 패키지의 [README](../../packages/choco-pi-hooks/README.md)를 참고하세요.                                                                                                                                                                                    |
+| `hooks`                                                                                                                           | 사용자                     | Claude Code 훅 형식입니다. choco-pi-hooks는 `.claude`, `.agents` 설정 파일의 훅도 읽습니다. 자세한 내용은 이 패키지의 [README](../../packages/choco-pi-hooks/README.md)를 참고하세요. 프로젝트에 들어 있는 훅은 승인이 필요합니다([훅과 프로젝트 신뢰](#훅과-프로젝트-신뢰)).                                                                                            |
 
 ## choco-pi 확장 설정
 
@@ -210,7 +210,64 @@ advisor는 전역 설정의 `chocoPi.advisor`를 읽습니다.
 }
 ```
 
-`effort`에는 `off`부터 `max`까지의 값을 쓸 수 있고, `maxUses`는 1 이상이어야 합니다. 이 섹션이 없으면 advisor는 꺼져 있습니다. 기본값과 제한은 [advisor README](../../packages/choco-pi-advisor/README.md)에 있습니다.
+`effort`에는 `off`부터 `max`까지의 값을 쓸 수 있고, `maxUses`는 1 이상이어야 합니다. `maxUses`는 사용자 메시지마다 advisor를 호출할 수 있는 횟수입니다. Code Mode 스크립트에서 호출한 것도 세며, 세션의 현재 분기에서 호출한 것만 셉니다. 이 섹션이 없으면 advisor는 꺼져 있습니다. 기본값과 제한은 [advisor README](../../packages/choco-pi-advisor/README.md)에 있습니다.
+
+## 훅과 프로젝트 신뢰
+
+훅은 사용자의 컴퓨터에서 명령을 실행합니다. 전역 설정 파일에 직접 등록한 훅은 승인이 필요 없습니다. 프로젝트의 `.claude`, `.agents`, `.pi` 폴더에 있는 `settings.json`이나 `settings.local.json`의 훅은 다음 중 하나에 해당할 때만 실행됩니다.
+
+- 프로젝트 폴더나 그 상위 폴더를 신뢰한다는 결정을 저장했습니다.
+- 이번 실행을 `choco-pi --approve`(Pi에 설치한 프로필은 `pi --approve`)로 시작했습니다.
+- 전역 `settings.json`의 `defaultProjectTrust`가 `"always"`입니다.
+- 이 프로세스에서 choco-pi가 물었을 때 훅을 허용했습니다.
+
+터미널에서는 세션을 시작할 때 한 번 묻습니다. `.claude` 설정만 있는 저장소도 마찬가지입니다. Pi 자체의 신뢰 질문에 **Trust (this session only)**로 답하면 Pi가 그 답을 저장하지 않으므로, 훅에 대한 질문이 한 번 더 나옵니다. 출력(print), JSON, RPC 모드(Zed가 쓰는 모드)에서는 묻지 않고 프로젝트 훅을 건너뛰며, 건너뛴 파일을 알림으로 알려 줍니다.
+
+`/hooks`는 훅 목록과 프로젝트 훅이 켜져 있는지를 보여 줍니다. `/hooks trust`와 `/hooks untrust`는 결정을 저장하고 실행 중인 세션에 바로 적용합니다. Pi는 프로젝트의 다른 `.pi` 리소스에도 같은 결정을 씁니다. `--no-approve`로 시작한 세션에서는 다시 시작할 때까지 프로젝트 훅이 꺼져 있습니다. 하위 폴더를 거부하면 그 폴더를 포함한 프로젝트를 신뢰하더라도 하위 폴더의 훅은 실행되지 않으며, 프로젝트의 Git worktree에서도 같습니다.
+
+훅을 작성할 때는 다음 제한에 유의하세요.
+
+- Esc를 누르면 실행 중인 턴의 훅과 그 훅이 시작한 프로세스가 취소됩니다. 비동기 훅(`async`, `asyncRewake`)은 취소되지 않습니다.
+- 훅이 출력을 다른 곳으로 돌려 백그라운드로 띄운 프로세스는 훅이 정상적으로 끝난 뒤에도 계속 실행되며, choco-pi를 종료해도 남습니다.
+- macOS와 Linux에서 명령 훅에는 터미널이 없으므로 `/dev/tty`를 쓸 수 없습니다.
+- `sub/config.json`처럼 폴더가 들어간 `FileChanged` matcher는 프로젝트 폴더를 기준으로 합니다. Linux에서는 프로젝트 폴더 자체, 그 설정 폴더, 직접 지정한 경로만 감시하므로, 파일 이름만 쓰면 하위 폴더의 파일과는 일치하지 않습니다.
+
+지원하는 이벤트와 정확한 신뢰 규칙은 [choco-pi-hooks README](../../packages/choco-pi-hooks/README.md)에 있습니다.
+
+## 자동 코드 검사
+
+choco-pi-lsp는 다음 검사와 관리 작업을 스스로 실행합니다. 파일을 바꾸거나 도구를 내려받는 작업도 있습니다.
+
+| 시점                        | 하는 일                                                                                                                                                                                            | 끄는 방법                                                              |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| 파일을 고칠 때마다          | 언어 서버, 린터, 구조 규칙으로 파일을 검사하고, 반드시 고쳐야 할 문제를 도구 결과에 덧붙입니다                                                                                                     | 언어 서버만 끄려면 `--no-lsp`, 모두 끄려면 `--no-lens`                 |
+| 턴이 끝날 때                | 고친 파일과 관련된 테스트를 백그라운드로 실행하고 실패를 에이전트에게 알립니다                                                                                                                     | `--no-tests`                                                           |
+| 에이전트가 작업을 마쳤을 때 | 고친 파일에 lint 자동 수정을 적용합니다. 새로 쓴 파일은 쓴 직후에 수정될 수도 있습니다                                                                                                             | `--no-autofix`                                                         |
+| 에이전트가 작업을 마쳤을 때 | 고친 파일의 서식을 정리합니다                                                                                                                                                                      | `--no-autoformat`                                                      |
+| 필요한 도구가 없을 때       | 린터, 포매터, 언어 서버를 내려받습니다                                                                                                                                                             | `CHOCO_PI_LSP_DISABLE_TOOL_INSTALL=1`                                  |
+| 세션을 시작할 때            | 프로젝트의 단어 색인을 만듭니다. 전체 시작에서는 프로젝트 언어의 기본 도구를 설치하고 TODO 주석을 찾으며, JavaScript·TypeScript 프로젝트에서는 export, 호출 관계, 보안 문제(Opengrep)도 검사합니다 | `CHOCO_PI_LSP_STARTUP_MODE=minimal`, Opengrep만 끄려면 `--no-opengrep` |
+| 전체 시작 30초 뒤           | 일주일 동안 확인하지 않은 설치 도구를 최대 하나 업데이트합니다                                                                                                                                     | `CHOCO_PI_LSP_DISABLE_TOOL_REFRESH=1`                                  |
+| 세션을 시작할 때            | 실행 중인 인스턴스를 기록하고, 비정상 종료된 인스턴스가 남긴 언어 서버를 종료합니다                                                                                                                | `CHOCO_PI_LSP_INSTANCE_REGISTRY=0`                                     |
+| 에이전트가 작업하는 동안    | 모델의 컨텍스트에 안내와 검사 결과를 추가합니다                                                                                                                                                    | `--no-lens-context`                                                    |
+
+`--no-lens`를 쓰거나 아래 설정 파일에서 `lens.enabled`를 `false`로 지정하면 세션 시작 검사, 도구 설치, 업데이트를 포함해 이 표의 작업이 하나도 시작되지 않습니다. `/lens-toggle`은 세션 중에 검사를 켜거나 끕니다. 이때 검사를 켜도 건너뛴 시작 작업은 실행되지 않습니다.
+
+프로세스의 첫 세션에서는 단어 색인만 만들고, `/new` 등으로 같은 프로세스에서 시작한 다음 세션부터 전체 시작을 합니다. 방식을 직접 정하려면 `CHOCO_PI_LSP_STARTUP_MODE`를 `full`, `quick`(단어 색인만), `minimal`(색인, 설치, 업데이트, 검사를 모두 하지 않음) 중 하나로 설정하세요. 출력(print) 모드에서는 이 변수를 설정하지 않는 한 이 작업을 하지 않습니다.
+
+플래그는 그 실행에만 적용됩니다. 계속 적용하려면 `~/.choco-pi-lsp/config.json`에 적으세요. 독립 실행형 명령도 이 파일을 읽습니다. 쓸 수 있는 섹션은 `lens`, `lsp`, `tests`, `autofix`, `format`, `opengrep`, `contextInjection`입니다.
+
+```json
+{
+  "autofix": { "enabled": false },
+  "format": { "enabled": false }
+}
+```
+
+`autofix`와 `format`은 프로젝트의 `.choco-pi-lsp.json`에서 프로젝트별로 정할 수도 있습니다.
+
+Pi가 신뢰하지 않는 프로젝트에서는 언어 서버를 시작하지 않고, 프로젝트의 린터, 포매터, 테스트를 실행하지 않으며, 아무것도 내려받지 않습니다. 텍스트만 읽는 검사는 그대로 실행됩니다.
+
+ShellCheck처럼 릴리스 파일로 내려받는 도구는 버전과 체크섬이 고정되어 있으며, 체크섬이 맞지 않는 파일은 설치하지 않습니다. npm, pip, gem 도구는 해당 레지스트리에서 받으며 대부분 버전이 고정되어 있지 않습니다.
 
 ## 내장 확장
 

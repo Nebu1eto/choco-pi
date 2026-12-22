@@ -10,7 +10,7 @@ From `~/Workspace/choco-pi-dev`:
 
 ```sh
 # Deterministic protocol regression tests
-node --test packages/choco-pi-codex/tests/responses-prototype.test.ts
+pnpm test packages/choco-pi-codex/tests/responses-prototype.test.ts
 
 # Opt-in real Pi host, scripted Responses transport; no network or credentials
 node --test packages/choco-pi-codex/tests/responses-prototype.e2e.ts

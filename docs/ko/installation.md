@@ -12,8 +12,8 @@
 
 [설치 방법](#설치)에 따라 추가로 필요한 것이 다릅니다.
 
-- **독립 실행형 `choco-pi` 명령**: arm64나 x64 macOS, 또는 x64나 arm64의 glibc 기반 Linux가 필요하고, `tar`, `curl`이나 `wget`, SHA-256 도구(`shasum`, `sha256sum`, `openssl` 중 하나)가 있어야 합니다. Node.js 24 이상과 pnpm `12.21.0`이 `PATH`에 있으면 그대로 쓰고, 없으면 설치 프로그램이 고정된 버전을 내려받습니다. Windows와 Alpine 같은 musl 기반 Linux는 지원하지 않습니다. Windows에서는 glibc 배포판을 설치한 WSL2를 쓰세요.
-- **Pi에 프로필 설치**: Node.js 24 이상, pnpm `12.21.0`(다른 버전은 쓸 수 없음), `1.11.0` 이상의 Pi `1.11.x`(`>=1.11.0 <1.12.0`)가 필요합니다. 이 범위는 이 체크아웃의 SDK 범위 `~1.11.0`과 같습니다. 고정된 Node.js와 pnpm을 mise로 설치하는 방법과 mise 없이 설치하는 방법은 [개발 환경](development.md#개발-환경)에 있습니다.
+- **독립 실행형 `choco-pi` 명령**: arm64나 x64 macOS, 또는 x64나 arm64의 glibc 기반 Linux가 필요하고, `tar`, `curl`이나 `wget`, SHA-256 도구(`shasum`, `sha256sum`, `openssl` 중 하나)가 있어야 합니다. Node.js 24 이상과 pnpm `12.30.1`이 `PATH`에 있으면 그대로 쓰고, 없으면 설치 프로그램이 고정된 버전을 내려받습니다. Windows와 Alpine 같은 musl 기반 Linux는 지원하지 않습니다. Windows에서는 glibc 배포판을 설치한 WSL2를 쓰세요.
+- **Pi에 프로필 설치**: Node.js 24 이상, pnpm `12.30.1`(다른 버전은 쓸 수 없음), `1.11.0` 이상의 Pi `1.11.x`(`>=1.11.0 <1.12.0`)가 필요합니다. 이 범위는 이 체크아웃의 SDK 범위 `~1.11.0`과 같습니다. 고정된 Node.js와 pnpm을 mise로 설치하는 방법과 mise 없이 설치하는 방법은 [개발 환경](development.md#개발-환경)에 있습니다.
 
 ## 설치
 
@@ -38,7 +38,7 @@ choco-pi
 설치 프로그램은 저장소를 `~/.choco-pi/app`에 따로 clone합니다. 그래서 처음 clone한 저장소는 스크립트를 실행하는 데만 쓰입니다. 설치 프로그램이 하는 일은 다음과 같습니다.
 
 - `PATH`에 Node.js 24 이상이 있으면 그것을 씁니다. 없으면 고정된 Node.js를 `~/.choco-pi/runtime/node`에 내려받고, 압축을 풀기 전에 SHA-256을 `scripts/standalone/runtime-pins.txt`의 값과 대조합니다.
-- `PATH`의 pnpm은 버전이 정확히 `12.21.0`일 때만 씁니다. 그렇지 않으면 arm64나 x64의 macOS 또는 glibc Linux에서 `@pnpm/exe.<platform>`의 pnpm 네이티브 바이너리를 내려받아 고정된 무결성 값과 대조한 뒤 `~/.choco-pi/runtime/pnpm/pnpm`으로 저장합니다. 이 pnpm은 Node.js를 거치지 않고 실행됩니다. 그 밖의 플랫폼에서는 먼저 pnpm `12.21.0`을 `PATH`에 두세요.
+- `PATH`의 pnpm은 버전이 정확히 `12.30.1`일 때만 씁니다. 그렇지 않으면 arm64나 x64의 macOS 또는 glibc Linux에서 `@pnpm/exe.<platform>`의 pnpm 네이티브 바이너리를 내려받아 고정된 무결성 값과 대조한 뒤 `~/.choco-pi/runtime/pnpm/pnpm`으로 저장합니다. 이 pnpm은 Node.js를 거치지 않고 실행됩니다. 그 밖의 플랫폼에서는 먼저 pnpm `12.30.1`을 `PATH`에 두세요.
 - pnpm 데이터는 모두 `~/.choco-pi/runtime` 아래의 `pnpm-store`, `pnpm-cache`, `pnpm-state`, `pnpm-home`에 둡니다. pnpm에 `PNPM_HOME`을 지정하므로 `~/Library/pnpm`이나 XDG 디렉터리에는 아무것도 쓰지 않습니다.
 - lockfile에 따라 프로덕션 의존성을 설치하고, 프로필을 `~/.choco-pi/agent`에 설치한 뒤, 만든 항목을 `~/.choco-pi/install.json`에 기록합니다.
 - `~/.local/bin/choco-pi`가 실행기를 가리키도록 링크를 만듭니다. 이 디렉터리가 `PATH`에 없으면 셸 설정에 추가할 `export PATH=...` 줄을 출력합니다.
@@ -57,6 +57,8 @@ choco-pi
 `sh install.sh --help`를 실행하면 미러 변수 `CHOCO_PI_NODE_MIRROR`, `CHOCO_PI_NPM_REGISTRY`, `CHOCO_PI_BUN_MIRROR`도 볼 수 있습니다. 미러에서 내려받은 파일도 고정값과 대조합니다.
 
 실행기는 자기 위치로 설치 홈을 찾으므로 `CHOCO_PI_HOME`을 따로 설정하지 않아도 됩니다. 설정하면 그 값이 우선합니다. `choco-pi`가 실행되면 `/login`으로 로그인하세요. 독립 실행형 명령은 `pi`의 로그인 정보를 쓰지 않습니다.
+
+처음 시작할 때 확장을 컴파일해 결과를 `~/.choco-pi/app` 안에 저장합니다. 이후에는 시스템 임시 폴더를 비워도 저장된 결과를 다시 쓰며, `self uninstall`을 실행하면 앱과 함께 지워집니다.
 
 #### 첫 실행 설정
 
@@ -157,7 +159,7 @@ npm run install:profile
 pi
 ```
 
-`mise install`로 `mise.toml`에 고정된 Node.js와 pnpm을 설치하고 나면, `pnpm --version`은 `12.21.0`을 출력해야 합니다. mise 없이 준비하려면 [개발 환경](development.md#개발-환경)을 참고하세요.
+`mise install`로 `mise.toml`에 고정된 Node.js와 pnpm을 설치하고 나면, `pnpm --version`은 `12.30.1`을 출력해야 합니다. mise 없이 준비하려면 [개발 환경](development.md#개발-환경)을 참고하세요.
 
 체크아웃에는 `.pi/settings.json`이 들어 있지 않으며, 설치 프로그램은 프로필 정책을 `~/.pi/agent/settings.json`에서 읽습니다. 새 컴퓨터처럼 이 파일이 없거나 번들 패키지가 하나도 등록되어 있지 않으면, 설치 프로그램이 번들 패키지 목록과 내장 확장 정책을 직접 기록합니다. 다른 키가 필요하면 설치한 뒤 [전역 설정 예시](configuration.md#전역-설정-예시)를 참고해 추가하세요.
 
@@ -182,7 +184,7 @@ Pi의 `cli.js` 실행기는 Node 컴파일 캐시를 켭니다. 원인을 알 �
 
 Pi가 실행되면 `/login`을 실행하고 공급자를 고르세요. 설치 스크립트는 인증을 진행하거나 로그인 화면을 열지 않으며, 인증 정보를 저장소에 복사하지도 않습니다.
 
-저장소 전체가 하나의 pnpm workspace입니다. `pnpm install --frozen-lockfile`은 루트에 하나뿐인 `pnpm-lock.yaml`로 루트와 `packages/` 아래 패키지 18개를 모두 설치합니다. `pnpm-workspace.yaml`의 `allowBuilds`가 빌드 스크립트가 있는 의존성을 모두 `false`로 지정하므로, 의존성의 빌드 스크립트는 실행되지 않습니다.
+저장소 전체가 하나의 pnpm workspace입니다. `pnpm install --frozen-lockfile`은 루트에 하나뿐인 `pnpm-lock.yaml`로 루트와 `packages/` 아래 패키지 20개를 모두 설치합니다. `pnpm-workspace.yaml`의 `allowBuilds`가 빌드 스크립트가 있는 의존성을 모두 `false`로 지정하므로, 의존성의 빌드 스크립트는 실행되지 않습니다.
 
 프로필이 `.pi/`에서 `profile/`과 `packages/`로 옮겨지기 전에 설치한 체크아웃도 그 자리에서 업그레이드할 수 있습니다. pull한 뒤 `pnpm install --frozen-lockfile`과 `npm run install:profile`을 다시 실행하세요. 프로필 설치 프로그램은 설정에 남아 있는 이 체크아웃의 예전 경로를 순서를 유지한 채 새 경로로 바꾸고, 사용자가 추가한 항목은 그대로 두며, 프로필 파일을 다시 연결합니다. 직접 교체한 프로필 파일이 있다면 여전히 `--backup`이 필요합니다. Git은 `.pi/` 아래에 무시되던 예전 `node_modules` 디렉터리를 지우지 않으므로, 새 설치가 제대로 동작하면 직접 지우세요.
 

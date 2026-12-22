@@ -10,19 +10,32 @@ Every root code change runs all four gates before completion (`AGENTS.md`):
 pnpm lint
 pnpm fmt:check
 pnpm typecheck
-env -u PI_ROOT_SESSION_ID -u PI_SCRATCH_DIR -u PI_SESSION_ID -u PI_CODING_AGENT -u PI_MANAGED_INSTALL_ROOT pnpm test
+pnpm test
 ```
 
-Run `pnpm test` with that prefix whenever the shell was started by Pi, which is the case for every agent tool call. A Pi session exports those five variables to the commands it runs. `packages/choco-pi-subagents/tests/scratch-lineage.test.ts` starts child sessions from its own fixture session and expects their system prompt to name the fixture's scratch directory. The runner builds that line with `scratchPromptLine`, which takes the lineage root from an inherited `PI_ROOT_SESSION_ID` before anything else (`profile/extensions/lib/scratch-path.ts`), so under a Pi session the child names the outer session's directory and the test fails. The other variables are unset for the same reason: they describe the outer session, not the one under test.
+Run them with the toolchain that `mise.toml` pins, Node.js 26.15.1 and pnpm 12.30.1 ([Development environment](en/development.md#development-environment)).
 
-`pnpm test` leaves out the tests of the formal-verify scripts in `tests/formal/`. They start Java and TLC and take longer than any other test file, and only a change to `formal/`, `profile/skills/formal-verify/` or `tests/formal/` can break them. For such a change run `pnpm test --formal`, which is `pnpm test` plus those files. A run without the flag ends with a line saying they were not run.
+`pnpm test` runs two groups one after the other and prints whether each passed; a failure in either fails the run:
 
-`pnpm fmt:check` covers Markdown too. To run one test file while working, bound it (see [Hazards](#hazards)):
+- the `node:test` files in `tests/`, `packages/*/tests/`, and `packages/choco-pi-computer-use/e2e/` (these check the harness and need no desktop, browser, or permission);
+- the Vitest files of `packages/choco-pi-provider-synthetic`.
+
+The runner gives each test file a temporary `HOME` with a neutral Git identity, a temporary choco-pi profile, and an environment without the session variables that Pi exports, such as `PI_ROOT_SESSION_ID`. The result therefore does not depend on whether Pi started the shell, and nothing is written to your own profile.
+
+A run without file names ends by naming what it left out:
+
+- The tests of the formal-verify scripts in `tests/formal/`. They start Java and TLC and take longer than any other test file, and only a change to `formal/`, `profile/skills/formal-verify/` or `tests/formal/` can break them. For such a change run `pnpm test --formal`, which is `pnpm test` plus those files.
+- The checks of the Synthetic model list against the live service. `SYNTHETIC_LIVE=1 pnpm test` adds them; run it after a change to the offline model list.
+
+`tests/standalone-settings-seed.test.ts` starts the launcher with a shared compile cache. After a change to the launcher or the setup, run it once with `CHOCO_PI_TEST_COLD=1`, which does the full cold start.
+
+`pnpm fmt:check` covers Markdown too. To run single files while working, name them, and bound the run (see [Hazards](#hazards)):
 
 ```sh
-env -u PI_ROOT_SESSION_ID -u PI_SCRATCH_DIR -u PI_SESSION_ID -u PI_CODING_AGENT -u PI_MANAGED_INSTALL_ROOT \
-  NODE_OPTIONS=--max-old-space-size=512 node --test --test-timeout=60000 tests/<file>.test.ts
+NODE_OPTIONS=--max-old-space-size=512 pnpm test --test-timeout=60000 tests/<file>.test.ts
 ```
+
+Paths and quoted globs work for both groups. Do not run `node --test <file>` directly: it skips the temporary home and profile, so the test can read and change your own.
 
 ## By area
 
@@ -45,7 +58,7 @@ Extension-host and TUI checks use a separate Pi process that cannot touch your o
 
 1. **Scratch directories.** Make a scratch `HOME`, a scratch agent directory for `PI_CODING_AGENT_DIR`, a scratch `TMPDIR`, and a small Git repository to use as the working directory. In the agent directory, a `settings.json` with `"tuiMode": "fullscreen"` gives the fullscreen interface the diff pane needs, and `"lastChangelogVersion"` set to the Pi version marks that version as already seen, so Pi neither treats the start as a new install nor shows its changelog.
 2. **A scripted model.** Write an extension that registers a provider with `pi.registerProvider` whose `streamSimple` comes from `createFauxCore` in `@earendil-works/pi-ai`, and answer each turn with scripted assistant messages and tool calls. `packages/choco-pi-subagents/tests/e2e-revival/faux-extension.ts` is a committed example. Nothing leaves the machine and nothing is billed.
-3. **Explicit extensions.** Start Pi with `-ne` (no discovered or built-in extensions) and load only what the check needs with `-e <path>`: the scripted model and the worktree's own extension or package entry files. Add `-ns`, `-np`, and `-nc` to drop skills, prompt templates, and `AGENTS.md` files when the check does not need them, `--offline` to skip startup network calls, and `--no-session` when nothing should persist. Unset the five session variables from [Required gates](#required-gates) unless the check sets them on purpose.
+3. **Explicit extensions.** Start Pi with `-ne` (no discovered or built-in extensions) and load only what the check needs with `-e <path>`: the scripted model and the worktree's own extension or package entry files. Add `-ns`, `-np`, and `-nc` to drop skills, prompt templates, and `AGENTS.md` files when the check does not need them, `--offline` to skip startup network calls, and `--no-session` when nothing should persist. Unset the five session variables that Pi exports, as in the command below, unless the check sets them on purpose.
 4. **Drive it through Rex.** Start the command in a new Rex window (`rex window new -s <session> <name> -c <repo> --json -- sh -c '<command>'`), set the terminal size with `rex block call -s <session> -b <block> resize '{"columns":170,"rows":50}'`, type with `rex send`, press keys with `rex send-key`, and read the screen with `rex capture --trim`. Save every capture to a file and cite the file for each observation.
 5. **Clean up.** Close every Rex window you opened and stop every Pi process you started.
 
@@ -59,13 +72,26 @@ env -u PI_ROOT_SESSION_ID -u PI_SCRATCH_DIR -u PI_SESSION_ID -u PI_CODING_AGENT 
 
 ## ACP real-Pi suites
 
-`pnpm --dir packages/choco-pi-acp test` uses a fake Pi. Two cases spawn a real one and are skipped unless `PI_ACP_REAL_PI=1` is set: one in `tests/component-rpc-lifecycle.test.ts` and one in `tests/phase4-command-parity.test.ts`, which checks that `/status`, `/preferences`, `/agents`, `/btw`, and `/review-assist` settle against real Pi.
+`pnpm --dir packages/choco-pi-acp test` uses a fake Pi. Three cases spawn a real one and are skipped unless `PI_ACP_REAL_PI=1` is set: one in `tests/component-rpc-lifecycle.test.ts`, one in `tests/component-real-pi-sensitive-content.test.ts`, and one in `tests/phase4-command-parity.test.ts`, which checks that `/status`, `/preferences`, `/agents`, `/btw`, and `/review-assist` settle against real Pi.
+
+They need `pi` on `PATH`, or its path in `PI_ACP_PI_COMMAND`, an agent directory with the choco-pi profile, and at least one available model. `pnpm test` cannot provide them: it drops `PI_ACP_PI_COMMAND` and points Pi at an empty temporary profile. These files are therefore the exception that runs through `node --test`, with a scratch home of your own:
 
 ```sh
-PI_ACP_REAL_PI=1 pnpm --dir packages/choco-pi-acp test
+unset PI_ACP_PI_COMMAND $(env | grep -o '^CHOCO_PI_[A-Z0-9_]*')
+mkdir -p <scratch>/home
+npm run install:profile -- --agent-dir <scratch>/agent
+PATH="$PWD/node_modules/.bin:$(dirname "$(node -p process.execPath)"):$PATH" \
+  HOME=<scratch>/home PI_CODING_AGENT_DIR=<scratch>/agent \
+  PI_CU_SOCKET_PATH=<scratch>/no-helper.sock \
+  ANTHROPIC_API_KEY=placeholder PI_ACP_REAL_PI=1 \
+  node --test packages/choco-pi-acp/tests/component-rpc-lifecycle.test.ts \
+  packages/choco-pi-acp/tests/component-real-pi-sensitive-content.test.ts \
+  packages/choco-pi-acp/tests/phase4-command-parity.test.ts
 ```
 
-They need a working `pi` on `PATH`, or its path in `PI_ACP_PI_COMMAND`. The adapter starts Pi in RPC mode with the inherited environment, so set the scratch `HOME` and `PI_CODING_AGENT_DIR` here as for any test Pi. [Zed command parity](zed-command-parity.md) records what these runs observed.
+The first line matters in a shell started from a choco-pi session: that session exports `PI_ACP_PI_COMMAND` and `CHOCO_PI_*` variables that would make the suites test the installed choco-pi and write to its profile. `PATH` selects this checkout's Pi and a Node.js that does not depend on your home. Without a configured model the adapter refuses the session with "Authentication required"; the placeholder key is enough for `component-real-pi-sensitive-content.test.ts`, which sends no prompt to a model. `PI_CU_SOCKET_PATH` names a socket that does not exist, so Pi does not build and start the computer-use helper in the scratch home. The first start compiles the extensions and can come close to the test's 90-second limit on a busy machine.
+
+The adapter starts Pi in RPC mode with this environment. [Zed command parity](zed-command-parity.md) records what these runs observed.
 
 ## Formal model and drift check
 
@@ -91,5 +117,5 @@ node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --too
 
 - **Redirect `HOME`, not only `PI_CODING_AGENT_DIR`.** Some code resolves paths from the home directory regardless of the agent directory: the hooks package reads `~/.claude/settings.json` and `~/.agents/settings.json`, and choco-pi-lsp keeps its tools in `~/.choco-pi-lsp` unless `CHOCO_PI_LSP_HOME` is set. A test Pi with only the agent directory redirected still reads your hooks and writes into your real home. The standalone launcher (`bin/choco-pi`) sets `PI_CODING_AGENT_DIR` and `CHOCO_PI_LSP_HOME` under `CHOCO_PI_HOME`, but the hooks files still come from `HOME`.
 - **Never pass a large object to `assert.equal`, `strictEqual`, or `deepEqual`.** When such an assertion fails, Node renders and diffs both whole object graphs; on this branch one such failure cost minutes of CPU and about 2.5 GB of memory. Compare a small derived value (an id, a count, a status) instead.
-- **Bound every `node --test` run.** A test process can fail and then never exit, for example when a timer, child process, or session it opened outlives the failure. `--test-timeout` fails a stuck test but does not end the process, so run it under an outside time limit that kills the process and its children.
+- **Bound every test run.** A test process can fail and then never exit, for example when a timer, child process, or session it opened outlives the failure. `--test-timeout` fails a stuck test but does not end the process, so run it under an outside time limit that kills the process and its children.
 - **A test Pi writes to your clipboard.** Pi's fullscreen interface copies any mouse selection to the system clipboard (the `fullscreenCopyOnSelect` setting, on by default), so clicking or dragging in its window replaces what you had copied. Set it to `false` in the scratch `settings.json` or keep the mouse out of the window.

@@ -23,7 +23,8 @@
 
 - [`profile/agents`](../../profile/agents)에 정의된 전문 역할(`advisor`, `explore`, `general`, `handoff`, `implementer`, `planner`, `reviewer`, `verifier`)은 백그라운드 서브 에이전트로 실행됩니다. 예약 실행도 지원하고, 격리된 Git worktree에서 실행하거나 `workflow_run`으로 의존 관계 순서에 맞춘 workflow로 묶어 실행할 수도 있습니다. 관리는 `/agents`에서 합니다.
 - `max_turns` 제한은 재개한 실행에도 적용됩니다. 토큰 예산이 정해진 에이전트는 예산이 바닥나 중단되기 전에 작업을 마무리하라는 지시를 받습니다.
-- fleet 패널에는 실행 중인 서브 에이전트와 관리되는 백그라운드 셸이 함께 표시됩니다. 행을 클릭하면 화살표 키로 고른 것처럼 선택되고, 셸 행을 더블 클릭하면 그 셸의 출력이 열립니다. 서브 에이전트를 선택하면 그 대화 기록으로 포커스가 옮겨 가며, 텍스트, 도구 진행 상황, 사용자 정의 메시지가 실시간으로 표시됩니다. 여기서 thinking 표시를 바꾸면 포커스된 화면에만 적용됩니다. 셸은 셸을 시작한 세션에 속하며 `shell_start`와 `/shells`로 관리합니다. 셸을 소유한 세션이 비활성일 때 셸이 끝나면, 완료 알림은 그 세션이 다시 활성화될 때 전달됩니다.
+- worktree 격리를 쓰는 서브 에이전트는 시스템 임시 폴더에 만든 전용 Git worktree에서 작업합니다. 작업이 끝나면 choco-pi가 변경 사항을 `pi-agent-<id>` 브랜치에 서명 없는 커밋으로 저장하고 worktree를 제거합니다. 저장에 실패하거나, 중첩된 저장소처럼 worktree를 제거하면 사라질 작업이 있으면 worktree를 남기고 결과에 경로를 알려 줍니다. 실행을 취소했을 때도 마찬가지입니다. 남겨 둔 worktree는 choco-pi가 스스로 지우지 않으므로, 필요한 작업을 옮긴 뒤 `git worktree remove --force <path>`를 실행하세요.
+- fleet 패널에는 실행 중인 서브 에이전트와 관리되는 백그라운드 셸이 함께 표시됩니다. 행을 클릭하면 화살표 키로 고른 것처럼 선택되고, 셸 행을 더블 클릭하면 그 셸의 출력이 열립니다. 서브 에이전트를 선택하면 그 대화 기록으로 포커스가 옮겨 가며, 텍스트, 도구 진행 상황, 사용자 정의 메시지가 실시간으로 표시됩니다. 여기서 thinking 표시를 바꾸면 포커스된 화면에만 적용됩니다. 셸은 셸을 시작한 세션에 속하며 `shell_start`와 `/shells`로 관리합니다. 셸을 소유한 세션이 비활성일 때 셸이 끝나면, 완료 알림은 그 세션이 다시 활성화될 때 전달됩니다. 서브 에이전트가 시작한 셸은 서브 에이전트를 중지해도 계속 실행되며, 약 10분 뒤 그 에이전트의 기록이 제거되거나 세션이 끝날 때 종료됩니다.
 - `/btw`는 메인 대화와 나란히 진행되는 읽기 전용 곁대화를 엽니다. 곁대화는 메인 세션과 같은 모델과 thinking 수준을 씁니다. 내부 `side-chat` 에이전트로 실행되며 이름은 `side-chat`, `side-chat-2`처럼 차례로 붙고, 다른 호출자는 이 역할을 실행할 수 없습니다.
 - `advisor` 도구를 쓰면 루트 에이전트와 서브 에이전트가 미리 설정한 더 강한 모델에게 두 번째 의견을 구할 수 있습니다. 호출하면 답이 올 때까지 기다리며, advisor는 현재 세션에서 제한된 분량만 발췌해 받은 새 읽기 전용 컨텍스트에서 답합니다. 기본으로는 꺼져 있고, advisor 모델이 세션 모델과 같으면 호출을 건너뜁니다. 설정은 `/preferences`의 Agent → Advisor Agent나 전역 `settings.json`의 [`chocoPi.advisor`](configuration.md#advisor-설정)에서 합니다.
 
@@ -65,6 +66,9 @@
 - 다른 세션에서도 프로젝트 대화의 목록을 보고, 새 대화를 만들고, 내용을 읽고, 지시를 보내고, 끝나기를 기다릴 수 있습니다(`/sessions`, `/session-new`, `/session-read`, `/session-send`, `/session-wait`).
 - `/goal`은 여러 턴과 compaction을 거쳐도 유지되는 목표를 정해 둡니다.
 - `/checkpoint`는 체크포인트가 있는 턴으로 세션을 되감거나, 파일을 롤백하거나, 그 턴에서 분기합니다. 현재 상태 그대로 분기할 수도 있습니다. `/rewind`는 대화를 되감기만 하고, `/fork`는 이전 턴이나 현재 상태에서 분기만 합니다.
+  - 롤백은 중첩된 Git 저장소와 서브모듈을 그대로 두고, 건너뛴 저장소를 알려 줍니다.
+  - 무시된 파일처럼 어떤 체크포인트에도 없는 내용이 롤백으로 사라질 상황이면, 아무것도 바꾸지 않고 해당 경로를 알려 줍니다. 그 내용을 다른 곳으로 옮긴 뒤 다시 시도하세요.
+  - 프로젝트 안에 커밋이 하나도 없는 중첩 저장소가 있으면 파일 체크포인트를 건너뛰고 경고를 표시합니다. 그 저장소에서 첫 커밋을 하거나 `.gitignore`에 추가하세요.
 - 컨텍스트 한도는 `/preferences`에서 프리셋 두 개로 정합니다. **Context soft cap**은 Session → Context에, **Auto-compaction point**는 Session → Compaction에 있습니다.
   - soft cap은 쓸 수 있는 컨텍스트의 상한이며 strictest 250K, strict 400K, standard 600K, permissive 800K, unlimited 중에서 고릅니다. 기본값은 permissive입니다.
   - compaction 지점은 compaction을 시작하는 위치이며 strictest 200K, strict 300K, standard 450K, permissive 600K, unlimited 중에서 고릅니다. 기본값은 standard입니다.
@@ -84,18 +88,18 @@
 
 ## 코드 인텔리전스와 Code Mode
 
-- choco-pi-lsp는 LSP 탐색과 진단, lint 연동, ast-grep·tree-sitter 검색과 규칙, 그리고 `symbol_search`, `module_report`, `read_symbol` 같은 시맨틱 도구를 제공합니다. 실행 중에는 `/lsp on|off|status`와 `/lens-*` 명령으로 제어합니다.
-- Code Mode의 `exec` 도구는 제한된 JavaScript를 실행해 여러 도구 호출을 한 단계로 묶습니다. notebook 모드에서는 Deno TypeScript 상태가 계속 유지됩니다. choco-pi-codex는 `apply_patch`, `exec_command` 같은 Codex 스타일 도구와 Responses compaction도 제공하며, 설정은 `/codex`로 엽니다.
+- choco-pi-lsp는 LSP 탐색과 진단, lint 연동, ast-grep·tree-sitter 검색과 규칙, 그리고 `symbol_search`, `module_report`, `read_symbol` 같은 시맨틱 도구를 제공합니다. 실행 중에는 `/lsp on|off|status`와 `/lens-*` 명령으로 제어합니다. 고친 파일을 스스로 검사하고, 수정하고, 서식을 정리하며, 관련 테스트도 실행합니다. 각 작업의 시점과 끄는 방법은 [자동 코드 검사](configuration.md#자동-코드-검사)에 있습니다.
+- Code Mode의 `exec` 도구는 제한된 JavaScript를 실행해 여러 도구 호출을 한 단계로 묶습니다. notebook 모드에서는 Deno TypeScript 상태가 계속 유지됩니다. choco-pi-codex는 `apply_patch`, `exec_command` 같은 Codex 스타일 도구와 Responses compaction도 제공하며, 설정은 `/codex`로 엽니다. 끝난 명령의 출력 중 에이전트가 아직 읽지 않은 것은 모두 합쳐 16 MiB까지 보관합니다. 이를 넘으면 오래된 출력부터 줄이고 나중에는 버립니다. 그 뒤에 출력을 읽으면 이 사실과 함께 종료 코드를 알려 줍니다.
 - 대부분의 도구는 지연 로딩되어, `tool_search`로 찾았을 때만 불러옵니다. 그래서 항상 불러와 두는 도구 목록이 작게 유지됩니다. choco-pi의 `tool_search`는 choco-pi 자체 도구도 찾습니다. Code Mode에서는 불러온 도구를 바꾸지 않고, `exec` 안에서 `tools.<name>`으로 호출할 수 있는 도구를 알려 줍니다. Code Mode가 아니면 찾은 도구를 불러와 다음 호출부터 쓸 수 있게 합니다. Pi 내장 `grep` 도구는 꺼져 있으므로, 에이전트는 `symbol_search`, `module_report`, 필요한 심벌만 골라 읽기, 코드 탐색, AST 검색으로 소스를 찾습니다.
 
 ## 조사와 연동
 
 - 웹 조사에는 대화 모델과 관계없이 지연 로딩되는 `web_search` 도구 하나를 씁니다. 검색 인증 정보와 요금은 대화 공급자가 아니라 선택한 검색 백엔드(OpenAI, Exa, Kagi, Synthetic, Brave, xAI)를 따릅니다. xAI(Grok) 백엔드는 요청이나 라우팅 설정에 `xai`가 지정되어 있고 xAI에 로그인한 상태일 때만 실행되며, 호출할 때마다 요금이 부과됩니다. 공급자, 라우팅, 개인정보 보호, fallback 동작은 [웹 검색](web-search.md)에서 설명합니다.
 - `fetch_content`는 페이지 내용을 추출하고, `source_check`는 인용된 구절과 대조해 주장을 검증합니다. `web_search`는 요약을 기본 반환하면서 전체 원본을 함께 저장해 `get_search_content`로 조회할 수 있게 하며, `/search`로 저장된 결과를 살펴보고 `/preferences`(Tools → Web search)에서 공급자·모델 우선순위와 요약 옵션을 설정합니다.
-- MCP 서버 설정, 인증, 실행은 Pi 내장 MCP가 맡습니다. 에이전트는 `tool_search`로 MCP 도구를 찾아 `mcp__<server>__<tool>` 이름으로 호출하며, Code Mode에서는 `exec` 안에서 `tools.<name>`으로 호출합니다. 네이티브 Figma 도구는 이와 별개이며, Figma 파일, 컴포넌트, 변수, 렌더링 결과를 읽습니다.
-- `agent_browser`는 선택 사항인 `agent-browser` CLI로 웹 페이지를 자동화합니다.
+- MCP 서버 설정, 인증, 실행은 Pi 내장 MCP가 맡습니다. 에이전트는 `tool_search`로 MCP 도구를 찾아 `mcp__<server>__<tool>` 이름으로 호출하며, Code Mode에서는 `exec` 안에서 `tools.<name>`으로 호출합니다. 네이티브 Figma 도구는 이와 별개이며, Figma 파일, 컴포넌트, 변수, 렌더링 결과를 읽습니다. Figma 요청은 30초 동안 데이터를 받지 못하면 실패합니다.
+- `agent_browser`는 선택 사항인 `agent-browser` CLI로 웹 페이지를 자동화합니다. 이 도구로 시작한 Electron 앱은 시작한 세션에 속하므로, 분기한 세션이나 서브 에이전트가 닫지 않습니다. 닫으려면 원래 세션을 쓰거나 앱을 직접 종료하세요.
 - macOS에서는 computer-use 도구가 네이티브 helper를 거쳐 데스크톱 앱을 확인하고 조작합니다. helper에는 손쉬운 사용(Accessibility)과 화면 기록(Screen Recording) 권한이 필요합니다. 설치, 권한, 설정 방법은 [computer use 설정하기](computer-use.md)를 참고하세요.
-- Pi 설정에 등록한 Claude Code 호환 생명주기 훅이 실행됩니다. `/hooks`로 훅을 살펴볼 수 있고, `/add-dir`는 작업 디렉터리를 추가한 뒤 `DirectoryAdded` 훅을 실행합니다.
+- Pi, `.claude`, `.agents` 설정 파일에 등록한 Claude Code 호환 생명주기 훅이 실행됩니다. 프로젝트에 들어 있는 훅은 프로젝트를 신뢰한 뒤에만 실행됩니다([훅과 프로젝트 신뢰](configuration.md#훅과-프로젝트-신뢰)). `/hooks`로 훅을 살펴볼 수 있고, `/add-dir`는 작업 디렉터리를 추가한 뒤 `DirectoryAdded` 훅을 실행합니다.
 - Waku는 [RPC 호스트 브리지](../rpc-host-bridge.md)로 설치된 choco-pi 프로필을 식별하고, 저장된 백그라운드 작업 항목과 goal 항목을 읽습니다. `CHOCO_PI_HOST=waku`를 설정하면 RPC 모드에서 브리지 진행 상황을 스트리밍합니다. `/host-bridge`를 쓰면 모델 턴을 시작하지 않고도 스냅숏을 받거나 백그라운드 작업을 제어할 수 있습니다. 사용자 대화 상자는 Pi의 RPC UI로 전달됩니다.
 
 ## 모델과 사용량

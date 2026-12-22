@@ -26,7 +26,7 @@ are explicit `null`; a failed spawn has no process exit code. `tailPath` is alwa
 `null` because output is buffered in memory, not written to a transcript file.
 
 The host bridge validates and mirrors these events using the shell schema in
-[`docs/waku-integration.md`](../../../docs/waku-integration.md). Its runtime
+[`docs/rpc-host-bridge.md`](../../docs/rpc-host-bridge.md). Its runtime
 adapter reads `globalThis[Symbol.for("choco-pi-shells:manager")]`, including
 `list`, `read`, `stop`, and `toolCallIdOf`. The registry is removed synchronously
 when the owning root quits; delivery of shutdown-time events is best-effort.

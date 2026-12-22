@@ -2,7 +2,7 @@
 
 [한국어](../ko/configuration.md)
 
-This page lists the files that configure choco-pi, shows a complete global `settings.json`, and covers choco-pi extension settings, the advisor, Pi's built-in extensions, and MCP servers. In a standalone install, every path under `~/.pi/agent` is under `~/.choco-pi/agent` instead ([details](installation.md#separation-from-pi)).
+This page lists the files that configure choco-pi, shows a complete global `settings.json`, and covers choco-pi extension settings, the advisor, hooks and project trust, automatic code checks, Pi's built-in extensions, and MCP servers. In a standalone install, every path under `~/.pi/agent` is under `~/.choco-pi/agent` instead ([details](installation.md#separation-from-pi)).
 
 | File or directory                                                                                                                                          | Purpose                                                                                                                                                  |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -31,7 +31,7 @@ Since Pi 1.0.3, `Home`/`End` move the editor cursor. Use `Ctrl+Home`/`Ctrl+End` 
 
 When the file lists no bundled packages, the installer starts from the profile defaults in `scripts/install-profile.ts`. These include per-model thinking levels (`modelThinkingLevels`) and, for the profile installed into Pi, the maintainer's model scope (`enabledModels`). The standalone `choco-pi self setup` writes no `enabledModels` scope ([why](installation.md#first-run-settings)). A first install keeps an `enabledModels` you already set, and merges the default thinking levels under yours, so your entries win. Each run:
 
-- Writes `packages`, `skills`, and `prompts` as absolute checkout paths, and gives `extensions` the [built-in policy](#built-in-extensions) as well. Entries you added are kept after the choco-pi entries, except packages that a bundled package supersedes.
+- Writes `packages`, `skills`, and `prompts` as absolute checkout paths, and gives `extensions` the [built-in policy](#built-in-extensions) as well. Entries you added are kept after the choco-pi entries, except packages that a bundled package supersedes. An entry in object form, such as `{ "source": "/path/to/package", "skills": [] }`, keeps its filters, for bundled packages too.
 - Keeps `theme`, `tuiMode`, `fullscreenExitOutput`, `fuzzyFileMentions`, `compaction`, and `modelThinkingLevels` as they are set in the global file. Change them there or through `/preferences`.
 - Leaves the remaining keys alone. Set them yourself or through `/preferences`.
 
@@ -106,7 +106,7 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
     "anthropic/claude-fable-5-2": "high",
     "anthropic/claude-mythos-5-2": "high",
     "synthetic/hf:moonshotai/Kimi-K3.1-Pro": "high",
-    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017": "high"
+    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": "high"
   },
   "compaction": {
     "enabled": true,
@@ -133,7 +133,7 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
     "openai-codex/gpt-5.6-sol",
     "openai-codex/gpt-6-luna",
     "synthetic/hf:moonshotai/Kimi-K3.1-Pro",
-    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "synthetic/hf:zai-org/GLM-5.3",
     "synthetic/hf:zai-org/GLM-5.3-Flash",
     "xai/grok-4.6",
@@ -171,7 +171,7 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
 | `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `enabledModels`                                                        | You                   | The startup model and thinking level; `enabledModels` limits model cycling.                                                                                                                                                                                                                                                                                                                    |
 | `cacheWarming`, `transport`, `httpIdleTimeoutMs`, `quietStartup`, `markdown`, `terminal`                                          | You                   | Pi runtime settings. `cacheWarming` is read only from the global file and accepts `off`, `streaming`, or `idle` (the default).                                                                                                                                                                                                                                                                 |
 | `agentLanguage`, `agentStyle`, `agentPersona`, `agentOnUsageLimit`, `sessionAutoName`, `sessionAutoNameModel`, `promptSuggestion` | You or `/preferences` | choco-pi reads these only from the global file. `agentStyle` is `balanced` (the default), `concise`, `explanatory`, or the name of a style file in `~/.pi/agent/agent-styles/`. Defaults: `agentPersona` is `pessimistic`, `agentOnUsageLimit` is `none` (the other values are `fallback` and `auto-resume`), `sessionAutoNameModel` is `openai/gpt-6-luna`, and `promptSuggestion` is `true`. |
-| `hooks`                                                                                                                           | You                   | Claude Code hook format. choco-pi-hooks also reads hooks from `.claude` and `.agents` settings files, as its [README](../../packages/choco-pi-hooks/README.md) describes.                                                                                                                                                                                                                      |
+| `hooks`                                                                                                                           | You                   | Claude Code hook format. choco-pi-hooks also reads hooks from `.claude` and `.agents` settings files, as its [README](../../packages/choco-pi-hooks/README.md) describes. Hooks that come with a project need your approval ([Hooks and project trust](#hooks-and-project-trust)).                                                                                                             |
 
 ## choco-pi extension settings
 
@@ -210,7 +210,64 @@ The advisor reads `chocoPi.advisor` from the global settings:
 }
 ```
 
-`effort` accepts `off` through `max`, and `maxUses` must be at least 1. Without the section, the advisor is disabled. The [advisor README](../../packages/choco-pi-advisor/README.md) lists the defaults and limits.
+`effort` accepts `off` through `max`, and `maxUses` must be at least 1. `maxUses` limits the consults after each of your messages; consults that a Code Mode script makes count too, and only those on the current branch of the session count. Without the section, the advisor is disabled. The [advisor README](../../packages/choco-pi-advisor/README.md) lists the defaults and limits.
+
+## Hooks and project trust
+
+Hooks run commands on your computer. Your own hooks, in the global settings files, need no approval. Hooks that come with a project, in `settings.json` or `settings.local.json` under its `.claude`, `.agents`, or `.pi` folder, run only when one of these is true:
+
+- You saved a decision to trust the project folder or a folder above it.
+- You started this run with `choco-pi --approve` (`pi --approve` for the profile installed into Pi).
+- `defaultProjectTrust` is `"always"` in the global `settings.json`.
+- You allowed the hooks in this process when choco-pi asked.
+
+In the terminal, choco-pi asks once when the session starts, also for a repository that has only `.claude` settings. If you answer Pi's own trust question with **Trust (this session only)**, the question about hooks appears once more, because Pi does not save that answer. Print, JSON, and RPC mode, which Zed uses, do not ask: they skip the project's hooks and name the skipped files in a notice.
+
+`/hooks` shows the hooks and whether the project's hooks are on. `/hooks trust` and `/hooks untrust` save your decision and apply it to the running session; Pi uses the same decision for the project's other `.pi` resources. A session started with `--no-approve` keeps project hooks off until you restart it. If you refuse a nested folder, its hooks stay off even when you trust the project around it, and the same holds in the project's Git worktrees.
+
+When you write hooks, keep these limits in mind:
+
+- Esc cancels the hooks of the running turn and the processes they started. It does not cancel asynchronous hooks (`async` or `asyncRewake`).
+- A background process that a hook started, with its output redirected, keeps running after the hook has finished normally, even after you quit.
+- On macOS and Linux, command hooks have no terminal, so they cannot use `/dev/tty`.
+- A `FileChanged` matcher that contains a folder, such as `sub/config.json`, is relative to the project folder. On Linux, choco-pi watches only the project folder itself, its settings folders, and the paths you name, so a bare file name does not match in subfolders.
+
+The [choco-pi-hooks README](../../packages/choco-pi-hooks/README.md) describes the supported events and the exact trust rules.
+
+## Automatic code checks
+
+choco-pi-lsp runs these checks and maintenance steps without being asked. Some of them change files or download tools:
+
+| When                          | What it does                                                                                                                                                                                                                        | How to turn it off                                                        |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| After each edit               | Checks the file with language servers, linters, and structural rules, and adds blocking findings to the tool result                                                                                                                 | `--no-lsp` for the language servers, `--no-lens` for all of it            |
+| When a turn ends              | Runs the tests related to the edited files in the background and reports failures to the agent                                                                                                                                      | `--no-tests`                                                              |
+| When the agent finishes       | Applies lint fixes to the edited files; a newly written file may be fixed right after the write                                                                                                                                     | `--no-autofix`                                                            |
+| When the agent finishes       | Reformats the edited files                                                                                                                                                                                                          | `--no-autoformat`                                                         |
+| When a tool is missing        | Downloads linters, formatters, and language servers                                                                                                                                                                                 | `CHOCO_PI_LSP_DISABLE_TOOL_INSTALL=1`                                     |
+| When a session starts         | Indexes the words in the project; a full start also installs the default tools for the project's languages and scans for TODO comments and, in JavaScript and TypeScript projects, exports, calls, and security problems (Opengrep) | `CHOCO_PI_LSP_STARTUP_MODE=minimal`, or `--no-opengrep` for Opengrep only |
+| 30 seconds after a full start | Updates at most one installed tool that has not been checked for a week                                                                                                                                                             | `CHOCO_PI_LSP_DISABLE_TOOL_REFRESH=1`                                     |
+| When a session starts         | Records the running instance and stops language servers that a crashed instance left behind                                                                                                                                         | `CHOCO_PI_LSP_INSTANCE_REGISTRY=0`                                        |
+| When the agent works          | Adds guidance and findings to the model's context                                                                                                                                                                                   | `--no-lens-context`                                                       |
+
+With `--no-lens`, or `lens.enabled` set to `false` in the configuration file below, nothing in this table starts, including the session-start scans, tool installs, and updates. `/lens-toggle` turns the checks on or off during a session. Turning them on does not run the start-up work that was skipped.
+
+The first session of a process builds only the word index; later sessions in that process, for example after `/new`, do the full start. To choose the mode yourself, set `CHOCO_PI_LSP_STARTUP_MODE` to `full`, `quick` (only the word index), or `minimal` (no index, installs, updates, or scans). Print mode does none of this work unless you set the variable.
+
+A flag applies to one run. To keep a setting, put it in `~/.choco-pi-lsp/config.json`, which the standalone command reads too. The sections are `lens`, `lsp`, `tests`, `autofix`, `format`, `opengrep`, and `contextInjection`:
+
+```json
+{
+  "autofix": { "enabled": false },
+  "format": { "enabled": false }
+}
+```
+
+A project can set `autofix` and `format` for itself in `.choco-pi-lsp.json`.
+
+In a project that Pi does not trust, choco-pi-lsp starts no language servers, runs no project linters, formatters, or tests, and downloads nothing. Checks that only read the text still run.
+
+Tools that choco-pi-lsp downloads as release files, such as ShellCheck, have a pinned version and checksum, and a file that does not match is not installed. Tools from npm, pip, and gem come from those registries, most of them without a pinned version.
 
 ## Built-in extensions
 
