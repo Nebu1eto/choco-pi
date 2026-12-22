@@ -198,6 +198,53 @@ for (const [setting, value] of [
   });
 }
 
+for (const flags of [["--skip-worktree"], ["--skip-worktree", "--assume-unchanged"]]) {
+  test(`an edit to a file flagged ${flags.join(" ")} is saved to a branch`, async (t) => {
+    const { repo, git } = await createRepo(t);
+    const worktree = await createWorktree(repo, "flagged");
+    assert.ok(worktree, "worktree created");
+    t.after(() => rm(worktree.path, { recursive: true, force: true }));
+    for (const flag of flags) await git(worktree.path, "update-index", flag, "README.md");
+    await writeFile(join(worktree.path, "README.md"), "edited by the agent\n");
+
+    const result = await cleanupWorktree(repo, worktree, "task");
+    assert.deepEqual(result, { hasChanges: true, branch: "pi-agent-flagged", path: worktree.path });
+    assert.equal(await git(repo, "show", "pi-agent-flagged:README.md"), "edited by the agent");
+  });
+}
+
+for (const edited of [false, true]) {
+  test(`a sparse worktree ${edited ? "saves files written outside" : "without edits is removed despite absent files outside"} its folders`, async (t) => {
+    const { repo, git } = await createRepo(t);
+    for (const file of ["src/main.txt", "docs/guide.txt", "docs/draft.txt"]) {
+      await mkdir(join(repo, file, ".."), { recursive: true });
+      await writeFile(join(repo, file), "fixture\n");
+    }
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "folders");
+    const worktree = await createWorktree(repo, "sparse");
+    assert.ok(worktree, "worktree created");
+    t.after(() => rm(worktree.path, { recursive: true, force: true }));
+    await git(worktree.path, "sparse-checkout", "set", "--cone", "--sparse-index", "src");
+    assert.equal(await exists(join(worktree.path, "docs")), false);
+    if (!edited) {
+      assert.deepEqual(await cleanupWorktree(repo, worktree, "task"), { hasChanges: false });
+      assert.equal(await exists(worktree.path), false);
+      return;
+    }
+    await mkdir(join(worktree.path, "docs"));
+    await writeFile(join(worktree.path, "docs", "guide.txt"), "edited by the agent\n");
+    await writeFile(join(worktree.path, "docs", "new.txt"), "created by the agent\n");
+
+    const result = await cleanupWorktree(repo, worktree, "task");
+    assert.deepEqual(result, { hasChanges: true, branch: "pi-agent-sparse", path: worktree.path });
+    assert.equal(
+      await git(repo, "diff", "--name-status", "HEAD", "pi-agent-sparse"),
+      "M\tdocs/guide.txt\nA\tdocs/new.txt",
+    );
+  });
+}
+
 test("an ignored file stays the user's own rule and does not keep the worktree", async (t) => {
   const { repo, git } = await createRepo(t);
   await writeFile(join(repo, ".git", "excludes"), "*.log\n");

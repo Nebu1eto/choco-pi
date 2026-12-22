@@ -132,6 +132,7 @@ system temporary folder as `pi-agent-<id>-<suffix>`. When the run ends:
 - with changes, they are committed as `pi-agent: <description>` on the branch
   `pi-agent-<id>`, and the worktree is removed. The commit is unsigned and made
   with `--no-verify`;
+- files that Git ignores are not saved and are deleted with the worktree;
 - if saving fails, or removing the worktree would lose work (for example a nested
   repository created there), the worktree is kept, and the result and the
   completion notification give its path and the Git error;

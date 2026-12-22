@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
@@ -13,6 +13,8 @@ const SAVE_TIMEOUT_MS = 60_000;
 const MAX_GIT_ERROR_CHARS = 500;
 const MAX_GIT_OUTPUT_BYTES = 128 * 1024 * 1024;
 const SEE_ALL_CHANGES = ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false"];
+const FULL_CHECKOUT = ["-c", "core.sparseCheckout=false"];
+const GITLINK_MODE = "160000";
 
 async function git(args: string[], cwd: string, timeout: number, input = ""): Promise<string> {
   const running = execFileAsync("git", args, {
@@ -125,16 +127,36 @@ function worktreeStatus(worktreePath: string): Promise<string> {
   );
 }
 
-async function exposeAssumedUnchanged(worktreePath: string): Promise<void> {
-  const listing = await git(["ls-files", "-v", "-z"], worktreePath, 10000);
-  const hidden = listing.split("\0").filter((entry) => /^[a-z] /.test(entry));
-  if (hidden.length === 0) return;
+async function clearIndexFlag(
+  worktreePath: string,
+  option: "--no-assume-unchanged" | "--no-skip-worktree",
+  paths: string[],
+): Promise<void> {
+  if (paths.length === 0) return;
   await git(
-    ["update-index", "--no-assume-unchanged", "-z", "--stdin"],
+    [...FULL_CHECKOUT, "update-index", option, "-z", "--stdin"],
     worktreePath,
     10000,
-    `${hidden.map((entry) => entry.slice(2)).join("\0")}\0`,
+    `${paths.join("\0")}\0`,
   );
+}
+
+async function isCheckedOut(file: string, mode: string): Promise<boolean> {
+  const stats = await lstat(file).catch(() => undefined);
+  return stats?.isDirectory() === (mode === GITLINK_MODE);
+}
+
+async function exposeHiddenChanges(worktreePath: string): Promise<void> {
+  const listing = await git([...FULL_CHECKOUT, "ls-files", "-v", "-s", "-z"], worktreePath, 10000);
+  const assumedUnchanged: string[] = [];
+  const skipped: string[] = [];
+  for (const entry of listing.split("\0")) {
+    const [, tag = "", mode = "", file = ""] = /^(\S) (\d+) [^\t]*\t(.*)$/s.exec(entry) ?? [];
+    if (/[a-z]/.test(tag)) assumedUnchanged.push(file);
+    if (/s/i.test(tag) && (await isCheckedOut(join(worktreePath, file), mode))) skipped.push(file);
+  }
+  await clearIndexFlag(worktreePath, "--no-assume-unchanged", assumedUnchanged);
+  await clearIndexFlag(worktreePath, "--no-skip-worktree", skipped);
 }
 
 async function assertWorkIsCommitted(worktree: WorktreeInfo): Promise<void> {
@@ -176,11 +198,15 @@ export async function cleanupWorktree(
   }
 
   try {
-    await exposeAssumedUnchanged(worktree.path);
+    await exposeHiddenChanges(worktree.path);
     const status = await worktreeStatus(worktree.path);
 
     if (status) {
-      await git([...SEE_ALL_CHANGES, "add", "-A"], worktree.path, SAVE_TIMEOUT_MS);
+      await git(
+        [...SEE_ALL_CHANGES, ...FULL_CHECKOUT, "add", "-A"],
+        worktree.path,
+        SAVE_TIMEOUT_MS,
+      );
       const safeDesc = agentDescription.slice(0, 200);
       const commitMsg = `pi-agent: ${safeDesc}`;
       await git(
