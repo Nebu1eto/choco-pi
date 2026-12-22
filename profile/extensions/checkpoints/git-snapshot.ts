@@ -1,4 +1,5 @@
-import type { ExecException } from "node:child_process";
+import { spawn, type ExecException } from "node:child_process";
+import { once } from "node:events";
 import {
   copyFile,
   lstat,
@@ -25,6 +26,7 @@ import {
   parseTreeEntries,
   planRestore,
   type RestorePlan,
+  textDigest,
   type TreeEntries,
 } from "./restore-plan.ts";
 
@@ -491,7 +493,7 @@ function assertRestorable(plan: RestorePlan): void {
   if (plan.uncapturedPaths.length > 0) {
     throw new CheckpointError(
       "blocked",
-      `${UNCHANGED_NOTICE}rolling back would destroy content that no checkpoint holds, such as ignored files or edits made during the rollback (${listedPaths(plan.uncapturedPaths)}). Move it elsewhere and try again.`,
+      `${UNCHANGED_NOTICE}rolling back would destroy content that no checkpoint holds, such as ignored files, text that a Git filter removes, or edits made during the rollback (${listedPaths(plan.uncapturedPaths)}). Move it elsewhere and try again.`,
     );
   }
 }
@@ -528,6 +530,35 @@ async function hashFiles(root: string, relativePaths: readonly string[]): Promis
   }
   if (named.length > 0) record(named, await git(root, ["hash-object", "--", ...named]));
   return relativePaths.map((relativePath) => oids.get(relativePath) ?? "");
+}
+
+async function filteredPaths(root: string, relativePaths: readonly string[]): Promise<Set<string>> {
+  const output = await gitWithInput(
+    root,
+    ["check-attr", "-z", "--stdin", "filter"],
+    `${relativePaths.join("\0")}\0`,
+  );
+  const fields = output.split("\0");
+  return new Set(
+    relativePaths.filter((_relativePath, index) => {
+      const driver = fields[index * 3 + 2];
+      return driver !== "unspecified" && driver !== "unset";
+    }),
+  );
+}
+
+async function checkoutTextDigest(
+  root: string,
+  relativePath: string,
+  oid: string,
+): Promise<string | undefined> {
+  const child = spawn("git", ["cat-file", "--filters", `--path=${relativePath}`, oid], {
+    cwd: root,
+    env: identityEnvironment(),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const [digest] = await Promise.all([textDigest(child.stdout), once(child, "close")]);
+  return child.exitCode === 0 ? digest : undefined;
 }
 
 function checkoutBytes(
@@ -587,6 +618,8 @@ async function planSnapshotRestore(
     interrupted,
     hashFiles: (relativePaths) => hashFiles(root, relativePaths),
     checkoutBytes: (relativePath, oid) => checkoutBytes(root, relativePath, oid),
+    filteredPaths: (relativePaths) => filteredPaths(root, relativePaths),
+    checkoutTextDigest: (relativePath, oid) => checkoutTextDigest(root, relativePath, oid),
   });
   assertRestorable(plan);
   return { plan, targetEntries };

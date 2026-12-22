@@ -708,6 +708,59 @@ test("rollback converts files with the attributes of the checkpoint", async (t) 
   assert.equal(await text(root, "data.txt"), "newer\n");
 });
 
+async function configureFilter(root: string, clean: string, smudge: string): Promise<void> {
+  await git(root, "config", "filter.local.clean", clean);
+  await git(root, "config", "filter.local.smudge", smudge);
+  await put(root, ".gitattributes", "*.cfg filter=local\n");
+}
+
+test("rollback stops before losing text that a clean filter removes", async (t) => {
+  const root = await createRepository(t);
+  await configureFilter(root, "sed /^local/d", "cat");
+  await put(root, "app.cfg", "one\n");
+  const target = await capture(root);
+  await put(root, "app.cfg", "two\nlocal secret\n");
+  await put(root, "later.cfg", "three\nlocal secret\n");
+  await put(root, "tracked.txt", "newer\n");
+  const safety = await capture(root, target);
+  const files = await fingerprint(root, ".");
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("app.cfg", "later.cfg"));
+  assert.deepEqual(await fingerprint(root, "."), files);
+});
+
+test("rollback replaces files whose filter restores them, whatever their line endings", async (t) => {
+  const root = await createRepository(t);
+  const swap = "tr A-Za-z N-ZA-Mn-za-m";
+  await configureFilter(root, swap, swap);
+  await git(root, "config", "core.autocrlf", "input");
+  await put(root, "app.cfg", "one\n");
+  await put(root, "dos.cfg", "one\n");
+  const target = await capture(root);
+  await put(root, "app.cfg", "two\n");
+  await put(root, "dos.cfg", "two\r\nthree\r\n");
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.equal(await text(root, "app.cfg"), "one\n");
+  assert.equal(await text(root, "dos.cfg"), "one\n");
+});
+
+test("rollback replaces files whose line endings Git converts", async (t) => {
+  const root = await createRepository(t);
+  await git(root, "config", "core.autocrlf", "true");
+  await put(root, "unix.txt", "one\n");
+  await put(root, "dos.txt", "one\r\n");
+  const target = await capture(root);
+  await put(root, "unix.txt", "two\n");
+  await put(root, "dos.txt", "two\r\n");
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.equal(await text(root, "unix.txt"), "one\r\n");
+  assert.equal(await text(root, "dos.txt"), "one\r\n");
+});
+
 async function ignoreEnvFiles(root: string, attributes: string, content: string) {
   await put(root, ".gitattributes", attributes);
   await put(root, "settings.env", content);
