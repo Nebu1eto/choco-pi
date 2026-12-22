@@ -4,6 +4,7 @@ import { arr, int, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema
 import { hostParams } from "../schema-bridge.ts";
 import { rejectLegacyParamNames } from "../snake-params.ts";
 import { nonEmptyString } from "../value-guards.ts";
+import { sessionScope } from "../session-scope.ts";
 import { resolveStoredResult } from "../storage.ts";
 import { buildSearchErrorPlan } from "../render-search-error.ts";
 import {
@@ -183,7 +184,13 @@ export function registerGetSearchContentTool(
       maxInlineContentChars,
     ),
 
-    async execute(_toolCallId, params): Promise<AgentToolResult<DetailObject>> {
+    async execute(
+      _toolCallId,
+      params,
+      _signal,
+      _onUpdate,
+      hostContext,
+    ): Promise<AgentToolResult<DetailObject>> {
       rejectLegacyParamNames(Object.keys(params), [
         "responseId",
         "queryIndex",
@@ -194,12 +201,13 @@ export function registerGetSearchContentTool(
       const optionError = findOptionError(params);
       if (optionError) return optionError;
       const ctx: RetrievalContext = {
+        store: sessionScope(hostContext).results,
         params,
         maxInlineContentChars,
         storedContentSources,
         getSearchContentToolName: toolNames.getSearchContent,
       };
-      const lookup = await resolveStoredResult(params.response_id);
+      const lookup = await resolveStoredResult(ctx.store, params.response_id);
       if (!lookup.data) return missingStoredResult(ctx, lookup);
       return retrieveStoredContent(ctx, lookup.data);
     },

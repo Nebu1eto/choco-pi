@@ -17,6 +17,7 @@ import {
   type ExtensionContextActions,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { ResultStore } from "../storage.ts";
 
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-stored-result-recovery-"));
@@ -30,14 +31,9 @@ await writeFile(
 );
 
 const { default: webAccess } = await import("../extension.ts");
-const {
-  storeFetchedContentResult,
-  getLastResetReason,
-  resolveStoredResult,
-  clearResults,
-  getAllResults,
-  getResult,
-} = await import("../storage.ts");
+const { storeFetchedContentResult, resolveStoredResult, clearResults, getAllResults, getResult } =
+  await import("../storage.ts");
+const { sessionScope } = await import("../session-scope.ts");
 const { formatMultiUrlFetchSummary } = await import("../fetch-continuation.ts");
 
 interface Host {
@@ -173,8 +169,12 @@ async function getContent(params: {
   );
 }
 
+function results(): ResultStore {
+  return sessionScope(host.runner.createContext()).results;
+}
+
 async function storeFetch(id: string, timestamp: number, content: string): Promise<void> {
-  await storeFetchedContentResult(id, {
+  await storeFetchedContentResult(results(), id, {
     id,
     type: "fetch",
     timestamp,
@@ -193,7 +193,7 @@ test("get_search_content recovers a fetch result from disk after session_tree dr
 
   resetLogs.length = 0;
   await emitSessionTree();
-  assert.equal(getLastResetReason(), "session_tree");
+  assert.equal(results().lastResetReason, "session_tree");
   assert.ok(
     resetLogs.some((line) => /reset by session_tree; dropped [1-9]\d* id\(s\)/.test(line)),
     `expected a reset log, got ${JSON.stringify(resetLogs)}`,
@@ -219,11 +219,11 @@ test("missing results name the reset reason and disk status", async () => {
 
 test("a reset during the disk read returns the data without repopulating the map", async () => {
   await storeFetch("resetduringread1", Date.now(), "raced body text");
-  clearResults("session_tree");
-  assert.equal(await getResult("resetduringread1"), null);
+  clearResults(results(), "session_tree");
+  assert.equal(await getResult(results(), "resetduringread1"), null);
 
-  const pending = resolveStoredResult("resetduringread1");
-  clearResults("shutdown");
+  const pending = resolveStoredResult(results(), "resetduringread1");
+  clearResults(results(), "shutdown");
   const lookup = await pending;
 
   if (lookup.data === null || lookup.source !== "disk") {
@@ -232,15 +232,15 @@ test("a reset during the disk read returns the data without repopulating the map
   assert.equal(lookup.data.urls?.[0]?.content, "raced body text");
   assert.equal(lookup.cached, false);
   assert.match(lookup.message, /disk: hit \(not cached: reset by shutdown during read\)/);
-  assert.equal(await getResult("resetduringread1"), null);
-  assert.deepEqual(getAllResults(), []);
+  assert.equal(await getResult(results(), "resetduringread1"), null);
+  assert.deepEqual(getAllResults(results()), []);
 
-  const settled = await resolveStoredResult("resetduringread1");
+  const settled = await resolveStoredResult(results(), "resetduringread1");
   if (settled.data === null || settled.source !== "disk") {
     assert.fail(`expected a cached disk hit, got ${JSON.stringify(settled)}`);
   }
   assert.equal(settled.cached, true);
-  assert.ok(await getResult("resetduringread1"));
+  assert.ok(await getResult(results(), "resetduringread1"));
 });
 
 test("multi-URL fetch footer prints exact per-URL continuation calls", () => {

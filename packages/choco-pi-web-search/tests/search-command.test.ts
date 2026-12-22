@@ -9,6 +9,7 @@ import { loadToolHarness, type CommandChoice } from "./tool-harness.ts";
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-search-command-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 const storage = await import("../storage.ts");
+const { sessionScope } = await import("../session-scope.ts");
 const { registerWebAccessCommands } = await import("../commands.ts");
 
 after(async () => {
@@ -18,15 +19,16 @@ after(async () => {
 const harness = await loadToolHarness({ after }, (pi) => {
   registerWebAccessCommands(pi, {});
 });
+const { results } = sessionScope(harness.context());
 const MINUTE_MS = 60_000;
 
 beforeEach(() => {
-  storage.clearResults("unknown");
+  storage.clearResults(results, "unknown");
 });
 
 function seedResults(): void {
   const now = Date.now();
-  storage.storeResult("s1aaaa", {
+  storage.storeResult(results, "s1aaaa", {
     id: "s1aaaa",
     type: "search",
     timestamp: now - 5 * MINUTE_MS - 1000,
@@ -38,14 +40,14 @@ function seedResults(): void {
       error: null,
     })),
   });
-  storage.storeResult("s2bbbb", {
+  storage.storeResult(results, "s2bbbb", {
     id: "s2bbbb",
     type: "search",
     timestamp: now - 1000,
     summary: "short summary",
     queries: [],
   });
-  storage.storeResult("f1cccc", {
+  storage.storeResult(results, "f1cccc", {
     id: "f1cccc",
     type: "fetch",
     timestamp: now - 3 * 60 * MINUTE_MS - 1000,
@@ -56,15 +58,15 @@ function seedResults(): void {
       error: index === 3 ? "blocked" : null,
     })),
   });
-  storage.storeResult("f2dddd", {
+  storage.storeResult(results, "f2dddd", {
     id: "f2dddd",
     type: "fetch",
     timestamp: now - 2 * MINUTE_MS - 1000,
     urlMetadata: [{ url: "https://meta.test/", title: "m", error: null, contentLength: 42 }],
     fetchCacheError: "cache unavailable",
   });
-  storage.storeResult("f3eeee", { id: "f3eeee", type: "fetch", timestamp: now - 1000 });
-  storage.storeResult("r1ffff", {
+  storage.storeResult(results, "f3eeee", { id: "f3eeee", type: "fetch", timestamp: now - 1000 });
+  storage.storeResult(results, "r1ffff", {
     id: "r1ffff",
     type: "research",
     timestamp: now - 1000,
@@ -98,7 +100,7 @@ test("search command deletes the selected result", async (t) => {
   seedResults();
   const transcript = await harness.runCommand("search", [pick("[f2dddd"), fixed("Delete")]);
   t.assert.snapshot(transcript);
-  assert.equal(await storage.getResult("f2dddd"), null);
+  assert.equal(await storage.getResult(results, "f2dddd"), null);
 });
 
 test("search command stops on cancelled or unmatched choices", async (t) => {
@@ -110,5 +112,5 @@ test("search command stops on cancelled or unmatched choices", async (t) => {
     await harness.runCommand("search", [pick("[s1aaaa"), fixed(undefined)]),
   ];
   t.assert.snapshot(outcomes.map((outcome) => outcome.notices));
-  assert.equal(storage.getAllResults().length, 6);
+  assert.equal(storage.getAllResults(results).length, 6);
 });

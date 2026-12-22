@@ -46,11 +46,12 @@ await chmod(join(fixtureRepo, "locked.txt"), 0o000);
 
 const { saveWebSearchConfig } = await import("../config-loader.ts");
 await saveWebSearchConfig({ githubClone: { clonePath, maxRepoSizeMB: 100 } });
-const { clearCloneCache, extractGitHub } = await import("../github-extract.ts");
+const { clearCloneCache, createCloneStore, extractGitHub } = await import("../github-extract.ts");
+const clones = createCloneStore("github-content");
 
 after(async () => {
   globalThis.fetch = originalFetch;
-  await clearCloneCache();
+  await clearCloneCache(clones);
   await chmod(join(fixtureRepo, "locked.txt"), 0o600).catch(() => undefined);
   await rm(root, { recursive: true, force: true });
 });
@@ -80,7 +81,7 @@ test("github extraction renders cloned repositories, directories, and files", as
   ];
   const outcomes = [];
   for (const url of urls) {
-    const result = normalized(await extractGitHub(url, undefined, true));
+    const result = normalized(await extractGitHub(url, clones, undefined, true));
     if (result && url.endsWith("big.txt")) {
       outcomes.push({
         ...result,
@@ -97,15 +98,16 @@ test("github extraction falls back or declines when cloning is not possible", as
   const aborted = new AbortController();
   aborted.abort();
   const outcomes = [
-    await extractGitHub("https://example.com/own/repo"),
-    await extractGitHub("https://github.com/own/repo", aborted.signal),
-    await extractGitHub("https://github.com/own/broken", undefined, true),
-    await extractGitHub("https://github.com/own/huge"),
+    await extractGitHub("https://example.com/own/repo", clones),
+    await extractGitHub("https://github.com/own/repo", clones, aborted.signal),
+    await extractGitHub("https://github.com/own/broken", clones, undefined, true),
+    await extractGitHub("https://github.com/own/huge", clones),
     await extractGitHub(
       "https://github.com/own/repo/blob/0123456789abcdef0123456789abcdef01234567/a.ts",
+      clones,
     ),
-    normalized(await extractGitHub("https://github.com/own/repo/tree/dev/docs")),
-    normalized(await extractGitHub("https://github.com/own/repo/tree/dev/docs")),
+    normalized(await extractGitHub("https://github.com/own/repo/tree/dev/docs", clones)),
+    normalized(await extractGitHub("https://github.com/own/repo/tree/dev/docs", clones)),
   ];
   t.assert.snapshot(outcomes);
   assert.equal(outcomes.length, 7);

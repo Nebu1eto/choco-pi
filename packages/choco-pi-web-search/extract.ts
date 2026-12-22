@@ -15,7 +15,7 @@ import {
 import { isAbortError, isStringValue, nonEmptyString } from "./value-guards.ts";
 import { extractRSCContent } from "./rsc-extract.ts";
 import { extractPDFToMarkdown, isPDF, loadPDFConfig } from "./pdf-extract.ts";
-import { extractGitHub } from "./github-extract.ts";
+import { extractGitHub, type CloneStore } from "./github-extract.ts";
 import { CredentialResolutionError } from "./credential-source.ts";
 import { extractWithKagi, isKagiExtractAvailable } from "./kagi.ts";
 import {
@@ -278,6 +278,7 @@ export interface ExtractOptions {
   lookup?: Lookup;
   fetch?: typeof fetch;
   scope?: WebAccessScope;
+  cloneStore?: CloneStore;
 }
 
 function failedResult(url: string, error: string): ExtractedContent {
@@ -330,7 +331,10 @@ function createBuiltinExtractors(): ContentExtractor[] {
       priority: 10,
       stage: "pre-fetch",
       match: () => true,
-      extract: (ctx) => extractGitHub(ctx.url, ctx.signal, ctx.options?.forceClone),
+      extract: (ctx) =>
+        ctx.options?.cloneStore
+          ? extractGitHub(ctx.url, ctx.options.cloneStore, ctx.signal, ctx.options.forceClone)
+          : Promise.resolve(null),
     },
     {
       id: "pdf",

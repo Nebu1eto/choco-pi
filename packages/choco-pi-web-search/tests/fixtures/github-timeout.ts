@@ -26,7 +26,7 @@ if (mode === "runner") {
       { open: true },
     ),
   ).check;
-  const { extractGitHub } = await import("../../github-extract.ts");
+  const { createCloneStore, extractGitHub } = await import("../../github-extract.ts");
   const server = createServer();
   let markReady = () => {};
   let markResistant = () => {};
@@ -61,7 +61,10 @@ if (mode === "runner") {
 
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    const extraction = extractGitHub("https://github.com/test/repo");
+    const extraction = extractGitHub(
+      "https://github.com/test/repo",
+      createCloneStore("clone-timeout"),
+    );
     await ready;
     mock.timers.tick(500);
     await resistant;

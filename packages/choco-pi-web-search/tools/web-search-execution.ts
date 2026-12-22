@@ -37,6 +37,7 @@ import {
   searchOptionsForCanonicalRequest,
 } from "../search-formatting.ts";
 import type { SearchRuntime } from "../search-runtime.ts";
+import { sessionScope } from "../session-scope.ts";
 
 const MAX_CONCURRENT_QUERIES = 3;
 
@@ -66,7 +67,7 @@ interface QueryRun {
   resolvedProvider: RequestedProvider;
   signal: AbortSignal | undefined;
   onUpdate: ProgressUpdate;
-  ctx: ExtensionContext | undefined;
+  ctx: ExtensionContext;
   completed: number;
 }
 
@@ -277,9 +278,8 @@ async function summarizeSearchResults(
   const config = loadConfigForExtensionInit();
   const hasSuccessfulQuery = results.some((entry) => entry.error === null);
   const { ctx } = run;
-  const shouldSummarize =
-    hasSuccessfulQuery && ctx !== undefined && (requestedSummary ?? isSummaryEnabled(config));
-  if (!shouldSummarize || !ctx) return { shouldSummarize };
+  const shouldSummarize = hasSuccessfulQuery && (requestedSummary ?? isSummaryEnabled(config));
+  if (!shouldSummarize) return { shouldSummarize };
   run.onUpdate?.({
     content: [{ type: "text", text: "Summarizing search results..." }],
     details: { phase: "generating-summary", progress: 1 },
@@ -314,7 +314,7 @@ export async function runQuerySearch(
   params: CanonicalSearchParams,
   signal: AbortSignal | undefined,
   onUpdate: ProgressUpdate,
-  ctx: ExtensionContext | undefined,
+  ctx: ExtensionContext,
 ): Promise<ToolResult> {
   const queryList = normalizeQueryList(requestedQueries(params));
   const recencyFilter = normalizeRecencyFilter(params.recencyFilter);
@@ -326,6 +326,7 @@ export async function runQuerySearch(
       "No query provided",
     );
   }
+  const scope = sessionScope(ctx);
   const run: QueryRun = {
     env,
     queryList,
@@ -343,7 +344,7 @@ export async function runQuerySearch(
   );
   const { results, urls, inlineContent } = collectQueryOutcomes(outcomes);
   const summary = await summarizeSearchResults(run, results, params.summary);
-  return env.runtime.buildSearchReturn({
+  return env.runtime.buildSearchReturn(scope, {
     queryList,
     results,
     urls,

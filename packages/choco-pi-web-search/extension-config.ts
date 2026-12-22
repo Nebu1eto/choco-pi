@@ -34,7 +34,7 @@ import {
 } from "./gemini-search.ts";
 import { getWebSearchConfigLocation } from "./utils.ts";
 import { isKeyId } from "./key-id.ts";
-import { storeFetchedContentResult, type StoredSearchData } from "./storage.ts";
+import { storeFetchedContentResult, type ResultStore, type StoredSearchData } from "./storage.ts";
 import type { AuthFetchProfile } from "./auth-fetch.ts";
 import { isExaAvailable } from "./exa.ts";
 import { isKagiAvailable } from "./kagi.ts";
@@ -442,12 +442,13 @@ export function stripThumbnails(results: ExtractedContent[]): ExtractedContent[]
 
 export async function storeFetchResult(
   pi: Pick<ExtensionAPI, "appendEntry">,
+  store: ResultStore,
   responseId: string,
   data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] },
   authProfile?: AuthFetchProfile,
 ): Promise<boolean> {
   if (authProfile?.cache === "off") return false;
-  const sessionData = await storeFetchedContentResult(responseId, data);
+  const sessionData = await storeFetchedContentResult(store, responseId, data);
   if (!sessionData) return false;
   pi.appendEntry("web-search-results", sessionData);
   return true;

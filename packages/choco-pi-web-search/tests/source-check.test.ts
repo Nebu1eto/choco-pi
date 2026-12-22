@@ -44,7 +44,7 @@ const {
   hashContent,
   storeResearchArtifact,
 } = await import("../source-check.ts");
-const { clearResults } = await import("../storage.ts");
+const { createResultStore } = await import("../storage.ts");
 
 after(async () => {
   if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -261,7 +261,7 @@ test("artifact assembly handles omitted domain filters and failed fetches", () =
 });
 
 test("claim assessment references passage IDs and stores a non-empty artifact ID", () => {
-  clearResults();
+  const store = createResultStore();
   const artifact = buildResearchArtifact({
     query: "API claim",
     results: [
@@ -272,9 +272,9 @@ test("claim assessment references passage IDs and stores a non-empty artifact ID
     ...artifact,
     claims: [assessClaim("API documentation is confirmed", artifact.passages)],
   };
-  storeResearchArtifact(assessed);
+  storeResearchArtifact(store, assessed);
   assert.ok(assessed.id);
-  assert.deepEqual(getResearchArtifact(assessed.id), assessed);
+  assert.deepEqual(getResearchArtifact(store, assessed.id), assessed);
   assert.deepEqual(assessed.claims[0]?.supporting_passages, ["p-1-0"]);
 });
 

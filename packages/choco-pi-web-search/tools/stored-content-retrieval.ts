@@ -2,7 +2,12 @@ import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { ExtractedContent } from "../extract.ts";
 import { findContent } from "../content-find.ts";
 import { getResearchArtifact } from "../source-check.ts";
-import type { QueryResultData, StoredResultLookup, StoredSearchData } from "../storage.ts";
+import type {
+  QueryResultData,
+  ResultStore,
+  StoredResultLookup,
+  StoredSearchData,
+} from "../storage.ts";
 import {
   formatInputValue,
   normalizeFindMode,
@@ -30,6 +35,7 @@ export interface GetSearchContentParams {
 }
 
 export interface RetrievalContext {
+  store: ResultStore;
   params: GetSearchContentParams;
   maxInlineContentChars: number;
   storedContentSources: string;
@@ -147,7 +153,7 @@ function sliceWindow(
 }
 
 function retrieveResearch(ctx: RetrievalContext): ToolResult {
-  const artifact = getResearchArtifact(ctx.params.response_id);
+  const artifact = getResearchArtifact(ctx.store, ctx.params.response_id);
   if (!artifact) {
     return textResult(
       `Error: stored research artifact for response_id ${responseLabel(ctx)} was not found. Use a response_id returned by ${ctx.storedContentSources}.`,

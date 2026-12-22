@@ -102,8 +102,6 @@ export interface StoredSearchData {
   fetchCacheError?: string;
 }
 
-const storedResults = new Map<string, StoredSearchData>();
-
 export type ResultsResetReason =
   | "session_start"
   | "session_tree"
@@ -112,9 +110,17 @@ export type ResultsResetReason =
   | "unknown";
 export type DiskLookupStatus = "hit" | "miss" | "expired";
 
-let lastResetReason: ResultsResetReason = "unknown";
-let cacheGeneration = 0;
-let sessionEpoch = 0;
+export interface ResultStore {
+  readonly entries: Map<string, StoredSearchData>;
+  lastResetReason: ResultsResetReason;
+  generation: number;
+  epoch: number;
+}
+
+export function createResultStore(): ResultStore {
+  return { entries: new Map(), lastResetReason: "unknown", generation: 0, epoch: 0 };
+}
+
 let cacheMutation: Promise<void> = Promise.resolve();
 
 function serializeCacheMutation<Result>(task: () => Promise<Result>): Promise<Result> {
@@ -126,16 +132,12 @@ function serializeCacheMutation<Result>(task: () => Promise<Result>): Promise<Re
   return run;
 }
 
-function recordReset(reason: ResultsResetReason, dropped: number): void {
-  cacheGeneration++;
-  lastResetReason = reason;
+function recordReset(store: ResultStore, reason: ResultsResetReason, dropped: number): void {
+  store.generation++;
+  store.lastResetReason = reason;
   if (dropped > 0) {
     console.error(`[pi-web-access] stored results reset by ${reason}; dropped ${dropped} id(s)`);
   }
-}
-
-export function getLastResetReason(): ResultsResetReason {
-  return lastResetReason;
 }
 
 export function generateId(): string {
@@ -656,15 +658,16 @@ export async function pruneExpiredFetchCache(
   } catch {}
 }
 
-export function storeResult(id: string, data: StoredSearchData): void {
-  storedResults.set(id, data);
+export function storeResult(store: ResultStore, id: string, data: StoredSearchData): void {
+  store.entries.set(id, data);
 }
 
 export async function storeFetchedContentResult(
+  store: ResultStore,
   id: string,
   data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] },
 ): Promise<StoredSearchData | null> {
-  const epoch = sessionEpoch;
+  const { epoch } = store;
   let ref: FetchCacheRef | null = null;
   let cacheError: string | undefined;
   try {
@@ -672,8 +675,8 @@ export async function storeFetchedContentResult(
   } catch (err) {
     cacheError = cacheWriteError(err);
   }
-  if (epoch !== sessionEpoch) return null;
-  storedResults.set(
+  if (epoch !== store.epoch) return null;
+  store.entries.set(
     id,
     ref
       ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) }
@@ -682,19 +685,23 @@ export async function storeFetchedContentResult(
   return createFetchSessionData(data, ref, cacheError);
 }
 
-export function getMemoryResult(id: string): StoredSearchData | null {
-  return storedResults.get(id) ?? null;
+export function getMemoryResult(store: ResultStore, id: string): StoredSearchData | null {
+  return store.entries.get(id) ?? null;
 }
 
-export async function getResult(id: string): Promise<StoredSearchData | null> {
-  const data = storedResults.get(id);
+export async function getResult(store: ResultStore, id: string): Promise<StoredSearchData | null> {
+  const data = store.entries.get(id);
   if (!data) return null;
-  return loadMemoryResult(id, data);
+  return loadMemoryResult(store, id, data);
 }
 
-async function loadMemoryResult(id: string, data: StoredSearchData): Promise<StoredSearchData> {
+async function loadMemoryResult(
+  store: ResultStore,
+  id: string,
+  data: StoredSearchData,
+): Promise<StoredSearchData> {
   const loaded = await readCachedFetchData(data);
-  if (loaded !== data && storedResults.get(id) === data) storedResults.set(id, loaded);
+  if (loaded !== data && store.entries.get(id) === data) store.entries.set(id, loaded);
   return loaded;
 }
 
@@ -754,32 +761,34 @@ export type StoredResultLookup =
   | { data: StoredSearchData; source: "disk"; cached: boolean; message: string }
   | { data: null; reset: ResultsResetReason; disk: DiskLookupStatus; message: string };
 
-export async function resolveStoredResult(id: string): Promise<StoredResultLookup> {
-  const reset = lastResetReason;
-  const generation = cacheGeneration;
-  const memory = storedResults.get(id);
-  if (memory) return { data: await loadMemoryResult(id, memory), source: "memory" };
+export async function resolveStoredResult(
+  store: ResultStore,
+  id: string,
+): Promise<StoredResultLookup> {
+  const { lastResetReason: reset, generation } = store;
+  const memory = store.entries.get(id);
+  if (memory) return { data: await loadMemoryResult(store, id, memory), source: "memory" };
   const disk = await readFetchCacheFromDisk(id, Date.now());
-  if (generation !== cacheGeneration) {
+  if (generation !== store.generation) {
     if (disk.status === "hit") {
       return {
         data: disk.data,
         source: "disk",
         cached: false,
-        message: `disk: hit (not cached: reset by ${lastResetReason} during read)`,
+        message: `disk: hit (not cached: reset by ${store.lastResetReason} during read)`,
       };
     }
     return {
       data: null,
-      reset: lastResetReason,
+      reset: store.lastResetReason,
       disk: disk.status,
-      message: `not in memory (reset by ${lastResetReason}); disk: ${disk.status}`,
+      message: `not in memory (reset by ${store.lastResetReason}); disk: ${disk.status}`,
     };
   }
-  const raced = storedResults.get(id);
-  if (raced) return { data: await loadMemoryResult(id, raced), source: "memory" };
+  const raced = store.entries.get(id);
+  if (raced) return { data: await loadMemoryResult(store, id, raced), source: "memory" };
   if (disk.status === "hit") {
-    storedResults.set(id, disk.data);
+    store.entries.set(id, disk.data);
     return { data: disk.data, source: "disk", cached: true, message: "disk: hit" };
   }
   return {
@@ -790,15 +799,15 @@ export async function resolveStoredResult(id: string): Promise<StoredResultLooku
   };
 }
 
-export function getAllResults(): StoredSearchData[] {
-  return Array.from(storedResults.values());
+export function getAllResults(store: ResultStore): StoredSearchData[] {
+  return Array.from(store.entries.values());
 }
 
-export async function deleteResult(id: string): Promise<boolean> {
-  const ref = storedResults.get(id)?.fetchCache;
+export async function deleteResult(store: ResultStore, id: string): Promise<boolean> {
+  const ref = store.entries.get(id)?.fetchCache;
   if (ref) await serializeCacheMutation(() => removeCachedFetchFile(ref));
-  const deleted = storedResults.delete(id);
-  recordReset("delete", deleted ? 1 : 0);
+  const deleted = store.entries.delete(id);
+  recordReset(store, "delete", deleted ? 1 : 0);
   return deleted;
 }
 
@@ -813,11 +822,11 @@ async function removeCachedFetchFile(ref: FetchCacheRef): Promise<void> {
   } catch {}
 }
 
-export function clearResults(reason: ResultsResetReason = "unknown"): void {
-  sessionEpoch++;
-  const dropped = storedResults.size;
-  storedResults.clear();
-  recordReset(reason, dropped);
+export function clearResults(store: ResultStore, reason: ResultsResetReason = "unknown"): void {
+  store.epoch++;
+  const dropped = store.entries.size;
+  store.entries.clear();
+  recordReset(store, reason, dropped);
 }
 
 const QueryResultDataSchema = obj(
@@ -892,22 +901,23 @@ function isValidStoredData<Value>(data: Value): data is Value & StoredSearchData
 }
 
 export function restoreFromSession(
+  store: ResultStore,
   ctx: ExtensionContext,
   reason: ResultsResetReason = "unknown",
 ): void {
-  sessionEpoch++;
-  const previousIds = new Set(storedResults.keys());
+  store.epoch++;
+  const previousIds = new Set(store.entries.keys());
   try {
-    restoreBranchResults(ctx);
+    restoreBranchResults(store, ctx);
   } finally {
     let dropped = 0;
-    for (const id of previousIds) if (!storedResults.has(id)) dropped++;
-    recordReset(reason, dropped);
+    for (const id of previousIds) if (!store.entries.has(id)) dropped++;
+    recordReset(store, reason, dropped);
   }
 }
 
-function restoreBranchResults(ctx: ExtensionContext): void {
-  storedResults.clear();
+function restoreBranchResults(store: ResultStore, ctx: ExtensionContext): void {
+  store.entries.clear();
   const now = Date.now();
   void pruneExpiredFetchCache(now);
 
@@ -915,7 +925,7 @@ function restoreBranchResults(ctx: ExtensionContext): void {
     if (entry.type === "custom" && entry.customType === "web-search-results") {
       const data = entry.data;
       if (isValidStoredData(data) && now - data.timestamp < CACHE_TTL_MS) {
-        storedResults.set(data.id, data);
+        store.entries.set(data.id, data);
       }
     }
   }

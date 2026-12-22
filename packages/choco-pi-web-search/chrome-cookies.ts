@@ -881,15 +881,16 @@ async function queryCookieRows(
   const columns = await readCookieColumns(dbPath);
   if (columns.status === "failure") return columns;
   const pathExpr = columns.columns.has("path") ? "path" : "'/' AS path";
-  const expiresExpr = columns.columns.has("expires_utc") ? "expires_utc" : "0 AS expires_utc";
+  const hasExpiry = columns.columns.has("expires_utc");
+  const expiryOrder = hasExpiry ? ", expires_utc ASC" : "";
   const expiryFilter =
-    filterExpired && columns.columns.has("expires_utc")
+    filterExpired && hasExpiry
       ? ` AND (expires_utc = 0 OR expires_utc > ${chromeExpiryNowMicros()})`
       : "";
   const partitionFilter = filterExpired ? unpartitionedCookieFilter(columns.columns) : "";
   return runSqliteQuery(
     dbPath,
-    `SELECT name, value, host_key, ${pathExpr}, ${expiresExpr}, hex(encrypted_value) AS encrypted_value_hex FROM cookies WHERE ${buildCookieWhere(hosts, names ?? undefined)}${expiryFilter}${partitionFilter} ORDER BY length(path) DESC, expires_utc ASC`,
+    `SELECT name, value, host_key, ${pathExpr}, hex(encrypted_value) AS encrypted_value_hex FROM cookies WHERE ${buildCookieWhere(hosts, names ?? undefined)}${expiryFilter}${partitionFilter} ORDER BY length(path) DESC${expiryOrder}`,
   );
 }
 

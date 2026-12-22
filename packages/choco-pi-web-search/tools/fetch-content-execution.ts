@@ -1,4 +1,8 @@
-import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai/compat";
 import type { ExtractedContent, ExtractOptions } from "../extract.ts";
 import { normalizeFetchContentParams, type NormalizedFetchContentParams } from "../fetch-params.ts";
@@ -16,6 +20,7 @@ import {
   type ToolNames,
 } from "../extension-config.ts";
 import { fetchAllContent } from "../search-runtime.ts";
+import { sessionScope } from "../session-scope.ts";
 
 type ToolResult = AgentToolResult<DetailObject>;
 type FetchOptions = NormalizedFetchContentParams["options"];
@@ -288,9 +293,15 @@ export async function runFetchRequest(
   request: FetchRequest,
   prompt: string | undefined,
   signal: AbortSignal | undefined,
-  ctx: PageAnswerContext,
+  ctx: PageAnswerContext & Pick<ExtensionContext, "sessionManager">,
 ): Promise<ToolResult> {
-  const fetchResults = await fetchAllContent(request.urlList, signal, buildExtractOptions(request));
+  const scope = sessionScope(ctx);
+  const fetchResults = await fetchAllContent(
+    scope,
+    request.urlList,
+    signal,
+    buildExtractOptions(request),
+  );
   const question = request.answerQuestion;
   const presented =
     question === undefined
@@ -305,7 +316,13 @@ export async function runFetchRequest(
   };
   const stored: StoredFetch = {
     responseId,
-    storedContent: await storeFetchResult(env.pi, responseId, data, request.authFetchProfile),
+    storedContent: await storeFetchResult(
+      env.pi,
+      scope.results,
+      responseId,
+      data,
+      request.authFetchProfile,
+    ),
   };
   if (request.urlList.length === 1) {
     return singleUrlResult(env, request, presented[0], stored, prompt);

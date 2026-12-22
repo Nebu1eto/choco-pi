@@ -8,6 +8,7 @@ import {
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
   unlink,
   type FileHandle,
@@ -129,6 +130,7 @@ export interface GitHubUrlInfo {
 
 interface CachedClone {
   destination: CloneDestination;
+  controller: AbortController;
   clonePromise: Promise<string | null>;
 }
 
@@ -144,7 +146,28 @@ interface GitHubCloneConfig {
   clonePath: string;
 }
 
-const cloneCache = new Map<string, CachedClone>();
+export interface CloneStore {
+  readonly directoryName: string;
+  readonly clones: Map<string, CachedClone>;
+  sessionPath: string | null;
+  epoch: number;
+  removals: Promise<void>;
+}
+
+const SAFE_DIRECTORY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function createCloneStore(sessionId: string): CloneStore {
+  const directoryName = SAFE_DIRECTORY_NAME.test(sessionId)
+    ? sessionId
+    : createHash("sha256").update(sessionId).digest("hex");
+  return {
+    directoryName,
+    clones: new Map(),
+    sessionPath: null,
+    epoch: 0,
+    removals: Promise.resolve(),
+  };
+}
 
 let cachedConfig: GitHubCloneConfig | null = null;
 
@@ -315,18 +338,22 @@ function cacheKey(owner: string, repo: string, ref?: string): string {
   return ref ? `${owner}/${repo}@${ref}` : `${owner}/${repo}`;
 }
 
-let pendingCloneRemovals: Promise<void> = Promise.resolve();
-
 async function cloneDestination(
   config: GitHubCloneConfig,
+  store: CloneStore,
   owner: string,
   repo: string,
   ref?: string,
 ): Promise<CloneDestination | null> {
   try {
-    await pendingCloneRemovals;
+    await store.removals;
     await mkdir(resolvePath(config.clonePath), { recursive: true });
-    const rootPath = await realpath(resolvePath(config.clonePath));
+    const basePath = await realpath(resolvePath(config.clonePath));
+    const rootPath = resolvePath(basePath, store.directoryName);
+    if (dirname(rootPath) !== basePath) return null;
+    await mkdir(rootPath, { recursive: true });
+    if ((await realpath(rootPath)) !== rootPath) return null;
+    store.sessionPath = rootPath;
     const digest = createHash("sha256")
       .update(JSON.stringify([owner, repo, ref ?? null]))
       .digest("hex");
@@ -764,7 +791,7 @@ async function awaitCachedClone(
   if (signal?.aborted) return null;
   const result = await cached.clonePromise;
   if (signal?.aborted) return null;
-  if (result) return clonedContent(url, result, info);
+  if (result && !cached.controller.signal.aborted) return clonedContent(url, result, info);
   return fetchViaApi(url, info.owner, info.repo, info);
 }
 
@@ -832,41 +859,56 @@ async function cloneAndRender(
   url: string,
   info: GitHubUrlInfo,
   config: GitHubCloneConfig,
+  store: CloneStore,
+  epoch: number,
   activityId: string,
   signal: AbortSignal | undefined,
 ): Promise<ExtractedContent | null> {
-  const destination = await cloneDestination(config, info.owner, info.repo, info.ref);
+  const destination = await cloneDestination(config, store, info.owner, info.repo, info.ref);
   if (!destination) {
     return settleWithApiFallback(url, info, activityId, "invalid clone destination");
   }
+  if (store.epoch !== epoch) {
+    await removeSessionDirectory(destination.rootPath);
+    return settleWithApiFallback(url, info, activityId, "session changed before cloning");
+  }
   const key = cacheKey(info.owner, info.repo, info.ref);
-  const concurrent = cloneCache.get(key);
+  const concurrent = store.clones.get(key);
   if (concurrent) {
     return awaitCachedCloneWithActivity(concurrent, url, info, activityId, signal);
   }
-  const clonePromise = cloneRepo(info.owner, info.repo, info.ref, config, destination, signal);
-  cloneCache.set(key, { destination, clonePromise });
+  const controller = new AbortController();
+  const cloneSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const clonePromise = cloneRepo(info.owner, info.repo, info.ref, config, destination, cloneSignal);
+  const clone: CachedClone = { destination, controller, clonePromise };
+  store.clones.set(key, clone);
 
   const result = await clonePromise;
   if (signal?.aborted) {
-    if (!result) cloneCache.delete(key);
+    if (!result) forgetClone(store, key, clone);
     return abortedExtraction(activityId);
   }
-  if (!result) {
-    cloneCache.delete(key);
+  if (!result || controller.signal.aborted) {
+    forgetClone(store, key, clone);
     return settleWithApiFallback(url, info, activityId, "clone and API fallback failed");
   }
   activityMonitor.logComplete(activityId, 200);
   return clonedContent(url, result, info);
 }
 
+function forgetClone(store: CloneStore, key: string, clone: CachedClone): void {
+  if (store.clones.get(key) === clone) store.clones.delete(key);
+}
+
 async function extractClonedRepository(
   url: string,
   info: GitHubUrlInfo,
   config: GitHubCloneConfig,
+  store: CloneStore,
   forceClone: boolean | undefined,
   signal: AbortSignal | undefined,
 ): Promise<ExtractedContent | null> {
+  const { epoch } = store;
   const activityId = activityMonitor.logStart({
     type: "fetch",
     url: `github.com/${info.owner}/${info.repo}`,
@@ -876,15 +918,16 @@ async function extractClonedRepository(
     if (!gate.proceed) return gate.result;
   }
   if (signal?.aborted) return abortedExtraction(activityId);
-  const cachedAfterSizeCheck = cloneCache.get(cacheKey(info.owner, info.repo, info.ref));
+  const cachedAfterSizeCheck = store.clones.get(cacheKey(info.owner, info.repo, info.ref));
   if (cachedAfterSizeCheck) {
     return awaitCachedCloneWithActivity(cachedAfterSizeCheck, url, info, activityId, signal);
   }
-  return cloneAndRender(url, info, config, activityId, signal);
+  return cloneAndRender(url, info, config, store, epoch, activityId, signal);
 }
 
 export async function extractGitHub(
   url: string,
+  store: CloneStore,
   signal?: AbortSignal,
   forceClone?: boolean,
 ): Promise<ExtractedContent | null> {
@@ -894,25 +937,41 @@ export async function extractGitHub(
   const config = loadGitHubConfig();
   if (!config.enabled) return null;
 
-  const cached = cloneCache.get(cacheKey(info.owner, info.repo, info.ref));
+  const cached = store.clones.get(cacheKey(info.owner, info.repo, info.ref));
   if (cached) return awaitCachedClone(cached, url, info, signal);
 
   if (info.refIsFullSha) {
     const sizeNote = `Note: Commit SHA URLs use the GitHub API instead of cloning.`;
     return fetchViaApi(url, info.owner, info.repo, info, sizeNote);
   }
-  return extractClonedRepository(url, info, config, forceClone, signal);
+  return extractClonedRepository(url, info, config, store, forceClone, signal);
 }
 
-export function clearCloneCache(): Promise<void> {
-  const removals = Array.from(cloneCache.values(), (entry) =>
-    removeCloneDestination(entry.destination),
-  );
-  pendingCloneRemovals = Promise.all([pendingCloneRemovals, Promise.all(removals)]).then(
-    () => undefined,
-  );
-  cloneCache.clear();
+async function removeSessionDirectory(rootPath: string): Promise<void> {
+  await rmdir(rootPath).catch(() => undefined);
+}
+
+async function stopAndRemoveClone(clone: CachedClone): Promise<void> {
+  clone.controller.abort();
+  await clone.clonePromise.catch(() => null);
+  await removeCloneDestination(clone.destination);
+}
+
+async function removeClones(
+  previous: Promise<void>,
+  clones: CachedClone[],
+  sessionPath: string | null,
+): Promise<void> {
+  await Promise.all([previous, ...clones.map(stopAndRemoveClone)]);
+  if (sessionPath) await removeSessionDirectory(sessionPath);
+}
+
+export function clearCloneCache(store: CloneStore): Promise<void> {
+  store.removals = removeClones(store.removals, [...store.clones.values()], store.sessionPath);
+  store.clones.clear();
+  store.sessionPath = null;
+  store.epoch++;
   cachedConfig = null;
-  return pendingCloneRemovals;
+  return store.removals;
 }
 import { getCachedWebSearchConfig, isConfigObject, type ConfigValue } from "./config-loader.ts";

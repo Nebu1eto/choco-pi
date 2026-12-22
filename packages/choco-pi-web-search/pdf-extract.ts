@@ -5,6 +5,7 @@ import {
   type ConfigValue,
 } from "./config-loader.ts";
 import { writeFile, mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { CredentialResolutionError } from "./credential-source.ts";
@@ -242,7 +243,7 @@ async function writeMarkdownResult(options: {
 
   const content = lines.join("\n");
   const outputFilename =
-    nonEmptyString(options.filename) ?? sanitizeFilename(options.title) + ".md";
+    nonEmptyString(options.filename) ?? defaultOutputFilename(options.title, options.url);
   const outputPath = join(options.outputDir, outputFilename);
 
   await mkdir(options.outputDir, { recursive: true });
@@ -283,6 +284,11 @@ function extractTitleFromURL(url: string): string {
   } catch {
     return "document";
   }
+}
+
+function defaultOutputFilename(title: string, url: string): string {
+  const urlHash = createHash("sha256").update(url).digest("hex").slice(0, 12);
+  return `${sanitizeFilename(title)}-${urlHash}.md`;
 }
 
 function sanitizeFilename(name: string): string {

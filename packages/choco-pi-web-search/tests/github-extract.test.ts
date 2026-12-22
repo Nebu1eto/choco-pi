@@ -85,8 +85,9 @@ test("malformed GitHub identifiers cannot delete outside the clone cache", async
 
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			console.log(JSON.stringify(await extractGitHub("https://github.com/..%2Fvictim/repo")));
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			console.log(JSON.stringify(await extractGitHub("https://github.com/..%2Fvictim/repo", clones)));
 		`,
     encoding: "utf8",
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
@@ -130,13 +131,14 @@ test(
     const digest = createHash("sha256")
       .update(JSON.stringify(["owner", "repo", null]))
       .digest("hex");
-    const localPath = join(clonePath, digest);
+    const localPath = join(clonePath, "test-session", digest);
 
     const child = spawnSync(process.execPath, ["--input-type=module"], {
       input: `
-			const { clearCloneCache, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			await extractGitHub("https://github.com/owner/repo");
-			clearCloneCache();
+			const { clearCloneCache, createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			await extractGitHub("https://github.com/owner/repo", clones);
+			clearCloneCache(clones);
 		`,
       encoding: "utf8",
       env: {
@@ -176,13 +178,15 @@ test(
     const digest = createHash("sha256")
       .update(JSON.stringify(["owner", "repo", null]))
       .digest("hex");
-    const localPath = join(clonePath, digest);
+    const localPath = join(clonePath, "test-session", digest);
+    await mkdir(join(clonePath, "test-session"));
     await symlink(outside, localPath, "dir");
 
     const child = spawnSync(process.execPath, ["--input-type=module"], {
       input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			await extractGitHub("https://github.com/owner/repo");
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			await extractGitHub("https://github.com/owner/repo", clones);
 		`,
       encoding: "utf8",
       env: {
@@ -210,10 +214,11 @@ test("normalizeClonePath expands ~ to HOME", async () => {
 
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
 			// Trigger config load by calling extractGitHub with a non-GitHub URL
 			// The config is loaded internally, so we check the clone path via a GitHub URL
-			const result = await extractGitHub("https://github.com/test/repo");
+			const result = await extractGitHub("https://github.com/test/repo", clones);
 			// If we got here without error, config loaded successfully
 			console.log(JSON.stringify({ success: true }));
 		`,
@@ -239,8 +244,9 @@ test("normalizeClonePath expands $HOME and other env vars", async () => {
 
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			const result = await extractGitHub("https://github.com/test/repo");
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			const result = await extractGitHub("https://github.com/test/repo", clones);
 			console.log(JSON.stringify({ success: true }));
 		`,
     encoding: "utf8",
@@ -265,8 +271,9 @@ test("normalizeClonePath handles absolute paths without expansion", async () => 
 
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			const result = await extractGitHub("https://github.com/test/repo");
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			const result = await extractGitHub("https://github.com/test/repo", clones);
 			console.log(JSON.stringify({ success: true }));
 		`,
     encoding: "utf8",
@@ -317,8 +324,9 @@ test(
 
     const child = spawnSync(process.execPath, ["--input-type=module"], {
       input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			const result = await extractGitHub("https://github.com/test/repo");
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			const result = await extractGitHub("https://github.com/test/repo", clones);
 			console.log(JSON.stringify(result !== null));
 		`,
       encoding: "utf8",
@@ -425,8 +433,9 @@ test("githubClone.enabled false skips GitHub clone/API specialization", async ()
 
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `
-			const { extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
-			const result = await extractGitHub("https://github.com/owner/repo");
+			const { createCloneStore, extractGitHub } = await import(${JSON.stringify(extractModuleUrl)});
+			const clones = createCloneStore("test-session");
+			const result = await extractGitHub("https://github.com/owner/repo", clones);
 			console.log(JSON.stringify(result));
 		`,
     encoding: "utf8",

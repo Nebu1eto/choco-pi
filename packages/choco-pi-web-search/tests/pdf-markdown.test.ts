@@ -91,6 +91,20 @@ test("unpdf extraction renders metadata, page separators, and truncation", async
   t.assert.snapshot(outcomes);
 });
 
+test("PDFs with one title from different URLs are written to separate files", async () => {
+  const outputDir = await mkdtemp(join(agentDir, "same-title-"));
+  const extract = (text: string, url: string) =>
+    extractPDFToMarkdown(buildPdf([text], "<< /Title (Annual Report) >>"), url, { outputDir });
+  const first = await extract("First body", "https://one.test/report.pdf");
+  const second = await extract("Second body", "https://two.test/report.pdf");
+  const refreshed = await extract("First body updated", "https://one.test/report.pdf");
+  assert.notEqual(first.outputPath, second.outputPath);
+  assert.match(first.outputPath, /\/annual-report-[0-9a-f]{12}\.md$/);
+  assert.equal(refreshed.outputPath, first.outputPath);
+  assert.match(await readFile(first.outputPath, "utf8"), /First body updated/);
+  assert.match(await readFile(second.outputPath, "utf8"), /Second body/);
+});
+
 test("pdf configuration normalizes configured limits and providers", async (t) => {
   const configs = [];
   for (const pdf of [

@@ -444,6 +444,26 @@ test("sqlite3 CLI fallback reads a copied database when node sqlite is unavailab
   rmSync(bin, { recursive: true, force: true });
 });
 
+test("node sqlite reads cookies with a browser expiry date without external tools", (t) => {
+  skipWithoutPython(t);
+  const home = mkdtempSync(join(tmpdir(), "pi-cookie-expiry-"));
+  const bin = mkdtempSync(join(tmpdir(), "pi-cookie-bin-"));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  });
+  const chromeExpiry = 16_000_000_000_000_000;
+  createFixture(home, "Default", [
+    ["session", "later", ".example.com", null, chromeExpiry],
+    ["session", "sooner", ".example.com", null, chromeExpiry - 1_000_000],
+    ["session_ts", "two", ".example.com", null, chromeExpiry],
+  ]);
+  const env = makeEnvironment(home, bin, { PATH: bin });
+  Object.assign(env, writePasswordCommand(bin, join(home, "password-count")));
+  const result = runCookies(home, env);
+  assert.deepEqual(result.result?.cookies, { session: "sooner", session_ts: "two" });
+});
+
 test("unavailable SQLite backends produce actionable sanitized diagnostics", (t) => {
   skipWithoutPython(t);
   const home = mkdtempSync(join(tmpdir(), "pi-cookie-diagnostic-"));

@@ -7,6 +7,12 @@ import type {
 import type { SearchReference, SearchRequest as UnifiedSearchRequest } from "./index.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 import { clearCloneCache } from "./github-extract.ts";
+import {
+  endSessionScope,
+  hasOtherActiveScope,
+  sessionScope,
+  type SessionScope,
+} from "./session-scope.ts";
 import type { AttributedSearchResponse } from "./gemini-search.ts";
 import {
   clearResults,
@@ -44,65 +50,69 @@ import {
 
 let extractModulePromise: Promise<typeof import("./extract.ts")> | undefined;
 export async function fetchAllContent(
+  scope: SessionScope,
   urls: string[],
   signal?: AbortSignal,
   options?: ExtractOptions,
 ): Promise<ExtractedContent[]> {
   const extractModule = await (extractModulePromise ??= import("./extract.ts"));
-  return extractModule.fetchAllContent(urls, signal, options);
+  return extractModule.fetchAllContent(urls, signal, { ...options, cloneStore: scope.clones });
 }
 
-export const pendingFetches = new Map<string, AbortController>();
-let sessionActive = false;
-let widgetVisible = false;
-let widgetUnsubscribe: (() => void) | null = null;
-
-export function abortPendingFetches(): void {
-  for (const controller of pendingFetches.values()) {
+function abortPendingFetches(scope: SessionScope): void {
+  for (const controller of scope.pendingFetches.values()) {
     controller.abort();
   }
-  pendingFetches.clear();
+  scope.pendingFetches.clear();
+}
+
+function unsubscribeWidget(scope: SessionScope): void {
+  scope.widgetUnsubscribe?.();
+  scope.widgetUnsubscribe = null;
+}
+
+function subscribeWidget(scope: SessionScope, ctx: ExtensionContext): void {
+  scope.widgetUnsubscribe = activityMonitor.onUpdate(() => {
+    updateWidget(ctx);
+  });
+  updateWidget(ctx);
+}
+
+function clearUnsharedActivity(scope: SessionScope): void {
+  if (!hasOtherActiveScope(scope)) activityMonitor.clear();
 }
 
 export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetReason): void {
-  abortPendingFetches();
-  void clearCloneCache();
-  sessionActive = true;
-  restoreFromSession(ctx, reason);
-  widgetUnsubscribe?.();
-  widgetUnsubscribe = null;
-  activityMonitor.clear();
-  if (widgetVisible) {
-    widgetUnsubscribe = activityMonitor.onUpdate(() => {
-      updateWidget(ctx);
-    });
-    updateWidget(ctx);
-  }
+  const scope = sessionScope(ctx);
+  abortPendingFetches(scope);
+  void clearCloneCache(scope.clones);
+  scope.active = true;
+  restoreFromSession(scope.results, ctx, reason);
+  unsubscribeWidget(scope);
+  clearUnsharedActivity(scope);
+  if (scope.widgetVisible) subscribeWidget(scope, ctx);
 }
 
 export function toggleActivityWidget(ctx: ExtensionContext): void {
-  widgetVisible = !widgetVisible;
-  if (widgetVisible) {
-    widgetUnsubscribe = activityMonitor.onUpdate(() => {
-      updateWidget(ctx);
-    });
-    updateWidget(ctx);
+  const scope = sessionScope(ctx);
+  scope.widgetVisible = !scope.widgetVisible;
+  if (scope.widgetVisible) {
+    subscribeWidget(scope, ctx);
   } else {
-    widgetUnsubscribe?.();
-    widgetUnsubscribe = null;
+    unsubscribeWidget(scope);
     ctx.ui.setWidget("web-activity", undefined);
   }
 }
 
-export function shutdownSessionState(): void {
-  sessionActive = false;
-  abortPendingFetches();
-  void clearCloneCache();
-  clearResults("shutdown");
-  widgetUnsubscribe?.();
-  widgetUnsubscribe = null;
-  activityMonitor.clear();
-  widgetVisible = false;
+export function shutdownSessionState(ctx: ExtensionContext): Promise<void> {
+  const scope = sessionScope(ctx);
+  endSessionScope(scope);
+  abortPendingFetches(scope);
+  clearResults(scope.results, "shutdown");
+  unsubscribeWidget(scope);
+  clearUnsharedActivity(scope);
+  scope.widgetVisible = false;
+  return clearCloneCache(scope.clones);
 }
 
 export interface SearchReturnOptions {
@@ -177,13 +187,17 @@ function isAbortFailure(cause: unknown, message: string): boolean {
   );
 }
 
-function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
+function startBackgroundFetch(
+  pi: ExtensionAPI,
+  scope: SessionScope,
+  urls: string[],
+): string | null {
   if (urls.length === 0) return null;
   const fetchId = generateId();
   const controller = new AbortController();
-  pendingFetches.set(fetchId, controller);
-  const isCurrentFetch = () => sessionActive && pendingFetches.has(fetchId);
-  fetchAllContent(urls, controller.signal)
+  scope.pendingFetches.set(fetchId, controller);
+  const isCurrentFetch = () => scope.active && scope.pendingFetches.has(fetchId);
+  fetchAllContent(scope, urls, controller.signal)
     .then(async (fetched) => {
       if (!isCurrentFetch()) return;
       const data = {
@@ -192,7 +206,7 @@ function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
         timestamp: Date.now(),
         urls: stripThumbnails(fetched),
       } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
-      const sessionData = await storeFetchedContentResult(fetchId, data);
+      const sessionData = await storeFetchedContentResult(scope.results, fetchId, data);
       if (!sessionData || !isCurrentFetch()) return;
       pi.appendEntry("web-search-results", sessionData);
       const ok = fetched.filter((f) => !f.error).length;
@@ -219,13 +233,14 @@ function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
       );
     })
     .finally(() => {
-      pendingFetches.delete(fetchId);
+      scope.pendingFetches.delete(fetchId);
     });
   return fetchId;
 }
 
 function storeAndPublishSearch(
   pi: ExtensionAPI,
+  scope: SessionScope,
   results: QueryResultData[],
   summary?: string,
   summaryMeta?: SummaryMeta,
@@ -239,7 +254,7 @@ function storeAndPublishSearch(
   };
   if (summary !== undefined && summary.length > 0) data.summary = summary;
   if (summaryMeta !== undefined) data.summaryMeta = summaryMeta;
-  storeResult(id, data);
+  storeResult(scope.results, id, data);
   pi.appendEntry("web-search-results", data);
   return id;
 }
@@ -393,6 +408,7 @@ interface ContentAttachment {
 
 async function attachFetchedContent(
   pi: ExtensionAPI,
+  scope: SessionScope,
   opts: SearchReturnOptions,
 ): Promise<ContentAttachment> {
   const hasInlineReady = hasFullInlineCoverage(opts.urls, opts.inlineContent);
@@ -404,13 +420,13 @@ async function attachFetchedContent(
       timestamp: Date.now(),
       urls: opts.inlineContent,
     } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
-    const sessionData = await storeFetchedContentResult(fetchId, data);
+    const sessionData = await storeFetchedContentResult(scope.results, fetchId, data);
     if (sessionData) pi.appendEntry("web-search-results", sessionData);
     const text = `\n\n---\nFull content for ${opts.inlineContent.length} sources available [${fetchId}].`;
     return { text, fetchId, hasInlineReady };
   }
   if (!opts.includeContent) return { text: "", fetchId: null, hasInlineReady };
-  const fetchId = startBackgroundFetch(pi, opts.urls);
+  const fetchId = startBackgroundFetch(pi, scope, opts.urls);
   const text = fetchId
     ? `\n\n---\nContent fetching in background [${fetchId}]. Will notify when ready.`
     : "";
@@ -446,12 +462,14 @@ function approvedSummaryDetails(
 async function buildSearchReturn(
   pi: ExtensionAPI,
   toolNames: ToolNames,
+  scope: SessionScope,
   opts: SearchReturnOptions,
 ): Promise<AgentToolResult<DetailObject>> {
   const approvedSummary = isStringValue(opts.approvedSummary) ? opts.approvedSummary.trim() : "";
   const hasApprovedSummary = approvedSummary.length > 0;
   const searchId = storeAndPublishSearch(
     pi,
+    scope,
     opts.results,
     hasApprovedSummary ? approvedSummary : undefined,
     hasApprovedSummary ? opts.summaryMeta : undefined,
@@ -460,7 +478,7 @@ async function buildSearchReturn(
   let output = hasApprovedSummary
     ? approvedSummary
     : opts.results.map((queryData) => queryResultText(queryData, multipleQueries)).join("");
-  const attachment = await attachFetchedContent(pi, opts);
+  const attachment = await attachFetchedContent(pi, scope, opts);
   output += attachment.text;
   if (hasApprovedSummary && opts.getSearchContentEnabled !== false) {
     output += storedResultsHint(toolNames, searchId, opts.results.length);
@@ -503,7 +521,8 @@ export function createSearchRuntime(pi: ExtensionAPI, toolNames: ToolNames) {
       resolveCoreReference(ids, request);
     },
     loadSummaryModelChoices,
-    buildSearchReturn: (opts: SearchReturnOptions) => buildSearchReturn(pi, toolNames, opts),
+    buildSearchReturn: (scope: SessionScope, opts: SearchReturnOptions) =>
+      buildSearchReturn(pi, toolNames, scope, opts),
   };
 }
 

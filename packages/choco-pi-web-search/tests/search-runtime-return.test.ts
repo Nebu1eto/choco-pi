@@ -13,9 +13,10 @@ process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 const { saveWebSearchConfig } = await import("../config-loader.ts");
 const { DEFAULT_TOOL_NAMES } = await import("../extension-config.ts");
 const { createSearchRuntime } = await import("../search-runtime.ts");
+const { sessionScope } = await import("../session-scope.ts");
 type SearchRuntime = ReturnType<typeof createSearchRuntime>;
 type SummaryContext = Parameters<SearchRuntime["loadSummaryModelChoices"]>[0];
-type ReturnOptions = Parameters<SearchRuntime["buildSearchReturn"]>[0];
+type ReturnOptions = Parameters<SearchRuntime["buildSearchReturn"]>[1];
 
 after(async () => {
   await rm(root, { recursive: true, force: true });
@@ -139,7 +140,10 @@ test("buildSearchReturn renders results, summaries, stored content, and details"
   const outcomes = [];
   for (const variant of variants) {
     const payloadStart = harness.appendedPayloads.length;
-    const result = await searchRuntime().buildSearchReturn(variant);
+    const result = await searchRuntime().buildSearchReturn(
+      sessionScope(harness.context()),
+      variant,
+    );
     const entries = harness.appendedPayloads.slice(payloadStart);
     const details = result.details;
     assert.ok(isReturnIds(details));

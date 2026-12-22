@@ -20,6 +20,7 @@ import {
 } from "../extension-config.ts";
 import { formatSourceCheckResult } from "../search-formatting.ts";
 import { fetchAllContent, type SearchRuntime } from "../search-runtime.ts";
+import { sessionScope, type SessionScope } from "../session-scope.ts";
 
 const MAX_SOURCE_QUERIES = 8;
 const MAX_RANKED_SOURCES = 20;
@@ -176,12 +177,13 @@ async function searchSources(
 }
 
 async function fetchSourcePages(
+  scope: SessionScope,
   results: SearchResult[],
   signal: AbortSignal | undefined,
 ): Promise<ExtractedContent[]> {
   const urls = results.slice(0, MAX_FETCHED_SOURCES).map((result) => result.url);
   try {
-    return await fetchAllContent(urls, signal);
+    return await fetchAllContent(scope, urls, signal);
   } catch (cause) {
     if (signal?.aborted || isAbortError(cause)) throw cause;
     return urls.map((url) => ({ url, title: "", content: "", error: errorMessage(cause) }));
@@ -240,15 +242,18 @@ export function registerSourceCheckTool(
           details: { error: "Missing claim" },
         };
       }
+      const scope = sessionScope(ctx);
       const request = buildSourceCheckRequest(params, claim);
       const collected = await searchSources(request, signal, ctx);
       const results = [...collected.resultsByUrl.values()]
         .slice(0, MAX_RANKED_SOURCES)
         .map((result, index) => ({ ...result, rank: index + 1 }));
       const fetched =
-        params.fetch_content && results.length > 0 ? await fetchSourcePages(results, signal) : [];
+        params.fetch_content && results.length > 0
+          ? await fetchSourcePages(scope, results, signal)
+          : [];
       const artifact = buildSourceArtifact(request, collected, results, fetched);
-      storeResearchArtifact(artifact);
+      storeResearchArtifact(scope.results, artifact);
       pi.appendEntry("web-search-results", {
         id: artifact.id,
         type: "research",

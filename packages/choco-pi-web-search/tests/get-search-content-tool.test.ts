@@ -19,6 +19,7 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 const { registerGetSearchContentTool } = await import("../tools/get-search-content-tool.ts");
 const { DEFAULT_TOOL_NAMES } = await import("../extension-config.ts");
 const { storeFetchedContentResult, storeResult } = await import("../storage.ts");
+const { sessionScope } = await import("../session-scope.ts");
 const { storeResearchArtifact } = await import("../source-check.ts");
 
 after(async () => {
@@ -35,6 +36,7 @@ const harness = await loadToolHarness({ after }, (pi) => {
   );
 });
 const tool = harness.tool("get_search_content");
+const { results } = sessionScope(harness.context());
 const theme = taggedTheme();
 
 type Params = Record<string, string | number | string[]>;
@@ -48,7 +50,7 @@ function searchResults(count: number) {
 }
 
 function storeResearchFixtures(): void {
-  storeResearchArtifact({
+  storeResearchArtifact(results, {
     id: "research1",
     type: "research",
     timestamp: 1,
@@ -57,7 +59,7 @@ function storeResearchFixtures(): void {
     passages: [],
     summary: "a summary of findings for slicing beyond forty characters",
   });
-  storeResult("researchbad", {
+  storeResult(results, "researchbad", {
     id: "researchbad",
     type: "research",
     timestamp: 1,
@@ -92,15 +94,20 @@ function storeSearchFixtures(): void {
     ],
   };
   const alphaSingle = { ...alpha, provider: undefined, results: searchResults(1) };
-  storeResult("search1", { id: "search1", type: "search", timestamp: 1, queries: [alpha] });
-  storeResult("search0", { id: "search0", type: "search", timestamp: 1, queries: [] });
-  storeResult("searchN", {
+  storeResult(results, "search1", {
+    id: "search1",
+    type: "search",
+    timestamp: 1,
+    queries: [alpha],
+  });
+  storeResult(results, "search0", { id: "search0", type: "search", timestamp: 1, queries: [] });
+  storeResult(results, "searchN", {
     id: "searchN",
     type: "search",
     timestamp: 1,
     queries: [alphaSingle, beta],
   });
-  storeResult("badsearch", { id: "badsearch", type: "search", timestamp: 1 });
+  storeResult(results, "badsearch", { id: "badsearch", type: "search", timestamp: 1 });
 }
 
 async function storeFetchFixtures(): Promise<void> {
@@ -114,13 +121,13 @@ async function storeFetchFixtures(): Promise<void> {
     { url: "https://b.test/x", title: "", content: "", error: "HTTP 404: Not Found" },
     { url: "https://c.test/short", title: "", content: "short body", error: null },
   ];
-  await storeFetchedContentResult("fetch1", {
+  await storeFetchedContentResult(results, "fetch1", {
     id: "fetch1",
     type: "fetch",
     timestamp: Date.now(),
     urls,
   });
-  await storeFetchedContentResult("fetch0", {
+  await storeFetchedContentResult(results, "fetch0", {
     id: "fetch0",
     type: "fetch",
     timestamp: Date.now(),

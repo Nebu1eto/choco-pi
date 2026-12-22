@@ -89,12 +89,12 @@ export default async function unifiedWebSearch(pi: ExtensionAPI): Promise<void> 
     runtime.clearPublishedReferences();
     handleSessionChange(ctx, "session_tree");
   });
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     active = false;
     unregisterPreferences?.();
     invalidateSearchSession(scope, ctx.sessionManager);
     runtime.clearPublishedReferences();
-    shutdownSessionState();
+    await shutdownSessionState(ctx);
   });
 
   if (webSearchEnabled) registerWebSearchTool(pi, runtime, toolNames, getSearchContentEnabled);

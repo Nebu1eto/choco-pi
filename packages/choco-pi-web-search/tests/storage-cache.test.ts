@@ -17,10 +17,11 @@ after(async () => {
 });
 
 const harness = await loadToolHarness({ after }, () => undefined);
+const results = storage.createResultStore();
 const HOUR_MS = 60 * 60 * 1000;
 
 beforeEach(() => {
-  storage.clearResults("unknown");
+  storage.clearResults(results, "unknown");
 });
 
 function fetchData(id: string, content = "cached body") {
@@ -42,17 +43,17 @@ function restore(entries: StoredSearchData[]): void {
   for (const entry of entries) {
     harness.sessionManager.appendCustomEntry("web-search-results", entry);
   }
-  storage.restoreFromSession(harness.context(), "session_tree");
+  storage.restoreFromSession(results, harness.context(), "session_tree");
 }
 
 async function urlErrors(id: string): Promise<Array<string | null>> {
-  const result = await storage.getResult(id);
+  const result = await storage.getResult(results, id);
   assert.ok(result?.urls);
   return result.urls.map((url) => url.error);
 }
 
 async function storeFetched(id: string, content?: string): Promise<StoredSearchData> {
-  const session = await storage.storeFetchedContentResult(id, fetchData(id, content));
+  const session = await storage.storeFetchedContentResult(results, id, fetchData(id, content));
   assert.ok(session);
   return session;
 }
@@ -61,7 +62,7 @@ test("fetch cache entries restored from the session are read back from disk", as
   const session = await storeFetched("cachehit", "disk body");
   assert.equal(session.urls, undefined);
   restore([session]);
-  const result = await storage.getResult("cachehit");
+  const result = await storage.getResult(results, "cachehit");
   assert.equal(result?.urls?.[0]?.content, "disk body");
   assert.deepEqual(result?.fetchCache, session.fetchCache);
 });
@@ -104,18 +105,27 @@ function metadataOnly(id: string, extra: Partial<StoredSearchData> = {}): Stored
 }
 
 test("metadata-only fetch entries explain why content is unavailable", async () => {
-  storage.storeResult("nocache", metadataOnly("nocache"));
-  storage.storeResult("cacheerror", metadataOnly("cacheerror", { fetchCacheError: "disk full" }));
+  storage.storeResult(results, "nocache", metadataOnly("nocache"));
   storage.storeResult(
+    results,
+    "cacheerror",
+    metadataOnly("cacheerror", { fetchCacheError: "disk full" }),
+  );
+  storage.storeResult(
+    results,
     "badkey",
     metadataOnly("badkey", { fetchCache: { version: 1, key: "../escape", storedAt: 1 } }),
   );
-  storage.storeResult("expired", metadataOnly("expired", { timestamp: Date.now() - 2 * HOUR_MS }));
+  storage.storeResult(
+    results,
+    "expired",
+    metadataOnly("expired", { timestamp: Date.now() - 2 * HOUR_MS }),
+  );
   assert.deepEqual(await urlErrors("nocache"), ["Cached fetched content is unavailable"]);
   assert.deepEqual(await urlErrors("cacheerror"), ["disk full"]);
   assert.deepEqual(await urlErrors("badkey"), ["Cached fetched content is missing or expired"]);
   assert.deepEqual(await urlErrors("expired"), ["Cached fetched content is missing or expired"]);
-  const unavailable = (await storage.getResult("nocache"))?.urls?.[0];
+  const unavailable = (await storage.getResult(results, "nocache"))?.urls?.[0];
   assert.deepEqual(unavailable, {
     url: "https://m.test/nocache",
     title: "M",
@@ -134,7 +144,7 @@ test("an unsafe or missing cache directory makes cached content unavailable", as
   restore([session]);
   assert.deepEqual(await urlErrors("cachedir"), ["Cached fetched content is missing or expired"]);
   await symlink(moved, dir);
-  storage.clearResults("unknown");
+  storage.clearResults(results, "unknown");
   restore([session]);
   assert.deepEqual(await urlErrors("cachedir"), [
     "Cached fetched content could not be read: Fetched content cache path is not a safe directory",
@@ -150,8 +160,8 @@ test("resolveStoredResult reads valid disk entries and reports misses and expiry
   await writeFile(cachePath("diskwrong"), JSON.stringify(fetchData("other")), { mode: 0o600 });
   const old = new Date(Date.now() - 2 * HOUR_MS);
   await utimes(cachePath("diskold"), old, old);
-  storage.clearResults("session_start");
-  const hit = await storage.resolveStoredResult("diskhit");
+  storage.clearResults(results, "session_start");
+  const hit = await storage.resolveStoredResult(results, "diskhit");
   assert.equal(hit.data?.urls?.[0]?.content, "from disk");
   assert.equal("cached" in hit && hit.cached, true);
   const expectations: Array<[string, string]> = [
@@ -161,7 +171,7 @@ test("resolveStoredResult reads valid disk entries and reports misses and expiry
     ["absent", "miss"],
   ];
   for (const [id, disk] of expectations) {
-    const lookup = await storage.resolveStoredResult(id);
+    const lookup = await storage.resolveStoredResult(results, id);
     assert.equal(lookup.data, null, id);
     assert.equal("disk" in lookup ? lookup.disk : undefined, disk, id);
   }
@@ -394,10 +404,10 @@ test("session restore keeps only well-formed stored results", () => {
     harness.sessionManager.appendCustomEntry("web-search-results", entry);
   }
   harness.sessionManager.appendCustomEntry("other-entry", RESTORE_CASES[0][1]);
-  storage.restoreFromSession(harness.context(), "session_tree");
+  storage.restoreFromSession(results, harness.context(), "session_tree");
   for (const [id, , kept] of RESTORE_CASES) {
     assert.equal(
-      storage.getAllResults().some((data) => data.id === id && id !== ""),
+      storage.getAllResults(results).some((data) => data.id === id && id !== ""),
       kept,
       id,
     );

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { arr, bool, compile, lit, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { generateId, getMemoryResult, storeResult } from "./storage.ts";
+import { generateId, getMemoryResult, storeResult, type ResultStore } from "./storage.ts";
 import type { SearchResult } from "./search-types.ts";
 import type { ExtractedContent } from "./extract.ts";
 import { nonEmptyString } from "./value-guards.ts";
@@ -391,9 +391,9 @@ export function withClaimAssessment(
   return { ...artifact, claims: claims.map((claim) => assessClaim(claim, artifact.passages)) };
 }
 
-export function storeResearchArtifact(artifact: ResearchArtifact): void {
+export function storeResearchArtifact(store: ResultStore, artifact: ResearchArtifact): void {
   if (!artifact.id) throw new Error("Research artifact id must not be empty");
-  storeResult(artifact.id, {
+  storeResult(store, artifact.id, {
     id: artifact.id,
     type: "research",
     timestamp: artifact.timestamp,
@@ -480,8 +480,8 @@ function isResearchArtifact<Value>(value: Value): value is Value & ResearchArtif
   return matchesResearchArtifactSchema(value);
 }
 
-export function getResearchArtifact(id: string): ResearchArtifact | null {
-  const data = getMemoryResult(id);
+export function getResearchArtifact(store: ResultStore, id: string): ResearchArtifact | null {
+  const data = getMemoryResult(store, id);
   if (data?.type !== "research" || !isResearchArtifact(data.artifact)) return null;
   return data.artifact;
 }
