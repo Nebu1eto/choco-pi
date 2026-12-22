@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, chmod, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { access, mkdtemp, writeFile, chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 
 import {
   createBridgeSessionRuntime,
@@ -47,18 +50,36 @@ async function withFakeBridge<T>(run: (binary: string) => Promise<T>): Promise<T
   }
 }
 
+const STALL_LIMIT_MS = 45_000;
+
+async function waitForFile(file: string): Promise<void> {
+  const deadline = Date.now() + STALL_LIMIT_MS;
+  while (
+    await access(file).then(
+      () => false,
+      () => true,
+    )
+  ) {
+    if (Date.now() > deadline) assert.fail("the command never started");
+    await delay(10);
+  }
+}
+
 test("a seq gap from the bridge is surfaced in the output instead of hidden", async () => {
   await withFakeBridge(async (binary) => {
     const runtime = createBridgeSessionRuntime(() => binary);
     let output = "";
-    let exited = false;
+    let markExited = () => {};
+    const exited = new Promise<void>((resolve) => {
+      markExited = resolve;
+    });
     const hooks = {
       isOwned: () => true,
       onOutput: (_session: BridgeExecSession, text: string) => {
         output += text;
       },
       onExit: () => {
-        exited = true;
+        markExited();
       },
     };
     const session = runtime.create({
@@ -69,10 +90,8 @@ test("a seq gap from the bridge is surfaced in the output instead of hidden", as
       hooks,
     });
     await runtime.waitForStartup(session);
-    const hasExited = () => exited;
-    for (let i = 0; i < 50 && !hasExited(); i++) await new Promise((r) => setTimeout(r, 20));
+    await exited;
     await runtime.shutdown();
-    assert.ok(exited, "session exits");
     assert.equal(session.droppedChunks, 2);
     assert.match(output, /^head\n/);
     assert.match(output, /discarded 2 unread output chunks \(up to 16 KiB\)/);
@@ -97,30 +116,41 @@ test("a contiguous stream reports no drop", async () => {
   }
 });
 
-test("a stalled host sees the drop at the head of the result even when the tail is truncated", async () => {
+test("a stalled host sees the drop at the head of the result even when the tail is truncated", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "choco-pi-stalled-host-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const releaser = new Worker(new URL("./exec-stall-releaser.ts", import.meta.url), {
+    argv: [directory],
+    workerData: gate.buffer,
+  });
+  t.after(() => releaser.terminate());
+  await once(releaser, "online");
   const manager = createExecSessionManager({});
-  const stall = setTimeout(() => {
-    const until = Date.now() + 1500;
-    while (Date.now() < until) {}
-  }, 400);
-  try {
-    const result = await manager.exec(
-      {
-        cmd: "head -c 67108864 /dev/zero | tr '\\0' 'x' | fold -w 200",
-        yield_time_ms: 120_000,
-        max_output_tokens: 400,
-      },
-      process.cwd(),
-      undefined,
-      undefined,
-    );
-    assert.equal(result.exit_code, 0);
-    assert.match(
-      result.output,
-      /^\[exec_bridge discarded \d+ unread output chunks \(up to \d+ KiB\) while the host was busy; this output is incomplete\]\n/,
-    );
-  } finally {
-    clearTimeout(stall);
-    await manager.shutdown();
-  }
+  t.after(() => manager.shutdown());
+  const running = manager.exec(
+    {
+      cmd: [
+        "touch started",
+        "until [ -e stalled ]; do sleep 0.01; done",
+        "head -c 16777216 /dev/zero | tr '\\0' 'x' | fold -w 200",
+        "touch finished",
+      ].join("; "),
+      yield_time_ms: 120_000,
+      max_output_tokens: 400,
+    },
+    directory,
+    undefined,
+    undefined,
+  );
+  await waitForFile(join(directory, "started"));
+  releaser.postMessage("stall");
+  const wake = Atomics.wait(gate, 0, 0, STALL_LIMIT_MS);
+  assert.notEqual(wake, "timed-out", "the command finished while the host was stalled");
+  const result = await running;
+  assert.equal(result.exit_code, 0);
+  assert.match(
+    result.output,
+    /^\[exec_bridge discarded \d+ unread output chunks \(up to \d+ KiB\) while the host was busy; this output is incomplete\]\n/,
+  );
 });
