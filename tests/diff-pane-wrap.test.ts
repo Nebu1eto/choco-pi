@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   DIFF_PANE_WRAP_KEY,
+  flushAgentPreferenceWrites,
   onAgentPreferenceChange,
   parseDiffPaneWrap,
   readAgentPreferencesAsync,
@@ -603,7 +604,8 @@ test("controller /diff wrap, w key, live preference changes, and startup persist
     assert.ok(!softWrapRows.slice(2).some((row) => row.includes("…")));
 
     session.view.handleKey("w");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(session.wrapMode, "ellipsis");
+    await flushAgentPreferenceWrites();
     assert.equal(session.wrapMode, "ellipsis");
     assert.equal((await readAgentPreferencesAsync(agentDir)).diffPaneWrap, "ellipsis");
 
