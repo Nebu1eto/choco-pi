@@ -67,9 +67,11 @@ an available variant. Without one, consults are skipped with the message
 
 The preferences cap input accepts `0` or empty to remove `maxUses`; a literal zero
 in a settings file is invalid. The cap counts advisor tool results after the latest
-user message, including unsuccessful calls, plus every consult the session has started
-in that turn, so the calls of a Code Mode script count while it is still running. Each
-consult counts once, in the turn it started in; same-model skips do not count.
+user message, including unsuccessful calls, plus every consult started in that turn on
+the current branch, so the calls of a Code Mode script count while it is still running.
+Each consult counts once, in the turn it started in; same-model skips do not count.
+Every counted consult leaves a `choco-pi-advisor:consult` entry in the session, so the
+count survives a restart and follows navigation of the session tree.
 
 ## Trailer contract
 

@@ -68,6 +68,12 @@ const CodeModeDetailsSchema = obj(
 const isCodeModeDetails = compile(CodeModeDetailsSchema).check;
 
 const SCRIPT_TOOLS: ReadonlySet<string> = new Set(["exec"]);
+
+export const CONSULT_ENTRY_TYPE = "choco-pi-advisor:consult";
+const ConsultRecordSchema = obj({ callId: str(), turn: opt(str()) }, { open: true });
+export type ConsultRecord = Static<typeof ConsultRecordSchema>;
+const isConsultRecord = compile(ConsultRecordSchema).check;
+
 const SENSITIVE_TOOL_NAME = /secret|credential|password|passphrase|token|auth/i;
 const SENSITIVE_KEY =
   /password|passwd|passphrase|secret|token|apikey|accesskey|privatekey|authorization|credential|cookie|^auth$/;
@@ -253,9 +259,19 @@ function spendsConsult(content: ResultContent): boolean {
   );
 }
 
+function scriptConsults(message: ToolResultEntryMessage): NestedCall[] {
+  return (nestedCallsOf(message)?.calls ?? []).filter(({ name }) => name === "advisor");
+}
+
+function consultRecordOf(entry: SessionEntry): ConsultRecord | undefined {
+  if (entry.type !== "custom" || entry.customType !== CONSULT_ENTRY_TYPE) return undefined;
+  return isConsultRecord(entry.data) ? entry.data : undefined;
+}
+
 export interface RecordedAdvisorCalls {
   turn: string | undefined;
   direct: string[];
+  started: ConsultRecord[];
   nested: number;
 }
 
@@ -264,9 +280,12 @@ export function recordedAdvisorCallsThisTurn(
 ): RecordedAdvisorCalls {
   let turn: string | undefined;
   let direct: string[] = [];
+  const started: ConsultRecord[] = [];
   const nested = new Map<string, boolean>();
   const earlierTurns = new Set<string>();
   for (const entry of entries) {
+    const record = consultRecordOf(entry);
+    if (record) started.push(record);
     if (entry.type !== "message") continue;
     const { message } = entry;
     if (message.role === "user") {
@@ -280,10 +299,10 @@ export function recordedAdvisorCallsThisTurn(
       if (spendsConsult(message.content)) direct.push(message.toolCallId);
       continue;
     }
-    for (const call of nestedCallsOf(message)?.calls ?? []) {
-      if (call.name !== "advisor" || earlierTurns.has(call.id)) continue;
-      nested.set(call.id, spendsConsult(call.content ?? []));
+    if (started.length > 0) continue;
+    for (const call of scriptConsults(message)) {
+      if (!earlierTurns.has(call.id)) nested.set(call.id, spendsConsult(call.content ?? []));
     }
   }
-  return { turn, direct, nested: [...nested.values()].filter(Boolean).length };
+  return { turn, direct, started, nested: [...nested.values()].filter(Boolean).length };
 }

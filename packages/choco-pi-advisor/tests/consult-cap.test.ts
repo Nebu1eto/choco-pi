@@ -64,7 +64,17 @@ async function advisorHost(t: TestContext) {
   });
 
   async function openSession(entries: SessionEntry[]) {
-    const loaded = await loadFixtureExtension(advisorExtension);
+    const loaded = await loadFixtureExtension(advisorExtension, {
+      appendEntry: (customType, data) => {
+        entries.push({
+          ...envelope,
+          type: "custom",
+          id: `custom-${entries.length}`,
+          customType,
+          data,
+        });
+      },
+    });
     const ctx = makeExtensionToolContext({
       sessionManager: makeReadonlySessionManager({ getBranch: () => [...entries] }),
     });
@@ -202,4 +212,42 @@ test("a child session in the same process has its own cap", async (t) => {
   await Promise.all([parent.consult("exec-1/1"), parent.consult("exec-1/2")]);
   assertStarts(await parent.consult("exec-1/3"), CAPPED);
   assertStarts(await child.consult("exec-1/1"), ADVICE);
+});
+
+test("each branch counts the consults of its own turn after tree navigation", async (t) => {
+  const { openSession } = await advisorHost(t);
+  const branch = [user("a1")];
+  const session = await openSession(branch);
+  assertStarts(await session.consult("exec-1/1"), ADVICE);
+  const branchA = [...branch];
+
+  branch.splice(0, branch.length, user("b1"), scriptResult(["advice", "advice"]));
+  assertStarts(await session.consult("exec-2/1"), CAPPED);
+
+  branch.splice(0, branch.length, ...branchA);
+  assertStarts(await session.consult("exec-3/1"), ADVICE);
+  assertStarts(await session.consult("exec-3/2"), CAPPED);
+});
+
+test("a restart in the same turn keeps consults whose traces the script result dropped", async (t) => {
+  const { openSession } = await advisorHost(t);
+  const branch = [user("u1")];
+  const session = await openSession(branch);
+  assertStarts(await session.consult("exec-1/1"), ADVICE);
+  assertStarts(await session.consult("exec-1/2"), ADVICE);
+  branch.push(scriptResult([]));
+
+  const resumed = await openSession(branch);
+  assertStarts(await resumed.consult("exec-2/1"), CAPPED);
+});
+
+test("a restart in the same turn counts a consult with both a trace and a record once", async (t) => {
+  const { openSession } = await advisorHost(t);
+  const branch = [user("u1")];
+  const session = await openSession(branch);
+  branch.push(scriptResult([await session.consult("exec-1/1")]));
+
+  const resumed = await openSession(branch);
+  assertStarts(await resumed.consult("exec-2/1"), ADVICE);
+  assertStarts(await resumed.consult("exec-2/2"), CAPPED);
 });

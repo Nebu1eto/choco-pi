@@ -2,17 +2,8 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveModel } from "../../choco-pi-subagents/src/model-resolver.ts";
 import { buildAdvisorPrompt } from "./consult.ts";
-import {
-  adoptRecordedConsults,
-  type ConsultLedger,
-  countConsultsThisTurn,
-  recordConsultStart,
-} from "./consult-ledger.ts";
-import {
-  buildAdvisorExcerpt,
-  type RecordedAdvisorCalls,
-  recordedAdvisorCallsThisTurn,
-} from "./excerpt.ts";
+import { countConsultsInTurn, recordConsultStart } from "./consult-ledger.ts";
+import { buildAdvisorExcerpt, recordedAdvisorCallsThisTurn } from "./excerpt.ts";
 import { resolveAdvisorManager } from "./manager-slot.ts";
 import { isSameModelDisabledMessage } from "./model-gate.ts";
 import { loadFlagshipPrimaries, loadPreferredVariants } from "./flagship-models.ts";
@@ -39,7 +30,6 @@ export type AdvisorState = {
   agentDir: string;
   migration: ReturnType<typeof migrateLegacyAdvisorSettings>;
   settingsByCwd: Map<string, AdvisorSettings>;
-  consults: ConsultLedger;
   active: boolean;
   generation: number;
   migrationWarningsShown: boolean;
@@ -84,12 +74,13 @@ async function loadConsultSettings(request: ConsultRequest): Promise<Outcome<Adv
 }
 
 function perTurnCapMessage(
+  request: ConsultRequest,
   settings: AdvisorSettings,
-  ledger: ConsultLedger,
-  recorded: RecordedAdvisorCalls,
+  turn: string | undefined,
 ): string | undefined {
   if (settings.maxUses === undefined) return undefined;
-  if (countConsultsThisTurn(ledger, recorded) < settings.maxUses) return undefined;
+  const entries = request.ctx.sessionManager.getBranch();
+  if (countConsultsInTurn(entries, turn) < settings.maxUses) return undefined;
   return `advisor per-turn cap reached (maxUses=${settings.maxUses}); continue without a consult or raise it in /preferences`;
 }
 
@@ -118,21 +109,21 @@ async function selectConsultModel(
 async function admitConsult(
   request: ConsultRequest,
   settings: AdvisorSettings,
-  recorded: RecordedAdvisorCalls,
+  turn: string | undefined,
 ): Promise<Outcome<ModelChoice>> {
   const { callId, current } = request;
-  const ledger = request.state.consults;
+  const { pi } = request.state;
   let selected: Outcome<ModelChoice>;
   try {
     selected = await selectConsultModel(request, settings);
   } catch (error) {
-    if (current()) recordConsultStart(ledger, callId, recorded.turn);
+    if (current()) recordConsultStart(pi, callId, turn);
     throw error;
   }
   if (!current()) return fail(SESSION_ENDED);
   if (!selected.ok && isSameModelDisabledMessage(selected.message)) return selected;
-  const capMessage = perTurnCapMessage(settings, ledger, recorded);
-  recordConsultStart(ledger, callId, recorded.turn);
+  const capMessage = perTurnCapMessage(request, settings, turn);
+  recordConsultStart(pi, callId, turn);
   return capMessage === undefined ? selected : fail(capMessage);
 }
 
@@ -177,18 +168,16 @@ function consultInterruption(request: ConsultRequest): string | undefined {
 export async function runAdvisorConsult(request: ConsultRequest): Promise<string> {
   const loaded = await loadConsultSettings(request);
   if (!request.current()) return SESSION_ENDED;
-  const { consults } = request.state;
   const entries = request.ctx.sessionManager.getBranch();
-  const recorded = recordedAdvisorCallsThisTurn(entries);
-  adoptRecordedConsults(consults, recorded);
+  const { turn } = recordedAdvisorCallsThisTurn(entries);
   const enabled: Outcome<AdvisorSettings> =
     loaded.ok && !loaded.value.enabled ? fail("advisor is disabled in /preferences") : loaded;
   if (!enabled.ok) {
-    recordConsultStart(consults, request.callId, recorded.turn);
+    recordConsultStart(request.state.pi, request.callId, turn);
     return enabled.message;
   }
   const settings = enabled.value;
-  const selected = await admitConsult(request, settings, recorded);
+  const selected = await admitConsult(request, settings, turn);
   const interruptedAfterModel = consultInterruption(request);
   if (interruptedAfterModel !== undefined) return interruptedAfterModel;
   if (!selected.ok) return selected.message;
