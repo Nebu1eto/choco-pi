@@ -11,9 +11,19 @@ import { pathExists } from "./fs-async.ts";
 const execFileAsync = promisify(execFile);
 const SAVE_TIMEOUT_MS = 60_000;
 const MAX_GIT_ERROR_CHARS = 500;
+const MAX_GIT_OUTPUT_BYTES = 128 * 1024 * 1024;
+const SEE_ALL_CHANGES = ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false"];
 
-async function git(args: string[], cwd: string, timeout: number): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, { cwd, timeout, encoding: "utf8" });
+async function git(args: string[], cwd: string, timeout: number, input = ""): Promise<string> {
+  const running = execFileAsync("git", args, {
+    cwd,
+    timeout,
+    encoding: "utf8",
+    maxBuffer: MAX_GIT_OUTPUT_BYTES,
+  });
+  running.child.stdin?.on("error", () => {});
+  running.child.stdin?.end(input);
+  const { stdout } = await running;
   return stdout.trim();
 }
 
@@ -101,6 +111,52 @@ export async function createWorktree(
   }
 }
 
+function worktreeStatus(worktreePath: string): Promise<string> {
+  return git(
+    [
+      ...SEE_ALL_CHANGES,
+      "status",
+      "--porcelain",
+      "--untracked-files=normal",
+      "--ignore-submodules=none",
+    ],
+    worktreePath,
+    10000,
+  );
+}
+
+async function exposeAssumedUnchanged(worktreePath: string): Promise<void> {
+  const listing = await git(["ls-files", "-v", "-z"], worktreePath, 10000);
+  const hidden = listing.split("\0").filter((entry) => /^[a-z] /.test(entry));
+  if (hidden.length === 0) return;
+  await git(
+    ["update-index", "--no-assume-unchanged", "-z", "--stdin"],
+    worktreePath,
+    10000,
+    `${hidden.map((entry) => entry.slice(2)).join("\0")}\0`,
+  );
+}
+
+async function assertWorkIsCommitted(worktree: WorktreeInfo): Promise<void> {
+  const status = await worktreeStatus(worktree.path);
+  if (status) throw new Error(`Changes are still uncommitted after the commit:\n${status}`);
+  const changes = await git(
+    ["diff-tree", "-r", "-z", "--no-renames", worktree.baseSha, "HEAD"],
+    worktree.path,
+    10000,
+  );
+  const fields = changes.split("\0");
+  for (const [index, field] of fields.entries()) {
+    const changedPath = fields[index + 1];
+    if (changedPath === undefined || !/^:\d+ 160000 /.test(field)) continue;
+    if (await pathExists(join(worktree.path, changedPath, ".git"))) {
+      throw new Error(
+        `The nested Git repository ${changedPath} exists only in this worktree; a branch records its commit ID but not its files.`,
+      );
+    }
+  }
+}
+
 export async function cleanupWorktree(
   cwd: string,
   worktree: WorktreeInfo,
@@ -114,16 +170,17 @@ export async function cleanupWorktree(
   if (disposition === "retain") {
     let hasChanges = true;
     try {
-      hasChanges = (await git(["status", "--porcelain"], worktree.path, 10000)) !== "";
+      hasChanges = (await worktreeStatus(worktree.path)) !== "";
     } catch {}
     return { hasChanges, path: worktree.path, retained: true };
   }
 
   try {
-    const status = await git(["status", "--porcelain"], worktree.path, 10000);
+    await exposeAssumedUnchanged(worktree.path);
+    const status = await worktreeStatus(worktree.path);
 
     if (status) {
-      await git(["add", "-A"], worktree.path, SAVE_TIMEOUT_MS);
+      await git([...SEE_ALL_CHANGES, "add", "-A"], worktree.path, SAVE_TIMEOUT_MS);
       const safeDesc = agentDescription.slice(0, 200);
       const commitMsg = `pi-agent: ${safeDesc}`;
       await git(
@@ -139,6 +196,7 @@ export async function cleanupWorktree(
         return { hasChanges: false };
       }
     }
+    await assertWorkIsCommitted(worktree);
 
     let branchName = worktree.branch;
     try {

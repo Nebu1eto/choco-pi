@@ -44,6 +44,8 @@ async function createRepo(t: TestContext) {
       )
     ).stdout.trim();
   await git(repo, "init", "-q");
+  await git(repo, "config", "user.name", "t");
+  await git(repo, "config", "user.email", "t@t");
   await writeFile(join(repo, "README.md"), "fixture\n");
   await git(repo, "add", ".");
   await git(repo, "commit", "-qm", "init");
@@ -160,4 +162,90 @@ test("a completion notification names the kept worktree and git error after a lo
     manager.dispose();
     cleanupProviders();
   }
+});
+
+for (const [setting, value] of [
+  ["status.showUntrackedFiles", "no"],
+  ["core.ignoreStat", "true"],
+]) {
+  test(`work is saved to a branch when ${setting} is ${value}`, async (t) => {
+    const { repo, git } = await createRepo(t);
+    await writeFile(join(repo, "removed.txt"), "fixture\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "more");
+    await git(repo, "config", setting, value);
+    const worktree = await createWorktree(repo, "hidden");
+    assert.ok(worktree, "worktree created");
+    t.after(() => rm(worktree.path, { recursive: true, force: true }));
+    const created = setting === "status.showUntrackedFiles";
+    if (created) await writeFile(join(worktree.path, "created.txt"), "created\n");
+    else {
+      await writeFile(join(worktree.path, "README.md"), "edited by the agent\n");
+      await rm(join(worktree.path, "removed.txt"));
+    }
+
+    if (created) {
+      const retained = await cleanupWorktree(repo, worktree, "task", "retain");
+      assert.equal(retained.hasChanges, true);
+    }
+    const result = await cleanupWorktree(repo, worktree, "task", "settle");
+    assert.deepEqual(result, { hasChanges: true, branch: "pi-agent-hidden", path: worktree.path });
+    const files = await git(repo, "ls-tree", "--name-only", "pi-agent-hidden");
+    assert.equal(files, created ? "README.md\ncreated.txt\nremoved.txt" : "README.md");
+    if (!created) {
+      assert.equal(await git(repo, "show", "pi-agent-hidden:README.md"), "edited by the agent");
+    }
+  });
+}
+
+test("an ignored file stays the user's own rule and does not keep the worktree", async (t) => {
+  const { repo, git } = await createRepo(t);
+  await writeFile(join(repo, ".git", "excludes"), "*.log\n");
+  await git(repo, "config", "core.excludesFile", join(repo, ".git", "excludes"));
+  const worktree = await createWorktree(repo, "ignored");
+  assert.ok(worktree, "worktree created");
+  t.after(() => rm(worktree.path, { recursive: true, force: true }));
+  await writeFile(join(worktree.path, "run.log"), "log\n");
+  assert.deepEqual(await cleanupWorktree(repo, worktree, "task"), { hasChanges: false });
+  assert.equal(await exists(worktree.path), false);
+});
+
+for (const committed of [false, true]) {
+  test(`a worktree is kept when a nested repository ${committed ? "committed" : "left"} in it would be lost`, async (t) => {
+    const { repo, worktree, git } = await dirtyWorktree(t);
+    const nested = join(worktree.path, "tool");
+    await git(worktree.path, "init", "-q", nested);
+    await writeFile(join(nested, "work.txt"), "only here\n");
+    await git(nested, "add", ".");
+    await git(nested, "commit", "-qm", "unpushed");
+    if (committed) {
+      await git(worktree.path, "add", "-A");
+      await git(worktree.path, "commit", "-qm", "agent commit");
+    }
+
+    const result = await cleanupWorktree(repo, worktree, "task", "settle");
+    assert.equal(result.retained, true);
+    assert.match(result.error ?? "", /tool/);
+    assert.equal(await exists(join(nested, "work.txt")), true);
+  });
+}
+
+test("a worktree is kept when a submodule edit is hidden by diff.ignoreSubmodules", async (t) => {
+  const upstream = await createRepo(t);
+  const { repo, git } = await createRepo(t);
+  const allow = ["-c", "protocol.file.allow=always"];
+  await git(repo, ...allow, "submodule", "add", "-q", upstream.repo, "sub");
+  await git(repo, "commit", "-qm", "submodule");
+  await git(repo, "config", "diff.ignoreSubmodules", "all");
+  const worktree = await createWorktree(repo, "submodule");
+  assert.ok(worktree, "worktree created");
+  t.after(() => rm(worktree.path, { recursive: true, force: true }));
+  await git(worktree.path, ...allow, "submodule", "update", "-q", "--init");
+  await writeFile(join(worktree.path, "sub", "README.md"), "edited by the agent\n");
+  await writeFile(join(worktree.path, "partial.txt"), "partial\n");
+
+  const result = await cleanupWorktree(repo, worktree, "task", "settle");
+  assert.equal(result.retained, true);
+  assert.match(result.error ?? "", /sub/);
+  assert.equal(await exists(join(worktree.path, "sub", "README.md")), true);
 });
