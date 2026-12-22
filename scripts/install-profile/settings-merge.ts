@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { arr, compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { arr, compile, map, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import {
   agentSettingsPath,
   CHOCO_PI_SETTINGS_KEY,
@@ -8,6 +8,7 @@ import {
   type SettingsObject,
 } from "@choco-pi/shared/agent-settings";
 import { isJsonData, jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
+import { isString } from "@choco-pi/shared/runtime-values";
 
 import { profileMarkerPath } from "../../profile/extensions/lib/profile-marker.ts";
 import {
@@ -21,9 +22,12 @@ import {
 } from "./constants.ts";
 import { exists } from "./fs-linking.ts";
 
+const PackageEntrySchema = union([str(), obj({ source: str() }, { open: true })]);
+type PackageEntry = Static<typeof PackageEntrySchema>;
+
 const SettingsSchema = obj(
   {
-    packages: opt(arr(str())),
+    packages: opt(arr(PackageEntrySchema)),
     extensions: opt(arr(str())),
     skills: opt(arr(str())),
     prompts: opt(arr(str())),
@@ -34,7 +38,15 @@ const SettingsSchema = obj(
 );
 const isSettings = compile(SettingsSchema).check;
 export type Settings = Static<typeof SettingsSchema> & JsonObject;
-export type ProjectSettings = Settings & { packages: string[] };
+export type ProjectSettings = Settings & { packages: PackageEntry[] };
+
+export function packageSource(entry: PackageEntry): string {
+  return isString(entry) ? entry : entry.source;
+}
+
+function withPackageSource(entry: PackageEntry, source: string): PackageEntry {
+  return isString(entry) ? source : { ...entry, source };
+}
 
 const ManifestSupersedesSchema = obj(
   { chocoPi: opt(obj({ supersedes: opt(arr(str())) }, { open: true })) },
@@ -200,22 +212,43 @@ function compareSpecVersions(left: string, right: string): number {
   return 0;
 }
 
-function mergePackages(canonical: string[], existing: string[], root: string): string[] {
+function mergePackages(
+  canonical: readonly PackageEntry[],
+  existing: readonly PackageEntry[],
+  root: string,
+): PackageEntry[] {
   const bundledDir = path.resolve(root, "packages");
   const bundledNames = new Set(
     canonical
+      .map(packageSource)
       .filter((spec) => path.isAbsolute(spec) && path.dirname(path.resolve(spec)) === bundledDir)
       .map((spec) => path.basename(path.resolve(spec))),
   );
-  const canonicalIds = new Set(canonical.map((spec) => packageIdentity(spec, root, bundledNames)));
-  const extras = new Map<string, string>();
-  for (const spec of existing) {
-    const identity = packageIdentity(spec, root, bundledNames);
+  const identityOf = (entry: PackageEntry) =>
+    packageIdentity(packageSource(entry), root, bundledNames);
+  const merged = new Map<string, PackageEntry>();
+  for (const entry of canonical) {
+    const source = packageSource(entry);
+    if (merged.has(source)) continue;
+    const configured =
+      existing.find((candidate) => packageSource(candidate) === source) ??
+      existing.find((candidate) => identityOf(candidate) === identityOf(entry));
+    const keepsFilters = configured !== undefined && !isString(configured);
+    merged.set(source, keepsFilters ? withPackageSource(configured, source) : entry);
+  }
+  const canonicalIds = new Set(canonical.map(identityOf));
+  const extras = new Map<string, PackageEntry>();
+  for (const entry of existing) {
+    const identity = identityOf(entry);
     if (canonicalIds.has(identity)) continue;
     const current = extras.get(identity);
-    if (current === undefined || compareSpecVersions(spec, current) > 0) extras.set(identity, spec);
+    if (
+      current === undefined ||
+      compareSpecVersions(packageSource(entry), packageSource(current)) > 0
+    )
+      extras.set(identity, entry);
   }
-  return unique([...canonical, ...extras.values()]);
+  return [...merged.values(), ...extras.values()];
 }
 
 function identityName(identity: string): string {
@@ -231,9 +264,9 @@ function namesPackage(spec: string, root: string, names: ReadonlySet<string>): b
   return false;
 }
 
-export function retiredPackageEntries(packages: readonly string[], root: string): string[] {
+export function retiredPackageEntries(packages: readonly PackageEntry[], root: string): string[] {
   const retired = new Set(RETIRED_PROFILE_PACKAGES);
-  return packages.filter((spec) => namesPackage(spec, root, retired));
+  return packages.map(packageSource).filter((spec) => namesPackage(spec, root, retired));
 }
 
 function isForeignProfileDirectory(
@@ -295,19 +328,21 @@ export function buildGlobalSettings(
   supersededNames: string[] = [],
   foreignCheckouts: ReadonlySet<string> = new Set(),
 ): Settings & {
-  packages: string[];
+  packages: PackageEntry[];
   extensions: string[];
   skills: string[];
   prompts: string[];
 } {
-  const canonicalPackages = projectSettings.packages.map((spec) =>
-    spec.startsWith("./") ? path.resolve(root, spec) : spec,
-  );
+  const canonicalPackages = projectSettings.packages.map((entry) => {
+    const spec = packageSource(entry);
+    return withPackageSource(entry, spec.startsWith("./") ? path.resolve(root, spec) : spec);
+  });
   const rooted = (name: string) => path.resolve(root, "profile", name);
   const superseded = new Set([...supersededNames, ...RETIRED_PROFILE_PACKAGES]);
-  const isSuperseded = (spec: string): boolean => namesPackage(spec, root, superseded);
-  const activeCanonicalPackages = canonicalPackages.filter((spec) => !isSuperseded(spec));
-  const retainedPackages = (existingSettings.packages ?? []).filter((spec) => !isSuperseded(spec));
+  const isActive = (entry: PackageEntry): boolean =>
+    !namesPackage(packageSource(entry), root, superseded);
+  const activeCanonicalPackages = canonicalPackages.filter(isActive);
+  const retainedPackages = (existingSettings.packages ?? []).filter(isActive);
   const profileDirectories = (name: "extensions" | "skills" | "prompts") => [
     rooted(name),
     ...(existingSettings[name] ?? []).filter(
@@ -347,7 +382,7 @@ export async function supersededPackageNames(
 ): Promise<string[]> {
   const names: string[] = [];
   const bundled = path.join(root, "packages");
-  for (const spec of projectSettings.packages) {
+  for (const spec of projectSettings.packages.map(packageSource)) {
     const packageDir = spec.startsWith("./") ? path.resolve(root, spec) : spec;
     if (!path.isAbsolute(packageDir) || path.dirname(packageDir) !== bundled) continue;
     const manifest = await readJson(path.join(packageDir, "package.json"), {});
@@ -370,16 +405,18 @@ export async function readProfileSettings(
     const projectDir = path.dirname(projectPath);
     return {
       ...project,
-      packages: project.packages.map((spec) =>
-        spec.startsWith("./") || spec.startsWith("../") ? path.resolve(projectDir, spec) : spec,
-      ),
+      packages: project.packages.map((entry) => {
+        const spec = packageSource(entry);
+        const isRelative = spec.startsWith("./") || spec.startsWith("../");
+        return withPackageSource(entry, isRelative ? path.resolve(projectDir, spec) : spec);
+      }),
     };
   }
   const bundled = path.join(root, "packages");
   const legacyBundled = path.join(root, ".pi", "packages");
   const retired = new Set(RETIRED_PROFILE_PACKAGES);
   const packages: string[] = [];
-  for (const spec of existingSettings.packages ?? []) {
+  for (const spec of (existingSettings.packages ?? []).map(packageSource)) {
     if (!path.isAbsolute(spec)) continue;
     if (retired.has(path.basename(path.resolve(spec)))) continue;
     if (path.dirname(spec) === bundled) {

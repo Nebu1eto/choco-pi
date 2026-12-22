@@ -22,9 +22,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { compile, map, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, compile, map, obj, opt, str, union } from "@earendil-works/pi-schema";
 
-import { PI_CLI_RELATIVE } from "../scripts/standalone/contract.ts";
+import { PI_CLI_RELATIVE, PI_PACKAGE_RELATIVE } from "../scripts/standalone/contract.ts";
 import { pruneOrphanedPackageDirs } from "../scripts/standalone/bootstrap.ts";
 import {
   manifestProblems,
@@ -32,6 +32,7 @@ import {
   type InstallManifest,
 } from "../scripts/standalone/install-manifest.ts";
 import { linkLauncher } from "../scripts/standalone/cli.ts";
+import { DEFAULT_PROFILE_PACKAGE_NAMES } from "../scripts/install-profile/constants.ts";
 import { isOurLink } from "../scripts/standalone/uninstall.ts";
 import {
   PROVENANCE_NAME,
@@ -45,6 +46,7 @@ import {
   currentBunPlatform,
   currentPnpmPlatform,
   extractVerifiedArchive,
+  findSystemBun,
   findSystemPnpm,
   INSTALLER_PROTOCOL,
   parseIntegrity,
@@ -65,6 +67,9 @@ import { readSettingsSeed } from "../scripts/standalone/settings-seed.ts";
 
 const runFile = promisify(execFile);
 const isDependencyManifest = compile(obj({ dependencies: opt(map(str())) }, { open: true })).check;
+const isPackageSettings = compile(
+  obj({ packages: arr(union([str(), obj({ source: str() }, { open: true })])) }, { open: true }),
+).check;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALL_SH = path.join(ROOT, "install.sh");
 const NODE_DIR = path.dirname(process.execPath);
@@ -1898,10 +1903,44 @@ test("install.sh refuses an app that needs a newer installer protocol before dow
   );
 });
 
-async function installedFixture(t: test.TestContext) {
+async function writeSettingsInstallProfile(source: string): Promise<void> {
+  for (const entry of ["scripts/install-profile", "profile/extensions/lib"])
+    await cp(path.join(ROOT, entry), path.join(source, entry), { recursive: true });
+  await writeFile(
+    path.join(source, "scripts", "install-profile.ts"),
+    [
+      'import { mkdir, writeFile } from "node:fs/promises";',
+      'import path from "node:path";',
+      'import { buildGlobalSettings, installerOwnedSettingKeys, readJson, readProfileSettings, writeOwnedSettings } from "./install-profile/settings-merge.ts";',
+      "export async function installProfile(options: { root: string; agentDir: string }) {",
+      '  const settingsPath = path.join(options.agentDir, "settings.json");',
+      '  const markerPath = path.join(options.agentDir, "choco-pi", "profile.json");',
+      "  const project = await readProfileSettings(options.root, await readJson(settingsPath, {}), [], new Set());",
+      "  await writeOwnedSettings(options.agentDir, installerOwnedSettingKeys(project), (current) =>",
+      "    buildGlobalSettings(project, current, options.root),",
+      "  );",
+      "  await mkdir(path.dirname(markerPath), { recursive: true });",
+      '  await writeFile(markerPath, "{}");',
+      "  return { links: [], settingsPath, markerPath, addedPackages: [], removed: [], warnings: [] };",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  for (const name of DEFAULT_PROFILE_PACKAGE_NAMES) {
+    const manifest = path.join("packages", name, "package.json");
+    await mkdir(path.dirname(path.join(source, manifest)), { recursive: true });
+    await cp(path.join(ROOT, manifest), path.join(source, manifest));
+  }
+}
+
+async function installedFixture(
+  t: test.TestContext,
+  prepareSource: (source: string) => Promise<void> = async () => {},
+) {
   const directory = await scratch(t);
   const { environment } = await fixtureEnvironment(directory);
   const source = await fixtureSource(directory);
+  await prepareSource(source);
   const registry = await fixturePnpmRegistry(directory, source, environment);
   if (registry === null) return null;
   await commitFixture(source, directory, environment);
@@ -2003,6 +2042,116 @@ test("a failed self update reinstalls the old revision with its own installer, e
   assert.ok(after.created.includes(pnpmDirectory), "the failed run's pnpm is owned");
   assert.equal(await exists(path.join(fixture.home, PROVENANCE_NAME)), false, "journal merged");
   assert.equal(await fixture.version(), "1.8.0");
+});
+
+test("setup, self update and its rollback keep an object package entry and its filters", async (t) => {
+  const skipReason = await pinnedPnpmMissing();
+  if (skipReason !== null) {
+    t.skip(skipReason);
+    return;
+  }
+  const fixture = await installedFixture(t, writeSettingsInstallProfile);
+  if (fixture === null) {
+    t.skip("no pnpm pin for this platform");
+    return;
+  }
+  const settingsFile = path.join(fixture.home, "agent", "settings.json");
+  const readPackageSettings = async () => {
+    const settings: unknown = JSON.parse(await readFile(settingsFile, "utf8"));
+    assert.ok(isPackageSettings(settings));
+    return settings;
+  };
+  const installed = await readPackageSettings();
+  const [first, ...others] = installed.packages;
+  const packages = [{ source: first, extensions: ["-extensions/index.ts"] }, ...others];
+  await writeFile(settingsFile, JSON.stringify({ ...installed, packages }));
+
+  const target = await commitChange(fixture.source);
+  const update = await fixture.selfUpdate();
+  assert.equal(update.code, 0, update.output);
+  assert.equal(await fixture.head(), target);
+  assert.deepEqual((await readPackageSettings()).packages, packages);
+
+  await writeFile(
+    path.join(fixture.source, "scripts", "install-profile.ts"),
+    'export async function installProfile(): Promise<never> {\n  throw new Error("target setup fails");\n}\n',
+  );
+  await commitSource(fixture.source, "broken setup");
+  const failed = await fixture.selfUpdate();
+  assert.equal(failed.code, 1, failed.output);
+  assert.match(failed.output, new RegExp(`update failed; restored ${target.slice(0, 12)}`));
+  assert.equal(await fixture.head(), target);
+  assert.deepEqual((await readPackageSettings()).packages, packages);
+});
+
+async function linkInto(directory: string, target: string, name: string): Promise<void> {
+  const link = path.join(directory, name);
+  await mkdir(path.dirname(link), { recursive: true });
+  await symlink(await realpath(target), link);
+}
+
+async function installRealPi(app: string): Promise<void> {
+  const pi = await realpath(path.join(ROOT, PI_PACKAGE_RELATIVE));
+  const scope = path.dirname(pi);
+  const dependencies = path.dirname(scope);
+  const store = path.join(app, "node_modules", ".pnpm", "pi", "node_modules");
+  const storedPi = path.join(store, path.relative(dependencies, pi));
+  await cp(pi, storedPi, {
+    recursive: true,
+    filter: (file) => path.basename(file) !== "node_modules" && !file.endsWith(".map"),
+  });
+  for (const name of await readdir(dependencies))
+    if (name !== path.basename(scope)) await linkInto(store, path.join(dependencies, name), name);
+  for (const name of await readdir(scope))
+    if (name !== path.basename(pi))
+      await linkInto(path.dirname(storedPi), path.join(scope, name), name);
+  await linkInto(app, storedPi, PI_PACKAGE_RELATIVE);
+}
+
+test("setup of an installed app keeps Pi's compiled extensions inside that app on every runtime", async (t) => {
+  const directory = await scratch(t);
+  const home = path.join(directory, "choco");
+  const app = path.join(home, "app");
+  await copyLauncherSources(app);
+  await writeStubInstallProfile(app);
+  await writeFile(path.join(app, "package.json"), '{"type":"module"}\n');
+  for (const [name, packageDirectory] of await vendoredPackageSources())
+    await linkInto(path.join(app, "node_modules"), packageDirectory, name);
+  await installRealPi(app);
+  const extension = path.join(directory, "cache-probe.ts");
+  await writeFile(extension, "export default function probe(_pi: object): void {}\n");
+  const temporary = path.join(directory, "tmp");
+  await mkdir(temporary);
+  const { environment } = await fixtureEnvironment(directory);
+  const launch = (args: readonly string[], extra: NodeJS.ProcessEnv = {}) =>
+    runFile(path.join(app, "bin", "choco-pi"), args, {
+      cwd: directory,
+      env: { ...environment, CHOCO_PI_HOME: home, TMPDIR: temporary, PI_OFFLINE: "1", ...extra },
+      timeout: 60_000,
+    });
+  const probed = path.join(app, path.dirname(PI_CLI_RELATIVE), "chunks", "node_modules");
+
+  await launch(["self", "setup"], { CHOCO_PI_HOME: path.join(directory, "elsewhere") });
+  assert.equal(await exists(probed), false, "a checkout outside the home stays untouched");
+
+  await launch(["self", "setup"]);
+  const bun = await findSystemBun(
+    environment.PATH ?? "",
+    (await readRuntimePins()).bunMinimumVersion,
+    temporary,
+  );
+  if (bun === null) t.diagnostic("Bun part skipped (no qualifying bun on PATH)");
+  for (const runtime of bun === null ? ["node"] : ["node", "bun"]) {
+    await launch(["--list-models", "-e", extension], { CHOCO_PI_RUNTIME: runtime });
+    const cache = path.join(probed, ".cache", "jiti");
+    const compiled = (await exists(cache)) ? await readdir(cache) : [];
+    assert.ok(
+      compiled.some((name) => name.includes("cache-probe")),
+      `${runtime} compiled into the app: ${compiled.join(", ")}`,
+    );
+    assert.equal(await exists(path.join(temporary, "jiti")), false, runtime);
+    await rm(cache, { recursive: true });
+  }
 });
 
 test("self update refuses a target older than the installer hand-off before it moves anything", async (t) => {

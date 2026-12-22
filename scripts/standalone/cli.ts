@@ -49,6 +49,7 @@ import {
   findSystemBun,
   PINS_FILE,
   probeBun,
+  provisionCompileCache,
   provisionPrivateBun,
   readPin,
   readRuntimePins,
@@ -524,6 +525,18 @@ async function runSettingsImport(
   for (const line of pending.module.importReport(imported)) log.info("{line}", { line });
 }
 
+async function keepCompileCacheInApp(home: string): Promise<void> {
+  const app = path.join(home, "app");
+  if (!(await samePath(APP_ROOT, app)) || (await lstat(app)).isSymbolicLink()) return;
+  try {
+    await provisionCompileCache(app);
+  } catch (error) {
+    log.warn("compiled extensions stay in the temporary directory: {reason}", {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function setupCommand(options: SetupArguments): Promise<void> {
   if (!options.importPiSettings && (options.from !== undefined || options.force))
     throw new UsageError("--from and --force apply only with --import-pi-settings");
@@ -543,6 +556,7 @@ export async function setupCommand(options: SetupArguments): Promise<void> {
   const seed = await applySettingsSeed(agentDir, await readSettingsSeed());
   if (seed.added.length > 0) log.info("seeded: {keys}", { keys: seed.added.join(", ") });
   if (pending !== null) await runSettingsImport(pending, agentDir, options.force);
+  await keepCompileCacheInApp(home);
   await launcherVersionMatches(home, APP_ROOT, null);
   if (seed.firstSeed) process.stdout.write(nextStepsHint(home));
 }

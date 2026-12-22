@@ -38,6 +38,7 @@ import {
   retiredPackageEntries,
   supersededPackageNames,
   installerOwnedSettingKeys,
+  packageSource,
   writeOwnedSettings,
 } from "./install-profile/settings-merge.ts";
 import {
@@ -85,13 +86,15 @@ function newlyOfferedPackages(
   offeredPackageNames: ReadonlySet<string>,
 ): string[] {
   const bundledDir = path.join(root, "packages");
-  const existingPackages = existingSettings.packages ?? [];
-  return project.packages.filter(
-    (spec) =>
-      path.dirname(spec) === bundledDir &&
-      !offeredPackageNames.has(path.basename(spec)) &&
-      !existingPackages.includes(spec),
-  );
+  const existingPackages = (existingSettings.packages ?? []).map(packageSource);
+  return project.packages
+    .map(packageSource)
+    .filter(
+      (spec) =>
+        path.dirname(spec) === bundledDir &&
+        !offeredPackageNames.has(path.basename(spec)) &&
+        !existingPackages.includes(spec),
+    );
 }
 
 async function assertNoLinkConflicts(

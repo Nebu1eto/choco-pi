@@ -19,6 +19,8 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { PI_CLI_RELATIVE } from "./contract.ts";
+
 const runFile = promisify(execFile);
 
 export const NODE_PLATFORMS = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"] as const;
@@ -661,6 +663,16 @@ export async function exists(file: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+const PI_LOADER_DIRECTORY = path.join(path.dirname(PI_CLI_RELATIVE), "chunks");
+
+export async function provisionCompileCache(app: string): Promise<void> {
+  const loaderDirectory = await realpath(path.join(app, PI_LOADER_DIRECTORY));
+  const relative = path.relative(await realpath(app), loaderDirectory);
+  if (relative.startsWith("..") || path.isAbsolute(relative))
+    throw new Error(`${loaderDirectory} is outside ${app}`);
+  await mkdir(path.join(loaderDirectory, "node_modules"), { recursive: true });
 }
 
 export async function samePath(left: string, right: string): Promise<boolean> {

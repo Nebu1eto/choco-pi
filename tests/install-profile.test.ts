@@ -118,7 +118,7 @@ const BUNDLED_PACKAGES = [
 ].map((name) => path.resolve("packages", name));
 
 type SeedSettings = {
-  packages?: string[];
+  packages?: (string | { source: string; extensions?: string[]; skills?: string[] })[];
   extensions?: string[];
   modelThinkingLevels?: Record<string, string>;
 };
@@ -248,6 +248,49 @@ test("user-added duplicate pins keep the newer version", () => {
     path.resolve("packages/choco-pi-provider-synthetic"),
     "npm:user-package@1.2.0",
   ]);
+});
+
+test("an object entry for a moved bundled package keeps its filters under the current path", () => {
+  const moved = { source: path.join("/old", ".pi", "packages", "choco-pi-lsp"), skills: [] };
+  const older = { source: "npm:user-package@1.0.0", extensions: [] };
+  const newer = { source: "npm:user-package@1.2.0", extensions: ["-extensions/a.ts"] };
+  const settings = buildGlobalSettings(
+    { packages: ["./packages/choco-pi-lsp"] },
+    { packages: [moved, older, newer] },
+    process.cwd(),
+  );
+
+  assert.deepEqual(settings.packages, [
+    { source: path.resolve("packages/choco-pi-lsp"), skills: [] },
+    newer,
+  ]);
+});
+
+test("a reinstall matches object package entries by source and keeps their filters", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-object-packages-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  const [firstBundled, ...otherBundled] = BUNDLED_PACKAGES;
+  const filteredBundled = { source: firstBundled, extensions: ["-extensions/index.ts"] };
+  const filteredUser = { source: "npm:user-package@2.0.0", extensions: [], skills: ["+skills/a"] };
+  await seedProfileSettings(agentDir, {
+    packages: [
+      filteredBundled,
+      ...otherBundled,
+      { source: RETIRED_PACKAGE, extensions: [] },
+      { source: "npm:pi-lens@1.0.0", extensions: [] },
+      filteredUser,
+    ],
+  });
+
+  const first = await installProfile({ root: process.cwd(), agentDir });
+  assert.deepEqual(first.retiredPackages, [RETIRED_PACKAGE]);
+  assert.deepEqual(first.addedPackages, []);
+  await rm(profileMarkerPath(agentDir));
+  const second = await installProfile({ root: process.cwd(), agentDir });
+
+  assert.deepEqual(second.addedPackages, []);
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
+  assert.deepEqual(settings.packages, [filteredBundled, ...otherBundled, filteredUser]);
 });
 
 test("profile installer links tracked config and is idempotent", async (context) => {
