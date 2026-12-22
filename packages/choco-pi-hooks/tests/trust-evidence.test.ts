@@ -332,6 +332,63 @@ test("declining a nested folder in this process wins for a subagent there", asyn
   assert.deepEqual(await childFires(sandbox, vendor), ["user"]);
 });
 
+async function declineAndForget(sandbox: TrustSandbox, folder: string): Promise<void> {
+  const other = await trustSession({ cwd: folder, sessionId: "other" });
+  await other.start();
+  await other.command("untrust");
+  await other.shutdown();
+  sandbox.store.set(folder, null);
+  await sandbox.ran();
+}
+
+test("declining a folder above a running main session stops it and its subagents", async (t) => {
+  registerChildren(t, "child");
+  const sandbox = await piProject(t);
+  const vendor = await sandbox.folder("clone/vendor");
+  const sub = await sandbox.folder("clone/vendor/sub");
+  sandbox.store.set(sandbox.cwd, true);
+  const root = await trustSession({ cwd: sub });
+  await root.start();
+  const child = await trustSession({
+    cwd: sub,
+    mode: "print",
+    sessionId: "child",
+    parentSessionId: "root",
+  });
+  await child.start();
+  assert.ok((await sandbox.ran()).includes("project"));
+
+  await declineAndForget(sandbox, vendor);
+  await child.toolCall();
+  assert.deepEqual(await sandbox.ran(), ["user"], "the subagent");
+  await root.toolCall();
+  assert.deepEqual(await sandbox.ran(), ["user"], "the main session");
+  await root.start("reload");
+  assert.deepEqual(await sandbox.ran(), ["user"], "after a reload");
+});
+
+for (const approval of ["saved", "in this process"])
+  test(`an approval ${approval} nearer than the declined folder keeps a main session trusted`, async (t) => {
+    const sandbox = await piProject(t);
+    const vendor = await sandbox.folder("clone/vendor");
+    const tools = await sandbox.folder("clone/vendor/tools");
+    const sub = await sandbox.folder("clone/vendor/tools/sub");
+    sandbox.store.set(sandbox.cwd, true);
+    if (approval === "saved") sandbox.store.set(tools, true);
+    else {
+      const approving = await trustSession({ cwd: tools, sessionId: "approving" });
+      await approving.start();
+      await approving.command("trust");
+      await approving.shutdown();
+      sandbox.store.set(tools, null);
+    }
+    const root = await trustSession({ cwd: sub });
+    await root.start();
+    await declineAndForget(sandbox, vendor);
+    await root.toolCall();
+    assert.deepEqual(await sandbox.ran(), BOTH);
+  });
+
 test("declining a folder in this process stops a subagent already running there", async (t) => {
   const { sandbox } = await trustedRoot(t);
   const vendor = await sandbox.folder("clone/vendor");

@@ -307,14 +307,15 @@ export class HooksRuntime {
   private dropRevokedProjectHooks(cwd: string): void {
     if (this.projectTrust.state !== "trusted") return;
     const root = this.identity && rootSession(this.identity.rootSessionId);
-    const scope = this.projectTrust.scope ?? {
-      project: this.trustKey,
-      directories: [this.trustKey],
-    };
-    const revoked = trustRevoked(scope) || root?.projectTrust === "untrusted";
+    const revoked = this.liveTrust() === "untrusted" || root?.projectTrust === "untrusted";
     if (!revoked) return;
     this.projectTrust = { state: "untrusted", reason: "declined in this process" };
     this.applyHookSources(cwd);
+  }
+
+  private liveTrust(): HookTrust["state"] {
+    const { state, scope = { directories: [this.trustKey] } } = this.projectTrust;
+    return state === "trusted" && trustRevoked(scope) ? "untrusted" : state;
   }
 
   private resolveTrust(request: TrustRequest): Promise<HookTrust> {
@@ -575,7 +576,7 @@ export class HooksRuntime {
         transcriptPath: () => this.transcriptPath,
         projectDir: () => this.projectDir,
         envFile: () => this.envFile,
-        projectTrust: () => this.projectTrust.state,
+        projectTrust: () => this.liveTrust(),
         worktrees: this.worktrees,
         backgroundTasks: () => this.supplemental.getBackgroundTasks(),
       }),

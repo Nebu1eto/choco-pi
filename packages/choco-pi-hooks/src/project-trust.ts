@@ -24,7 +24,7 @@ interface TrustMemory {
 }
 
 interface TrustScope {
-  project: string;
+  project?: string;
   directories: string[];
 }
 
@@ -110,8 +110,14 @@ function defaultTrust(cwd: string): HookTrust | undefined {
 }
 
 export async function resolveHookTrust(request: TrustRequest): Promise<HookTrust> {
+  const [key, genuineFlag] = await Promise.all([canonicalPath(request.cwd), startedByPi()]);
+  const trust = decideHookTrust(request, key, genuineFlag);
+  const revoked = trust.state === "trusted" && trustRevoked({ directories: [key] });
+  return revoked ? untrusted("an enclosing folder was declined in this process") : trust;
+}
+
+function decideHookTrust(request: TrustRequest, key: string, genuineFlag: boolean): HookTrust {
   const { cwd } = request;
-  const [key, genuineFlag] = await Promise.all([canonicalPath(cwd), startedByPi()]);
   const flag = approvalFlag();
   const choice = trustMemory().choices.get(key);
   if (flag === false) return untrusted("started with --no-approve");
@@ -198,13 +204,13 @@ async function projectLocations(
 }
 
 function nearestRefuses(
-  project: string,
+  project: string | undefined,
   directory: string,
   saved: ReturnType<ProjectTrustStore["getEntry"]>,
 ): boolean {
   const { choices } = trustMemory();
   let current = directory;
-  while (current === project || !isInside(current, project)) {
+  while (project === undefined || current === project || !isInside(current, project)) {
     const choice = choices.get(current);
     if (choice !== undefined) return !choice;
     if (current === project) return false;
@@ -216,7 +222,7 @@ function nearestRefuses(
   return false;
 }
 
-function isRefused(project: string, directory: string): boolean {
+function isRefused(project: string | undefined, directory: string): boolean {
   try {
     const saved = new ProjectTrustStore(getAgentDir()).getEntry(directory);
     return nearestRefuses(project, directory, saved);

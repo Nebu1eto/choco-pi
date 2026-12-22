@@ -17,7 +17,7 @@ A project is trusted when the Pi command was started with `--approve`, Pi's trus
 
 Without a decision, the terminal UI asks once at session start. It also asks after "Trust (this session only)" in Pi's own prompt, because Pi does not save that answer. Other modes skip the project files and name them in one notice. `/hooks` shows the current state; `/hooks trust` and `/hooks untrust` save a decision in Pi's trust store, which also covers the project's other Pi resources, and apply it to hooks at once. A session started with `--no-approve` keeps project hooks off until it is restarted.
 
-A subagent follows the main session's decision inside the project, its Git worktrees and the worktrees made by its `WorktreeCreate` hooks. A more specific refusal wins: a folder you declined stays off, and so does its copy in a worktree. Declining a folder also stops project hooks in subagents already running in it, in its subfolders or in its worktree copy, from their next hook event. A subagent never asks.
+A subagent follows the main session's decision inside the project, its Git worktrees and the worktrees made by its `WorktreeCreate` hooks. A more specific refusal wins: a folder you declined stays off, and so does its copy in a worktree. Declining a folder also stops project hooks in main sessions and subagents already running in it or in its subfolders, and in subagents running in its worktree copy, from their next hook event. A subagent never asks.
 
 ## Cancellation and file watching
 
