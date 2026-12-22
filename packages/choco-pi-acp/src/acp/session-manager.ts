@@ -22,6 +22,8 @@ export const DEFAULT_PI_ACP_MAX_LIVE_SESSIONS = 8;
 
 export const DEFAULT_PI_ACP_SESSION_IDLE_MS = 10 * 60_000;
 
+const RETENTION_DELAY_MS = 1_000;
+
 export function integerSetting(value: BoundaryValue): number | undefined {
   let parsed = Number.NaN;
   if (isNumber(value)) parsed = value;
@@ -58,6 +60,8 @@ export class SessionManager {
   private readonly recency = new Map<string, true>();
   private readonly store = new SessionStore();
   private readonly sessionIdleMs: number;
+  private liveLimit: number | undefined;
+  private retentionTimer: ReturnType<typeof setTimeout> | undefined;
   private generation = 0;
   private active = true;
 
@@ -73,6 +77,7 @@ export class SessionManager {
     if (!this.active) return;
     this.active = false;
     this.generation += 1;
+    clearTimeout(this.retentionTimer);
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     this.recency.clear();
@@ -85,6 +90,7 @@ export class SessionManager {
     if (!this.active) return;
     this.active = false;
     this.generation += 1;
+    clearTimeout(this.retentionTimer);
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     this.recency.clear();
@@ -109,7 +115,7 @@ export class SessionManager {
     });
   }
 
-  private reapIdle(sessionId: string, session: PiAcpSession): void {
+  private reap(sessionId: string, session: PiAcpSession): void {
     if (!this.active || this.sessions.get(sessionId) !== session) return;
     this.sessions.delete(sessionId);
     this.recency.delete(sessionId);
@@ -122,15 +128,60 @@ export class SessionManager {
       this.recency.set(activeSessionId, true);
     }
 
-    const limit = boundedMaxLiveSessions(maxLive);
+    this.liveLimit = boundedMaxLiveSessions(maxLive);
+    return this.closeSettledBeyond(this.liveLimit, activeSessionId);
+  }
+
+  private closeSettledBeyond(limit: number, keepSessionId: string | undefined): string[] {
     const closed: string[] = [];
-    while (this.sessions.size > limit) {
-      const leastRecent = this.recency.keys().next().value;
-      if (!leastRecent) break;
-      closed.push(leastRecent);
-      this.close(leastRecent);
+    for (const sessionId of this.recency.keys()) {
+      if (this.sessions.size <= limit) break;
+      if (sessionId === keepSessionId || this.sessions.get(sessionId)?.isBusy()) continue;
+      closed.push(sessionId);
+      this.close(sessionId);
     }
     return closed;
+  }
+
+  private scheduleRetention(): void {
+    const limit = this.liveLimit;
+    if (!this.active || limit === undefined || this.sessions.size <= limit) return;
+    clearTimeout(this.retentionTimer);
+    this.retentionTimer = setTimeout(() => {
+      if (!this.active) return;
+      this.closeSettledBeyond(limit, [...this.recency.keys()].at(-1));
+    }, RETENTION_DELAY_MS);
+    this.retentionTimer.unref?.();
+  }
+
+  private register(
+    sessionId: string,
+    params: SessionCreateParams & { proc: PiRpcProcessLike },
+  ): PiAcpSession {
+    const session: PiAcpSession = new PiAcpSession({
+      sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers,
+      proc: params.proc,
+      conn: params.conn,
+      fileCommands: params.fileCommands ?? [],
+      idleMs: this.sessionIdleMs,
+      onIdle: () => {
+        this.reap(sessionId, session);
+      },
+      onSettled: () => {
+        this.scheduleRetention();
+      },
+      onExit: (exited) => {
+        this.reap(sessionId, exited);
+      },
+    });
+    if (session.hasExited()) return session;
+
+    this.sessions.set(sessionId, session);
+    this.recency.delete(sessionId);
+    this.recency.set(sessionId, true);
+    return session;
   }
 
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
@@ -186,24 +237,7 @@ export class SessionManager {
       store.upsert({ sessionId, cwd, sessionFile });
     }
 
-    let session!: PiAcpSession;
-    session = new PiAcpSession({
-      sessionId,
-      cwd,
-      mcpServers,
-      proc,
-      conn,
-      fileCommands,
-      idleMs: this.sessionIdleMs,
-      onIdle: () => {
-        this.reapIdle(sessionId, session);
-      },
-    });
-
-    this.sessions.set(sessionId, session);
-    this.recency.delete(sessionId);
-    this.recency.set(sessionId, true);
-    return session;
+    return this.register(sessionId, { cwd, mcpServers, proc, conn, fileCommands });
   }
 
   get(sessionId: string): PiAcpSession {
@@ -220,22 +254,6 @@ export class SessionManager {
     const existing = this.sessions.get(sessionId);
     if (existing) return existing;
 
-    let session!: PiAcpSession;
-    session = new PiAcpSession({
-      sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      proc: params.proc,
-      conn: params.conn,
-      fileCommands: params.fileCommands ?? [],
-      idleMs: this.sessionIdleMs,
-      onIdle: () => {
-        this.reapIdle(sessionId, session);
-      },
-    });
-
-    this.sessions.set(sessionId, session);
-    this.recency.set(sessionId, true);
-    return session;
+    return this.register(sessionId, params);
   }
 }

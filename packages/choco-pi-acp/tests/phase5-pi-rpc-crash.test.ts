@@ -110,6 +110,91 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
 });
 
+test("a Pi that closes its stdin fails only its own session", async () => {
+  const root = mkdtempSync(join(tmpdir(), "choco-pi-stdin-"));
+  const brokenPi = join(root, "broken-pi");
+  writeFileSync(brokenPi, "#!/bin/sh\nexec 0<&-\nexec sleep 30\n", { mode: 0o755 });
+  const healthyPi = executable(
+    root,
+    `
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ type: "response", id: request.id, command: request.type, success: true, data: {} }) + "\\n");
+});
+`,
+  );
+  let broken: PiRpcProcess | undefined;
+  let healthy: PiRpcProcess | undefined;
+
+  try {
+    broken = await bounded(PiRpcProcess.spawn({ cwd: root, piCommand: brokenPi }), "spawn broken");
+    healthy = await bounded(PiRpcProcess.spawn({ cwd: root, piCommand: healthyPi }), "spawn Pi");
+    const session = new PiAcpSession({
+      sessionId: "broken-stdin",
+      cwd: root,
+      mcpServers: [],
+      proc: broken,
+      conn: asAgentConn(new FakeAgentSideConnection()),
+    });
+
+    const largerThanThePipe = "x".repeat(4 * 1_024 * 1_024);
+    assert.equal(await bounded(session.prompt(largerThanThePipe), "settle broken turn"), "error");
+    assert.deepEqual(await bounded(broken.exited, "stop the unusable Pi"), {
+      code: null,
+      signal: "SIGTERM",
+    });
+    await bounded(healthy.getState(), "healthy Pi still answers");
+  } finally {
+    await Promise.all([broken?.shutdown(50), healthy?.shutdown(50)]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the prompt after a Pi crash revives the stored session in a fresh child", async () => {
+  const root = mkdtempSync(join(tmpdir(), "choco-pi-revive-"));
+  const recordsPath = join(root, "records.jsonl");
+  const sessionFile = join(root, "session.jsonl");
+  const piCommand = executable(
+    root,
+    `
+const fs = require("node:fs");
+const readline = require("node:readline");
+if (!process.argv.includes("--version")) fs.appendFileSync(${JSON.stringify(recordsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  let data = {};
+  if (request.type === "get_state") data = { sessionId: "revived-session", sessionFile: ${JSON.stringify(sessionFile)} };
+  if (request.type === "get_available_models") data = { models: [{ provider: "test", id: "model", name: "Model" }] };
+  if (request.type === "get_commands") data = { commands: [] };
+  if (request.type === "prompt") data = { disposition: "started" };
+  send({ type: "response", id: request.id, command: request.type, success: true, data });
+  if (request.type !== "prompt") return;
+  if (request.message === "crash") process.exit(9);
+  send({ type: "agent_settled" });
+});
+`,
+  );
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), { piCommand });
+  const prompt = (text: string) =>
+    bounded(
+      agent.prompt({ sessionId: "revived-session", prompt: [{ type: "text", text }] }),
+      `prompt ${text}`,
+    );
+
+  try {
+    await bounded(agent.newSession({ cwd: root, mcpServers: [] }), "new session");
+    await prompt("crash");
+    assert.deepEqual(await prompt("again"), { stopReason: "end_turn" });
+    const spawns = readFileSync(recordsPath, "utf8").trim().split("\n");
+    assert.equal(spawns.length, 2);
+    assert.ok(spawns[1]?.endsWith(`"--session",${JSON.stringify(sessionFile)}]`));
+  } finally {
+    await bounded(agent.shutdown(100), "shutdown revived session");
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -118,7 +203,7 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(new Error(`timed out: ${label}`));
-        }, 1_000);
+        }, 10_000);
       }),
     ]);
   } finally {

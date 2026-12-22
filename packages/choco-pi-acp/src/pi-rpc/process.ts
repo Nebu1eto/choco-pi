@@ -236,6 +236,11 @@ export class PiRpcProcess {
     child.on("error", (err) => {
       this.finish({ code: null, signal: null }, err);
     });
+
+    child.stdin.on("error", (cause) => {
+      const error = new Error(`Pi RPC stdin failed: ${cause.message}`, { cause });
+      void this.stop(DEFAULT_SHUTDOWN_GRACE_MS, error, "on-exit");
+    });
   }
 
   private finish(exit: PiRpcExit, cause?: BoundaryValue): void {

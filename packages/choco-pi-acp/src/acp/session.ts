@@ -17,6 +17,7 @@ import {
   type ToolPresentationResult,
 } from "../translate/tool-presentation.ts";
 import { TextBoundary } from "./text-boundary.ts";
+import { BackgroundWork } from "./background-work.ts";
 import { promiseFrom } from "../boundary.ts";
 import {
   type PendingExtensionUi,
@@ -127,8 +128,13 @@ export class PiAcpSession {
   private readonly extensionUi: ExtensionUiBridge;
   private readonly idleMs: number | undefined;
   private readonly onIdle: (() => void) | undefined;
+  private readonly onSettled: (() => void) | undefined;
+  private readonly onExit: ((session: PiAcpSession) => void) | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private idleGeneration = 0;
+  private agentRunning = false;
+  private clientPrompts = 0;
+  private readonly backgroundWork = new BackgroundWork();
 
   constructor(opts: {
     sessionId: string;
@@ -139,6 +145,8 @@ export class PiAcpSession {
     fileCommands?: FileSlashCommand[];
     idleMs?: number;
     onIdle?: () => void;
+    onSettled?: () => void;
+    onExit?: (session: PiAcpSession) => void;
   }) {
     this.sessionId = opts.sessionId;
     this.cwd = opts.cwd;
@@ -148,6 +156,8 @@ export class PiAcpSession {
     this.fileCommands = opts.fileCommands ?? [];
     this.idleMs = opts.idleMs;
     this.onIdle = opts.onIdle;
+    this.onSettled = opts.onSettled;
+    this.onExit = opts.onExit;
     this.extensionUi = new ExtensionUiBridge({
       sessionId: this.sessionId,
       conn: this.conn,
@@ -177,7 +187,22 @@ export class PiAcpSession {
   }
 
   markIdle(): void {
-    this.armIdleTimer();
+    this.clientPrompts = Math.max(0, this.clientPrompts - 1);
+    this.releaseIfSettled();
+  }
+
+  isBusy(): boolean {
+    return (
+      this.pendingTurn !== null ||
+      this.turnQueue.length > 0 ||
+      this.clientPrompts > 0 ||
+      this.agentRunning ||
+      this.backgroundWork.active
+    );
+  }
+
+  hasExited(): boolean {
+    return this.turnQueueClosedError !== null;
   }
 
   reap(): void {
@@ -192,13 +217,18 @@ export class PiAcpSession {
     this.idleTimer = null;
   }
 
+  private releaseIfSettled(): void {
+    if (!this.extensionUiActive || this.isBusy()) return;
+    this.armIdleTimer();
+    this.onSettled?.();
+  }
+
   private armIdleTimer(): void {
     if (
       this.idleMs === undefined ||
       this.onIdle === undefined ||
       !this.extensionUiActive ||
-      this.pendingTurn ||
-      this.turnQueue.length > 0
+      this.isBusy()
     ) {
       return;
     }
@@ -206,12 +236,7 @@ export class PiAcpSession {
     const generation = this.idleGeneration;
     const onIdle = this.onIdle;
     const timer = setTimeout(() => {
-      if (
-        this.idleTimer !== timer ||
-        this.idleGeneration !== generation ||
-        this.pendingTurn ||
-        this.turnQueue.length > 0
-      ) {
+      if (this.idleTimer !== timer || this.idleGeneration !== generation || this.isBusy()) {
         return;
       }
       this.idleTimer = null;
@@ -305,6 +330,8 @@ export class PiAcpSession {
   }
 
   beginClientPrompt(): void {
+    this.clientPrompts += 1;
+    this.cancelIdleTimer();
     this.textBoundary.reset();
   }
 
@@ -440,7 +467,7 @@ export class PiAcpSession {
           piAcp: { queueDepth: this.turnQueue.length, running: false },
         },
       });
-      this.armIdleTimer();
+      this.releaseIfSettled();
     });
   }
 
@@ -466,6 +493,7 @@ export class PiAcpSession {
     });
     this.settlePendingTurn(settlement, { queuedSettlement: settlement });
     void this.closeExtensionUi();
+    this.onExit?.(this);
   }
 
   private startTurn(t: QueuedTurn): void {
@@ -603,6 +631,7 @@ export class PiAcpSession {
   }
 
   private handlePiEvent(ev: PiRpcEvent): void {
+    this.trackBackgroundWork(ev);
     if (isToolExecutionEvent(ev)) {
       this.handleToolExecutionEvent(ev);
       return;
@@ -648,9 +677,14 @@ export class PiAcpSession {
         );
         return;
       case "agent_settled":
+        this.agentRunning = false;
         this.handleAgentSettled();
+        this.releaseIfSettled();
         return;
       case "agent_start":
+        this.agentRunning = true;
+        this.cancelIdleTimer();
+        return;
       case "turn_end":
         return;
     }
@@ -681,6 +715,15 @@ export class PiAcpSession {
     if (this.pendingTurn && !this.pendingTurn.acknowledged) return;
     const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
     this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
+  }
+
+  private trackBackgroundWork(ev: PiRpcEvent): void {
+    const wasActive = this.backgroundWork.active;
+    this.backgroundWork.observe(ev);
+    const active = this.backgroundWork.active;
+    if (active === wasActive) return;
+    if (active) this.cancelIdleTimer();
+    else this.releaseIfSettled();
   }
 
   private trackExtensionUiRequest(ev: PiExtensionUiRequestEvent): void {
