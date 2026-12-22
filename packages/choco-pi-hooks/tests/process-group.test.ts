@@ -18,6 +18,12 @@ const input: HookInput = {
   hook_event_name: "PreToolUse",
 };
 
+const HOST_LIMIT_MS = 90_000;
+const GONE_LIMIT_MS = 10_000;
+const KILL_DELAY_MS = 2_000;
+const EMPTY_CHECK_MS = 250;
+const realSetTimeout = setTimeout;
+
 interface HostExit {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -38,17 +44,28 @@ function isAlive(pid: number): boolean {
   }
 }
 
-async function until(condition: () => boolean, withinMs: number, failure: string): Promise<void> {
+async function until(
+  condition: () => boolean | Promise<boolean>,
+  failure: string,
+  withinMs = GONE_LIMIT_MS,
+): Promise<void> {
   const deadline = Date.now() + withinMs;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() > deadline) assert.fail(failure);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => realSetTimeout(resolve, 20));
   }
 }
 
 async function recordedPid(t: TestContext, file: string): Promise<number> {
-  const pid = Number(await readFile(file, "utf8"));
-  assert.ok(pid > 0);
+  let pid = 0;
+  await until(
+    async () => {
+      pid = Number(await readFile(file, "utf8").catch(() => ""));
+      return pid > 0;
+    },
+    "the hook never recorded " + path.basename(file),
+    HOST_LIMIT_MS,
+  );
   t.after(() => {
     if (isAlive(pid)) process.kill(pid, "SIGKILL");
   });
@@ -71,20 +88,23 @@ async function endHost(
       resolve({ code, signal });
     });
   });
-  if (ending !== "exit" && ending !== "idle") {
-    await once(host.stdout, "data");
-    host.kill(ending);
-  }
-  const overdue = setTimeout(() => host.kill("SIGKILL"), 8_000);
+  await Promise.race([once(host.stdout, "data"), exited]);
+  let overdue = false;
+  const limit = setTimeout(() => {
+    overdue = true;
+    host.kill("SIGKILL");
+  }, HOST_LIMIT_MS);
+  if (ending !== "exit" && ending !== "idle") host.kill(ending);
   const outcome = await exited;
-  clearTimeout(overdue);
+  clearTimeout(limit);
+  assert.equal(overdue, false, "the host did not end by itself");
   const names = companion.startsWith("lsp") ? ["hook", "lsp"] : ["hook"];
   const pids = await Promise.all(names.map((name) => recordedPid(t, path.join(directory, name))));
   return { ...outcome, pids };
 }
 
 const gone = (pids: number[]) =>
-  until(() => !pids.some(isAlive), 1_500, "a child process outlived the host");
+  until(() => !pids.some(isAlive), "a child process outlived the host");
 
 for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
   for (const companion of ["alone", "lsp-before", "lsp-after"])
@@ -139,12 +159,16 @@ test(
   POSIX,
   async (t) => {
     const file = path.join(await scratch(t), "pid");
-    const member = "(trap '' TERM; sleep 30) </dev/null >/dev/null 2>&1";
-    const command = `${member} & echo $! > '${file}'; wait`;
-    await executeHandler({ type: "command", command, timeout: 0.5 }, input);
+    const member = "(exec sleep 300) </dev/null >/dev/null 2>&1";
+    const command = `trap '' TERM; ${member} & echo $! > '${file}'; trap - TERM; wait`;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const running = executeHandler({ type: "command", command, timeout: 0.5 }, input);
     const pid = await recordedPid(t, file);
+    t.mock.timers.tick(500);
+    assert.equal((await running).timedOut, true);
     assert.equal(isAlive(pid), true);
-    await until(() => !isAlive(pid), 3_500, "the member was not killed");
+    t.mock.timers.tick(KILL_DELAY_MS);
+    await until(() => !isAlive(pid), "the member was not killed");
   },
 );
 
@@ -154,39 +178,51 @@ test(
   async (t) => {
     const file = path.join(await scratch(t), "pid");
     const script =
-      "const c = require('child_process').spawn('sleep', ['30'], { detached: true, stdio: 'inherit' });" +
+      "const c = require('child_process').spawn('sleep', ['300'], { detached: true, stdio: 'inherit' });" +
       "require('fs').writeFileSync(process.argv[1], String(c.pid)); c.unref();";
     const signalled: number[] = [];
+    let emptyChecks = 0;
     const kill = process.kill.bind(process);
     t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
-      if (pid < 0 && signal !== 0) signalled.push(pid);
+      if (pid < 0 && signal === 0) emptyChecks += 1;
+      else if (pid < 0) signalled.push(pid);
       return kill(pid, signal);
     });
     const args = ["-e", script, file];
-    const result = await executeHandler(
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const running = executeHandler(
       { type: "command", command: process.execPath, args, timeout: 1.5 },
       input,
     );
     await recordedPid(t, file);
-    assert.equal(result.timedOut, true);
-    await new Promise((resolve) => setTimeout(resolve, 2_300));
+    await until(() => emptyChecks > 0, "the end of the hook was not seen");
+    t.mock.timers.tick(EMPTY_CHECK_MS);
+    t.mock.timers.tick(1_500);
+    assert.equal((await running).timedOut, true);
+    t.mock.timers.tick(KILL_DELAY_MS);
     assert.deepEqual(signalled, []);
   },
 );
 
 test("a group that ends after SIGTERM is not killed by its old id later", POSIX, async (t) => {
   const file = path.join(await scratch(t), "pid");
-  const child = "(trap 'sleep 0.2; exit' TERM; while :; do sleep 0.05; done)";
-  const command = `${child} </dev/null >/dev/null 2>&1 & echo $! > '${file}'; wait`;
+  const child = 'trap "sleep 0.2; exit" TERM; echo $$ > "$0"; while :; do sleep 0.05; done';
+  const command = `sh -c '${child}' '${file}' </dev/null >/dev/null 2>&1 & wait`;
   const kill = process.kill.bind(process);
   const sent: Array<string | number | undefined> = [];
   t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
     if (pid < 0) sent.push(signal);
     return kill(pid, signal);
   });
-  await executeHandler({ type: "command", command, timeout: 0.5 }, input);
-  await gone([await recordedPid(t, file)]);
-  await new Promise((resolve) => setTimeout(resolve, 2_300));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = executeHandler({ type: "command", command, timeout: 0.5 }, input);
+  const pid = await recordedPid(t, file);
+  t.mock.timers.tick(500);
+  await running;
+  await until(() => sent.includes(0), "the end of the hook was not seen");
+  await gone([pid]);
+  t.mock.timers.tick(EMPTY_CHECK_MS);
+  t.mock.timers.tick(KILL_DELAY_MS);
   assert.ok(sent.includes("SIGTERM"));
   assert.ok(!sent.includes("SIGKILL"));
 });
