@@ -75,5 +75,8 @@ The manager is a process singleton shared by root and child sessions. Only the
 root activation whose manager still occupies the registry slot disposes it on
 `quit`. A child session's shutdown, including the synthetic `quit` that subagents
 emits, stops only that child's shells (`shells:stopped`) and leaves the manager
-running for the root. Children are recognised by the subagents child-context
+running for the root. The ended child's shell records then count towards the
+completed-record limit (64) even if their completions were never delivered; for a
+live session, a record is kept until its completion is delivered. Children are
+recognised by the subagents child-context
 marker or by the `pi-subagents:manager` registry's `isChildSessionId`.

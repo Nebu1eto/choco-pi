@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { isBoolean } from "@choco-pi/shared/runtime-values";
+import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
 
 const DEFAULT_BUFFER_BYTES = 1024 * 1024;
 const DEFAULT_READ_BYTES = 64 * 1024;
@@ -133,7 +134,11 @@ interface ShellRecord {
   terminal: Promise<void>;
   resolveTerminal: () => void;
   finalized: boolean;
+  ownerEnded: boolean;
 }
+
+const EXITED_GROUP_PROBE_MS = 50;
+const EXITED_GROUP_PROBES = 20;
 
 export class ShellManager {
   private readonly records = new Map<string, ShellRecord>();
@@ -260,6 +265,7 @@ export class ShellManager {
       terminal,
       resolveTerminal,
       finalized: false,
+      ownerEnded: false,
     };
     if (name !== undefined) record.name = name;
     if (toolCallId !== undefined) record.toolCallId = toolCallId;
@@ -346,7 +352,9 @@ export class ShellManager {
   async cleanupOwner(ownerId: string): Promise<void> {
     const validOwnerId = requireNonEmpty(ownerId, "ownerId");
     const owned = [...this.records.values()].filter((record) => record.ownerId === validOwnerId);
+    for (const record of owned) record.ownerEnded = true;
     await Promise.all(owned.map((record) => this.stopRecord(record)));
+    this.evictCompletedRecords();
   }
 
   dispose(): Promise<void> {
@@ -406,10 +414,34 @@ export class ShellManager {
   private finalize(record: ShellRecord): void {
     if (record.finalized) return;
     record.finalized = true;
-    this.signalRecord(record, "SIGKILL");
     record.cancelKillTimer?.();
     record.cancelDrainTimer?.();
     record.cancelForceFinalizeTimer?.();
+    const failure = sendSignal(record, "SIGKILL");
+    const mayHaveExited = process.platform === "darwin" && errorCode(failure) === "EPERM";
+    if (failure && !mayHaveExited) this.noteSignalFailure(record, "SIGKILL", failure);
+    const child = record.child;
+    child?.stdout?.removeAllListeners();
+    child?.stderr?.removeAllListeners();
+    child?.removeAllListeners();
+    record.child = undefined;
+    if (failure && mayHaveExited) this.settleOnceGroupExits(record, failure, EXITED_GROUP_PROBES);
+    else this.settle(record);
+  }
+
+  private settleOnceGroupExits(record: ShellRecord, failure: Error, probesLeft: number): void {
+    setTimeout(() => {
+      const stillPresent = sendSignal(record, 0) !== undefined;
+      if (stillPresent && probesLeft > 1) {
+        this.settleOnceGroupExits(record, failure, probesLeft - 1);
+        return;
+      }
+      if (stillPresent) this.noteSignalFailure(record, "SIGKILL", failure);
+      this.settle(record);
+    }, EXITED_GROUP_PROBE_MS);
+  }
+
+  private settle(record: ShellRecord): void {
     this.flushDecoder(record.stdout);
     this.flushDecoder(record.stderr);
     record.endedAt = Date.now();
@@ -417,11 +449,6 @@ export class ShellManager {
     else if (record.stopRequested) record.state = "stopped";
     else record.state = "exited";
 
-    const child = record.child;
-    child?.stdout?.removeAllListeners();
-    child?.stderr?.removeAllListeners();
-    child?.removeAllListeners();
-    record.child = undefined;
     const pending = this.pendingByOwner.get(record.ownerId) ?? new Map<string, ShellResult>();
     pending.set(record.shellId, snapshot(record));
     this.pendingByOwner.set(record.ownerId, pending);
@@ -450,18 +477,20 @@ export class ShellManager {
       const shellId = this.completedRecordIds[index];
       if (shellId === undefined) break;
       const record = this.records.get(shellId);
-      if (record && this.pendingByOwner.get(record.ownerId)?.has(shellId)) {
+      const pending = record && this.pendingByOwner.get(record.ownerId);
+      if (pending?.has(shellId) && !record?.ownerEnded) {
         index += 1;
         continue;
       }
+      pending?.delete(shellId);
+      if (record && pending?.size === 0) this.pendingByOwner.delete(record.ownerId);
       this.completedRecordIds.splice(index, 1);
       this.records.delete(shellId);
     }
   }
 
   private async stopRecord(record: ShellRecord): Promise<void> {
-    if (record.finalized) return;
-    if (!record.stopRequested) {
+    if (!record.finalized && !record.stopRequested) {
       record.stopRequested = true;
       this.emitChange("update", record);
       this.signalRecord(record, "SIGTERM");
@@ -479,19 +508,13 @@ export class ShellManager {
   }
 
   private signalRecord(record: ShellRecord, signal: NodeJS.Signals): void {
-    const pid = record.pid;
-    if (pid === undefined) return;
-    try {
-      if (process.platform === "win32") record.child?.kill(signal);
-      else process.kill(-pid, signal);
-    } catch (error) {
-      const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (code !== "ESRCH") {
-        const message = error instanceof Error ? error.message : String(error);
-        record.signalError ??= `Failed to send ${signal}: ${message}`;
-        record.child?.kill(signal);
-      }
-    }
+    const failure = sendSignal(record, signal);
+    if (failure) this.noteSignalFailure(record, signal, failure);
+  }
+
+  private noteSignalFailure(record: ShellRecord, signal: NodeJS.Signals, failure: Error): void {
+    record.signalError ??= `Failed to send ${signal}: ${failure.message}`;
+    record.child?.kill(signal);
   }
 
   private emitChange(type: ShellChangeEvent["type"], record: ShellRecord): void {
@@ -503,6 +526,18 @@ export class ShellManager {
         listener(event);
       } catch {}
     }
+  }
+}
+
+function sendSignal(record: ShellRecord, signal: NodeJS.Signals | 0): Error | undefined {
+  if (record.pid === undefined) return undefined;
+  try {
+    if (process.platform === "win32") record.child?.kill(signal);
+    else process.kill(-record.pid, signal);
+    return undefined;
+  } catch (cause) {
+    if (errorCode(cause) === "ESRCH") return undefined;
+    return cause instanceof Error ? cause : new Error(errorMessage(cause));
   }
 }
 

@@ -37,6 +37,30 @@ function isTerminal(shell: ShellResult): boolean {
   return shell.state !== "running";
 }
 
+test(
+  "a finished command is not failed when only exited processes are left in its group",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const manager = new ShellManager();
+    const kill = process.kill.bind(process);
+    t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+      if (signal !== "SIGKILL") return kill(pid, signal);
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    });
+    try {
+      const { shellId } = manager.start({ ownerId: "owner", command: "echo done", cwd });
+      const { shell } = await waitFor(
+        () => readShell(manager, shellId),
+        (result) => isTerminal(result.shell),
+      );
+      assert.equal(shell.state, "exited");
+      assert.equal(shell.error, undefined);
+    } finally {
+      await manager.dispose();
+    }
+  },
+);
+
 interface ManualTimer {
   delayMs: number;
   callback: () => void;
@@ -629,6 +653,8 @@ test(
       context.mock.method(process, "kill", (pid: number, signal?: string | number) => {
         if (pid === -groupPid && signal === "SIGKILL") {
           cleanupAttempts += 1;
+        }
+        if (pid === -groupPid && (signal === "SIGKILL" || signal === 0)) {
           throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
         }
         return kill(pid, signal);
@@ -835,6 +861,43 @@ test("completed record retention evicts acknowledged terminal records but never 
     assert.deepEqual(
       manager.list({ requesterId: "owner", isAdmin: false }).shells.map((shell) => shell.shellId),
       [running.shellId, completedIds[1], completedIds[2]],
+    );
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("shells of a cleaned-up owner are evicted at the record cap without an acknowledgement", async () => {
+  const manager = new ShellManager({
+    shell: process.execPath,
+    shellArgs: ["-e"],
+    completedRecordCap: 2,
+  });
+  const idle = "setInterval(() => {}, 1000)";
+  try {
+    const undelivered = manager.start({ ownerId: "root", cwd, command: "process.exit()" });
+    const finished = manager.start({ ownerId: "child", cwd, command: "process.exit()" });
+    for (const [shellId, ownerId] of [
+      [undelivered.shellId, "root"],
+      [finished.shellId, "child"],
+    ] as const) {
+      await waitFor(
+        () => readShell(manager, shellId, ownerId),
+        (result) => isTerminal(result.shell),
+      );
+    }
+    for (let index = 0; index < 5; index += 1) {
+      manager.start({ ownerId: "child", cwd, command: idle });
+    }
+
+    await manager.cleanupOwner("child");
+
+    const retained = manager.list({ requesterId: "root", isAdmin: true }).shells;
+    assert.equal(retained.length, 2);
+    assert.equal(retained[0]?.shellId, undelivered.shellId, "an undelivered completion is kept");
+    assert.deepEqual(
+      manager.pendingCompletions("child").map((shell) => shell.shellId),
+      [retained[1]?.shellId],
     );
   } finally {
     await manager.dispose();
