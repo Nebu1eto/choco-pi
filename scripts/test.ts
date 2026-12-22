@@ -153,6 +153,36 @@ export type TestCommand = {
 
 const TEST_ISOLATION_OPTIONS = ["--test-isolation", "--experimental-test-isolation"];
 
+const OPTIONS_WITH_SEPARATE_VALUE: ReadonlySet<string> = new Set([
+  ...TEST_ISOLATION_OPTIONS,
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--experimental-loader",
+  "--import",
+  "--loader",
+  "--require",
+  "--test-concurrency",
+  "--test-coverage-branches",
+  "--test-coverage-exclude",
+  "--test-coverage-functions",
+  "--test-coverage-include",
+  "--test-coverage-lines",
+  "--test-global-setup",
+  "--test-name-pattern",
+  "--test-random-seed",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-rerun-failures",
+  "--test-shard",
+  "--test-skip-pattern",
+  "--test-timeout",
+  "--watch-kill-signal",
+  "--watch-path",
+  "-C",
+  "-r",
+]);
+
 function requestedIsolationModes(args: readonly string[]): string[] {
   return args.flatMap((arg, index) =>
     TEST_ISOLATION_OPTIONS.flatMap((option) => {
@@ -174,12 +204,26 @@ function nodeOptionArgs(env: Readonly<NodeJS.ProcessEnv>): string[] {
   return (env.NODE_OPTIONS ?? "").split(/\s+/).filter((arg) => arg !== "");
 }
 
+function partitionTestArgs(args: readonly string[]) {
+  const flags: string[] = [];
+  const patterns: string[] = [];
+  let valueExpected = false;
+  for (const arg of args) {
+    if (valueExpected) flags.push(arg);
+    else if (arg === "--") continue;
+    else if (arg.startsWith("-")) flags.push(arg);
+    else patterns.push(arg);
+    valueExpected = !valueExpected && OPTIONS_WITH_SEPARATE_VALUE.has(arg);
+  }
+  return { flags, patterns };
+}
+
 export function testCommand(args: readonly string[]): TestCommand {
   assertProcessIsolation(args);
   const formal = args.includes(FORMAL_FLAG);
-  const passed = args.filter((arg) => arg !== FORMAL_FLAG);
-  const patterns = formal ? [...DEFAULT_TESTS, ...FORMAL_TESTS] : DEFAULT_TESTS;
-  return { formal, args: ["--test", ...passed, ...patterns] };
+  const { flags, patterns } = partitionTestArgs(args.filter((arg) => arg !== FORMAL_FLAG));
+  const defaults = formal ? [...DEFAULT_TESTS, ...FORMAL_TESTS] : DEFAULT_TESTS;
+  return { formal, args: ["--test", ...flags, ...(patterns.length > 0 ? patterns : defaults)] };
 }
 
 export async function runTests(root: string, args: readonly string[]): Promise<number> {

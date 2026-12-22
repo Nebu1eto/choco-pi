@@ -53,6 +53,46 @@ test("pnpm test leaves the formal validation tests out unless --formal is passed
   assert.match(FORMAL_NOTICE, /pnpm test --formal/);
 });
 
+test("a named test file is the only pattern run, with or without --formal", () => {
+  assert.deepEqual(testCommand(["tests/x.test.ts"]).args, ["--test", "tests/x.test.ts"]);
+  assert.deepEqual(testCommand([FORMAL_FLAG, "tests/x.test.ts", "tests/y.test.ts"]).args, [
+    "--test",
+    "tests/x.test.ts",
+    "tests/y.test.ts",
+  ]);
+  assert.deepEqual(testCommand(["--", "tests/x.test.ts"]).args, ["--test", "tests/x.test.ts"]);
+});
+
+test("the value of a flag is not a pattern, and flags reach node ahead of the patterns", () => {
+  const flags = [
+    "--test-name-pattern",
+    "alpha",
+    "--test-reporter",
+    "spec",
+    "--test-reporter-destination",
+    "stdout",
+    "--test-timeout",
+    "5",
+    "--test-concurrency",
+    "2",
+    "--test-isolation",
+    "process",
+    "--experimental-test-isolation",
+    "process",
+    "--import",
+    "./hook.ts",
+    "--test-shard",
+    "1/2",
+    "--test-only",
+  ];
+  assert.deepEqual(testCommand(flags).args, ["--test", ...flags, ...DEFAULT_TESTS]);
+  assert.deepEqual(testCommand(["tests/x.test.ts", ...flags]).args, [
+    "--test",
+    ...flags,
+    "tests/x.test.ts",
+  ]);
+});
+
 test("every test file under tests/ is run by the default patterns or by --formal, and by one of them only", async () => {
   const standard = await matched(DEFAULT_TESTS);
   const formal = await matched(FORMAL_TESTS);
