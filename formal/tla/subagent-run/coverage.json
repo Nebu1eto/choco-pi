@@ -475,7 +475,7 @@
       "file": "packages/choco-pi-subagents/src/extension/background-work.ts"
     },
     {
-      "note": "Hashes were refreshed on 2026-12-22 without a complete green check-all run. The source moves of that day (types and constants to contracts modules, removed exports) changed no covered function body; earlier refactors, compared by hand with revision 7537d450, only split functions and added noteActivity. In that day's runs the base model and 11 of 12 mutations met their expectation. parked-publish-before-cleanup found both expected violations but hit its 180 s limit on an overloaded machine before all other rules were checked, so that one entry still needs a complete run."
+      "note": "Hashes were refreshed on 2026-12-22 without a complete green check-all run. The source moves of that day (types and constants to contracts modules, removed exports) changed no covered function body; earlier refactors, compared by hand with revision 7537d450, only split functions and added noteActivity. In that day's runs the base model and 11 of 12 mutations met their expectation. parked-publish-before-cleanup hit its 180 s limit there and was run again alone the same day with one worker: complete in 115 s, 1,973,726 distinct states, exactly the two expected violations."
     }
   ],
   "checkedAt": {
