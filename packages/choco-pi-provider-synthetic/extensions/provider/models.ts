@@ -169,6 +169,32 @@ export const SYNTHETIC_MODELS: SyntheticModel[] = [
     maxTokens: 65536,
   },
   {
+    id: "hf:Amazon-FMR/Ergo",
+    name: "Amazon-FMR/Ergo",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "max",
+    },
+    compat: {
+      supportsReasoningEffort: true,
+    },
+    input: ["text"],
+    cost: {
+      input: 1,
+      output: 3,
+      cacheRead: 0.03,
+      cacheWrite: 0,
+    },
+    contextWindow: 524288,
+    maxTokens: 65536,
+  },
+  {
     id: "hf:zai-org/GLM-5.3-Flash",
     name: "zai-org/GLM-5.3-Flash",
     reasoning: true,
@@ -247,8 +273,8 @@ export const SYNTHETIC_MODELS: SyntheticModel[] = [
     maxTokens: 65536,
   },
   {
-    id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    name: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    name: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     reasoning: true,
     thinkingLevelMap: {
       off: "none",

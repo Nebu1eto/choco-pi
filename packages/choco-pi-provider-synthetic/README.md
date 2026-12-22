@@ -88,7 +88,7 @@ Synthetic exposes model-specific reasoning efforts. The extension builds the
 live model map from each API entry's `reasoning_parameters.efforts` and hides
 levels that the API does not advertise. Its offline catalog currently maps:
 
-- `syn:large:text`, `infinite:small:vision`, and `hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`: off, low, high,
+- `syn:large:text`, `infinite:small:vision`, and `hf:deepseek-ai/DeepSeek-V4.1-Flash-1214`: off, low, high,
   xhigh, and max.
 - `syn:small:text`, `hf:openai/gpt-oss-120b`, and `hf:zai-org/GLM-4.7-Flash`: off, low, medium, and high.
 - `syn:large:vision` and `hf:moonshotai/Kimi-K3.1-Pro`: low, high, and max. These
