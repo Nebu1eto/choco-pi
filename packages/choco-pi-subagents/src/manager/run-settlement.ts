@@ -18,7 +18,6 @@ import {
   modelRefOf,
   publishTerminal,
   removeHookWorktree,
-  retainedWorktreeNotice,
   terminalStatusFor,
   transition,
   withUsageLimitNote,
@@ -33,7 +32,11 @@ import {
   parkForReset,
 } from "./usage-limit-park.ts";
 import { recordRunVerdict, recordsVerdict, resultWithVerdict } from "./verdict-recording.ts";
-import { cleanupRecordWorktree, worktreeDispositionFor } from "./worktree-lifecycle.ts";
+import {
+  cleanupRecordWorktree,
+  keptWorktreeNotice,
+  worktreeDispositionFor,
+} from "./worktree-lifecycle.ts";
 import {
   detachRun,
   notifyRunComplete,
@@ -212,15 +215,20 @@ async function releaseFailedRunWorktree(run: SpawnRun, worktree: RecordWorktree)
     if (supersededAfterAwait(run, undefined)) return true;
     run.record.worktreeResult = wtResult;
     if (wtResult.retained === true) {
-      run.record.result = (run.record.result ?? "") + retainedNoticeFor(run, worktree);
+      run.record.result = (run.record.result ?? "") + retainedNoticeFor(run, worktree, wtResult);
     }
   } catch {}
   return false;
 }
 
-function retainedNoticeFor(run: SpawnRun, worktree: RecordWorktree): string {
-  return retainedWorktreeNotice(
+function retainedNoticeFor(
+  run: SpawnRun,
+  worktree: RecordWorktree,
+  wtResult: WorktreeCleanupResult,
+): string {
+  return keptWorktreeNotice(
     worktree,
+    wtResult,
     cancellationForGeneration(run.record, run.generation)?.cause,
   );
 }
@@ -230,7 +238,7 @@ function worktreeResultNote(
   worktree: RecordWorktree,
   wtResult: WorktreeCleanupResult,
 ): string {
-  if (wtResult.retained === true) return retainedNoticeFor(run, worktree);
+  if (wtResult.retained === true) return retainedNoticeFor(run, worktree, wtResult);
   if (!wtResult.hasChanges || !wtResult.branch) return "";
   const inRepo = run.customCwd === undefined ? "" : ` in \`${run.baseCwd}\``;
   const runInRepo = run.customCwd === undefined ? "" : ` (run in \`${run.baseCwd}\`)`;

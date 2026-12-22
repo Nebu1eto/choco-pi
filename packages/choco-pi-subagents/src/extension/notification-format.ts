@@ -8,6 +8,7 @@ import { formatModelLine } from "../invocation-config.ts";
 import type { AgentActivity } from "../ui/agent-widget.ts";
 import { notificationVerdictReply } from "../delegation-render.ts";
 import type { JournalAgentSnapshot } from "../revival-journal.ts";
+import { unsavedWorktreeNotice } from "../worktree.ts";
 
 export function escapeXml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -19,7 +20,12 @@ const NOTIFICATION_TRUNCATION_NOTE =
 function resultPreviewOf(record: AgentRecord, maxLen: number, truncationSuffix: string): string {
   if (!record.result) return "No output.";
   if (record.result.length <= maxLen) return record.result;
-  return record.result.slice(0, maxLen) + truncationSuffix;
+  return record.result.slice(0, maxLen) + truncationSuffix + cutWorktreeNotice(record);
+}
+
+function cutWorktreeNotice(record: AgentRecord): string {
+  const notice = record.worktreeResult && unsavedWorktreeNotice(record.worktreeResult);
+  return notice !== undefined && record.result?.includes(notice) === true ? notice : "";
 }
 
 function usageLimitXml(record: AgentRecord): string | null {

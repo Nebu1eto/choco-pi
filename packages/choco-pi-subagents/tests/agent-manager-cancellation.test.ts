@@ -265,7 +265,7 @@ for (const cancellation of ["user", "budget", "shutdown"] as const) {
       { timeout: 2_000 },
       async (t) => {
         const { session, pi, ctx } = await modellessHost(t);
-        t.mock.timers.enable({ apis: ["setTimeout"] });
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
         const run = Promise.withResolvers<RunResult>();
         let createSession: ((session: AgentSession) => void) | undefined;
         const counters: OwnershipCounters = {

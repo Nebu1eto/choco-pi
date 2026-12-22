@@ -1,3 +1,4 @@
+import { setLongInterval, setLongTimeout, type LongTimer } from "@choco-pi/shared/long-timer";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Cron } from "croner";
@@ -113,7 +114,7 @@ function spawnScheduledJob(
 
 export class SubagentScheduler {
   private readonly jobs = new Map<string, Cron>();
-  private readonly intervals = new Map<string, NodeJS.Timeout>();
+  private readonly intervals = new Map<string, LongTimer>();
   private store: ScheduleStore | undefined;
   private pi: ExtensionAPI | undefined;
   private ctx: ExtensionContext | undefined;
@@ -138,7 +139,7 @@ export class SubagentScheduler {
   stop(): void {
     for (const cron of this.jobs.values()) cron.stop();
     this.jobs.clear();
-    for (const t of this.intervals.values()) clearTimeout(t);
+    for (const t of this.intervals.values()) t.cancel();
     this.intervals.clear();
     this.store = undefined;
     this.pi = undefined;
@@ -258,7 +259,7 @@ export class SubagentScheduler {
     if (!store) return;
     try {
       if (job.scheduleType === "interval" && job.intervalMs) {
-        const t = setInterval(() => {
+        const t = setLongInterval(() => {
           this.executeJob(job.id);
         }, job.intervalMs);
         this.intervals.set(job.id, t);
@@ -266,7 +267,7 @@ export class SubagentScheduler {
         const target = new Date(job.schedule).getTime();
         const delay = target - Date.now();
         if (delay > 0) {
-          const t = setTimeout(() => {
+          const t = setLongTimeout(() => {
             this.executeJob(job.id);
             this.persist(store, job.id, { enabled: false }, () => {
               const updated = store.get(job.id);
@@ -305,8 +306,7 @@ export class SubagentScheduler {
     }
     const t = this.intervals.get(id);
     if (t) {
-      clearTimeout(t);
-      clearInterval(t);
+      t.cancel();
       this.intervals.delete(id);
     }
   }

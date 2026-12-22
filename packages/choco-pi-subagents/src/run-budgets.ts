@@ -1,3 +1,5 @@
+import { setLongTimeout, type LongTimer } from "@choco-pi/shared/long-timer";
+
 export interface RunBudgetLimits {
   timeoutMs?: number;
   maxToolCalls?: number;
@@ -44,17 +46,15 @@ interface RunBudgetHooks {
   onDispose(controller: RunBudgetController): void;
 }
 
-function armTimer(callback: () => void, delayMs: number): ReturnType<typeof setTimeout> {
-  const timer = setTimeout(callback, delayMs);
-  timer.unref?.();
-  return timer;
+function armTimer(callback: () => void, delayMs: number): LongTimer {
+  return setLongTimeout(callback, delayMs).unref();
 }
 
 export class RunBudgetController {
   private readonly limits: RunBudgetLimits;
   private readonly hooks: RunBudgetHooks;
-  private wallTimer?: ReturnType<typeof setTimeout>;
-  private idleTimer?: ReturnType<typeof setTimeout>;
+  private wallTimer?: LongTimer;
+  private idleTimer?: LongTimer;
   private toolCalls = 0;
   private tokens = 0;
   private largestRequestCharge = 0;
@@ -122,7 +122,7 @@ export class RunBudgetController {
     if (this.disposed) return;
     this.externalWaits++;
     if (this.externalWaits !== 1 || this.idleTimer === undefined) return;
-    clearTimeout(this.idleTimer);
+    this.idleTimer.cancel();
     this.idleTimer = undefined;
   }
 
@@ -135,8 +135,8 @@ export class RunBudgetController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.wallTimer !== undefined) clearTimeout(this.wallTimer);
-    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.wallTimer?.cancel();
+    this.idleTimer?.cancel();
     this.wallTimer = undefined;
     this.idleTimer = undefined;
     this.hooks.onDispose(this);
@@ -159,7 +159,7 @@ export class RunBudgetController {
 
   private armIdleTimer(): void {
     if (this.limits.idleTimeoutMs === undefined || this.disposed || this.externalWaits > 0) return;
-    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer?.cancel();
     this.idleTimer = armTimer(() => {
       if (!this.isActive()) return;
       if (!this.conclusionRequested) {

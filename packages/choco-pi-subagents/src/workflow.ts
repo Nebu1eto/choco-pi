@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setLongTimeout, type LongTimer } from "@choco-pi/shared/long-timer";
 import { arr, bool, compile, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import {
@@ -695,7 +696,7 @@ class WorkflowController {
     const timer =
       step.timeout_ms === undefined
         ? undefined
-        : setTimeout(() => {
+        : setLongTimeout(() => {
             timedOut = true;
             controller.abort();
           }, step.timeout_ms);
@@ -753,9 +754,9 @@ class WorkflowController {
     step: WorkflowStepDefinition,
     result: WorkflowRunnerResult,
     timedOut: boolean,
-    timer: ReturnType<typeof setTimeout> | undefined,
+    timer: LongTimer | undefined,
   ): void {
-    if (timer) clearTimeout(timer);
+    timer?.cancel();
     if (this.suspended) return;
     this.stepControllers.delete(step.id);
     const state = this.recordStepResult(step, result, timedOut);

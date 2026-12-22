@@ -4,9 +4,13 @@ import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { errorMessage, stringValue } from "@choco-pi/shared/value-guards";
 import { pathExists } from "./fs-async.ts";
 
 const execFileAsync = promisify(execFile);
+const SAVE_TIMEOUT_MS = 60_000;
+const MAX_GIT_ERROR_CHARS = 500;
 
 async function git(args: string[], cwd: string, timeout: number): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd, timeout, encoding: "utf8" });
@@ -59,6 +63,7 @@ export interface WorktreeCleanupResult {
   branch?: string;
   path?: string;
   retained?: true;
+  error?: string;
 }
 
 export type WorktreeDisposition = "settle" | "retain";
@@ -118,10 +123,14 @@ export async function cleanupWorktree(
     const status = await git(["status", "--porcelain"], worktree.path, 10000);
 
     if (status) {
-      await git(["add", "-A"], worktree.path, 10000);
+      await git(["add", "-A"], worktree.path, SAVE_TIMEOUT_MS);
       const safeDesc = agentDescription.slice(0, 200);
       const commitMsg = `pi-agent: ${safeDesc}`;
-      await git(["commit", "--no-verify", "-m", commitMsg], worktree.path, 10000);
+      await git(
+        ["-c", "commit.gpgsign=false", "commit", "--no-gpg-sign", "--no-verify", "-m", commitMsg],
+        worktree.path,
+        SAVE_TIMEOUT_MS,
+      );
     } else {
       const currentSha = await git(["rev-parse", "HEAD"], worktree.path, 5000);
 
@@ -147,12 +156,26 @@ export async function cleanupWorktree(
       branch: worktree.branch,
       path: worktree.path,
     };
-  } catch {
-    try {
-      await removeWorktree(cwd, worktree.path);
-    } catch {}
-    return { hasChanges: false };
+  } catch (cause) {
+    return {
+      hasChanges: true,
+      path: worktree.path,
+      retained: true,
+      error: describeGitFailure(cause),
+    };
   }
+}
+
+function describeGitFailure(cause: unknown): string {
+  const failure = isRuntimeRecord(cause) ? cause : {};
+  const stderr = stringValue(failure.stderr)?.trim() ?? "";
+  const detail = failure.killed === true ? `Git timed out. ${stderr}`.trim() : stderr;
+  return (detail || errorMessage(cause)).slice(0, MAX_GIT_ERROR_CHARS);
+}
+
+export function unsavedWorktreeNotice(result: WorktreeCleanupResult): string | undefined {
+  if (result.path === undefined || result.error === undefined) return undefined;
+  return `\n\n---\nWork kept in worktree \`${result.path}\` because saving it to a branch failed. Commit it there and merge it, or run \`git worktree remove --force ${result.path}\` to discard it.\nGit error: ${result.error}`;
 }
 
 async function removeWorktree(cwd: string, worktreePath: string): Promise<void> {

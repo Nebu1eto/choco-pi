@@ -1161,3 +1161,31 @@ test("a provider-wide refusal on model-level keys skips every step on that provi
     "Provider anthropic unavailable (temporarily rate limited); 2 steps skipped.",
   );
 });
+
+test("a step timeout above the Node timer limit does not abort the step at once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const runner = new DeferredRunner();
+  const manager = new WorkflowManager();
+  try {
+    manager.start(
+      definition([
+        {
+          id: "slow",
+          subagent_type: "Explore",
+          prompt: "slow",
+          timeout_ms: 2_147_483_647 + 1_000,
+        },
+      ]),
+      resolveType,
+      runner,
+      1,
+    );
+    await flush();
+    t.mock.timers.tick(2_147_483_647);
+    assert.equal(runner.signals.get("slow")?.aborted, false);
+    t.mock.timers.tick(1_000);
+    assert.equal(runner.signals.get("slow")?.aborted, true);
+  } finally {
+    manager.dispose();
+  }
+});

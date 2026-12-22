@@ -149,7 +149,7 @@ test("retired and unlimited generations do not steer; a fresh generation gets a 
 });
 
 test("token conclusion does not consume the idle watchdog's initial warning", (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const run = budgetFixture({ maxTokens: 1000, idleTimeoutMs: 10 });
   try {
     charge(run.controller, 730);
@@ -166,4 +166,21 @@ test("token conclusion does not consume the idle watchdog's initial warning", (t
   } finally {
     run.controller.dispose();
   }
+});
+
+const OVER_NODE_TIMER_LIMIT_MS = 2_147_483_647 + 1_000;
+
+test("wall-clock and idle limits above the Node timer limit do not stop the run at once", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const wall = budgetFixture({ timeoutMs: OVER_NODE_TIMER_LIMIT_MS });
+  const idle = budgetFixture({ idleTimeoutMs: OVER_NODE_TIMER_LIMIT_MS });
+  t.mock.timers.tick(2_147_483_647);
+  assert.deepEqual([wall.stops, idle.stops, idle.steers], [[], [], []]);
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(
+    wall.stops.map((stop) => stop.status),
+    ["budget_exceeded"],
+  );
+  assert.equal(idle.steers.length, 1);
+  idle.controller.dispose();
 });

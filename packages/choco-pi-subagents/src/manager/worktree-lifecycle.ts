@@ -1,11 +1,18 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentRecord } from "../types.ts";
-import { cleanupWorktree, type WorktreeDisposition } from "../worktree.ts";
+import {
+  cleanupWorktree,
+  unsavedWorktreeNotice,
+  type WorktreeCleanupResult,
+  type WorktreeDisposition,
+  type WorktreeInfo,
+} from "../worktree.ts";
 import {
   retainedWorktreeNotice,
   removeHookWorktree,
   cancellationForGeneration,
   type AdoptedWorktree,
+  type CancellationCause,
   type ManagerState,
 } from "./state.ts";
 import { recordsVerdict, recordRunVerdict } from "./verdict-recording.ts";
@@ -86,6 +93,14 @@ export function finishDeferredWorktreeThen(
   void settle();
 }
 
+export function keptWorktreeNotice(
+  worktree: WorktreeInfo,
+  wtResult: WorktreeCleanupResult,
+  cause: CancellationCause | undefined,
+): string {
+  return unsavedWorktreeNotice(wtResult) ?? retainedWorktreeNotice(worktree, cause);
+}
+
 export async function cleanupRecordWorktree(
   mgr: ManagerState,
   pi: ExtensionAPI,
@@ -112,7 +127,7 @@ export async function cleanupRecordWorktree(
   record.worktreeResult = wtResult;
   if (wtResult.retained === true) {
     record.result =
-      (record.result ?? "") + retainedWorktreeNotice(worktree, record.cancellation?.cause);
+      (record.result ?? "") + keptWorktreeNotice(worktree, wtResult, record.cancellation?.cause);
   } else if (wtResult.hasChanges && wtResult.branch) {
     const repoNote = customCwd === undefined ? "" : ` in \`${baseCwd}\``;
     record.result =
