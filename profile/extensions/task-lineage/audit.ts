@@ -1,5 +1,5 @@
 import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
-import { createReadStream } from "node:fs";
+import { createReadStream, type BigIntStats } from "node:fs";
 import { opendir, stat } from "node:fs/promises";
 import path from "node:path";
 import { isString } from "../lib/runtime-values.ts";
@@ -137,9 +137,10 @@ function supersedes(header: SessionJsonlHeader, previous: SessionJsonlHeader | u
   return previous.cursor === header.cursor && previous.filePath > header.filePath;
 }
 
+type FileVersion = Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
+
 type CachedSession = {
-  mtimeMs: number;
-  size: number;
+  version: FileVersion;
   header?: SessionJsonlHeader;
   unavailable?: UnavailableSessionHeader;
 };
@@ -148,15 +149,23 @@ type SessionCache = Map<string, CachedSession>;
 
 const sessionCaches = new Map<string, SessionCache>();
 
-async function fileVersion(
-  filePath: string,
-): Promise<Pick<CachedSession, "mtimeMs" | "size"> | undefined> {
+async function fileVersion(filePath: string): Promise<FileVersion | undefined> {
   try {
-    const { mtimeMs, size } = await stat(filePath);
-    return { mtimeMs, size };
+    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(filePath, { bigint: true });
+    return { dev, ino, size, mtimeNs, ctimeNs };
   } catch {
     return undefined;
   }
+}
+
+function isSameVersion(left: FileVersion, right: FileVersion): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
 }
 
 async function readSession(
@@ -167,16 +176,16 @@ async function readSession(
   const version = await fileVersion(filePath);
   if (!version) return undefined;
   const cached = previous?.get(filePath);
-  if (cached && cached.mtimeMs === version.mtimeMs && cached.size === version.size) {
+  if (cached && isSameVersion(cached.version, version)) {
     next.set(filePath, cached);
     return cached;
   }
-  const cursor = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, version.size));
+  const cursor = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number(version.size)));
   const firstLine = await firstJsonLine(filePath, Math.min(MAX_HEADER_BYTES, cursor + 1));
   const header = parseHeader(firstLine.value, filePath, cursor);
   const session: CachedSession = header
-    ? { ...version, header }
-    : { ...version, unavailable: unavailableHeader(filePath, firstLine.value) };
+    ? { version, header }
+    : { version, unavailable: unavailableHeader(filePath, firstLine.value) };
   if (firstLine.readable) next.set(filePath, session);
   return session;
 }

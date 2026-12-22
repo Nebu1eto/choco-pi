@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { appendFile, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rename, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -215,3 +215,28 @@ test("a changed session file is read again", async (t) => {
     ["renamed-session"],
   );
 });
+
+for (const replaced of [true, false]) {
+  test(`a session file ${replaced ? "replaced" : "rewritten"} with the same size and mtime is read again`, async (t) => {
+    const directory = await sessionDirectory(t);
+    await writeSession(directory, "session-a");
+    const file = path.join(directory, "session-a.jsonl");
+    const written = new Date(START);
+    await utimes(file, written, written);
+    await listProjectSessionJsonl(directory);
+    const before = await stat(file);
+
+    const source = replaced ? path.join(directory, "incoming") : file;
+    await writeFile(source, `${JSON.stringify(sessionHeader("session-b"))}\n`);
+    await utimes(source, written, written);
+    if (replaced) await rename(source, file);
+    const after = await stat(file);
+    assert.deepEqual([after.size, after.mtimeMs], [before.size, before.mtimeMs]);
+
+    const changed = await listProjectSessionJsonl(directory);
+    assert.deepEqual(
+      changed.sessions.map((entry) => entry.sessionId),
+      ["session-b"],
+    );
+  });
+}
