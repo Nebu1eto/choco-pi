@@ -814,8 +814,9 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
 
   try {
     const runtime = await detectRuntime(cwd, entries);
+    const unchanged = topLevelFingerprint(await readdir(cwd)) === fingerprint;
     if (!runtime) {
-      cacheRuntimeInfo(cwd, fingerprint, undefined);
+      if (unchanged) cacheRuntimeInfo(cwd, fingerprint, undefined);
       return { kind: "ok", runtime: undefined };
     }
     const info: RuntimeInfo = {
@@ -824,7 +825,7 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
       style: runtime.style,
       version: await runtime.version(cwd),
     };
-    cacheRuntimeInfo(cwd, fingerprint, info);
+    if (unchanged) cacheRuntimeInfo(cwd, fingerprint, info);
     return { kind: "ok", runtime: info };
   } catch {
     return { kind: "error" };

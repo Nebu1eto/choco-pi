@@ -245,8 +245,7 @@ async function resolveGitPath(cwd: string, pathSpec: string): Promise<string | u
   }
 }
 
-async function existingGitPath(cwd: string, pathSpec: string): Promise<string | undefined> {
-  const path = await resolveGitPath(cwd, pathSpec);
+async function existingPath(path: string | undefined): Promise<string | undefined> {
   return path && (await pathExists(path)) ? path : undefined;
 }
 
@@ -254,17 +253,18 @@ async function readGitOperationState(cwd: string): Promise<{
   gitState?: GitOperationState;
   gitStateLabel?: string;
 }> {
+  const resolved = await Promise.all(
+    [
+      "rebase-merge",
+      "rebase-apply",
+      "MERGE_HEAD",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "BISECT_LOG",
+    ].map((pathSpec) => resolveGitPath(cwd, pathSpec)),
+  );
   const [rebaseMerge, rebaseApply, mergeHead, cherryPickHead, revertHead, bisectLog] =
-    await Promise.all(
-      [
-        "rebase-merge",
-        "rebase-apply",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "BISECT_LOG",
-      ].map((pathSpec) => existingGitPath(cwd, pathSpec)),
-    );
+    await Promise.all(resolved.map(existingPath));
   const rebaseDir = rebaseMerge ?? rebaseApply;
 
   return detectGitState({
