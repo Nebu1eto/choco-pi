@@ -18,7 +18,7 @@
     {
       "file": "packages/choco-pi-code-mode/src/patch/parser.ts",
       "symbol": "parsePatchActions",
-      "hash": "sha256:b0bbcf1877a88c3ed3d7cfcad2ead756009e40be984b71eb0382d7ccb87b5bd5"
+      "hash": "sha256:34fd8eed1d7d54ca39df80cd906bf28495e3142a1254c94277b556a942575377"
     },
     {
       "file": "packages/choco-pi-code-mode/src/tools/apply-patch/execute.ts",
@@ -28,7 +28,7 @@
     {
       "file": "packages/choco-pi-code-mode/src/tools/apply-patch/executor.ts",
       "symbol": "executePatchWithRust",
-      "hash": "sha256:a6e472ff3c213dac69ad488bac75a99b23313f146f02f3a0568c953a0af8bf39"
+      "hash": "sha256:c0600fd6545c5abbb485359502ba0a043632f639b85ff6162806d78c40b00ec3"
     },
     {
       "file": "packages/choco-pi-code-mode/src/tools/apply-patch/context-preflight.ts",
@@ -54,6 +54,6 @@
     }
   ],
   "checkedAt": {
-    "commit": "652c9663a4e0604748c5e76a8c4c8d833ba28714"
+    "commit": "c708b1a0f30576851e6c73a4970149d3e9e27652"
   }
 }
