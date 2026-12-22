@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, readdir, readlink } from "node:fs/promises";
+import { lstat, open, readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 
 const GITLINK_MODE = "160000";
@@ -12,9 +12,9 @@ export type TreeEntries = ReadonlyMap<string, TreeEntry>;
 
 export type RestorePlan = {
   deletions: string[];
+  writes: string[];
   keptRepositories: string[];
   keptFiles: string[];
-  nestedRepositories: string[];
   occupyingRepositories: string[];
   uncapturedPaths: string[];
 };
@@ -24,14 +24,20 @@ export type RestorePlanOptions = {
   current: TreeEntries;
   target: TreeEntries;
   keep: ReadonlySet<string>;
+  leftOut: ReadonlySet<string>;
+  interrupted: boolean;
   hashFiles: (relativePaths: readonly string[]) => Promise<string[]>;
+  checkoutBytes: (relativePath: string, oid: string) => Promise<Buffer | undefined>;
 };
 
 type DirectoryState =
   | { kind: "directory" | "missing" | "replaceable" }
   | { kind: "repository" | "uncaptured"; path: string };
 
-type FileComparison = { relativePath: string; oid: string; repository?: string };
+type FileComparison =
+  | { kind: "captured"; relativePath: string }
+  | { kind: "uncaptured"; relativePath: string; oid: string }
+  | { kind: "nested"; relativePath: string; oid: string; repository: string };
 
 export function parseTreeEntries(listing: string): TreeEntries {
   const entries = new Map<string, TreeEntry>();
@@ -42,6 +48,10 @@ export function parseTreeEntries(listing: string): TreeEntries {
     if (mode && oid) entries.set(record.slice(separator + 1), { mode, oid });
   }
   return entries;
+}
+
+export function isSameEntry(left: TreeEntry | undefined, right: TreeEntry | undefined): boolean {
+  return left?.mode === right?.mode && left?.oid === right?.oid;
 }
 
 function isMissing(error: Error): boolean {
@@ -73,27 +83,49 @@ function foldedPaths(entries: TreeEntries): Map<string, string[]> {
   return folded;
 }
 
+function blobHash(size: number, oidLength: number) {
+  return createHash(oidLength === 64 ? "sha256" : "sha1").update(`blob ${size}\0`);
+}
+
 async function linkOid(file: string, oidLength: number): Promise<string> {
   const content = await readlink(file, { encoding: "buffer" });
-  return createHash(oidLength === 64 ? "sha256" : "sha1")
-    .update(`blob ${content.length}\0`)
-    .update(content)
-    .digest("hex");
+  return blobHash(content.length, oidLength).update(content).digest("hex");
+}
+
+async function fileOid(file: string, oidLength: number): Promise<string> {
+  const handle = await open(file);
+  try {
+    const { size } = await handle.stat();
+    const hash = blobHash(size, oidLength);
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      hash.update(Buffer.isBuffer(chunk) ? chunk : String(chunk));
+    }
+    return hash.digest("hex");
+  } finally {
+    await handle.close();
+  }
 }
 
 class RestorePlanner {
   private readonly options: RestorePlanOptions;
   private readonly directories = new Map<string, DirectoryState>();
   private readonly currentSpellings: Map<string, string[]>;
+  private readonly targetSpellings: Map<string, string[]>;
+  private readonly capturedOids = new Set<string>();
   private readonly nestedRepositories = new Set<string>();
   private readonly occupyingRepositories = new Set<string>();
   private readonly uncapturedPaths = new Set<string>();
   private readonly keptFiles: string[] = [];
+  private readonly writes: string[] = [];
   private readonly comparisons: FileComparison[] = [];
 
   constructor(options: RestorePlanOptions) {
     this.options = options;
     this.currentSpellings = foldedPaths(options.current);
+    this.targetSpellings = foldedPaths(options.target);
+    for (const entries of [options.current, options.target]) {
+      for (const { oid } of entries.values()) this.capturedOids.add(oid);
+    }
   }
 
   async plan(): Promise<RestorePlan> {
@@ -103,17 +135,17 @@ class RestorePlanner {
         await this.inspectNestedTarget(parent.path, relativePath, entry);
         continue;
       }
-      const captured = this.options.current.get(relativePath);
-      if (captured && captured.mode !== GITLINK_MODE) continue;
+      if (this.options.keep.has(relativePath)) continue;
+      if (isSameEntry(this.options.current.get(relativePath), entry)) continue;
       await this.inspectTarget(relativePath, entry, parent);
     }
-    await this.compareFiles();
     const deletions = await this.deletions();
+    await this.compareFiles();
     return {
       deletions,
+      writes: this.writes,
       keptRepositories: await this.keptRepositories(),
       keptFiles: this.keptFiles,
-      nestedRepositories: [...this.nestedRepositories],
       occupyingRepositories: [...this.occupyingRepositories],
       uncapturedPaths: [...this.uncapturedPaths],
     };
@@ -126,7 +158,12 @@ class RestorePlanner {
   private async isCaptured(relativePath: string, stats: Stats): Promise<boolean> {
     const entry = this.options.current.get(relativePath);
     if (entry && entry.mode !== GITLINK_MODE) return true;
-    for (const spelling of this.currentSpellings.get(foldedPath(relativePath)) ?? []) {
+    const spellings = this.currentSpellings.get(foldedPath(relativePath)) ?? [];
+    return this.isOnDiskAs(spellings, stats);
+  }
+
+  private async isOnDiskAs(spellings: readonly string[], stats: Stats): Promise<boolean> {
+    for (const spelling of spellings) {
       const other = await this.stat(spelling);
       if (other && other.dev === stats.dev && other.ino === stats.ino) return true;
     }
@@ -168,7 +205,7 @@ class RestorePlanner {
     this.nestedRepositories.add(repository);
     if (this.options.keep.has(repository)) return;
     const captured = this.options.current.get(relativePath);
-    if (captured?.mode === entry.mode && captured.oid === entry.oid) return;
+    if (isSameEntry(captured, entry)) return;
     if (
       (captured && captured.mode !== GITLINK_MODE) ||
       !(await this.mayMatchNestedFile(repository, relativePath, entry))
@@ -192,7 +229,7 @@ class RestorePlanner {
     }
     const mode = stats.mode & 0o100 ? "100755" : "100644";
     if (!stats.isFile() || mode !== entry.mode || relativePath.includes("\n")) return false;
-    this.comparisons.push({ relativePath, oid: entry.oid, repository });
+    this.comparisons.push({ kind: "nested", relativePath, oid: entry.oid, repository });
     return true;
   }
 
@@ -202,16 +239,24 @@ class RestorePlanner {
     parent: DirectoryState,
   ): Promise<void> {
     if (parent.kind === "uncaptured") this.uncapturedPaths.add(parent.path);
-    if (parent.kind !== "directory") return;
-    const stats = await this.stat(relativePath);
-    if (!stats) return;
-    if (stats.isDirectory()) {
-      if (entry.mode !== GITLINK_MODE) await this.inspectReplacedDirectory(relativePath);
+    const stats = parent.kind === "directory" ? await this.stat(relativePath) : undefined;
+    if (!stats) {
+      if (!this.options.leftOut.has(relativePath)) this.writes.push(relativePath);
       return;
     }
-    if (await this.isCaptured(relativePath, stats)) return;
-    if (stats.isFile() && entry.mode.startsWith("100") && !relativePath.includes("\n")) {
-      this.comparisons.push({ relativePath, oid: entry.oid });
+    if (stats.isDirectory()) {
+      if (entry.mode === GITLINK_MODE) return;
+      await this.inspectReplacedDirectory(relativePath);
+      this.writes.push(relativePath);
+      return;
+    }
+    if (await this.isCaptured(relativePath, stats)) {
+      await this.inspectCapturedFile(relativePath, stats, entry.oid.length);
+      this.writes.push(relativePath);
+      return;
+    }
+    if (stats.isFile() && entry.mode.startsWith("100")) {
+      this.comparisons.push({ kind: "uncaptured", relativePath, oid: entry.oid });
       return;
     }
     const unchangedLink =
@@ -220,6 +265,21 @@ class RestorePlanner {
       (await linkOid(path.join(this.options.root, relativePath), entry.oid.length)) === entry.oid;
     if (unchangedLink) this.keptFiles.push(relativePath);
     else this.uncapturedPaths.add(relativePath);
+  }
+
+  private async inspectCapturedFile(
+    relativePath: string,
+    stats: Stats,
+    oidLength: number,
+  ): Promise<void> {
+    if (stats.isFile()) {
+      this.comparisons.push({ kind: "captured", relativePath });
+      return;
+    }
+    const file = path.join(this.options.root, relativePath);
+    const captured =
+      stats.isSymbolicLink() && this.capturedOids.has(await linkOid(file, oidLength));
+    if (!captured) this.uncapturedPaths.add(relativePath);
   }
 
   private async inspectReplacedDirectory(relativePath: string): Promise<void> {
@@ -242,13 +302,51 @@ class RestorePlanner {
     const oids = await this.options.hashFiles(
       this.comparisons.map((comparison) => comparison.relativePath),
     );
-    for (const [index, { relativePath, oid, repository }] of this.comparisons.entries()) {
-      const matches = oids[index] === oid;
-      if (repository) {
-        if (!matches) this.occupyingRepositories.add(repository);
-      } else if (matches) this.keptFiles.push(relativePath);
-      else this.uncapturedPaths.add(relativePath);
+    for (const [index, comparison] of this.comparisons.entries()) {
+      const { relativePath } = comparison;
+      const cleanOid = oids[index] ?? "";
+      if (comparison.kind === "nested") {
+        if (cleanOid !== comparison.oid) this.occupyingRepositories.add(comparison.repository);
+      } else if (comparison.kind === "captured") {
+        if (!(await this.holdsCapturedContent(relativePath, cleanOid))) {
+          this.uncapturedPaths.add(relativePath);
+        }
+      } else if (await this.matchesCheckout(relativePath, comparison.oid, cleanOid)) {
+        this.keptFiles.push(relativePath);
+      } else this.uncapturedPaths.add(relativePath);
     }
+  }
+
+  private async holdsCapturedContent(relativePath: string, cleanOid: string): Promise<boolean> {
+    if (this.capturedOids.has(cleanOid)) return true;
+    const file = path.join(this.options.root, relativePath);
+    if (this.capturedOids.has(await fileOid(file, cleanOid.length))) return true;
+    for (const entries of [this.options.current, this.options.target]) {
+      const oid = entries.get(relativePath)?.oid;
+      if (oid && (await this.holdsCheckout(relativePath, oid))) return true;
+    }
+    return false;
+  }
+
+  private async matchesCheckout(
+    relativePath: string,
+    oid: string,
+    cleanOid: string,
+  ): Promise<boolean> {
+    if ((await fileOid(path.join(this.options.root, relativePath), oid.length)) === oid) {
+      return true;
+    }
+    if (cleanOid !== oid) return false;
+    return this.options.interrupted || this.holdsCheckout(relativePath, oid);
+  }
+
+  private async holdsCheckout(relativePath: string, oid: string): Promise<boolean> {
+    const written = await this.options.checkoutBytes(relativePath, oid);
+    if (!written) return false;
+    const file = path.join(this.options.root, relativePath);
+    const { size } = await lstat(file);
+    if (this.options.interrupted ? size > written.length : size !== written.length) return false;
+    return written.subarray(0, size).equals(await readFile(file));
   }
 
   private async isInsideTargetRepository(
@@ -290,9 +388,18 @@ class RestorePlanner {
       }
       if (parent.kind !== "directory") continue;
       const stats = await this.stat(relativePath);
-      if (stats && !stats.isDirectory()) deletions.push(relativePath);
+      if (!stats || stats.isDirectory()) continue;
+      if (await this.isOnDiskAs(this.unchangedSpellings(relativePath), stats)) continue;
+      await this.inspectCapturedFile(relativePath, stats, entry.oid.length);
+      deletions.push(relativePath);
     }
     return deletions;
+  }
+
+  private unchangedSpellings(relativePath: string): string[] {
+    const { current, target } = this.options;
+    const spellings = this.targetSpellings.get(foldedPath(relativePath)) ?? [];
+    return spellings.filter((spelling) => isSameEntry(current.get(spelling), target.get(spelling)));
   }
 
   private async keptRepositories(): Promise<string[]> {

@@ -1,6 +1,7 @@
 import type { ExecException } from "node:child_process";
 import {
   copyFile,
+  lstat,
   mkdtemp,
   readdir,
   rename,
@@ -20,6 +21,7 @@ import {
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import { isNumber, isString, propertiesWhen, type RuntimeValue } from "../lib/runtime-values.ts";
 import {
+  isSameEntry,
   parseTreeEntries,
   planRestore,
   type RestorePlan,
@@ -27,6 +29,8 @@ import {
 } from "./restore-plan.ts";
 
 const MAX_BUFFER = 128 * 1024 * 1024;
+
+const FULL_CHECKOUT = ["-c", "core.sparseCheckout=false"];
 
 export type CheckpointFailureKind = "unsupported" | "transient" | "blocked";
 
@@ -96,6 +100,10 @@ function failureWithOutput<Output>(
   return Object.assign(error, { stdout, stderr });
 }
 
+function subcommand(args: readonly string[]): string {
+  return args.find((argument, index) => argument !== "-c" && args[index - 1] !== "-c") ?? "";
+}
+
 async function git(cwd: string, args: readonly string[], environment?: GitEnvironment) {
   const result = await execFileCapture("git", args, {
     cwd,
@@ -106,7 +114,7 @@ async function git(cwd: string, args: readonly string[], environment?: GitEnviro
   if (failure) {
     throw new CheckpointError(
       "transient",
-      `git ${args[0] ?? ""} failed: ${describeGitFailure(failure)}`,
+      `git ${subcommand(args)} failed: ${describeGitFailure(failure)}`,
       failure,
     );
   }
@@ -147,7 +155,7 @@ async function gitWithInput(
   if (!error) return stdout;
   if (isSpawnFailure(error)) throw error;
   const code = isNumber(error.code) ? error.code : null;
-  throw new Error(stderr.trim() || `git ${args[0] ?? ""} exited with code ${code}`);
+  throw new Error(stderr.trim() || `git ${subcommand(args)} exited with code ${code}`);
 }
 
 export async function openRepository(cwd: string): Promise<GitRepository> {
@@ -200,6 +208,87 @@ async function copyIndexFile(repository: GitRepository, destination: string): Pr
   }
 }
 
+type IndexEntryFlags = {
+  relativePath: string;
+  oid: string;
+  assumeUnchanged: boolean;
+  skipWorktree: boolean;
+};
+
+async function flaggedIndexEntries(
+  root: string,
+  environment: GitEnvironment,
+): Promise<IndexEntryFlags[]> {
+  const listing = await gitWithInput(
+    root,
+    [...FULL_CHECKOUT, "ls-files", "-v", "-s", "-z"],
+    "",
+    environment,
+  );
+  const entries: IndexEntryFlags[] = [];
+  for (const record of listing.split("\0")) {
+    const separator = record.indexOf("\t");
+    if (separator === -1) continue;
+    const [tag = "", , oid = ""] = record.slice(0, separator).split(" ");
+    const assumeUnchanged = tag !== tag.toUpperCase();
+    const skipWorktree = tag.toUpperCase() === "S";
+    if (!assumeUnchanged && !skipWorktree) continue;
+    entries.push({
+      relativePath: record.slice(separator + 1),
+      oid,
+      assumeUnchanged,
+      skipWorktree,
+    });
+  }
+  return entries;
+}
+
+async function filesOnDisk(root: string, relativePaths: readonly string[]): Promise<string[]> {
+  const directories = new Map<string, boolean>([[".", true]]);
+  const statPath = (relativePath: string) =>
+    lstat(path.join(root, relativePath)).catch(() => undefined);
+  const isDirectory = async (relativePath: string): Promise<boolean> => {
+    const known = directories.get(relativePath);
+    if (known !== undefined) return known;
+    const found =
+      (await isDirectory(path.posix.dirname(relativePath))) &&
+      (await statPath(relativePath))?.isDirectory() === true;
+    directories.set(relativePath, found);
+    return found;
+  };
+  const present: string[] = [];
+  for (const relativePath of relativePaths) {
+    if (!(await isDirectory(path.posix.dirname(relativePath)))) continue;
+    const stats = await statPath(relativePath);
+    if (stats && !stats.isDirectory()) present.push(relativePath);
+  }
+  return present;
+}
+
+async function clearIndexFlag(
+  root: string,
+  option: string,
+  relativePaths: readonly string[],
+  environment: GitEnvironment,
+): Promise<void> {
+  if (relativePaths.length === 0) return;
+  await gitWithInput(
+    root,
+    [...FULL_CHECKOUT, "update-index", option, "-z", "--stdin"],
+    `${relativePaths.join("\0")}\0`,
+    environment,
+  );
+}
+
+async function exposeFlaggedFiles(root: string, environment: GitEnvironment): Promise<void> {
+  const flagged = await flaggedIndexEntries(root, environment);
+  const pathsWith = (flag: "assumeUnchanged" | "skipWorktree") =>
+    flagged.filter((entry) => entry[flag]).map((entry) => entry.relativePath);
+  await clearIndexFlag(root, "--no-assume-unchanged", pathsWith("assumeUnchanged"), environment);
+  const present = await filesOnDisk(root, pathsWith("skipWorktree"));
+  await clearIndexFlag(root, "--no-skip-worktree", present, environment);
+}
+
 export async function captureGitSnapshot(
   cwd: string,
   options: {
@@ -219,7 +308,8 @@ export async function captureGitSnapshot(
     if (!hasIndex) await git(root, ["read-tree", "--empty"], identityEnvironment(stagedIndex));
     await copyWithTimes(stagedIndex, worktreeIndex);
 
-    await git(root, ["add", "-A", "--", "."], identityEnvironment(worktreeIndex));
+    await exposeFlaggedFiles(root, identityEnvironment(worktreeIndex));
+    await git(root, [...FULL_CHECKOUT, "add", "-A", "--", "."], identityEnvironment(worktreeIndex));
     const worktreeTree = await git(root, ["write-tree"], identityEnvironment(worktreeIndex));
 
     const indexTree = await optionalGit(root, ["write-tree"], identityEnvironment(stagedIndex));
@@ -341,6 +431,15 @@ async function pruneEmptyDirectories(root: string, relativePath: string): Promis
   }
 }
 
+async function removeEmptyDirectories(directory: string): Promise<void> {
+  const stats = await lstat(directory).catch(() => undefined);
+  if (!stats?.isDirectory()) return;
+  for (const name of await readdir(directory)) {
+    await removeEmptyDirectories(path.join(directory, name));
+  }
+  await rmdir(directory);
+}
+
 async function restoreIndexFile(repository: GitRepository, indexBlob: string): Promise<void> {
   const content = await gitBuffer(repository.root, ["cat-file", "blob", indexBlob]);
   const lockFile = `${repository.indexFile}.lock`;
@@ -376,81 +475,136 @@ function listedPaths(paths: readonly string[]): string {
   return hidden > 0 ? `${listed} and ${hidden} more` : listed;
 }
 
+const UNCHANGED_NOTICE = "No file was changed: ";
+
+export function blockedReason(error: RuntimeValue): string {
+  return errorMessage(error).replace(UNCHANGED_NOTICE, "");
+}
+
 function assertRestorable(plan: RestorePlan): void {
   if (plan.occupyingRepositories.length > 0) {
     throw new CheckpointError(
       "blocked",
-      `No file was changed: this checkpoint needs a change where a nested Git repository now is (${listedPaths(plan.occupyingRepositories)}). Move the repository elsewhere and try again.`,
+      `${UNCHANGED_NOTICE}this checkpoint needs a change where a nested Git repository now is (${listedPaths(plan.occupyingRepositories)}). Move the repository elsewhere and try again.`,
     );
   }
   if (plan.uncapturedPaths.length > 0) {
     throw new CheckpointError(
       "blocked",
-      `No file was changed: rolling back would destroy content that no checkpoint holds, such as ignored files (${listedPaths(plan.uncapturedPaths)}). Move it elsewhere and try again.`,
+      `${UNCHANGED_NOTICE}rolling back would destroy content that no checkpoint holds, such as ignored files or edits made during the rollback (${listedPaths(plan.uncapturedPaths)}). Move it elsewhere and try again.`,
     );
   }
 }
 
-async function planSnapshotRestore(
+function assertDecodableNames(current: TreeEntries, target: TreeEntries): void {
+  const damaged = [...new Set([...current.keys(), ...target.keys()])].filter(
+    (relativePath) =>
+      relativePath.includes("\uFFFD") &&
+      !isSameEntry(current.get(relativePath), target.get(relativePath)),
+  );
+  if (damaged.length === 0) return;
+  throw new CheckpointError(
+    "blocked",
+    `${UNCHANGED_NOTICE}this checkpoint changes files whose names are not valid UTF-8 (${listedPaths(damaged)}).`,
+  );
+}
+
+const NAME_UNSAFE_ON_STDIN = /^"|[\r\n]/;
+
+async function hashFiles(root: string, relativePaths: readonly string[]): Promise<string[]> {
+  const isNamed = (relativePath: string) => NAME_UNSAFE_ON_STDIN.test(relativePath);
+  const listed = relativePaths.filter((relativePath) => !isNamed(relativePath));
+  const named = relativePaths.filter(isNamed);
+  const oids = new Map<string, string>();
+  const record = (hashed: readonly string[], output: string): void => {
+    for (const [index, oid] of output.trim().split("\n").entries()) {
+      const relativePath = hashed[index];
+      if (relativePath !== undefined) oids.set(relativePath, oid);
+    }
+  };
+  if (listed.length > 0) {
+    const input = `${listed.join("\n")}\n`;
+    record(listed, await gitWithInput(root, ["hash-object", "--stdin-paths"], input));
+  }
+  if (named.length > 0) record(named, await git(root, ["hash-object", "--", ...named]));
+  return relativePaths.map((relativePath) => oids.get(relativePath) ?? "");
+}
+
+function checkoutBytes(
   root: string,
-  target: GitSnapshot,
-  current: GitSnapshot,
-  keep: readonly string[],
-): Promise<RestorePlan> {
+  relativePath: string,
+  oid: string,
+): Promise<Buffer | undefined> {
+  return gitBuffer(root, ["cat-file", "--filters", `--path=${relativePath}`, oid]).catch(
+    () => undefined,
+  );
+}
+
+async function pathsLeftOutOfCheckout(
+  repository: GitRepository,
+  snapshot: GitSnapshot,
+  entries: TreeEntries,
+): Promise<Set<string>> {
+  const { indexBlob } = snapshot;
+  if (!indexBlob) return new Set();
+  const content = await gitBuffer(repository.root, ["cat-file", "blob", indexBlob]);
+  return withScratchDirectory(repository, "choco-pi-restore-", async (scratch) => {
+    const indexFile = path.join(scratch, "index");
+    await writeFile(indexFile, content);
+    const flagged = await flaggedIndexEntries(repository.root, identityEnvironment(indexFile));
+    return new Set(
+      flagged
+        .filter((entry) => entry.skipWorktree && entries.get(entry.relativePath)?.oid === entry.oid)
+        .map((entry) => entry.relativePath),
+    );
+  });
+}
+
+type RestoreRequest = {
+  target: GitSnapshot;
+  current: GitSnapshot;
+  keep: readonly string[];
+  interrupted?: boolean;
+};
+
+async function planSnapshotRestore(
+  repository: GitRepository,
+  request: RestoreRequest,
+): Promise<{ plan: RestorePlan; targetEntries: TreeEntries }> {
+  const { root } = repository;
+  const { target, current, keep, interrupted = false } = request;
   const [currentEntries, targetEntries] = await Promise.all([
     treePaths(root, current.worktreeTree),
     treePaths(root, target.worktreeTree),
   ]);
+  assertDecodableNames(currentEntries, targetEntries);
   const plan = await planRestore({
     root,
     current: currentEntries,
     target: targetEntries,
     keep: new Set(keep),
-    hashFiles: async (relativePaths) => {
-      const output = await gitWithInput(
-        root,
-        ["hash-object", "--stdin-paths"],
-        `${relativePaths.join("\n")}\n`,
-      );
-      return output.trim().split("\n");
-    },
+    leftOut: await pathsLeftOutOfCheckout(repository, target, targetEntries),
+    interrupted,
+    hashFiles: (relativePaths) => hashFiles(root, relativePaths),
+    checkoutBytes: (relativePath, oid) => checkoutBytes(root, relativePath, oid),
   });
   assertRestorable(plan);
-  return plan;
+  return { plan, targetEntries };
 }
 
-async function dropDirectoriesFromIndex(
+async function treeOfWrites(
   root: string,
-  directories: readonly string[],
-  environment: GitEnvironment,
-): Promise<void> {
-  const listing = await gitWithInput(root, ["ls-files", "-z"], "", environment);
-  const dropped = new Set(directories);
-  const isDropped = (relativePath: string): boolean => {
-    for (let current = relativePath; current !== "."; current = path.posix.dirname(current)) {
-      if (dropped.has(current)) return true;
-    }
-    return false;
-  };
-  const paths = listing.split("\0").filter((entry) => entry.length > 0 && isDropped(entry));
-  if (paths.length === 0) return;
-  await gitWithInput(
-    root,
-    ["update-index", "--force-remove", "-z", "--stdin"],
-    `${paths.join("\0")}\0`,
-    environment,
-  );
-}
-
-async function treeWithoutDirectories(
-  root: string,
-  tree: string,
-  directories: readonly string[],
+  plan: RestorePlan,
+  targetEntries: TreeEntries,
   indexFile: string,
 ): Promise<string> {
   const environment = identityEnvironment(indexFile);
-  await git(root, ["read-tree", tree], environment);
-  await dropDirectoriesFromIndex(root, directories, environment);
+  await git(root, ["read-tree", "--empty"], environment);
+  const records = plan.writes.flatMap((relativePath) => {
+    const entry = targetEntries.get(relativePath);
+    return entry ? [`${entry.mode} ${entry.oid}\t${relativePath}\0`] : [];
+  });
+  await gitWithInput(root, ["update-index", "-z", "--index-info"], records.join(""), environment);
   return git(root, ["write-tree"], environment);
 }
 
@@ -458,39 +612,23 @@ async function applyRestorePlan(
   repository: GitRepository,
   target: GitSnapshot,
   plan: RestorePlan,
-  keep: readonly string[],
+  targetEntries: TreeEntries,
 ): Promise<void> {
   const { root } = repository;
   await withScratchDirectory(repository, "choco-pi-restore-", async (scratch) => {
-    const scratchIndex = path.join(scratch, "index");
-    const hasIndex = await copyIndexFile(repository, scratchIndex);
-    const environment = identityEnvironment(scratchIndex);
-    if (!hasIndex) await git(root, ["read-tree", "--empty"], environment);
-    if (keep.length > 0) {
-      await gitWithInput(
-        root,
-        ["update-index", "--force-remove", "-z", "--stdin"],
-        `${keep.join("\0")}\0`,
-        environment,
-      );
-    }
-    let { worktreeTree } = target;
-    if (plan.nestedRepositories.length > 0) {
-      await dropDirectoriesFromIndex(root, plan.nestedRepositories, environment);
-      worktreeTree = await treeWithoutDirectories(
-        root,
-        worktreeTree,
-        plan.nestedRepositories,
-        path.join(scratch, "target"),
-      );
-    }
+    const tree = await treeOfWrites(root, plan, targetEntries, path.join(scratch, "writes"));
     for (const relativePath of plan.deletions) {
       await rm(path.join(root, relativePath), { force: true });
       await pruneEmptyDirectories(root, relativePath);
     }
+    for (const relativePath of plan.writes) {
+      await removeEmptyDirectories(path.join(root, relativePath));
+    }
+    const environment = identityEnvironment(path.join(scratch, "checkout"));
+    await git(root, ["read-tree", "--empty"], environment);
     await git(
       root,
-      ["read-tree", "--reset", "-u", "--no-recurse-submodules", worktreeTree],
+      [...FULL_CHECKOUT, "read-tree", "--reset", "-u", "--no-recurse-submodules", tree],
       environment,
     );
   });
@@ -504,16 +642,22 @@ async function applyRestorePlan(
   }
 }
 
+async function restoreFiles(
+  repository: GitRepository,
+  request: RestoreRequest,
+): Promise<RestoreOutcome> {
+  const { plan, targetEntries } = await planSnapshotRestore(repository, request);
+  await applyRestorePlan(repository, request.target, plan, targetEntries);
+  return { keptRepositories: plan.keptRepositories, keptFiles: plan.keptFiles };
+}
+
 export async function restoreSnapshotFiles(
   cwd: string,
   target: GitSnapshot,
   current: GitSnapshot,
   keep: readonly string[] = [],
 ): Promise<RestoreOutcome> {
-  const repository = await openRepository(cwd);
-  const plan = await planSnapshotRestore(repository.root, target, current, keep);
-  await applyRestorePlan(repository, target, plan, keep);
-  return { keptRepositories: plan.keptRepositories, keptFiles: plan.keptFiles };
+  return restoreFiles(await openRepository(cwd), { target, current, keep });
 }
 
 export async function restoreGitSnapshot(
@@ -523,12 +667,26 @@ export async function restoreGitSnapshot(
   keep: readonly string[] = [],
 ): Promise<RestoreOutcome> {
   const repository = await openRepository(cwd);
-  const plan = await planSnapshotRestore(repository.root, target, safety, keep);
+  const request = { target, current: safety, keep };
+  const { plan, targetEntries } = await planSnapshotRestore(repository, request);
   try {
-    await applyRestorePlan(repository, target, plan, keep);
+    await applyRestorePlan(repository, target, plan, targetEntries);
   } catch (error) {
-    const kept = [...plan.keptFiles, ...plan.keptRepositories];
-    await restoreSnapshotFiles(cwd, safety, target, kept).catch(() => undefined);
+    const kept = [...keep, ...plan.keptFiles, ...plan.keptRepositories];
+    try {
+      await restoreFiles(repository, {
+        target: safety,
+        current: target,
+        keep: kept,
+        interrupted: true,
+      });
+    } catch (recoveryError) {
+      throw new CheckpointError(
+        "transient",
+        `${errorMessage(error)} The files could not be put back: ${blockedReason(recoveryError)}`,
+        new AggregateError([error, recoveryError]),
+      );
+    }
     throw error;
   }
   return { keptRepositories: plan.keptRepositories, keptFiles: plan.keptFiles };

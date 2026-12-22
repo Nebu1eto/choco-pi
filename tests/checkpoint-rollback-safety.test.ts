@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
   access,
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -78,6 +79,7 @@ async function createNestedRepository(root: string, relativePath: string): Promi
   const nested = path.join(root, relativePath);
   await mkdir(nested, { recursive: true });
   await git(nested, "init", "-q", "-b", "main", ".");
+  await git(nested, "config", "maintenance.auto", "false");
   await put(nested, "work.txt", "committed\n");
   await git(nested, "add", "-A");
   await git(nested, "commit", "-qm", "unpushed");
@@ -541,4 +543,273 @@ test("rollback leaves a submodule in place when the checkpoint predates it", asy
   assert.deepEqual(await fingerprint(root, "sub"), submodule);
   assert.deepEqual(outcome.keptRepositories, ["sub"]);
   assert.equal(await exists(root, ".gitmodules"), false);
+});
+
+const REPLACEMENTS = ["a nested repository", "a directory", "an edited file"] as const;
+
+async function replacePath(
+  root: string,
+  relativePath: string,
+  replacement: (typeof REPLACEMENTS)[number],
+): Promise<string> {
+  await rm(path.join(root, relativePath), { recursive: true });
+  if (replacement === "a nested repository") {
+    await createNestedRepository(root, relativePath);
+    return `${relativePath}/work.txt`;
+  }
+  const file = replacement === "a directory" ? `${relativePath}/notes.txt` : relativePath;
+  await put(root, file, "written after the snapshot\n");
+  return file;
+}
+
+async function trapCheckout(root: string, script: string): Promise<void> {
+  const trap = path.join(root, ".git", "trap.sh");
+  const environment = "unset $(git rev-parse --local-env-vars)";
+  await writeFile(trap, `#!/bin/sh\nset -e\n${environment}\n${script}\nexit 1\n`);
+  await chmod(trap, 0o755);
+  await git(root, "config", "filter.trap.clean", "cat");
+  await git(root, "config", "filter.trap.smudge", trap);
+  await git(root, "config", "filter.trap.required", "true");
+}
+
+for (const replacement of REPLACEMENTS) {
+  for (const changed of [true, false]) {
+    const kind = changed ? "a rolled back file" : "an unchanged file";
+    test(`a cancelled rollback keeps ${replacement} that replaced ${kind}`, async (t) => {
+      const root = await createRepository(t);
+      await put(root, "spot", "checkpoint\n");
+      const target = await capture(root);
+      if (changed) await put(root, "spot", "newer\n");
+      await put(root, "tracked.txt", "newer\n");
+      const safety = await capture(root, target);
+      let work = "";
+      let files = new Map<string, string>();
+
+      await assert.rejects(
+        restoreTurn(
+          {
+            cwd: root,
+            navigateTree: async () => {
+              work = await replacePath(root, "spot", replacement);
+              files = await fingerprint(root, "spot");
+              return { cancelled: true };
+            },
+          },
+          target,
+          "user-1",
+          safety,
+        ),
+        changed ? /could not be put back.*spot/ : /Conversation rewind was cancelled/,
+      );
+      assert.equal(await exists(root, work), true);
+      assert.deepEqual(await fingerprint(root, "spot"), files);
+      assert.equal(await text(root, "tracked.txt"), changed ? "base\n" : "newer\n");
+    });
+  }
+
+  test(`rollback stops when ${replacement} replaced a file after the safety snapshot`, async (t) => {
+    const root = await createRepository(t);
+    await put(root, "spot", "checkpoint\n");
+    const target = await capture(root);
+    await put(root, "spot", "newer\n");
+    await put(root, "tracked.txt", "newer\n");
+    const safety = await capture(root, target);
+    await replacePath(root, "spot", replacement);
+    const files = await fingerprint(root, ".");
+
+    await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("spot"));
+    assert.deepEqual(await fingerprint(root, "."), files);
+  });
+}
+
+test("rollback stops before deleting a file edited after the safety snapshot", async (t) => {
+  const root = await createRepository(t);
+  const target = await capture(root);
+  await put(root, "later.txt", "later\n");
+  const safety = await capture(root, target);
+  await put(root, "later.txt", "edited since\n");
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("later.txt"));
+  assert.equal(await text(root, "later.txt"), "edited since\n");
+});
+
+test("recovery from a failed rollback keeps a nested repository created meanwhile", async (t) => {
+  const root = await createRepository(t);
+  await put(root, ".gitattributes", "zz.txt filter=trap\n");
+  await put(root, "a.txt", "checkpoint\n");
+  await put(root, "zz.txt", "checkpoint\n");
+  const target = await capture(root);
+  await put(root, "a.txt", "newer\n");
+  await put(root, "zz.txt", "newer\n");
+  const safety = await capture(root, target);
+  await trapCheckout(root, `rm a.txt\ngit init -q a.txt\necho draft > a.txt/draft.txt`);
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), /could not be put back.*a\.txt/);
+  assert.equal(await text(root, "a.txt/draft.txt"), "draft\n");
+  assert.equal(await exists(root, "a.txt/.git/HEAD"), true);
+});
+
+test("recovery from a failed rollback replaces a half-written file", async (t) => {
+  const root = await createRepository(t);
+  await put(root, ".gitattributes", "zz.txt filter=trap\n");
+  await put(root, "a.txt", "checkpoint\n");
+  const target = await capture(root);
+  await put(root, "a.txt", "newer\n");
+  const safety = await capture(root, target);
+  await put(root, "zz.txt", "checkpoint\n");
+  const trapped = await capture(root, safety);
+  await put(root, "a.txt", "checkpoint\n");
+  const broken = await capture(root, trapped);
+  await rm(path.join(root, "zz.txt"));
+  await put(root, "a.txt", "newer\n");
+  const current = await capture(root, broken);
+  await trapCheckout(root, "printf check > a.txt");
+
+  await assert.rejects(restoreGitSnapshot(root, broken, current), /trap\.sh/);
+  assert.equal(await text(root, "a.txt"), "newer\n");
+  assert.equal(await exists(root, "zz.txt"), false);
+});
+
+test("rollback ignores index entries added after the safety snapshot", async (t) => {
+  const root = await createRepository(t);
+  await createNestedRepository(root, "lib");
+  const target = await capture(root);
+  await put(root, "tracked.txt", "newer\n");
+  const safety = await capture(root, target);
+  const nested = await fingerprint(root, "lib");
+  await put(root, "unplanned.txt", "created since\n");
+  for (const file of ["lib/work.txt", "unplanned.txt"]) {
+    const blob = await git(root, "hash-object", "-w", file);
+    await git(root, "update-index", "--add", "--cacheinfo", `100644,${blob},${file}`);
+  }
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.deepEqual(await fingerprint(root, "lib"), nested);
+  assert.equal(await text(root, "unplanned.txt"), "created since\n");
+  assert.equal(await text(root, "tracked.txt"), "base\n");
+});
+
+test("rollback converts files with the attributes of the checkpoint", async (t) => {
+  const root = await createRepository(t);
+  await put(root, ".gitattributes", "*.txt text eol=crlf\n");
+  await put(root, "sub/.gitattributes", "*.txt text eol=lf\n");
+  await put(root, "data.txt", "checkpoint\r\n");
+  await put(root, "sub/data.txt", "checkpoint\n");
+  const target = await capture(root);
+  await put(root, ".gitattributes", "*.txt -text\n");
+  await put(root, "data.txt", "newer\n");
+  await put(root, "sub/data.txt", "newer\n");
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.equal(await text(root, "data.txt"), "checkpoint\r\n");
+  assert.equal(await text(root, "sub/data.txt"), "checkpoint\n");
+  await restoreGitSnapshot(root, safety, target);
+  assert.equal(await text(root, "data.txt"), "newer\n");
+});
+
+async function ignoreEnvFiles(root: string, attributes: string, content: string) {
+  await put(root, ".gitattributes", attributes);
+  await put(root, "settings.env", content);
+  await git(root, "add", "-A");
+  const target = await capture(root);
+  await put(root, ".gitignore", "*.env\n");
+  await git(root, "rm", "-q", "--cached", "settings.env");
+  await put(root, "tracked.txt", "newer\n");
+  return { target, safety: await capture(root, target) };
+}
+
+test("rollback stops before changing the line endings of an ignored file", async (t) => {
+  const root = await createRepository(t);
+  const { target, safety } = await ignoreEnvFiles(root, "*.env text eol=lf\n", "one\r\ntwo\r\n");
+  const files = await fingerprint(root, ".");
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("settings.env"));
+  assert.deepEqual(await fingerprint(root, "."), files);
+});
+
+test("rollback does not rewrite an ignored file that a checkout would leave identical", async (t) => {
+  const root = await createRepository(t);
+  const { target, safety } = await ignoreEnvFiles(root, "*.env text eol=crlf\n", "one\r\ntwo\r\n");
+  const file = await fingerprint(root, "settings.env");
+
+  const outcome = await restoreGitSnapshot(root, target, safety);
+  assert.deepEqual(outcome.keptFiles, ["settings.env"]);
+  assert.deepEqual(await fingerprint(root, "settings.env"), file);
+  assert.equal(await text(root, "tracked.txt"), "base\n");
+});
+
+for (const flag of ["assume-unchanged", "skip-worktree"]) {
+  test(`rollback restores edits to ${flag} files and keeps the flag`, async (t) => {
+    const root = await createRepository(t);
+    await git(root, "update-index", `--${flag}`, "tracked.txt");
+    const flags = await git(root, "ls-files", "-v");
+    await put(root, "tracked.txt", "local settings\n");
+    const target = await capture(root);
+    assert.equal(await git(root, "show", `${target.worktreeTree}:tracked.txt`), "local settings");
+    assert.equal(await git(root, "ls-files", "-v"), flags);
+
+    await put(root, "tracked.txt", "newer settings\n");
+    const safety = await capture(root, target);
+    await restoreGitSnapshot(root, target, safety);
+    assert.equal(await text(root, "tracked.txt"), "local settings\n");
+    assert.equal(await git(root, "ls-files", "-v"), flags);
+  });
+}
+
+for (const sparseIndex of [false, true]) {
+  test(`a sparse checkout ${sparseIndex ? "with a sparse index " : ""}neither loses nor gains files`, async (t) => {
+    const root = await createRepository(t);
+    await put(root, "docs/guide.txt", "one\n");
+    await put(root, "docs/draft.txt", "one\n");
+    await put(root, "src/main.txt", "one\n");
+    await git(root, "add", "-A");
+    await git(root, "commit", "-qm", "one");
+    await put(root, "docs/guide.txt", "two\n");
+    await git(root, "commit", "-qam", "two");
+    await git(
+      root,
+      "sparse-checkout",
+      "set",
+      "--cone",
+      ...(sparseIndex ? ["--sparse-index"] : []),
+      "src",
+    );
+    assert.equal(await exists(root, "docs"), false);
+    const target = await capture(root);
+    assert.match(await treeModes(root, target, "docs"), /docs\/guide\.txt/);
+
+    await git(root, "reset", "-q", "--hard", "HEAD~1");
+    await put(root, "src/main.txt", "newer\n");
+    await put(root, "docs/draft.txt", "outside the cone\n");
+    await put(root, "docs/added.txt", "outside the cone\n");
+    const safety = await capture(root, target);
+    assert.equal(
+      await git(root, "show", `${safety.worktreeTree}:docs/draft.txt`),
+      "outside the cone",
+    );
+
+    await restoreGitSnapshot(root, target, safety);
+    assert.equal(await text(root, "src/main.txt"), "one\n");
+    assert.equal(await exists(root, "docs/guide.txt"), false);
+    assert.equal(await exists(root, "docs/added.txt"), false);
+
+    await restoreGitSnapshot(root, safety, target);
+    assert.equal(await text(root, "src/main.txt"), "newer\n");
+    assert.equal(await text(root, "docs/draft.txt"), "outside the cone\n");
+    assert.equal(await text(root, "docs/added.txt"), "outside the cone\n");
+    assert.equal(await exists(root, "docs/guide.txt"), false);
+  });
+}
+
+test("rollback restores files whose names need quoting", async (t) => {
+  const root = await createRepository(t);
+  const names = ['"quoted".txt', "line\nbreak.txt", "Icon\r", "-dash.txt"];
+  for (const name of names) await put(root, name, "checkpoint\n");
+  const target = await capture(root);
+  for (const name of names) await put(root, name, `newer ${name}\n`);
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  for (const name of names) assert.equal(await text(root, name), "checkpoint\n");
 });

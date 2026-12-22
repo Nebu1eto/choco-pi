@@ -1,5 +1,10 @@
 import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { restoreGitSnapshot, type GitSnapshot, type RestoreOutcome } from "./git-snapshot.ts";
+import {
+  blockedReason,
+  restoreGitSnapshot,
+  type GitSnapshot,
+  type RestoreOutcome,
+} from "./git-snapshot.ts";
 
 export type RollbackHost = Pick<ExtensionCommandContext, "cwd" | "navigateTree"> & {
   ui?: Pick<ExtensionUIContext, "notify">;
@@ -37,7 +42,7 @@ export async function restoreTurn(
     } catch (rollbackError) {
       throw new AggregateError(
         [error, rollbackError],
-        "Conversation rewind failed and the files could not be put back.",
+        `Conversation rewind failed and the files could not be put back: ${blockedReason(rollbackError)}`,
       );
     }
     throw error;
