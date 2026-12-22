@@ -46,7 +46,7 @@ pnpm typecheck
 pnpm test
 ```
 
-`pnpm typecheck`는 루트와 `tsconfig.json`이 있는 각 패키지를 검사하고, `pnpm test`는 `tests/`, 모든 `packages/*/tests/`, `packages/choco-pi-computer-use/e2e/`의 computer-use 하네스 테스트, Synthetic 공급자의 Vitest 파일을 실행합니다. 테스트 파일마다 임시 홈 폴더와 프로필을 쓰므로, 사용자의 프로필을 읽거나 바꾸지 않습니다.
+`pnpm typecheck`는 루트와 `tsconfig.json`이 있는 각 패키지를 검사하고, `pnpm test`는 `tests/`, 모든 `packages/*/tests/`, `packages/choco-pi-computer-use/e2e/`의 computer-use 하네스 테스트, Synthetic 공급자의 Vitest 파일을 실행합니다. 테스트 파일마다 임시 홈 폴더와 프로필을 쓰므로, 사용자의 프로필을 바꾸지 않습니다. 테스트 실행기는 사용자의 프로필에서 캐시된 Code Mode 호스트 프로그램 파일 하나만 읽어 복사하며, 설정과 상태는 읽지 않습니다.
 
 작업 중에는 `pnpm test tests/workspace-policy.test.ts`처럼 실행할 파일을 지정하세요. 경로와 따옴표로 묶은 glob을 모두 쓸 수 있으며 Vitest 파일도 마찬가지입니다. `node --test <file>`은 쓰지 마세요. 임시 프로필이 적용되지 않아 테스트가 실제 프로필에 쓸 수 있습니다.
 

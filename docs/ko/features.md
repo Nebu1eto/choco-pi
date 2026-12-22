@@ -23,7 +23,7 @@
 
 - [`profile/agents`](../../profile/agents)에 정의된 전문 역할(`advisor`, `explore`, `general`, `handoff`, `implementer`, `planner`, `reviewer`, `verifier`)은 백그라운드 서브 에이전트로 실행됩니다. 예약 실행도 지원하고, 격리된 Git worktree에서 실행하거나 `workflow_run`으로 의존 관계 순서에 맞춘 workflow로 묶어 실행할 수도 있습니다. 관리는 `/agents`에서 합니다.
 - `max_turns` 제한은 재개한 실행에도 적용됩니다. 토큰 예산이 정해진 에이전트는 예산이 바닥나 중단되기 전에 작업을 마무리하라는 지시를 받습니다.
-- worktree 격리를 쓰는 서브 에이전트는 시스템 임시 폴더에 만든 전용 Git worktree에서 작업합니다. 작업이 끝나면 choco-pi가 변경 사항을 `pi-agent-<id>` 브랜치에 서명 없는 커밋으로 저장하고 worktree를 제거합니다. 저장에 실패하거나, 중첩된 저장소처럼 worktree를 제거하면 사라질 작업이 있으면 worktree를 남기고 결과에 경로를 알려 줍니다. 실행을 취소했을 때도 마찬가지입니다. 남겨 둔 worktree는 choco-pi가 스스로 지우지 않으므로, 필요한 작업을 옮긴 뒤 `git worktree remove --force <path>`를 실행하세요.
+- worktree 격리를 쓰는 서브 에이전트는 시스템 임시 폴더에 만든 전용 Git worktree에서 작업합니다. 작업이 끝나면 choco-pi가 변경 사항을 `pi-agent-<id>` 브랜치에 서명 없는 커밋으로 저장하고 worktree를 제거합니다. Git이 무시하는 파일은 저장하지 않으며, worktree와 함께 삭제됩니다. 저장에 실패하거나, 중첩된 저장소처럼 worktree를 제거하면 사라질 작업이 있으면 worktree를 남기고 결과에 경로를 알려 줍니다. 실행을 취소했을 때도 마찬가지입니다. 남겨 둔 worktree는 choco-pi가 스스로 지우지 않으므로, 필요한 작업을 옮긴 뒤 `git worktree remove --force <path>`를 실행하세요.
 - fleet 패널에는 실행 중인 서브 에이전트와 관리되는 백그라운드 셸이 함께 표시됩니다. 행을 클릭하면 화살표 키로 고른 것처럼 선택되고, 셸 행을 더블 클릭하면 그 셸의 출력이 열립니다. 서브 에이전트를 선택하면 그 대화 기록으로 포커스가 옮겨 가며, 텍스트, 도구 진행 상황, 사용자 정의 메시지가 실시간으로 표시됩니다. 여기서 thinking 표시를 바꾸면 포커스된 화면에만 적용됩니다. 셸은 셸을 시작한 세션에 속하며 `shell_start`와 `/shells`로 관리합니다. 셸을 소유한 세션이 비활성일 때 셸이 끝나면, 완료 알림은 그 세션이 다시 활성화될 때 전달됩니다. 서브 에이전트가 시작한 셸은 서브 에이전트를 중지해도 계속 실행되며, 약 10분 뒤 그 에이전트의 기록이 제거되거나 세션이 끝날 때 종료됩니다.
 - `/btw`는 메인 대화와 나란히 진행되는 읽기 전용 곁대화를 엽니다. 곁대화는 메인 세션과 같은 모델과 thinking 수준을 씁니다. 내부 `side-chat` 에이전트로 실행되며 이름은 `side-chat`, `side-chat-2`처럼 차례로 붙고, 다른 호출자는 이 역할을 실행할 수 없습니다.
 - `advisor` 도구를 쓰면 루트 에이전트와 서브 에이전트가 미리 설정한 더 강한 모델에게 두 번째 의견을 구할 수 있습니다. 호출하면 답이 올 때까지 기다리며, advisor는 현재 세션에서 제한된 분량만 발췌해 받은 새 읽기 전용 컨텍스트에서 답합니다. 기본으로는 꺼져 있고, advisor 모델이 세션 모델과 같으면 호출을 건너뜁니다. 설정은 `/preferences`의 Agent → Advisor Agent나 전역 `settings.json`의 [`chocoPi.advisor`](configuration.md#advisor-설정)에서 합니다.
@@ -67,7 +67,7 @@
 - `/goal`은 여러 턴과 compaction을 거쳐도 유지되는 목표를 정해 둡니다.
 - `/checkpoint`는 체크포인트가 있는 턴으로 세션을 되감거나, 파일을 롤백하거나, 그 턴에서 분기합니다. 현재 상태 그대로 분기할 수도 있습니다. `/rewind`는 대화를 되감기만 하고, `/fork`는 이전 턴이나 현재 상태에서 분기만 합니다.
   - 롤백은 중첩된 Git 저장소와 서브모듈을 그대로 두고, 건너뛴 저장소를 알려 줍니다.
-  - 무시된 파일처럼 어떤 체크포인트에도 없는 내용이 롤백으로 사라질 상황이면, 아무것도 바꾸지 않고 해당 경로를 알려 줍니다. 그 내용을 다른 곳으로 옮긴 뒤 다시 시도하세요.
+  - 무시된 파일이나 Git 필터가 제거하는 텍스트처럼 어떤 체크포인트에도 없는 내용이 롤백으로 사라질 상황이면, 아무것도 바꾸지 않고 해당 경로를 알려 줍니다. 그 내용을 다른 곳으로 옮긴 뒤 다시 시도하세요.
   - 프로젝트 안에 커밋이 하나도 없는 중첩 저장소가 있으면 파일 체크포인트를 건너뛰고 경고를 표시합니다. 그 저장소에서 첫 커밋을 하거나 `.gitignore`에 추가하세요.
 - 컨텍스트 한도는 `/preferences`에서 프리셋 두 개로 정합니다. **Context soft cap**은 Session → Context에, **Auto-compaction point**는 Session → Compaction에 있습니다.
   - soft cap은 쓸 수 있는 컨텍스트의 상한이며 strictest 250K, strict 400K, standard 600K, permissive 800K, unlimited 중에서 고릅니다. 기본값은 permissive입니다.
@@ -89,7 +89,7 @@
 ## 코드 인텔리전스와 Code Mode
 
 - choco-pi-lsp는 LSP 탐색과 진단, lint 연동, ast-grep·tree-sitter 검색과 규칙, 그리고 `symbol_search`, `module_report`, `read_symbol` 같은 시맨틱 도구를 제공합니다. 실행 중에는 `/lsp on|off|status`와 `/lens-*` 명령으로 제어합니다. 고친 파일을 스스로 검사하고, 수정하고, 서식을 정리하며, 관련 테스트도 실행합니다. 각 작업의 시점과 끄는 방법은 [자동 코드 검사](configuration.md#자동-코드-검사)에 있습니다.
-- Code Mode의 `exec` 도구는 제한된 JavaScript를 실행해 여러 도구 호출을 한 단계로 묶습니다. notebook 모드에서는 Deno TypeScript 상태가 계속 유지됩니다. choco-pi-codex는 `apply_patch`, `exec_command` 같은 Codex 스타일 도구와 Responses compaction도 제공하며, 설정은 `/codex`로 엽니다. 끝난 명령의 출력 중 에이전트가 아직 읽지 않은 것은 모두 합쳐 16 MiB까지 보관합니다. 이를 넘으면 오래된 출력부터 줄이고 나중에는 버립니다. 그 뒤에 출력을 읽으면 이 사실과 함께 종료 코드를 알려 줍니다.
+- Code Mode의 `exec` 도구는 제한된 JavaScript를 실행해 여러 도구 호출을 한 단계로 묶습니다. notebook 모드에서는 Deno TypeScript 상태가 계속 유지됩니다. choco-pi-codex는 `apply_patch`, `exec_command` 같은 Codex 스타일 도구와 Responses compaction도 제공하며, 설정은 `/codex`로 엽니다. 끝난 명령의 출력 중 에이전트가 아직 읽지 않은 것은 모두 합쳐 16 MiB까지 보관합니다. 이를 넘으면 오래된 출력부터 줄이고 나중에는 버립니다. 그 뒤에 출력을 읽으면 이 사실과 함께 종료 코드를 알려 줍니다. choco-pi는 가장 최근에 끝난 명령 1,024개의 결과를 기억합니다. 그보다 오래된 명령을 읽으면 종료 코드와 출력이 폐기되었다고 알려 줍니다.
 - 대부분의 도구는 지연 로딩되어, `tool_search`로 찾았을 때만 불러옵니다. 그래서 항상 불러와 두는 도구 목록이 작게 유지됩니다. choco-pi의 `tool_search`는 choco-pi 자체 도구도 찾습니다. Code Mode에서는 불러온 도구를 바꾸지 않고, `exec` 안에서 `tools.<name>`으로 호출할 수 있는 도구를 알려 줍니다. Code Mode가 아니면 찾은 도구를 불러와 다음 호출부터 쓸 수 있게 합니다. Pi 내장 `grep` 도구는 꺼져 있으므로, 에이전트는 `symbol_search`, `module_report`, 필요한 심벌만 골라 읽기, 코드 탐색, AST 검색으로 소스를 찾습니다.
 
 ## 조사와 연동

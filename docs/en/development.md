@@ -46,7 +46,7 @@ pnpm typecheck
 pnpm test
 ```
 
-`pnpm typecheck` checks the root and each package that has a `tsconfig.json`, and `pnpm test` runs `tests/`, every `packages/*/tests/`, the computer-use harness tests in `packages/choco-pi-computer-use/e2e/`, and the Vitest files of the Synthetic provider. Each test file gets a temporary home folder and profile, so a run neither reads nor changes your own.
+`pnpm typecheck` checks the root and each package that has a `tsconfig.json`, and `pnpm test` runs `tests/`, every `packages/*/tests/`, the computer-use harness tests in `packages/choco-pi-computer-use/e2e/`, and the Vitest files of the Synthetic provider. Each test file gets a temporary home folder and profile, so a run does not change your own. The test runner copies one file from your profile, the cached Code Mode host program, and only reads it there; it does not read your settings or state.
 
 While you work, name the files to run, for example `pnpm test tests/workspace-policy.test.ts`. Paths and quoted globs both work, for Vitest files too. Do not use `node --test <file>`: it skips the temporary profile, so a test can write to your real one.
 
