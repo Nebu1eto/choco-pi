@@ -127,15 +127,26 @@ function applyPatchResults(
   }));
 }
 
+interface MutationSourceEvent {
+  toolName?: string;
+  input?: HostBoundaryValue;
+  content?: HostBoundaryValue;
+  details?: HostBoundaryValue;
+  isError?: boolean;
+}
+
+function toolTraces(event: MutationSourceEvent): HostBoundaryValue[] {
+  if (event.toolName !== "apply_patch") return parseCodeModeDetails(event.details)?.traces ?? [];
+  if (event.isError === true) return [];
+  return [{ name: event.toolName, status: "done", input: event.input, result: event }];
+}
+
 export function codeModeMutationToolResults(
-  event: { details?: HostBoundaryValue },
+  event: MutationSourceEvent,
   cwd: string,
 ): DispatchableToolResult[] {
-  const details = parseCodeModeDetails(event.details);
-  if (!details) return [];
-
   const events: DispatchableToolResult[] = [];
-  for (const value of details.traces) {
+  for (const value of toolTraces(event)) {
     const trace = parseCompletedTrace(value);
     if (!trace) continue;
     const content = trace.result.content.filter((item): item is ContentItem => isContentItem(item));

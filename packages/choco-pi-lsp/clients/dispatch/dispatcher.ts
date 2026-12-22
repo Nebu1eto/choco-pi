@@ -769,19 +769,6 @@ function mergeGroupResults(groupResults: GroupResult[]): MergedGroupResults {
   return merged;
 }
 
-interface SessionBaselineKeys {
-  absolute: `session.baseline.${string}`;
-  relative: `session.baseline.${string}`;
-}
-
-function sessionBaselineKeys(ctx: DispatchContext): SessionBaselineKeys {
-  const relativeKey = path.relative(ctx.cwd, ctx.filePath).replace(/\\/g, "/");
-  return {
-    absolute: `session.baseline.${normalizeFilePath(ctx.filePath)}`,
-    relative: `session.baseline.${normalizeFilePath(relativeKey)}`,
-  };
-}
-
 function isWarningLike(d: Diagnostic): boolean {
   return d.semantic === "warning" || d.semantic === "none";
 }
@@ -884,14 +871,11 @@ async function applySessionBaseline(
   ctx: DispatchContext,
   dedupedDiagnostics: Diagnostic[],
 ): Promise<VisibleDiagnostics> {
-  const keys = sessionBaselineKeys(ctx);
-  const previousBaseline = ctx.deltaMode
-    ? (ctx.facts.getSessionFact(keys.absolute) ?? ctx.facts.getSessionFact(keys.relative))
-    : undefined;
+  const key = `session.baseline.${normalizeFilePath(ctx.filePath)}` as const;
+  const previousBaseline = ctx.deltaMode ? ctx.facts.getSessionFact(key) : undefined;
   const baselineWarningCount = previousBaseline?.filter(isWarningLike).length ?? 0;
   if (ctx.deltaMode) {
-    ctx.facts.setSessionFact(keys.absolute, [...dedupedDiagnostics]);
-    ctx.facts.setSessionFact(keys.relative, [...dedupedDiagnostics]);
+    ctx.facts.setSessionFact(key, [...dedupedDiagnostics]);
   }
 
   const applyOutputFilters = createOutputFilter(ctx);

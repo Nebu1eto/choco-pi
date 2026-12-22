@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { dispatchForFile, getLatencyReports } from "../clients/dispatch/dispatcher.ts";
+import { FactStore } from "../clients/dispatch/fact-store.ts";
 import type { RunnerGroup, RunnerResult } from "../clients/dispatch/types.ts";
 import {
   createDispatchWorkspace,
@@ -130,6 +131,21 @@ test("dispatch delta mode hides diagnostics already in the session baseline", as
   assert.equal(repeat.resolvedCount, 0);
   assert.equal(repeat.output, "");
   assert.equal(repeat.hasBlockers, false);
+});
+
+test("one relative path in two folders does not share a session baseline", async (t) => {
+  const facts = new FactStore();
+  const workspaces = [await createDispatchWorkspace(), await createDispatchWorkspace()];
+  t.after(() =>
+    Promise.all(workspaces.map(({ dir }) => rm(dir, { recursive: true, force: true }))),
+  );
+  const reported: string[][] = [];
+  for (const workspace of workspaces) {
+    const ctx = await dispatchContextFor(workspace, {}, facts);
+    const { blockers } = await dispatchForFile(ctx, GROUPS, registry);
+    reported.push(blockers.map(({ id }) => id));
+  }
+  assert.deepEqual(reported, [["b1"], ["b1"]]);
 });
 
 test("dispatch without delta mode reports every diagnostic again", async (t) => {
