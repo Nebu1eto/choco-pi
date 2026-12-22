@@ -1,7 +1,5 @@
 import type { Diagnostic } from "./dispatch/types.ts";
-import type { CascadeIndeterminate, ImpactCascadeResult } from "./review-graph/types.ts";
-
-export type { CascadeIndeterminate };
+import type { ImpactCascadeResult, CascadeIndeterminate } from "./review-graph/types.ts";
 
 export interface CascadeNeighborResult {
   filePath: string;

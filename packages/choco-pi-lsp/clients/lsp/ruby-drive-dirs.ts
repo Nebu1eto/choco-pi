@@ -28,7 +28,3 @@ export async function getRubyVersionDirNamesAsync(driveRoot: string): Promise<st
   rubyDirNamesCache.set(key, names);
   return names;
 }
-
-export function __resetRubyDriveDirsCacheForTest(): void {
-  rubyDirNamesCache.clear();
-}

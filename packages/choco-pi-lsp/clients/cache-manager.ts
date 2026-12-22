@@ -82,8 +82,6 @@ const TURN_STATE_DIRECTORY = "turn-state";
 const LEGACY_TURN_STATE_FILE = "turn-state.json";
 const ABANDONED_TURN_STATE_MS = 24 * 60 * 60 * 1000;
 
-export const MCP_TURN_SESSION_ID = `mcp-${process.pid}`;
-
 interface ScannerCachePaths {
   cacheDir: string;
   cachePath: string;

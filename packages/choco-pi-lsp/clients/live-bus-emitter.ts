@@ -20,10 +20,8 @@ export type BusEmitResolution =
   | { outcome: "stale-session"; ctxSource: "own" };
 
 export interface LiveBusEmitter {
-  wire(emit: BusEmitFn | undefined): void;
   wireGetter(getter: BusEmitGetter | undefined): void;
   resolve(): BusEmitResolution;
-  reset(): void;
 }
 
 const STALE_CTX_MESSAGE = "This extension ctx is stale after session replacement";
@@ -35,19 +33,13 @@ export function recordStaleBusFailure(subject: string, error: LspBoundaryValue):
 }
 
 export function createLiveBusEmitter(): LiveBusEmitter {
-  let emit: BusEmitFn | undefined;
   let getter: BusEmitGetter | undefined;
   return {
-    wire(next) {
-      emit = next;
-      getter = undefined;
-    },
     wireGetter(next) {
       getter = next;
-      emit = undefined;
     },
     resolve() {
-      const target = getter?.() ?? emit;
+      const target = getter?.();
       if (!target) return { outcome: "unwired", ctxSource: "unwired" };
 
       if (isBusEmitFn(target)) {
@@ -58,10 +50,6 @@ export function createLiveBusEmitter(): LiveBusEmitter {
         return { outcome: "stale-session", ctxSource };
       }
       return { outcome: "ready", emit: target.emit, ctxSource };
-    },
-    reset() {
-      emit = undefined;
-      getter = undefined;
     },
   };
 }

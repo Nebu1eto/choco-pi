@@ -87,12 +87,6 @@ let _droppedEmitLogged = false;
 
 let hasLoggedFailure = false;
 
-export function _resetForTests(): void {
-  liveEmitter.reset();
-  _droppedEmitLogged = false;
-  hasLoggedFailure = false;
-}
-
 function emitLensEvent(eventName: LensEventName, payload: LspBoundaryValue): void {
   setImmediate(() => {
     const payloadCwd = readObjectProperty(payload, "cwd");

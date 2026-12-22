@@ -2,7 +2,7 @@ import { assignOptionalProperties } from "./optional-properties.ts";
 import { type LspDictionaryValue } from "./runtime-guards.ts";
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 import type { TreeSitterParseCacheStats } from "./tree-sitter-client.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
@@ -122,12 +122,4 @@ export function logTreeSitterDiagnostic(entry: {
       },
     ),
   );
-}
-
-export function getTreeSitterLogPath(): string {
-  return TREE_SITTER_LOG_FILE;
-}
-
-export function flushTreeSitterLog(): Promise<void> {
-  return writer.flush();
 }

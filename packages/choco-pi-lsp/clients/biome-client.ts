@@ -2,7 +2,7 @@ import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isFileKind } from "./file-kinds.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { findGlobalBinary } from "./package-manager.ts";
 import { pathExists } from "./path-exists.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
@@ -23,18 +23,6 @@ import {
   logAvailabilityDecision,
   startHostStallSampler,
 } from "./dispatch/runners/utils/availability-policy.ts";
-
-export interface BiomeDiagnostic {
-  line: number;
-  column: number;
-  endLine: number;
-  endColumn: number;
-  severity: "error" | "warning" | "info" | "hint";
-  message: string;
-  rule?: string;
-  category: "lint" | "format";
-  fixable: boolean;
-}
 
 const PROBE_TIMEOUT_MS = 10_000;
 

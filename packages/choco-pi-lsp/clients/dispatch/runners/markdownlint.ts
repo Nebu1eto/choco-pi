@@ -1,10 +1,11 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync, markdownlintConfigArgsAsync } from "../../tool-policy.ts";
+import { markdownlintConfigArgsAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import {
   createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
+  resolveCheckedToolCommand,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
 
 const markdownlint = createAvailabilityChecker("markdownlint-cli2", ".cmd");
@@ -81,16 +82,10 @@ const markdownlintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("markdownlint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "markdownlint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
-    let cmd: string | null = null;
-    if (await markdownlint.isAvailableAsync(cwd)) {
-      cmd = markdownlint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "markdownlint");
-    }
+    const cmd = await resolveCheckedToolCommand(markdownlint, "markdownlint", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 

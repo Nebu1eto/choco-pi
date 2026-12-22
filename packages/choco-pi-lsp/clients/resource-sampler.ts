@@ -73,10 +73,6 @@ interface WindowsCpuHistoryEntry {
 const windowsCpuHistory = new Map<number, WindowsCpuHistoryEntry>();
 const CPU_HISTORY_MAX_AGE_MS = 60_000;
 
-export function __resetWindowsCpuHistoryForTests(): void {
-  windowsCpuHistory.clear();
-}
-
 interface WindowsUsageSample {
   pid: number;
   workingSet: number;

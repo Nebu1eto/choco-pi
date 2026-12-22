@@ -7,12 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { acquireQuarantinePidFileLock } from "./bounded-pid-file-lock.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
-import {
-  provesDifferentProcess,
-  readProcessStartIdentity,
-  realIsPidAlive,
-} from "./instance-reaper.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
+import { provesDifferentProcess, readProcessStartIdentity } from "./process-identity.ts";
 import { normalizeFilePathAsync } from "./path-utils.ts";
 import { getSubagentIdentity, isSubagentSession } from "./subagent-mode.ts";
 
@@ -104,10 +100,6 @@ export function isInstanceRegistryEnabled(): boolean {
   if (_enabledCache !== undefined) return _enabledCache;
   _enabledCache = process.env.CHOCO_PI_LSP_INSTANCE_REGISTRY !== "0";
   return _enabledCache;
-}
-
-export function _resetInstanceRegistryEnabledForTests(): void {
-  _enabledCache = undefined;
 }
 
 function recordCorruptRegistryRead(reasonCode: string): void {
@@ -441,80 +433,6 @@ export async function deregisterInstanceAsync(): Promise<void> {
   } finally {
     if (shutdownLockDeadline === lockDeadline) shutdownLockDeadline = Number.POSITIVE_INFINITY;
   }
-}
-
-export interface InstanceFootprint {
-  pid: number;
-  projectRoot: string;
-  rssBytes: number;
-  cpuPercent: number;
-  lspChildCount: number;
-  lspChildRssBytes: number;
-  lspChildCpuPercent: number;
-}
-
-export interface ResourceFootprint {
-  instanceCount: number;
-  totalRssBytes: number;
-  totalCpuPercent: number;
-  totalLspChildCount: number;
-  perInstance: InstanceFootprint[];
-}
-
-export function computeResourceFootprint(
-  instances: InstanceEntry[],
-  isPidAlive?: (pid: number) => boolean,
-): ResourceFootprint {
-  const liveInstances = isPidAlive
-    ? instances.filter((instance) => isPidAlive(instance.pid))
-    : instances;
-  const perInstance: InstanceFootprint[] = liveInstances.map((instance) => {
-    const lspChildRssBytes = instance.lspChildren.reduce(
-      (sum, child) => sum + (child.rssBytes ?? 0),
-      0,
-    );
-    const lspChildCpuPercent = instance.lspChildren.reduce(
-      (sum, child) => sum + (child.cpuPercent ?? 0),
-      0,
-    );
-    return {
-      pid: instance.pid,
-      projectRoot: instance.projectRoot,
-      rssBytes: instance.rssBytes ?? 0,
-      cpuPercent: instance.cpuPercent ?? 0,
-      lspChildCount: instance.lspChildren.length,
-      lspChildRssBytes,
-      lspChildCpuPercent,
-    };
-  });
-
-  let totalRssBytes = 0;
-  let totalCpuPercent = 0;
-  let totalLspChildCount = 0;
-  for (const inst of perInstance) {
-    totalRssBytes += inst.rssBytes + inst.lspChildRssBytes;
-    totalCpuPercent += inst.cpuPercent + inst.lspChildCpuPercent;
-    totalLspChildCount += inst.lspChildCount;
-  }
-
-  return {
-    instanceCount: perInstance.length,
-    totalRssBytes,
-    totalCpuPercent,
-    totalLspChildCount,
-    perInstance,
-  };
-}
-
-export async function getResourceFootprint(
-  isPidAlive: (pid: number) => boolean = realIsPidAlive,
-): Promise<ResourceFootprint> {
-  const instances = await readInstanceRegistry();
-  const deadWithoutServers = instances.filter(
-    (instance) => instance.lspChildren.length === 0 && !isPidAlive(instance.pid),
-  );
-  void pruneInstances(deadWithoutServers).catch(() => {});
-  return computeResourceFootprint(instances, isPidAlive);
 }
 
 function snapshotKey(entry: InstanceEntry): string {

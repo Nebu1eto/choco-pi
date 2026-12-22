@@ -175,14 +175,6 @@ const DISPOSITION_LOCK_RETRY_MS = 10;
 let beforeDispositionCommitForTests: (() => void) | null = null;
 let beforeDispositionCacheRefreshForTests: (() => void) | null = null;
 
-export function _setBeforeDispositionCommitForTests(hook: (() => void) | null): void {
-  beforeDispositionCommitForTests = hook;
-}
-
-export function _setBeforeDispositionCacheRefreshForTests(hook: (() => void) | null): void {
-  beforeDispositionCacheRefreshForTests = hook;
-}
-
 const stateLoadsInFlight = new Map<string, Promise<DispositionStateFile>>();
 
 async function readStateAsync(cwd: string): Promise<DispositionStateFile> {
@@ -271,10 +263,6 @@ async function commitDispositionAsync(
       stateCache = { path: p, missing: false, mtimeMs: stat.mtimeMs, size: stat.size, state };
     },
   });
-}
-
-export function _resetStateCacheForTests(): void {
-  stateCache = null;
 }
 
 export type DispositionMarkTarget = DispositionAnchorArgs;
@@ -376,14 +364,6 @@ export async function getDispositionAsync(
   anchor: string,
 ): Promise<DispositionEntry | undefined> {
   return (await readStateAsync(cwd)).dispositions?.[anchor];
-}
-
-export function isDeferredThisSession(cwd: string, anchor: string): boolean {
-  return deferredThisSession.has(deferredKey(cwd, anchor));
-}
-
-export function _resetDeferredForTests(): void {
-  deferredThisSession.clear();
 }
 
 export async function applyDispositionsAsync<T extends DispositionCandidate>(

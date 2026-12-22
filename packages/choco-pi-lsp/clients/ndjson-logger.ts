@@ -135,16 +135,8 @@ const registeredLogFiles: Set<string> =
   legacyGlobalState?.registeredLogFiles ??
   new Set<string>();
 
-export function _exitFlushersForTest(): ReadonlySet<() => void> {
-  return exitFlushers;
-}
-
 export function getRegisteredLogFiles(): ReadonlySet<string> {
   return registeredLogFiles;
-}
-
-export function _resetRegisteredLogFilesForTest(): void {
-  registeredLogFiles.clear();
 }
 
 function requireCurrentGlobalState(): NdjsonGlobalState {

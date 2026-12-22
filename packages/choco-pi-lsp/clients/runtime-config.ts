@@ -2,7 +2,6 @@ import { toPositiveFinite } from "./env-utils.ts";
 import { type PiLensGlobalConfig, readPiLensGlobalConfigAsync } from "./lsp-config.ts";
 
 let _runnerTimeoutFloorCache: number | undefined;
-let runnerTimeoutFloorGeneration = 0;
 
 function runnerTimeoutFloorFrom(config: PiLensGlobalConfig | undefined): number {
   const configFloor = toPositiveFinite(config?.dispatch?.runnerTimeoutFloorMs);
@@ -12,16 +11,9 @@ function runnerTimeoutFloorFrom(config: PiLensGlobalConfig | undefined): number 
 
 export async function getRunnerTimeoutFloorMsAsync(): Promise<number> {
   if (_runnerTimeoutFloorCache !== undefined) return _runnerTimeoutFloorCache;
-  const generation = runnerTimeoutFloorGeneration;
   const floor = runnerTimeoutFloorFrom(await readPiLensGlobalConfigAsync());
-  if (generation !== runnerTimeoutFloorGeneration) return floor;
   _runnerTimeoutFloorCache ??= floor;
   return _runnerTimeoutFloorCache;
-}
-
-export function _resetRunnerTimeoutFloorCacheForTests(): void {
-  _runnerTimeoutFloorCache = undefined;
-  runnerTimeoutFloorGeneration++;
 }
 
 export const RUNTIME_CONFIG = {

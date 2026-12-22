@@ -201,9 +201,3 @@ export function getLanguageId(filePath: string): string | undefined {
     getBasenameLanguageId(base)
   );
 }
-
-export function getExtensionsForLanguage(languageId: string): string[] {
-  return Object.entries(LANGUAGE_EXTENSIONS)
-    .filter(([, id]) => id === languageId)
-    .map(([ext]) => ext);
-}

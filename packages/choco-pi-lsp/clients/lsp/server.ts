@@ -4,11 +4,8 @@ import path from "node:path";
 import { obj, opt, str, compile } from "@earendil-works/pi-schema";
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
-import {
-  getGlobalPiLensDir,
-  isPathIgnoredByProject,
-  loadProjectIgnoreGlobs,
-} from "../file-utils.ts";
+import { isPathIgnoredByProject, loadProjectIgnoreGlobs } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 import { STAGE_TMP_PATTERN } from "../atomic-write-staging.ts";
 import {
   DOTNET_CSHARP_ROOT_MARKERS,
@@ -33,7 +30,7 @@ import { findLocalSgconfigAsync, resolveBaselineSgconfigAsync } from "../sgconfi
 import { findLocalTyposConfigAsync } from "../typos-config.ts";
 import { resolvePackagePath } from "../package-root.ts";
 import { pathExists } from "../path-exists.ts";
-import { resolveAstGrepNativeExe } from "./wait-policy/index.ts";
+import { resolveAstGrepNativeExe } from "./wait-policy/strategies.ts";
 import { hasSpawnFailureKind, isCommandAvailableAsync, safeSpawnAsync } from "../safe-spawn.ts";
 import { type LSPProcess, launchLSP } from "./launch.ts";
 import { createLombokJdtlsArgs } from "./lombok.ts";
@@ -1039,10 +1036,6 @@ let classicTsRepairAttempted = false;
 
 export function resetClassicTsRepairGuard(): void {
   classicTsRepairAttempted = false;
-}
-
-export function _resetClassicTsRepairForTests(): void {
-  resetClassicTsRepairGuard();
 }
 
 function typescriptDirsForTsc(tscPath: string): string[] {
@@ -2699,16 +2692,3 @@ export const LSP_SERVERS: LSPServerInfo[] = [
   ZizmorServer,
   TyposServer,
 ];
-
-export function getServerForExtension(ext: string): LSPServerInfo | undefined {
-  return LSP_SERVERS.find((server) => server.extensions.includes(ext));
-}
-
-export function getServerById(id: string): LSPServerInfo | undefined {
-  return LSP_SERVERS.find((server) => server.id === id);
-}
-
-export function getServersForFile(filePath: string): LSPServerInfo[] {
-  const ext = path.extname(filePath).toLowerCase();
-  return LSP_SERVERS.filter((server) => server.extensions.includes(ext));
-}

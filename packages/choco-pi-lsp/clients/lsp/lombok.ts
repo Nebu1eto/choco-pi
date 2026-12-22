@@ -153,11 +153,6 @@ export function hasLombokJavaAgent(jvmArgs: string | undefined): boolean {
   return /(^|\s)-javaagent:(?:"[^"]*lombok[^"]*\.jar"|\S*lombok\S*\.jar)/i.test(jvmArgs ?? "");
 }
 
-function appendJvmArg(existing: string | undefined, next: string): string {
-  const trimmed = existing?.trim();
-  return trimmed ? `${trimmed} ${next}` : next;
-}
-
 async function resolveLombokJavaAgentArg(
   root: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -178,16 +173,4 @@ export async function createLombokJdtlsArgs(
 ): Promise<string[]> {
   const javaAgent = await resolveLombokJavaAgentArg(root, baseEnv);
   return javaAgent ? [`--jvm-arg=${javaAgent}`] : [];
-}
-
-export async function createLombokJdtlsEnv(
-  root: string,
-  baseEnv: NodeJS.ProcessEnv = process.env,
-): Promise<NodeJS.ProcessEnv | undefined> {
-  const javaAgent = await resolveLombokJavaAgentArg(root, baseEnv);
-  if (!javaAgent) return undefined;
-  return {
-    ...baseEnv,
-    JDTLS_JVM_ARGS: appendJvmArg(baseEnv.JDTLS_JVM_ARGS, javaAgent),
-  };
 }

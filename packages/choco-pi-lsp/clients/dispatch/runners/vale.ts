@@ -6,10 +6,8 @@ import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import {
-  createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
-} from "./utils/runner-helpers.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import { createAvailabilityChecker, resolveCheckedToolCommand } from "./utils/runner-helpers.ts";
 
 const vale = createAvailabilityChecker("vale", ".exe");
 
@@ -107,12 +105,7 @@ const valeRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    let cmd: string | null = null;
-    if (await vale.isAvailableAsync(cwd)) {
-      cmd = vale.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "vale");
-    }
+    const cmd = await resolveCheckedToolCommand(vale, "vale", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
@@ -124,17 +117,7 @@ const valeRunner: RunnerDefinition = {
     const raw = result.stdout || "";
     const diagnostics = parseValeOutput(raw, ctx.filePath);
 
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

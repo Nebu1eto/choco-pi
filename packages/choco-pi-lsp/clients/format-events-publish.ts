@@ -5,7 +5,6 @@ import {
   createLiveBusEmitter,
   recordStaleBusFailure,
   resolveLiveBusEmitter,
-  type BusEmitFn,
   type BusEmitGetter,
 } from "./live-bus-emitter.ts";
 
@@ -56,25 +55,8 @@ let hasLoggedAutofixStartFailure = false;
 let hasLoggedAutofixStartUnwired = false;
 let hasLoggedAutofixStartDisabled = false;
 
-export function wireFormatEventsBusEmitter(emitFn: BusEmitFn | undefined): void {
-  liveEmitter.wire(emitFn);
-}
-
 export function wireFormatEventsBusEmitterGetter(getter: BusEmitGetter | undefined): void {
   liveEmitter.wireGetter(getter);
-}
-
-export function _resetFormatEventsPublishForTests(): void {
-  liveEmitter.reset();
-  hasLoggedQueuedFailure = false;
-  hasLoggedQueuedUnwired = false;
-  hasLoggedQueuedDisabled = false;
-  hasLoggedStartFailure = false;
-  hasLoggedStartUnwired = false;
-  hasLoggedStartDisabled = false;
-  hasLoggedAutofixStartFailure = false;
-  hasLoggedAutofixStartUnwired = false;
-  hasLoggedAutofixStartDisabled = false;
 }
 
 export interface PublishFormatQueuedArgs {

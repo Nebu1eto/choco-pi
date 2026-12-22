@@ -6,10 +6,6 @@ interface ELLIPSISKINDValues extends Record<string, number> {}
 const ELLIPSIS_KIND: ELLIPSISKINDValues = { "…": 0, "...": 1, "": 2 };
 let truncateIsNative: boolean | null = null;
 
-export function _resetTruncateProbeForTests(): void {
-  truncateIsNative = null;
-}
-
 export function fitLine(s: string, maxWidth: number, ellipsis = "..."): string {
   const w = Math.max(0, maxWidth);
   if (truncateIsNative === true) return truncateNative(s, w, ellipsis);

@@ -30,8 +30,6 @@ import { registerToolHooks } from "./extension/tool-hooks.ts";
 import { registerTools } from "./extension/tool-registrations.ts";
 import { registerTurnHooks } from "./extension/turn-hooks.ts";
 
-export { createHostPorts, type CreateHostPortsOptions } from "./extension/host-ports.ts";
-
 const CHOCO_PI_LSP_LOAD_MS = markPiLensLoaded();
 const CHOCO_PI_LSP_EVAL_MS = getPiLensEvalMs() ?? 0;
 startEventLoopMonitor();

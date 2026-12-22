@@ -50,8 +50,6 @@ const EXT_TO_LANG: EXTTOLANGValues = {
   ".bash": "bash",
 };
 
-export const CODE_FILE_EXTENSIONS: readonly string[] = Object.keys(EXT_TO_LANG);
-
 interface ENCLOSINGTYPESValues extends Record<string, string[]> {}
 const ENCLOSING_TYPES: ENCLOSINGTYPESValues = {
   typescript: [

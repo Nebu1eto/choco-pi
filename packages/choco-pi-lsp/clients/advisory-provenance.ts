@@ -309,8 +309,6 @@ const MAX_LOGGED_DEAD_PATHS = 3;
 
 export type FindingPathFreshness = "live" | "stale" | "missing" | "unknown";
 
-export type FindingPathExistence = "live" | "missing" | "unknown";
-
 export type FindingMissingPolicy = "drop" | "demote";
 
 export async function findingPathFreshnessAsync(

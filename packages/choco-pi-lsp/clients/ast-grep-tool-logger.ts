@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
 const AG_LOG_DIR = getGlobalPiLensDir();
@@ -53,16 +53,6 @@ function truncate(value: string | undefined, max: number): string | undefined {
   if (value === undefined) return undefined;
   if (value.length <= max) return value;
   return `${value.slice(0, max)}…[truncated ${value.length - max} chars]`;
-}
-
-function countLines(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
-  if (value.length === 0) return 0;
-  let lines = 1;
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) === 10) lines++;
-  }
-  return lines;
 }
 
 export function classifyAstGrepError(errorMessage: string | undefined): AstGrepErrorKind {
@@ -132,13 +122,3 @@ export function logAstGrepToolEvent(
   };
   writer.log({ ts: new Date().toISOString(), ...payload });
 }
-
-export function getAstGrepToolLogPath(): string {
-  return AG_LOG_FILE;
-}
-
-export function flushAstGrepToolLog(): Promise<void> {
-  return writer.flush();
-}
-
-export { countLines as _countLinesForTest };

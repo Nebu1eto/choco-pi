@@ -31,12 +31,6 @@ interface EntropyDelta {
   delta: number;
 }
 
-export interface SessionMetrics {
-  filesModified: number;
-  avgEntropyDelta: number;
-  fileDetails: Map<string, FileMetrics>;
-}
-
 export class MetricsClient {
   private readonly log: (msg: string) => void;
   private readonly fileBaselines: Map<string, { content: string; entropy: number }> = new Map();

@@ -2,14 +2,14 @@ import * as path from "node:path";
 import { arr, lit, obj, str, union, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 import {
   createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
+  resolveCheckedToolCommand,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
-import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 
 const hadolint = createAvailabilityChecker("hadolint", ".exe");
 
@@ -62,17 +62,11 @@ const hadolintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("hadolint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "hadolint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    let cmd: string | null = null;
-    if (await hadolint.isAvailableAsync(cwd)) {
-      cmd = hadolint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "hadolint");
-    }
+    const cmd = await resolveCheckedToolCommand(hadolint, "hadolint", cwd);
 
     if (!cmd) {
       return { status: "skipped", diagnostics: [], semantic: "none" };

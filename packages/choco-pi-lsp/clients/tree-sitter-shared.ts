@@ -1,4 +1,3 @@
-import { assignOptionalProperties } from "./optional-properties.ts";
 import { notifyUserDegradation } from "./user-notify.ts";
 import * as path from "node:path";
 import { type ParsedTreeOutcome, TreeSitterClient } from "./tree-sitter-client.ts";
@@ -8,13 +7,6 @@ import type { Node } from "./deps/web-tree-sitter.ts";
 let _shared: TreeSitterClient | null = null;
 let _wasmAborted = false;
 let _wasmAbortedAt: string | undefined;
-
-export interface TreeSitterRuntimeStatus {
-  available: boolean;
-  wasmAborted: boolean;
-  recovery: "restart_required" | "not_required";
-  abortedAt?: string;
-}
 
 export function getSharedTreeSitterClient(): TreeSitterClient | null {
   if (_wasmAborted) return null;
@@ -28,18 +20,6 @@ export function isTreeSitterWasmAborted(): boolean {
 
 export function resetTreeSitterClientLoadState(): void {
   _shared?.resetLoadStateForSession();
-}
-
-export function getTreeSitterRuntimeStatus(): TreeSitterRuntimeStatus {
-  return assignOptionalProperties(
-    {
-      available: !_wasmAborted,
-      wasmAborted: _wasmAborted,
-      recovery: _wasmAborted ? "restart_required" : "not_required",
-    },
-    _wasmAbortedAt,
-    () => ({ abortedAt: _wasmAbortedAt }),
-  );
 }
 
 export function markTreeSitterWasmAborted(): void {
@@ -59,12 +39,6 @@ export function markTreeSitterWasmAborted(): void {
     reason: "wasm_aborted_restart_required",
     metadata: { abortedAt: _wasmAbortedAt },
   });
-}
-
-export function _resetSharedTreeSitterClientForTests(): void {
-  _shared = null;
-  _wasmAborted = false;
-  _wasmAbortedAt = undefined;
 }
 
 interface EXTTOLANGValues extends Record<string, string> {}

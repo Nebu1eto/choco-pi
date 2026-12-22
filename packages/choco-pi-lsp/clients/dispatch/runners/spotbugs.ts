@@ -27,10 +27,6 @@ interface SpotbugsCacheEntry {
 }
 const scanCache = new BoundedLruCache<string, SpotbugsCacheEntry>(32);
 
-export function _resetSpotbugsCacheForTests(): void {
-  scanCache.clear();
-}
-
 interface ClassFileStats {
   count: number;
   newest: number;

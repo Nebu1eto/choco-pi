@@ -10,7 +10,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../bounded-map.ts";
 import { isFunction, type LspBoundaryValue } from "../runtime-guards.ts";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 import { isFullyQualified } from "../path-utils.ts";
 import { pathExists } from "../path-exists.ts";
 import { findGlobalBinary } from "../package-manager.ts";
@@ -609,15 +609,6 @@ export async function launchViaNode(
   options: SpawnOptions = {},
 ): Promise<LSPProcess> {
   return launchLSP(nodeExecutable(), [scriptPath, ...args], options);
-}
-
-export async function launchViaPython(
-  moduleName: string,
-  args: string[] = [],
-  options: SpawnOptions = {},
-): Promise<LSPProcess> {
-  const pythonCmd = process.platform === "win32" ? "py" : "python3";
-  return launchLSP(pythonCmd, ["-m", moduleName, ...args], options);
 }
 
 export async function stopLSP(handle: LSPProcess): Promise<void> {

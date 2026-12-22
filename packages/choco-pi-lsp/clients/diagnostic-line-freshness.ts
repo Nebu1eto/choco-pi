@@ -21,10 +21,6 @@ interface LineCountCacheEntry {
 
 export type LineCountCache = Map<string, LineCountCacheEntry>;
 
-export function createLineCountCache(): LineCountCache {
-  return new Map();
-}
-
 const MAX_SHARED_CACHE_ENTRIES = 512;
 const sharedLineCountCache: LineCountCache = new Map();
 
@@ -42,17 +38,6 @@ function rememberInSharedCache(
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.set(filePath, entry);
-}
-
-export function _resetSharedLineCountCacheForTests(): void {
-  sharedLineCountCache.clear();
-}
-
-export function _seedSharedLineCountCacheForTests(
-  filePath: string,
-  entry: LineCountCacheEntry,
-): void {
-  sharedLineCountCache.set(filePath, entry);
 }
 
 function countNewlineBytes(buffer: Buffer, bytesRead: number): number {

@@ -13,8 +13,6 @@ import {
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import { pathExists } from "./path-exists.ts";
 
-type ExecArgsResultContract = { command: string; args: string[] };
-
 export type NodePackageManager = "npm" | "pnpm" | "yarn" | "bun";
 
 const PREFERENCE: readonly NodePackageManager[] = ["npm", "pnpm", "yarn", "bun"];
@@ -172,14 +170,6 @@ export function pmBinary(pm: NodePackageManager): string {
   return pm === "bun" ? "bun.exe" : `${pm}.cmd`;
 }
 
-export function runScriptArgs(script: string): string[] {
-  return ["run", script];
-}
-
-export function formatRunScript(pm: NodePackageManager, script: string): string {
-  return `${pm} run ${script}`;
-}
-
 export interface InstallOptions {
   ignoreScripts?: boolean;
   legacyPeerDeps?: boolean;
@@ -206,40 +196,6 @@ export function updateArgs(
   if (options.ignoreScripts) args.push("--ignore-scripts");
   args.push(pkg);
   return args;
-}
-
-export function globalInstallArgs(pm: NodePackageManager, pkg: string): string[] {
-  switch (pm) {
-    case "yarn":
-      return ["global", "add", pkg];
-    case "npm":
-      return ["install", "-g", pkg];
-    case "bun":
-    case "pnpm":
-    default:
-      return ["add", "-g", pkg];
-  }
-}
-
-export function execArgs(
-  pm: NodePackageManager,
-  pkg: string,
-  args: string[] = [],
-): ExecArgsResultContract {
-  switch (pm) {
-    case "bun":
-      return { command: pmBinary("bun"), args: ["x", pkg, ...args] };
-    case "pnpm":
-      return { command: pmBinary("pnpm"), args: ["dlx", pkg, ...args] };
-    case "yarn":
-      return { command: pmBinary("yarn"), args: ["dlx", pkg, ...args] };
-    case "npm":
-    default:
-      return {
-        command: onWindows() ? "npx.cmd" : "npx",
-        args: ["--no", pkg, ...args],
-      };
-  }
 }
 
 async function globalBinDirsFor(pm: NodePackageManager): Promise<string[]> {
@@ -321,15 +277,4 @@ export async function findLocalBinUpwardsAsync(
     if (dir === root || parent === dir) return undefined;
     dir = parent;
   }
-}
-
-export async function findNodeToolBinary(
-  tool: string,
-  cwd: string,
-  windowsExt = ".cmd",
-): Promise<string | undefined> {
-  return (
-    (await findLocalBinUpwardsAsync(tool, cwd, windowsExt)) ??
-    (await findGlobalBinary(tool, windowsExt))
-  );
 }

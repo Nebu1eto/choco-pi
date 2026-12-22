@@ -277,7 +277,3 @@ export const TOOL_PLANS: ToolPlanMap = Object.fromEntries(
 export function getToolPlan(kind: FileKind): ToolPlan | undefined {
   return TOOL_PLANS[kind];
 }
-
-export function getAllToolPlans(): Record<string, ToolPlan> {
-  return TOOL_PLANS;
-}

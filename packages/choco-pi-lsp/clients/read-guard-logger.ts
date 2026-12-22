@@ -8,7 +8,7 @@ import {
 } from "./runtime-guards.ts";
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
 const READ_GUARD_LOG_DIR = getGlobalPiLensDir();
@@ -356,12 +356,4 @@ export function logReadGuardEvent(entry: ReadGuardLogEntry): void {
   }
   const { correlationId: _correlationId, ...logEntry } = entry;
   writer.log({ ts: new Date().toISOString(), ...logEntry, metadata });
-}
-
-export function getReadGuardLogPath(): string {
-  return READ_GUARD_LOG_FILE;
-}
-
-export function flushReadGuardLog(): Promise<void> {
-  return writer.flush();
 }

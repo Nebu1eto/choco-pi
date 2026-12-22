@@ -12,6 +12,7 @@ import {
   lspPrimaryCoversFile,
   resolveAvailableOrInstall,
 } from "./utils/runner-helpers.ts";
+import { lintResult } from "./utils/lint-result.ts";
 
 const shellcheck = createAvailabilityChecker("shellcheck", ".exe");
 
@@ -139,17 +140,7 @@ const shellcheckRunner: RunnerDefinition = {
     const raw = result.stdout + result.stderr;
     const diagnostics = parseShellcheckOutput(raw, ctx.filePath);
 
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

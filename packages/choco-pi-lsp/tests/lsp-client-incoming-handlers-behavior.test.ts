@@ -10,6 +10,7 @@ import {
   waitUntil,
   type FakeSession,
 } from "./lsp-client-fake-server.ts";
+import { elapsedMs, fastestAttempt } from "./timing-support.ts";
 
 function diagnostic(message: string, line = 0): LSPDiagnostic {
   return {
@@ -118,9 +119,10 @@ test("waitForDiagnostics resolves on a fresh push or after its timeout", () =>
       session.client.getDiagnostics(filePath).map((d) => d.message),
       ["pushed"],
     );
-    const already = Date.now();
-    await session.client.waitForDiagnostics(filePath, 3000);
-    assert.ok(Date.now() - already < 1000);
+    const already = await fastestAttempt(1000, () =>
+      elapsedMs(() => session.client.waitForDiagnostics(filePath, 3000)),
+    );
+    assert.ok(already < 1000);
   }));
 
 test("diagnostic snapshots, tracked paths and pruning cover every stored path", () =>

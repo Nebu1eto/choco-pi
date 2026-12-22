@@ -1,13 +1,13 @@
 import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 import {
   createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
+  resolveCheckedToolCommand,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
-import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 
 const htmlhint = createAvailabilityChecker("htmlhint");
 
@@ -61,17 +61,11 @@ const htmlhintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("htmlhint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "htmlhint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    let cmd: string | null = null;
-    if (await htmlhint.isAvailableAsync(cwd)) {
-      cmd = htmlhint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "htmlhint");
-    }
+    const cmd = await resolveCheckedToolCommand(htmlhint, "htmlhint", cwd);
 
     if (!cmd) {
       return { status: "skipped", diagnostics: [], semantic: "none" };

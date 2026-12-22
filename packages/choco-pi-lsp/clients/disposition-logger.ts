@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
 const DISPOSITION_LOG_DIR = getGlobalPiLensDir();
@@ -35,12 +35,4 @@ export function logDispositionEvent(entry: DispositionLogEntry): void {
     return;
   }
   writer.log({ ts: new Date().toISOString(), ...entry });
-}
-
-export function getDispositionLogPath(): string {
-  return DISPOSITION_LOG_FILE;
-}
-
-export function flushDispositionLog(): Promise<void> {
-  return writer.flush();
 }

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ProjectIgnoreMatcher } from "./file-utils.ts";
-import { isExcludedDirName } from "./file-utils.ts";
+import { isExcludedDirName } from "./excluded-dirs.ts";
 import { isGeneratedArtifactDirectoryName } from "./generated-artifacts.ts";
 import { createDeadline, yieldIfOverBudget } from "./cooperative-budget.ts";
 

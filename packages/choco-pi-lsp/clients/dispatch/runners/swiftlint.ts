@@ -4,10 +4,8 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import {
-  createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
-} from "./utils/runner-helpers.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import { createAvailabilityChecker, resolveCheckedToolCommand } from "./utils/runner-helpers.ts";
 
 const swiftlint = createAvailabilityChecker("swiftlint", ".exe");
 
@@ -143,12 +141,7 @@ const swiftlintRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    let cmd: string | null = null;
-    if (await swiftlint.isAvailableAsync(cwd)) {
-      cmd = swiftlint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "swiftlint");
-    }
+    const cmd = await resolveCheckedToolCommand(swiftlint, "swiftlint", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
@@ -161,17 +154,7 @@ const swiftlintRunner: RunnerDefinition = {
     const raw = result.stdout || "";
     const diagnostics = parseSwiftLintOutput(raw, ctx.filePath);
 
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

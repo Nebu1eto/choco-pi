@@ -555,7 +555,3 @@ export function clearCachePrefixSession(sessionId?: string): void {
   const key = sessionKey(sessionId);
   prefixHashBySession.delete(key);
 }
-
-export function resetCachePrefixObservation(): void {
-  prefixHashBySession.clear();
-}

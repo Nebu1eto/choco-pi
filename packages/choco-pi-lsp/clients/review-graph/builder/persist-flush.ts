@@ -20,25 +20,9 @@ import {
   persistObservability,
   persistedData,
   settleReviewGraphPersistQueue,
-  writePendingOnMainThread,
   type PendingPersist,
-} from "./persist-worker-client.ts";
+} from "./persist-queue.ts";
 import { recordPersistFailure } from "./source-files.ts";
-
-export async function flushReviewGraphPersistsForTests(): Promise<void> {
-  const writes: Promise<void>[] = [];
-  for (const key of Array.from(_pendingPersist.keys())) {
-    const pending = _pendingPersist.get(key);
-    if (!pending) continue;
-    _pendingPersist.delete(key);
-    const timer = _persistTimers.get(key);
-    if (timer) clearTimeout(timer);
-    _persistTimers.delete(key);
-    writes.push(writePendingOnMainThread(key, pending));
-  }
-  await Promise.all(writes);
-  settleReviewGraphPersistQueue();
-}
 
 export async function waitForReviewGraphPersistsForTests(): Promise<void> {
   for (

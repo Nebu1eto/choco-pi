@@ -162,8 +162,6 @@ export const LANGUAGE_TO_GRAMMAR = {
   cue: "tree-sitter-cue.wasm",
 } satisfies Record<string, string>;
 
-export const GRAMMAR_FILES: string[] = [...new Set(Object.values(LANGUAGE_TO_GRAMMAR))];
-
 export interface GrammarRuntime {
   nodeMajor: number;
   isV8: boolean;
@@ -284,7 +282,6 @@ export interface GrammarManifest {
   vendored?: Record<string, VendoredGrammarSource & { sha256: string }>;
 }
 
-let manifestOverride: GrammarManifest | null | undefined;
 let manifestLoad: Promise<GrammarManifest | null> | undefined;
 
 function grammarManifestPath(): string {
@@ -302,7 +299,6 @@ async function readGrammarManifest(): Promise<GrammarManifest | null> {
 }
 
 function resolveGrammarManifest(): Promise<GrammarManifest | null> {
-  if (manifestOverride !== undefined) return Promise.resolve(manifestOverride);
   manifestLoad ??= readGrammarManifest();
   return manifestLoad;
 }
@@ -320,10 +316,6 @@ async function loadGrammarManifest(): Promise<GrammarManifest | null> {
     });
   }
   return manifest;
-}
-
-export function _setGrammarManifestForTests(manifest: GrammarManifest | null | undefined): void {
-  manifestOverride = manifest;
 }
 
 function sha256Hex(data: Buffer): string {
@@ -382,8 +374,4 @@ export async function downloadGrammarDetailed(
   } catch {
     return { ok: false, retryable: true };
   }
-}
-
-export async function downloadGrammar(destDir: string, filename: string): Promise<boolean> {
-  return (await downloadGrammarDetailed(destDir, filename)).ok;
 }

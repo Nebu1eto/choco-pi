@@ -1,6 +1,5 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { RuntimeValue } from "../tools/runtime-values.ts";
-import { isRuntimeFunction, isRuntimeString } from "../tools/runtime-values.ts";
+import { type RuntimeValue, isRuntimeFunction, isRuntimeString } from "../tools/runtime-values.ts";
 import { readObjectProperty, type LspBoundaryValue } from "../clients/runtime-guards.ts";
 import { logExtension } from "../clients/extension-log.ts";
 import {
@@ -103,11 +102,6 @@ export function createLspStatusUpdaters(
 
 export type LensWidgetTui = { requestRender: () => void };
 export type LensWidgetTheme = LspStatusTheme;
-export type LensWidgetComponent = {
-  render: (width: number) => string[];
-  invalidate: () => void;
-};
-export type LensWidgetFactory = (tui: LensWidgetTui, theme: LensWidgetTheme) => LensWidgetComponent;
 export type LensWidgetUi = Partial<Pick<ExtensionUIContext, "setWidget">>;
 
 export interface LensWidgetMount {

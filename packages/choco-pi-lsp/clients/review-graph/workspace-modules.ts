@@ -9,11 +9,8 @@ import {
 import * as fs from "node:fs";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
-import {
-  isExcludedDirName,
-  loadProjectIgnoreMatcher,
-  type ProjectIgnoreMatcher,
-} from "../file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "../file-utils.ts";
+import { isExcludedDirName } from "../excluded-dirs.ts";
 import { normalizeMapKey } from "../path-utils.ts";
 import { loadWorkspaceManifestMarkers } from "../workspace-topology.ts";
 

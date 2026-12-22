@@ -272,23 +272,6 @@ export const CODE_KINDS: ReadonlySet<FileKind> = new Set<FileKind>([
   "zig",
 ]);
 
-export const NON_CODE_KINDS: ReadonlySet<FileKind> = new Set<FileKind>([
-  "css",
-  "html",
-  "json",
-  "markdown",
-  "toml",
-  "yaml",
-]);
-
-export function isCodeKind(kind: FileKind): boolean {
-  return CODE_KINDS.has(kind);
-}
-
-export function isConfigKind(kind: FileKind): boolean {
-  return NON_CODE_KINDS.has(kind);
-}
-
 export function isCodeKindFile(filePath: string): boolean {
   const kind = detectFileKind(filePath);
   return kind !== undefined && CODE_KINDS.has(kind);
@@ -336,27 +319,6 @@ export function getFileKindLabel(kind: FileKind): string {
     toml: "TOML",
   } satisfies Record<FileKind, string>;
   return labels[kind] ?? kind;
-}
-
-export function getExtensionsForKind(kind: FileKind): string[] {
-  return [...(KIND_EXTENSIONS[kind] ?? [])];
-}
-
-export function isScannableFile(filePath: string): boolean {
-  const kind = detectFileKind(filePath);
-  if (!kind) return false;
-
-  const base = basename(filePath);
-  if (
-    base.includes(".test.") ||
-    base.includes(".spec.") ||
-    base.startsWith("test-") ||
-    base.startsWith("spec-")
-  ) {
-    return false;
-  }
-
-  return isCodeKind(kind) || isConfigKind(kind);
 }
 
 export function getLanguageId(kind: FileKind): string {

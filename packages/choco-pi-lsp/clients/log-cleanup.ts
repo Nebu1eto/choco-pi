@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { getRegisteredLogFiles } from "./ndjson-logger.ts";
 import { pathExists } from "./path-exists.ts";
 import { pathsEqual } from "./path-utils.ts";
@@ -13,12 +13,6 @@ type RunLogCleanupResultContract = {
   rotated: number;
   report: string;
 };
-type LogFileSummary = { name: string; sizeMB: number; ageDays: number };
-type GetLogStorageSummaryResultContract = {
-  totalMB: number;
-  files: LogFileSummary[];
-};
-
 const LOG_DIR = getGlobalPiLensDir();
 const LOGS_SUBDIR = path.join(LOG_DIR, "logs");
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
@@ -234,46 +228,4 @@ export async function runLogCleanupAsync(
     rotated,
     report,
   };
-}
-
-async function summarizeLogFile(name: string, filePath: string): Promise<LogFileSummary> {
-  const [sizeMB, ageDays] = await Promise.all([getFileSizeMB(filePath), getFileAgeDays(filePath)]);
-  return { name, sizeMB, ageDays };
-}
-
-async function summarizeInBatches(
-  entries: readonly { name: string; filePath: string }[],
-): Promise<LogFileSummary[]> {
-  return mapBounded(entries, FS_FAN_OUT_LIMIT, (entry) =>
-    summarizeLogFile(entry.name, entry.filePath),
-  );
-}
-
-async function existingManagedLogEntries(): Promise<{ name: string; filePath: string }[]> {
-  const entries: { name: string; filePath: string }[] = [];
-  for (const name of await getManagedLogFiles()) {
-    const filePath = path.join(LOG_DIR, name);
-    if (await pathExists(filePath)) entries.push({ name, filePath });
-  }
-  return entries;
-}
-
-async function dailyLogEntries(): Promise<{ name: string; filePath: string }[]> {
-  try {
-    return (await fs.readdir(LOGS_SUBDIR))
-      .filter((name) => name.endsWith(".jsonl"))
-      .map((name) => ({ name: `logs/${name}`, filePath: path.join(LOGS_SUBDIR, name) }));
-  } catch {
-    return [];
-  }
-}
-
-export async function getLogStorageSummary(): Promise<GetLogStorageSummaryResultContract> {
-  const files = [
-    ...(await summarizeInBatches(await existingManagedLogEntries())),
-    ...(await summarizeInBatches(await dailyLogEntries())),
-  ];
-  let totalMB = 0;
-  for (const file of files) totalMB += file.sizeMB;
-  return { totalMB, files };
 }

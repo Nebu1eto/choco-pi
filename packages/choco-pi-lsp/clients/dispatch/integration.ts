@@ -1,7 +1,6 @@
 import { arr, bool, lit, obj, opt, str, union, compile } from "@earendil-works/pi-schema";
 import { getDiagnosticLogger, type LogContext } from "../diagnostic-logger.ts";
-import type { FileKind } from "../file-kinds.ts";
-import { detectFileKind } from "../file-kinds.ts";
+import { type FileKind, detectFileKind } from "../file-kinds.ts";
 import { getLspCapableKinds, getPrimaryDispatchGroup } from "../language-policy.ts";
 import { formatSlopScoreSummary, type SlopScoreSummary } from "../session-summary.ts";
 import {
@@ -10,13 +9,11 @@ import {
   createDispatchContext,
   type DispatchFileInputs,
   type DispatchContextOptions,
-  type DispatchLatencyReport,
   dispatchForFile,
   loadDispatchProjectConfig,
   formatLatencyReport,
   getLatencyReports,
   loadDispatchFileInputs,
-  type RunnerLatency,
   RunnerRegistry,
   type RunnerResultSink,
 } from "./dispatcher.ts";
@@ -32,7 +29,6 @@ import type {
 } from "./types.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
-export type { DispatchLatencyReport, RunnerLatency };
 export { clearLatencyReports, formatLatencyReport, getLatencyReports };
 
 import * as nodeFs from "node:fs";
@@ -101,8 +97,8 @@ import {
   removeWordIndexDocument,
   updateWordIndexDocument,
   WORD_INDEX_MAX_BYTES,
-  type WordIndex,
 } from "../word-index.ts";
+import { type WordIndex } from "../word-index-codec.ts";
 import { reconcileCascadeNeighborLspErrors } from "../widget-state.ts";
 import { findAuxiliaryProfileForSource } from "./auxiliary-lsp.ts";
 import { registerProvider, runProviders } from "./fact-runner.ts";

@@ -3,17 +3,13 @@ import { lstat, realpath } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { win32 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { minimatch } from "./deps/minimatch.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { pathExists } from "./path-exists.ts";
 
 export function isWindowsPath(filePath: string): boolean {
   return /^[A-Za-z]:/.test(filePath) || filePath.startsWith("\\");
-}
-
-export function toPosix(filePath: string): string {
-  return filePath.replace(/\\/g, "/");
 }
 
 export function isFullyQualifiedWin32(filePath: string): boolean {
@@ -28,10 +24,6 @@ export function isFullyQualified(filePath: string): boolean {
   return process.platform === "win32"
     ? isFullyQualifiedWin32(filePath)
     : isFullyQualifiedPosix(filePath);
-}
-
-export function splitPathSegments(filePath: string): string[] {
-  return filePath.split(/[\\/]+/).filter(Boolean);
 }
 
 function lexicalWin32Key(filePath: string): string {
@@ -81,15 +73,6 @@ async function resolveNonExistingAsync(filePath: string): Promise<string | undef
   }
 }
 
-export function uriToPath(uri: string): string {
-  try {
-    const filePath = fileURLToPath(uri);
-    return normalizeFilePath(filePath);
-  } catch {
-    return normalizeFilePath(uri);
-  }
-}
-
 export function uriToDiskPath(uri: string): string {
   try {
     return fileURLToPath(uri);
@@ -100,10 +83,6 @@ export function uriToDiskPath(uri: string): string {
 
 export function uriToPathAsync(uri: string): Promise<string> {
   return normalizeFilePathAsync(uriToDiskPath(uri));
-}
-
-export function pathToUri(filePath: string): string {
-  return pathToFileURL(filePath).href;
 }
 
 export function normalizeMapKey(filePath: string): string {
@@ -165,30 +144,6 @@ export async function findLocalToolConfigAsync(
     if (index >= 0) return path.join(dir, names[index]);
   }
   return undefined;
-}
-
-export interface FindNearestMarkerRootOptions {
-  boundaries?: readonly string[];
-  homeDir?: string;
-}
-
-export async function findNearestMarkerRoot(
-  startDir: string,
-  markers: readonly string[],
-  options: FindNearestMarkerRootOptions = {},
-): Promise<string | null> {
-  const boundaries = options.boundaries ?? [];
-  const homeDir = path.resolve(options.homeDir ?? os.homedir());
-  let current = path.resolve(startDir);
-  for (let depth = 0; depth < 64; depth++) {
-    if (isAtOrAboveHomeDir(current, homeDir)) return null;
-    if ((await firstPresentIndex(current, markers)) >= 0) return current;
-    if ((await firstPresentIndex(current, boundaries)) >= 0) return null;
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-  return null;
 }
 
 export function isAtOrAboveHomeDir(dir: string, homeDir: string = os.homedir()): boolean {

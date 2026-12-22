@@ -798,13 +798,6 @@ function planWorkspaceEdit(
   return plan.ops;
 }
 
-export function __planWorkspaceEditForTest(edit: {
-  changes?: Record<string, unknown[]>;
-  documentChanges?: unknown[];
-}): number {
-  return planWorkspaceEdit(edit).length;
-}
-
 function relativeToCwd(filePath: string, cwd: string): string {
   const rel = path.relative(cwd, filePath) || path.basename(filePath);
   return rel.replace(/\\/g, "/");

@@ -17,7 +17,8 @@ import { resetLazyInstallAttempts } from "./dispatch/runners/utils/lazy-installe
 import { resetDispatchAvailabilityState } from "./dispatch/runners/utils/runner-helpers.ts";
 import type { FileKind } from "./file-kinds.ts";
 import { clearAllSessions as clearFileTimeSessions } from "./file-time.ts";
-import { getGlobalPiLensDir, getProjectDataDirAsync } from "./file-utils.ts";
+import { getProjectDataDirAsync } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import type { GoClient } from "./go-client.ts";
 import { sweepAtomicWriteStages } from "./instance-reaper.ts";
 import { canRunStartupHeavyScans, type ProjectLanguageProfile } from "./language-policy.ts";
@@ -102,6 +103,7 @@ interface SessionStartDeps {
   dbg: (msg: string) => void;
   log: (msg: string) => void;
   startupModeOverride?: StartupMode;
+  automaticWorkEnabled?: boolean;
   runtime: RuntimeCoordinator;
   metricsClient: ClientSlot<MetricsClient>;
   cacheManager: CacheManager;
@@ -651,7 +653,7 @@ interface WordIndexTimings {
 type LanguageProfile = ProjectLanguageProfile;
 type WordIndexModule = typeof import("./word-index.ts");
 type WordIndexPreflightFiles = import("./word-index.ts").WordIndexPreflightFiles;
-type WordIndex = import("./word-index.ts").WordIndex;
+type WordIndex = import("./word-index-codec.ts").WordIndex;
 type IncrementalRefresh = Awaited<ReturnType<WordIndexModule["refreshWordIndexIncrementally"]>>;
 type IncrementalRefreshDone = Exclude<IncrementalRefresh, { mode: "full-required" }>;
 
@@ -788,7 +790,10 @@ async function refreshSnapshotWordIndex(
 ): Promise<IncrementalOutcome> {
   const { runtime, sessionGeneration, analysisRoot, dbg } = args;
   const isCurrent = () => runtime.isCurrentSession(sessionGeneration);
-  const { deserializeWordIndex, refreshWordIndexIncrementally } = await import("./word-index.ts");
+  const [{ deserializeWordIndex }, { refreshWordIndexIncrementally }] = await Promise.all([
+    import("./word-index-codec.ts"),
+    import("./word-index.ts"),
+  ]);
   const deserializeStartMs = Date.now();
   const index = deserializeWordIndex(serialized);
   const deserializeMs = Date.now() - deserializeStartMs;
@@ -1634,6 +1639,16 @@ async function logSessionStartTotal(
   await emitSmellsSessionStartLine(deps, owner, timing.sessionStartMs);
 }
 
+async function startPassiveSession(deps: SessionStartDeps, owner: SessionOwner): Promise<void> {
+  deps.dbg("session_start: choco-pi-lsp disabled - skipping all automatic work");
+  resetLspForSession(deps);
+  deps.runtime.projectRoot = owner.cwd;
+  const startedAt = Date.now();
+  const snapshotRoot = await resolveSnapshotRoot(owner.cwd);
+  if (!isSessionOwner(deps, owner)) return;
+  await readSessionSequence(deps, owner, snapshotRoot, startedAt);
+}
+
 async function startQuickSession(
   deps: SessionStartDeps,
   owner: SessionOwner,
@@ -2053,6 +2068,10 @@ export async function handleSessionStart(deps: SessionStartDeps): Promise<void> 
     cwd: deps.ctxCwd ?? process.cwd(),
     sessionGeneration: deps.runtime.sessionGeneration,
   };
+  if (deps.automaticWorkEnabled === false) {
+    await startPassiveSession(deps, owner);
+    return;
+  }
   scheduleColdStartWarmup(deps, startupMode, owner);
   scheduleDeferredLogCleanup(deps, startupMode, owner);
   deps.dbg(`session_start startup mode: ${startupMode}`);

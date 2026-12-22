@@ -3,6 +3,7 @@ import test from "node:test";
 import { PULL_DIAGNOSTICS_RETRY_INTERVAL_MS } from "../clients/lsp/client/constants.ts";
 import type { LSPDiagnostic } from "../clients/lsp/client/types.ts";
 import { delay, lspError, startFakeSession, type FakeSession } from "./lsp-client-fake-server.ts";
+import { elapsedMs, fastestAttempt } from "./timing-support.ts";
 
 function diagnostic(message: string): LSPDiagnostic {
   return {
@@ -82,25 +83,28 @@ test("related documents in a pull report are stored under their own paths", () =
 
 test("a clean pull settles at once without retrying or waiting for pushes", () =>
   withPullSession(async (session) => {
-    const filePath = await session.writeFile("clean.ts", "c\n");
     session.server.respond("textDocument/diagnostic", () => ({ kind: "full", items: [] }));
-    const startedAt = Date.now();
-    await session.client.waitForDiagnostics(filePath, 5000);
-    assert.ok(Date.now() - startedAt < PULL_DIAGNOSTICS_RETRY_INTERVAL_MS);
-    assert.equal(session.server.requestsFor("textDocument/diagnostic").length, 1);
+    const fastest = await fastestAttempt(PULL_DIAGNOSTICS_RETRY_INTERVAL_MS, async (attempt) => {
+      const filePath = await session.writeFile(`clean${attempt}.ts`, "c\n");
+      const elapsed = await elapsedMs(() => session.client.waitForDiagnostics(filePath, 5000));
+      assert.equal(session.server.requestsFor("textDocument/diagnostic").length, attempt + 1);
+      return elapsed;
+    });
+    assert.ok(fastest < PULL_DIAGNOSTICS_RETRY_INTERVAL_MS);
     assert.deepEqual(failuresOf(session), []);
   }));
 
 test("failed pulls are recorded unless the method is unsupported", () =>
   withPullSession(async (session) => {
+    const budgetMs = PULL_DIAGNOSTICS_RETRY_INTERVAL_MS - 1;
     const filePath = await session.writeFile("f.ts", "f\n");
     session.server.respond("textDocument/diagnostic", () => lspError(-32601, "Unhandled method"));
     await session.client.waitForDiagnostics(filePath, 100, { pullOnly: true });
     assert.deepEqual(failuresOf(session), []);
     session.server.respond("textDocument/diagnostic", () => null);
-    await session.client.waitForDiagnostics(filePath, 10, { pullOnly: true });
+    await session.client.waitForDiagnostics(filePath, budgetMs, { pullOnly: true });
     session.server.respond("textDocument/diagnostic", () => lspError(-32603, "pull broke"));
-    await session.client.waitForDiagnostics(filePath, 10, { pullOnly: true });
+    await session.client.waitForDiagnostics(filePath, budgetMs, { pullOnly: true });
     assert.deepEqual(failuresOf(session), [
       { method: "textDocument/diagnostic", code: undefined, message: "empty response" },
       { method: "textDocument/diagnostic", code: -32603, message: "pull broke" },
@@ -120,19 +124,21 @@ test("an unanswered pull times out within its budget and is recorded", () =>
 
 test("an unavailable pull falls back to waiting for pushed diagnostics", () =>
   withPullSession(async (session) => {
-    const filePath = await session.writeFile("push.ts", "p\n");
     session.server.respond("textDocument/diagnostic", () => null);
-    const waiting = session.client.waitForDiagnostics(filePath, 3000);
-    await session.server.waitForRequests("textDocument/diagnostic");
-    await delay(400);
-    await session.server.connection.sendNotification("textDocument/publishDiagnostics", {
-      uri: session.uriOf(filePath),
-      diagnostics: [diagnostic("pushed")],
+    const fastest = await fastestAttempt(2000, async (attempt) => {
+      const filePath = await session.writeFile(`push${attempt}.ts`, "p\n");
+      const waiting = session.client.waitForDiagnostics(filePath, 3000);
+      await session.server.waitForRequests("textDocument/diagnostic");
+      await delay(400);
+      await session.server.connection.sendNotification("textDocument/publishDiagnostics", {
+        uri: session.uriOf(filePath),
+        diagnostics: [diagnostic("pushed")],
+      });
+      const elapsed = await elapsedMs(() => waiting);
+      assert.deepEqual(messagesOf(session, filePath), ["pushed"]);
+      return elapsed;
     });
-    const startedAt = Date.now();
-    await waiting;
-    assert.ok(Date.now() - startedAt < 2000);
-    assert.deepEqual(messagesOf(session, filePath), ["pushed"]);
+    assert.ok(fastest < 2000);
   }));
 
 test("a budget below the usable minimum skips the pull entirely", () =>

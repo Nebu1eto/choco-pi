@@ -119,10 +119,6 @@ function hasGeneratedArtifactContent(content: string): boolean {
 const HEADER_VERDICT_MEMO_CAP = 50_000;
 const headerVerdictMemo = new BoundedLruCache<string, boolean>(HEADER_VERDICT_MEMO_CAP);
 
-export function _resetGeneratedArtifactCaches(): void {
-  headerVerdictMemo.clear();
-}
-
 async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
   if (!handle) return;
   try {
@@ -208,13 +204,6 @@ export async function inspectGeneratedOrArtifactDetailed(
     return { verdict: "generated", evidence: "content" };
   }
   return { verdict: hasWeakGeneratedFileNamePattern(filePath) ? "override" : "clean" };
-}
-
-export async function inspectGeneratedOrArtifact(
-  filePath: string,
-  options: GeneratedArtifactInspectionOptions = {},
-): Promise<boolean> {
-  return (await inspectGeneratedOrArtifactDetailed(filePath, options)).verdict === "generated";
 }
 
 export function classifyGeneratedOrArtifact(

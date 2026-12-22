@@ -37,10 +37,10 @@ import { addFileToGraph, resolveDeferredSymbolEdges } from "./file-update.ts";
 import {
   cloneGraph,
   createEmptyGraph,
-  rebuildIndexes,
   sourceSignatureFromMap,
   sourceSignatureMapAsync,
 } from "./graph-state.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import {
   publishReviewGraph,
   reuseGraphForChanges,

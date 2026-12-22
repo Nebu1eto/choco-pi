@@ -3,11 +3,10 @@ import { readFile } from "node:fs/promises";
 import { pathExists } from "../../path-exists.ts";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
-import { featureHintMetadata } from "../../feature-hints.ts";
 import { detectFileKind, type FileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
 import { getOpenDocumentSymbols } from "../../lsp-document-symbols.ts";
-import { normalizeMapKey, toProjectRelativePath } from "../../path-utils.ts";
+import { normalizeMapKey } from "../../path-utils.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
 import type { ReviewGraph, ReviewGraphEdge } from "../types.ts";
 import {
@@ -16,7 +15,8 @@ import {
   type JsTsReviewGraphIr,
   type ReviewGraphStructuralIr,
 } from "../shared-extraction-ir.ts";
-import { addEdge, addNode, rebuildIndexes } from "./graph-state.ts";
+import { ensureFileNode, addEdge } from "./graph-state.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import { addJsTsFile, ensureReviewGraphFacts, upsertChangedSymbols } from "./js-ts-file.ts";
 import { loadImportResolution } from "../import-resolvers.ts";
 import {
@@ -26,27 +26,6 @@ import {
   mapKindToTreeSitterLanguage,
 } from "./tree-sitter-file.ts";
 import { MAIN_KINDS } from "./workspace-cache.ts";
-
-export function ensureFileNode(
-  graph: ReviewGraph,
-  filePath: string,
-  cwd: string,
-  languageId: string,
-): string {
-  const normalized = normalizeMapKey(filePath);
-  const hintPath = toProjectRelativePath(normalized, cwd);
-  const existing = graph.fileNodes.get(normalized);
-  if (existing) return existing;
-  const fileNodeId = `file:${normalized}`;
-  addNode(graph, {
-    id: fileNodeId,
-    kind: "file",
-    language: languageId,
-    filePath: normalized,
-    metadata: featureHintMetadata(hintPath),
-  });
-  return fileNodeId;
-}
 
 async function resolveCxxInclude(
   cwd: string,

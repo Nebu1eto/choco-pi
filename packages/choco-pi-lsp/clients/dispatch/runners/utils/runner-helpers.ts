@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logSessionStart } from "../../../sessionstart-logger.ts";
-import { getGlobalPiLensDir } from "../../../file-utils.ts";
+import { getGlobalPiLensDir } from "../../../global-dir.ts";
 import { createGenerationSource, type GenerationHandle } from "../../../generation-guard.ts";
 import { PathKeyedMap } from "../../../path-keyed-map.ts";
 import { normalizeEphemeralMapKey, normalizeFilePath } from "../../../path-utils.ts";
@@ -22,11 +22,15 @@ import { safeSpawnAsync } from "../../../safe-spawn.ts";
 import { pathExists } from "../../../path-exists.ts";
 import { FS_FAN_OUT_LIMIT, filterBounded } from "../../../bounded-map.ts";
 import { findFirstExistingPath } from "../../path-probes.ts";
-import { getToolCommandSpec, shouldAutoInstallTool } from "../../../tool-policy.ts";
+import {
+  getLinterPolicyForCwdAsync,
+  getToolCommandSpec,
+  shouldAutoInstallTool,
+  type LintRunnerName,
+} from "../../../tool-policy.ts";
 import type { DispatchContext } from "../../types.ts";
 import { nonEmpty } from "../../utils/falsy-fallback.ts";
 import {
-  type AvailabilityCause,
   type AvailabilityLatch,
   type AvailabilityOutcome,
   type ProbeEvidence,
@@ -39,20 +43,14 @@ import {
   logAvailabilityDecision,
   startHostStallSampler,
   transientRetryDelayMs,
+  type AvailabilityCause,
 } from "./availability-policy.ts";
 
-export type {
-  AvailabilityCause,
-  AvailabilityDecision,
-  AvailabilityLatch,
-  AvailabilityOutcome,
-} from "./availability-policy.ts";
+export type { AvailabilityLatch, AvailabilityOutcome } from "./availability-policy.ts";
 export {
   createAvailabilityLatch,
   classifyProbeFailure,
   describeProbeEvidence,
-  describeUnavailability,
-  isTransientDecision,
   logAvailabilityDecision,
   startHostStallSampler,
 } from "./availability-policy.ts";
@@ -261,34 +259,6 @@ export interface AvailabilityCheckerOptions {
   fastPath?: () => string | null | Promise<string | null>;
   environment?: (cwd: string) => Promise<NodeJS.ProcessEnv>;
   unclassifiedFailureOutcome?: AvailabilityOutcome;
-}
-
-export async function getManagedToolEnvironment(
-  _toolId: string,
-  cwd?: string,
-): Promise<NodeJS.ProcessEnv> {
-  let env: NodeJS.ProcessEnv;
-  try {
-    const { getToolEnvironment } = await import("../../../installer/index.ts");
-    env = await getToolEnvironment();
-  } catch {
-    env = { ...process.env };
-  }
-  if (!cwd) return env;
-  const separator = process.platform === "win32" ? ";" : ":";
-  const currentPath = nonEmpty(env.PATH) ?? nonEmpty(env.Path) ?? process.env.PATH ?? "";
-  const localBin = path.join(cwd, "node_modules", ".bin");
-  const augmentedPath = `${localBin}${separator}${currentPath}`;
-  const augmentedEnv: NodeJS.ProcessEnv = {
-    ...env,
-    PATH: augmentedPath,
-  };
-  if (process.platform === "win32") augmentedEnv.Path = augmentedPath;
-  return augmentedEnv;
-}
-
-export async function discoverManagedTool(toolId: string): Promise<string | null> {
-  return (await ensureTool(toolId, { allowInstall: false })) ?? null;
 }
 
 type InstallAttemptState = {
@@ -1022,6 +992,24 @@ export async function resolveVendorToolCommand(
   return (await findFirstExistingPath(probes)) ?? null;
 }
 
+export async function resolveCheckedToolCommand(
+  checker: Pick<AvailabilityChecker, "isAvailableAsync" | "getCommand">,
+  toolId: string,
+  cwd: string,
+): Promise<string | null> {
+  if (await checker.isAvailableAsync(cwd)) return checker.getCommand(cwd);
+  return resolveToolCommandWithInstallFallback(cwd, toolId);
+}
+
+export async function isExcludedByLinterPolicy(
+  filePath: string,
+  cwd: string,
+  runnerId: LintRunnerName,
+): Promise<boolean> {
+  const policy = await getLinterPolicyForCwdAsync(filePath, cwd);
+  return policy !== undefined && !policy.preferredRunners.includes(runnerId);
+}
+
 export async function resolveToolCommandWithInstallFallback(
   cwd: string,
   toolId: string,
@@ -1415,11 +1403,3 @@ export async function resolveLocalFirstAsync(
 
   return { cmd: "npx", args: ["--no", toolName] };
 }
-
-export const pyright = createAvailabilityChecker("pyright", ".exe");
-export const ruff = createAvailabilityChecker("ruff", ".exe");
-export const biome = createAvailabilityChecker("biome");
-export const sg = {
-  isAvailableAsync: isSgAvailableAsync,
-  getCommand: getSgCommand,
-};

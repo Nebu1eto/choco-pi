@@ -7,21 +7,6 @@ export interface RuleDescription {
   grade?: number;
 }
 
-export interface SgMatch {
-  file: string;
-  range: {
-    start: { line: number; column: number };
-    end: { line: number; column: number };
-  };
-  text: string;
-  replacement?: string;
-}
-
-export interface SgResult {
-  matches: SgMatch[];
-  error?: string;
-}
-
 interface AstGrepMetaVarNode {
   text: string;
   range: {
@@ -65,31 +50,4 @@ export interface AstGrepDiagnostic {
   file: string;
   fix?: string;
   note?: string;
-}
-
-export interface AstGrepJsonDiagnostic {
-  ruleId: string;
-  severity: string;
-  message: string;
-  note?: string;
-  labels: Array<{
-    text: string;
-    range: {
-      start: { line: number; column: number };
-      end: { line: number; column: number };
-    };
-    file?: string;
-    style: string;
-  }>;
-  Message?: { text: string };
-  Severity?: string;
-  spans?: Array<{
-    context: string;
-    range: {
-      start: { line: number; column: number };
-      end: { line: number; column: number };
-    };
-    file: string;
-  }>;
-  name?: string;
 }

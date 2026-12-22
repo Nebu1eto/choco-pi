@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
-import { isExcludedDirName } from "./file-utils.ts";
+import { isExcludedDirName } from "./excluded-dirs.ts";
 import {
   normalizeEphemeralMapKey,
   normalizeFilePathAsync,
@@ -61,10 +61,6 @@ export function collectUntrackedIgnoredIds(cwd: string): Promise<ReadonlySet<str
   return promise;
 }
 
-export function _resetUntrackedIgnoredCacheForTests(): void {
-  _cache.clear();
-}
-
 export async function parseTrackedFilesOutput(stdout: string, cwd: string): Promise<Set<string>> {
   const base = await normalizeFilePathAsync(cwd);
   return new Set(
@@ -107,9 +103,4 @@ export function collectTrackedFiles(cwd: string): Promise<ReadonlySet<string> | 
 
 export function getTrackedFilesSnapshot(cwd: string): ReadonlySet<string> | undefined {
   return _trackedSnapshot.get(normalizeEphemeralMapKey(cwd));
-}
-
-export function _resetTrackedFilesCacheForTests(): void {
-  _trackedCache.clear();
-  _trackedSnapshot.clear();
 }

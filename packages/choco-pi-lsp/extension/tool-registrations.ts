@@ -1,5 +1,6 @@
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { retireInlineBlockerAndResyncGuardAsync } from "../clients/git-guard.ts";
-import { wrapToolsForCompactLine } from "../clients/tool-render.ts";
+import { wrapToolForCompactLine } from "../clients/tool-render.ts";
 import { flushDebouncedToolResults } from "../clients/runtime-tool-result.ts";
 import { createAstGrepDumpTool } from "../tools/ast-dump.ts";
 import { createActivateToolsTool, type ActivatableToolInfo } from "../tools/activate-tools.ts";
@@ -28,6 +29,17 @@ export interface LazyToolRegistration {
   readonly rememberedLazyTools: Set<string>;
 }
 
+function registrationOf<TParams extends ToolDefinition["parameters"], TDetails>(
+  tool: ToolDefinition<TParams, TDetails>,
+) {
+  return {
+    tool,
+    register: (pi: ExtensionActivation["pi"], compact: boolean) => {
+      pi.registerTool(compact ? wrapToolForCompactLine(tool) : tool);
+    },
+  };
+}
+
 function createAlwaysActiveTools(activation: ExtensionActivation) {
   const { runtime, cacheManager, getLensFlag, captureLspStatusRepaint } = activation;
   const recordSymbolRead: Parameters<typeof createReadSymbolTool>[1] = (filePath, symbol) =>
@@ -38,61 +50,69 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
       runtime.peekWriteIndex(),
     );
   return [
-    createLensDiagnosticsTool(
-      cacheManager,
-      () => runtime.projectRoot,
-      undefined,
-      () => flushDebouncedToolResults(runtime.turnSessionId),
-      () => runtime.nextWriteIndex(),
-      captureLspStatusRepaint,
-      () => runtime,
+    registrationOf(
+      createLensDiagnosticsTool(
+        cacheManager,
+        () => runtime.projectRoot,
+        undefined,
+        () => flushDebouncedToolResults(runtime.turnSessionId),
+        () => runtime.nextWriteIndex(),
+        captureLspStatusRepaint,
+        () => runtime,
+      ),
     ),
-    createLspDiagnosticsTool(
-      () => runtime.nextWriteIndex(),
-      async ({ filePath, writeIndex, coveredSources, cwd }) => {
-        const retired = await retireInlineBlockerAndResyncGuardAsync({
-          runtime,
-          cacheManager,
-          cwd,
-          filePath,
-          writeIndex,
-          coveredSources,
-          lensGuardEnabled: getLensFlag("lens-guard") === true,
-        });
-        if (!retired) return;
-        dbg(
-          `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
-        );
-      },
-      (name: string) => getLensFlag(name),
+    registrationOf(
+      createLspDiagnosticsTool(
+        () => runtime.nextWriteIndex(),
+        async ({ filePath, writeIndex, coveredSources, cwd }) => {
+          const retired = await retireInlineBlockerAndResyncGuardAsync({
+            runtime,
+            cacheManager,
+            cwd,
+            filePath,
+            writeIndex,
+            coveredSources,
+            lensGuardEnabled: getLensFlag("lens-guard") === true,
+          });
+          if (!retired) return;
+          dbg(
+            `inline_blocker: retired for ${filePath} — lsp_diagnostics confirmed clean (writeIndex ${writeIndex ?? "none"}, covered ${coveredSources.join(",") || "none"})`,
+          );
+        },
+        (name: string) => getLensFlag(name),
+      ),
     ),
-    createSymbolSearchTool(() => runtime.projectRoot),
-    createProjectReportTool(() => runtime.projectRoot),
-    createModuleReportTool(() => runtime.projectRoot),
-    createReadSymbolTool(() => runtime.projectRoot, recordSymbolRead),
-    createReadEnclosingTool(() => runtime.projectRoot, recordSymbolRead),
+    registrationOf(createSymbolSearchTool(() => runtime.projectRoot)),
+    registrationOf(createProjectReportTool(() => runtime.projectRoot)),
+    registrationOf(createModuleReportTool(() => runtime.projectRoot)),
+    registrationOf(createReadSymbolTool(() => runtime.projectRoot, recordSymbolRead)),
+    registrationOf(createReadEnclosingTool(() => runtime.projectRoot, recordSymbolRead)),
   ];
 }
 
 function createLazyTools(activation: ExtensionActivation) {
   const { runtime, astGrepClient, cacheManager, getLensFlag } = activation;
   return [
-    createAstGrepSearchTool(astGrepClient),
-    createAstGrepReplaceTool(astGrepClient),
-    createAstGrepOutlineTool(astGrepClient),
-    createAstGrepDumpTool(astGrepClient),
-    createLspNavigationTool((name, cwd) => getLensFlag(name, cwd), {
-      runtime,
-      cacheManager,
-      readGuard: runtime.readGuard,
-      dbg,
-    }),
-    createLensDiagnosticMarkTool(
-      () => runtime.projectRoot,
-      () => ({
-        model: runtime.telemetryModelId,
-        provider: runtime.telemetryProviderId,
+    registrationOf(createAstGrepSearchTool(astGrepClient)),
+    registrationOf(createAstGrepReplaceTool(astGrepClient)),
+    registrationOf(createAstGrepOutlineTool(astGrepClient)),
+    registrationOf(createAstGrepDumpTool(astGrepClient)),
+    registrationOf(
+      createLspNavigationTool((name, cwd) => getLensFlag(name, cwd), {
+        runtime,
+        cacheManager,
+        readGuard: runtime.readGuard,
+        dbg,
       }),
+    ),
+    registrationOf(
+      createLensDiagnosticMarkTool(
+        () => runtime.projectRoot,
+        () => ({
+          model: runtime.telemetryModelId,
+          provider: runtime.telemetryProviderId,
+        }),
+      ),
     ),
   ];
 }
@@ -174,20 +194,14 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
   );
 
   const compactToolLineEnabled = getLensFlag("lens-compact-tool-line") === true;
-  for (const tool of [...alwaysActiveTools, ...lazyTools]) {
+  for (const { tool } of [...alwaysActiveTools, ...lazyTools]) {
     gate.instrument(tool);
     runInCallerSession(runtime, tool);
   }
-  const toolsToRegister: Parameters<typeof wrapToolsForCompactLine>[0] = [
-    ...alwaysActiveTools,
-    activateToolsTool,
-    ...lazyTools,
-  ];
-  for (const tool of compactToolLineEnabled
-    ? wrapToolsForCompactLine(toolsToRegister)
-    : toolsToRegister) {
+  const registrations = [...alwaysActiveTools, registrationOf(activateToolsTool), ...lazyTools];
+  for (const { register } of registrations) {
     try {
-      pi.registerTool(tool);
+      register(pi, compactToolLineEnabled);
     } catch {}
   }
 

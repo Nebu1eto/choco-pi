@@ -12,10 +12,6 @@ function declare(name: string): string {
   return name;
 }
 
-export function listDeclaredGenerationSources(): string[] {
-  return [...declaredSources].sort((a, b) => a.localeCompare(b));
-}
-
 export interface GenerationHandle {
   readonly generation: number;
   isCurrent(): boolean;
@@ -144,11 +140,4 @@ export function createGenerationMap(
       return stamps.size;
     },
   };
-}
-
-export async function withGeneration<T>(
-  source: Pick<GenerationSource, "capture">,
-  fn: (handle: GenerationHandle) => Promise<T>,
-): Promise<T> {
-  return fn(source.capture());
 }

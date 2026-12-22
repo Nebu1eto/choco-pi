@@ -1,15 +1,11 @@
-import type { RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
+import { type RuntimeValue, isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { arr, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
-import {
-  isExcludedDirName,
-  loadProjectIgnoreMatcher,
-  type ProjectIgnoreMatcher,
-} from "../clients/file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "../clients/file-utils.ts";
+import { isExcludedDirName } from "../clients/excluded-dirs.ts";
 import {
   getLSPService,
   groupFilesByPrimaryServer,
@@ -282,6 +278,7 @@ type ServerScope = "primary" | "all";
 type FileConfirmation = "clean" | "unconfirmed" | undefined;
 
 interface LspDiagnosticsRenderDetails {
+  lspDisabled?: boolean;
   mode?: string;
   phase?: string;
   completed?: number;

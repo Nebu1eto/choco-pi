@@ -2,11 +2,9 @@ import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { hasMypyConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import {
-  createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
-} from "./utils/runner-helpers.ts";
 import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import { createAvailabilityChecker, resolveCheckedToolCommand } from "./utils/runner-helpers.ts";
 
 const mypy = createAvailabilityChecker("mypy", "");
 
@@ -51,12 +49,7 @@ const mypyRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    let cmd: string | null = null;
-    if (await mypy.isAvailableAsync(cwd)) {
-      cmd = mypy.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "mypy");
-    }
+    const cmd = await resolveCheckedToolCommand(mypy, "mypy", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
@@ -68,16 +61,7 @@ const mypyRunner: RunnerDefinition = {
 
     const raw = `${result.stdout ?? ""}${result.stderr ?? ""}`;
     const diagnostics = parseMypyOutput(raw, ctx.filePath, cwd);
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

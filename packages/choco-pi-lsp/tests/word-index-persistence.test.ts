@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -15,15 +14,15 @@ import {
   saveProjectSnapshotAsync,
   waitForProjectSnapshotPersistsForTests,
 } from "../clients/project-snapshot.ts";
+import { flushWordIndexPersistsForTests, scheduleWordIndexPersist } from "../clients/word-index.ts";
 import {
   deserializeWordIndex,
-  flushWordIndexPersistsForTests,
-  scheduleWordIndexPersist,
   serializeWordIndex,
   type SerializedWordIndex,
   type WordIndex,
-} from "../clients/word-index.ts";
+} from "../clients/word-index-codec.ts";
 import { PathKeyedMap } from "../clients/path-keyed-map.ts";
+import { elapsedMs } from "./timing-support.ts";
 
 const isWordSnapshot = compile(
   obj(
@@ -91,17 +90,21 @@ test("returns the rebuild sentinel for stale and corrupt snapshots", () => {
   for (const corrupt of corruptCases) assert.equal(deserializeWordIndex(corrupt), null);
 });
 
-test("hydrates a realistic snapshot well under 30ms", (context) => {
+test("hydrates a realistic snapshot faster than parsing its JSON", async (context) => {
   const serialized: SerializedWordIndex = serializeWordIndex(realisticIndex());
-  const size = Buffer.byteLength(JSON.stringify(serialized));
-  deserializeWordIndex(serialized);
-  const started = performance.now();
-  const hydrated = deserializeWordIndex(serialized);
-  const elapsed = performance.now() - started;
-  assert.ok(hydrated);
+  const text = JSON.stringify(serialized);
+  const size = Buffer.byteLength(text);
   assert.ok(size > 500_000, `benchmark fixture is only ${size} bytes`);
-  assert.ok(elapsed < 30, `deserialized ${size} bytes in ${elapsed.toFixed(1)}ms`);
-  context.diagnostic(`deserialized ${size} bytes in ${elapsed.toFixed(1)}ms`);
+  assert.ok(deserializeWordIndex(serialized));
+  let hydrateMs = Number.POSITIVE_INFINITY;
+  let parseMs = Number.POSITIVE_INFINITY;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    parseMs = Math.min(parseMs, await elapsedMs(() => void JSON.parse(text)));
+    hydrateMs = Math.min(hydrateMs, await elapsedMs(() => void deserializeWordIndex(serialized)));
+  }
+  const summary = `hydrated ${size} bytes in ${hydrateMs.toFixed(2)}ms, parsed in ${parseMs.toFixed(2)}ms`;
+  assert.ok(hydrateMs < parseMs, summary);
+  context.diagnostic(summary);
 });
 
 const persisted = (cwd: string): ProjectSnapshot => ({

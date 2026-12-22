@@ -36,10 +36,10 @@ import type { Diagnostic, PiAgentAPI } from "./dispatch/types.ts";
 import { detectFileKind, getFileKindLabel } from "./file-kinds.ts";
 import {
   detectFileChangedAfterCommand,
-  isExcludedDirName,
   loadProjectIgnoreMatcher,
   type ProjectIgnoreMatcher,
 } from "./file-utils.ts";
+import { isExcludedDirName } from "./excluded-dirs.ts";
 import type { FormatService } from "./format-service.ts";
 import { logLatency } from "./latency-logger.ts";
 import { emitLensAnalysisComplete } from "./lsp-events.ts";
@@ -56,7 +56,7 @@ import { BoundedLruCache } from "./bounded-cache.ts";
 import type { RuffClient } from "./ruff-client.ts";
 import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
-import type { WordIndex } from "./word-index.ts";
+import type { WordIndex } from "./word-index-codec.ts";
 import { getAmbientAbortSignal, safeSpawnAsync } from "./safe-spawn.ts";
 import { combineAbortSignals } from "./deadline-utils.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";

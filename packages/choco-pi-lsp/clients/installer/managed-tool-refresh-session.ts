@@ -1,9 +1,5 @@
 let refreshesThisSession = 0;
 
-export function managedToolRefreshesThisSession(): number {
-  return refreshesThisSession;
-}
-
 export function reserveManagedToolRefreshSlot(maxPerSession: number): boolean {
   if (refreshesThisSession >= maxPerSession) return false;
   refreshesThisSession += 1;

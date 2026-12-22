@@ -7,13 +7,6 @@ import { runReadOnlyGit } from "./read-only-git.ts";
 import { arr, compile, map, obj, oneOf, str } from "@earendil-works/pi-schema";
 import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
-type GetTrendSummaryResultContract = {
-  improving: number;
-  regressing: number;
-  stable: number;
-  worstRegressions: Array<{ file: string; miDelta: number }>;
-};
-
 export interface MetricSnapshot {
   commit: string;
   timestamp: string;
@@ -208,36 +201,6 @@ export async function captureSnapshotAsync(
   }
 }
 
-export async function captureSnapshots(
-  files: Array<{ filePath: string; metrics: SnapshotMetrics }>,
-): Promise<MetricsHistory> {
-  const history = await loadHistoryAsync();
-
-  for (const file of files) {
-    const relativePath = path.relative(process.cwd(), file.filePath);
-    const snapshot = snapshotOf(await getCurrentCommitAsync(), file.metrics);
-    const existing = history.files[relativePath];
-
-    if (existing) {
-      existing.history.push(snapshot);
-      if (existing.history.length > MAX_HISTORY_PER_FILE) {
-        existing.history = existing.history.slice(-MAX_HISTORY_PER_FILE);
-      }
-      existing.latest = snapshot;
-      existing.trend = computeTrend(existing.history);
-    } else {
-      history.files[relativePath] = {
-        latest: snapshot,
-        history: [snapshot],
-        trend: "stable",
-      };
-    }
-  }
-
-  await saveHistoryAsync(history);
-  return history;
-}
-
 export function computeTrend(history: MetricSnapshot[]): TrendDirection {
   if (history.length < 2) return "stable";
 
@@ -255,93 +218,6 @@ export function computeTrend(history: MetricSnapshot[]): TrendDirection {
   if (cogDelta > 10) return "regressing";
 
   return "stable";
-}
-
-export function getDelta(history: FileHistory | null): {
-  mi: number;
-  cognitive: number;
-  trend: TrendDirection;
-} | null {
-  if (!history || history.history.length < 2) return null;
-
-  const current = history.history[history.history.length - 1];
-  const previous = history.history[history.history.length - 2];
-
-  return {
-    mi: Math.round((current.mi - previous.mi) * 10) / 10,
-    cognitive: current.cognitive - previous.cognitive,
-    trend: history.trend,
-  };
-}
-
-export function getTrendEmoji(trend: TrendDirection): string {
-  switch (trend) {
-    case "improving":
-      return "📈";
-    case "regressing":
-      return "📉";
-    case "stable":
-    default:
-      return "➡️";
-  }
-}
-
-export function getTrendSummary(history: MetricsHistory): GetTrendSummaryResultContract {
-  let improving = 0;
-  let regressing = 0;
-  let stable = 0;
-  const regressions: Array<{ file: string; miDelta: number }> = [];
-
-  for (const [file, fileHistory] of Object.entries(history.files)) {
-    switch (fileHistory.trend) {
-      case "improving":
-        improving++;
-        break;
-      case "regressing": {
-        regressing++;
-        const delta = getDelta(fileHistory);
-        if (delta) {
-          regressions.push({ file, miDelta: delta.mi });
-        }
-        break;
-      }
-      case "stable":
-      default:
-        stable++;
-    }
-  }
-
-  regressions.sort((a, b) => a.miDelta - b.miDelta);
-
-  return {
-    improving,
-    regressing,
-    stable,
-    worstRegressions: regressions.slice(0, 5),
-  };
-}
-
-export function formatTrendCell(filePath: string, history: MetricsHistory): string {
-  const relativePath = path.relative(process.cwd(), filePath);
-  const fileHistory = history.files[relativePath];
-
-  if (!fileHistory || fileHistory.history.length < 2) {
-    return "—";
-  }
-
-  const delta = getDelta(fileHistory);
-  if (!delta) return "—";
-
-  const emoji = getTrendEmoji(delta.trend);
-  const miSign = delta.mi > 0 ? "+" : "";
-  const miColor = miTrendColor(delta.mi);
-
-  return `${emoji} ${miColor}${miSign}${delta.mi}`;
-}
-
-function miTrendColor(mi: number): string {
-  if (mi > 0) return "🟢";
-  return mi < 0 ? "🔴" : "⚪";
 }
 
 export interface ProjectTDI {

@@ -136,23 +136,6 @@ async function markTurnEndFindingsDeliveredAsync(
   }
 }
 
-export async function peekTurnEndFindingsAsync(
-  cacheManager: CacheManager,
-  cwd: string,
-  runtime?: RuntimeCoordinator,
-  logDelivery = false,
-): Promise<ContextResult | undefined> {
-  const findings = await cacheManager.readCacheAsync(
-    TURN_END_FINDINGS,
-    cwd,
-    isPartialTurnEndFindingsCache,
-  );
-  if (!findings?.data?.content || findings.data.consumed === true) return undefined;
-  const validation = await validateAdvisoryProvenanceAsync(findings.data, cwd, runtime);
-  if (logDelivery) logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
-  return turnEndResult(findings.data.content, findings.data, validation);
-}
-
 export function consumeTurnEndFindingsAsync(
   cacheManager: CacheManager,
   cwd: string,
@@ -207,40 +190,6 @@ export function consumeTestFindingsAsync(
       cwd,
     );
     return findings;
-  });
-}
-
-export function acknowledgeTurnEndFindingsAsync(
-  cacheManager: CacheManager,
-  cwd: string,
-): Promise<void> {
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
-    const findings = await cacheManager.readCacheAsync(
-      TURN_END_FINDINGS,
-      cwd,
-      isPartialTurnEndFindingsCache,
-    );
-    if (!findings?.data?.content || findings.data.consumed === true) return;
-    await markTurnEndFindingsDeliveredAsync(cacheManager, cwd, findings.data);
-  });
-}
-
-export function acknowledgeTestFindingsAsync(
-  cacheManager: CacheManager,
-  cwd: string,
-): Promise<void> {
-  return withFindingsCacheLock(cwd, TEST_RUNNER_FINDINGS, async () => {
-    const findings = await cacheManager.readCacheAsync(
-      TEST_RUNNER_FINDINGS,
-      cwd,
-      isTestRunnerFindingsCache,
-    );
-    if (!findings?.data?.content) return;
-    await cacheManager.writeCacheAsync(
-      TEST_RUNNER_FINDINGS,
-      { content: "", testRunGeneration: findings.data.testRunGeneration },
-      cwd,
-    );
   });
 }
 

@@ -1,63 +1,4 @@
-import { TOOLS, type ToolDefinition } from "./tool-catalog.ts";
-import { getArchiveBinaryCandidates, getGitHubInstalledBinaryName } from "./tool-resolution.ts";
-
-export const GITHUB_TOOLS = [
-  "shellcheck",
-  "shfmt",
-  "rust-analyzer",
-  "golangci-lint",
-  "ktlint",
-  "actionlint",
-  "zizmor",
-  "typos-lsp",
-  "tflint",
-  "terragrunt",
-  "terraform-ls",
-  "zls",
-  "hadolint",
-  "helm",
-  "taplo",
-  "vale",
-  "opengrep",
-  "deno",
-  "clojure-lsp",
-  "cue",
-  "gleam",
-  "marksman",
-  "expert",
-] as const;
-export type GitHubToolId = (typeof GITHUB_TOOLS)[number];
-
-export function resolveGitHubAsset(
-  toolId: GitHubToolId,
-  platform: string,
-  arch: string,
-): string | undefined {
-  const tool = TOOLS.find((t) => t.id === toolId);
-  return tool?.github?.assetMatch(platform, arch);
-}
-
-export function resolveGitHubInstalledBinaryName(
-  toolId: GitHubToolId,
-  platform: string,
-  assetName: string,
-): string | undefined {
-  const tool = TOOLS.find((t) => t.id === toolId);
-  if (!tool) return undefined;
-  return getGitHubInstalledBinaryName(tool.binaryName ?? tool.id, platform, assetName);
-}
-
-export function resolveGitHubArchiveBinaryCandidates(
-  toolId: GitHubToolId,
-  platform: string,
-  assetName: string,
-): string[] | undefined {
-  const tool = TOOLS.find((t) => t.id === toolId);
-  if (!tool) return undefined;
-  const binaryName = tool.github?.binaryInArchive ?? tool.binaryName ?? tool.id;
-  return getArchiveBinaryCandidates(binaryName, platform, assetName);
-}
-
+import { type ToolDefinition } from "./tool-catalog.ts";
 type DownloadAsset = { name: string; browser_download_url: string };
 
 const ASSET_SIDECAR_SUFFIXES = [
@@ -103,17 +44,4 @@ export function deriveHashiCorpReleaseAsset(
     name: assetName,
     browser_download_url: `https://releases.hashicorp.com/${product}/${version}/${assetName}`,
   };
-}
-
-export function resolveDerivedHashiCorpReleaseAsset(
-  toolId: string,
-  tagName: string,
-  platform: string,
-  arch: string,
-): DownloadAsset | undefined {
-  const tool = TOOLS.find((t) => t.id === toolId);
-  if (!tool) return undefined;
-  const assetSubstring = tool.github?.assetMatch(platform, arch);
-  if (!assetSubstring) return undefined;
-  return deriveHashiCorpReleaseAsset(tool, tagName, assetSubstring);
 }

@@ -27,7 +27,7 @@ import {
   deserializeWordIndex,
   serializeWordIndex,
   type SerializedWordIndex,
-} from "./word-index.ts";
+} from "./word-index-codec.ts";
 
 type ReadSnapshotBodyResultContract = {
   snapshot: ProjectSnapshot | null;
@@ -299,17 +299,6 @@ export function _getAuthoritativeSnapshotCacheKeysForTests(): string[] {
   return [...authoritativeSnapshots.entries()]
     .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt)
     .map(([key]) => key);
-}
-
-export function _resetProjectSnapshotParseCacheForTests(): void {
-  snapshotParseCache.clear();
-  for (const entry of authoritativeSnapshots.values()) clearAuthoritativeSnapshotTimer(entry);
-  authoritativeSnapshots.clear();
-  _localSnapshotFiles.clear();
-}
-
-export function _projectSnapshotParseCacheRetainsWordIndexForTests(): boolean {
-  return [...snapshotParseCache.values()].some((entry) => entry.snapshot?.wordIndex !== undefined);
 }
 
 interface SnapshotBodyLocation extends SnapshotFileIdentity {

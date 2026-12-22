@@ -797,15 +797,6 @@ function resolveOldTextEdits(
   return resolvedOldTextResult(state, batch);
 }
 
-export function stripOldTextTrailingWhitespace(value: string): string {
-  const lines = value
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((l) => l.trimEnd());
-  while (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  return lines.join("\n");
-}
-
 export function tryCorrectIndentationMismatchFromContent(
   oldText: string,
   content: string,
@@ -862,15 +853,6 @@ export function tryCorrectIndentationMismatchFromContent(
   }
 
   return undefined;
-}
-
-export async function tryCorrectIndentationMismatch(
-  oldText: string,
-  filePath: string,
-): Promise<string | undefined> {
-  const content = await readRawContent(filePath);
-  if (content === undefined) return undefined;
-  return tryCorrectIndentationMismatchFromContent(oldText, content.replace(/\r\n/g, "\n"));
 }
 
 function findIndentationInsensitiveCandidate(content: string, oldText: string): string | undefined {

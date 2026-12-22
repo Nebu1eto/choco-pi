@@ -7,6 +7,7 @@ import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from
 import { PRIORITY } from "../priorities.ts";
 import { createCwdCachedProbe } from "./utils/runner-helpers.ts";
 import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
+import { lintResult } from "./utils/lint-result.ts";
 
 const CREDO_PROBE_BUDGET_MS = 10_000;
 
@@ -105,16 +106,7 @@ const credoRunner: RunnerDefinition = {
     if (diagnostics === undefined) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

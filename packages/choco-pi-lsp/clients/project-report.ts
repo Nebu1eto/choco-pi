@@ -129,10 +129,6 @@ function toDisplayPath(p: string, projectRoot: string): string {
   return toProjectRelativePath(p, projectRoot);
 }
 
-export function _toDisplayPathForTests(p: string, projectRoot: string): string {
-  return toDisplayPath(p, projectRoot);
-}
-
 function suggestedNext(displayPath: string): SuggestedNextResultContract {
   return { tool: "module_report", path: displayPath };
 }
@@ -586,10 +582,6 @@ function computeDeadWeight(
 }
 
 const inFlightGraphBuilds = new Set<string>();
-
-export function _resetProjectReportBuildGuardForTests(): void {
-  inFlightGraphBuilds.clear();
-}
 
 function triggerBackgroundGraphBuild(cwd: string): boolean {
   const key = normalizeMapKey(path.resolve(cwd));

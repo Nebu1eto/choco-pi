@@ -18,11 +18,6 @@ interface ResolvedGitDir {
 const _gitDirCache = new BoundedLruCache<string, ResolvedGitDir | null>(32);
 const _gitDirLoads = new Map<string, Promise<ResolvedGitDir | null>>();
 
-export function _resetGitIdentityCacheForTests(): void {
-  _gitDirCache.clear();
-  _gitDirLoads.clear();
-}
-
 function commonDirFrom(gitDir: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return gitDir;

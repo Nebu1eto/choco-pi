@@ -1,11 +1,11 @@
 import * as path from "node:path";
 import { findFirstExistingPath } from "../path-probes.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
 import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import { createAvailabilityChecker, isExcludedByLinterPolicy } from "./utils/runner-helpers.ts";
 
 const detekt = createAvailabilityChecker("detekt", ".bat");
 
@@ -129,8 +129,7 @@ const detektRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
 
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("detekt")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "detekt")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
@@ -155,16 +154,7 @@ const detektRunner: RunnerDefinition = {
 
     const diagnostics = parseDetektOutput(raw, ctx.filePath);
 
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasErrors = diagnostics.some((d) => d.severity === "error");
-    return {
-      status: hasErrors ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasErrors ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

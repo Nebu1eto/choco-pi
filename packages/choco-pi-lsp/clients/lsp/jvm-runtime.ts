@@ -8,7 +8,7 @@ import {
   logAvailabilityDecision,
   startHostStallSampler,
 } from "../dispatch/runners/utils/availability-policy.ts";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 import { pathExists } from "../path-exists.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 
@@ -114,18 +114,10 @@ export async function discoverJdkHome(
 }
 
 let _cachedEnv: { value: NodeJS.ProcessEnv | undefined } | undefined;
-let cacheGeneration = 0;
 
 const javaAvailabilityLatch = createAvailabilityLatch();
 
 let inFlightJavaProbe: Promise<boolean | undefined> | null = null;
-
-export function _resetJvmRuntimeCacheForTests(): void {
-  _cachedEnv = undefined;
-  cacheGeneration += 1;
-  javaAvailabilityLatch.reset();
-  inFlightJavaProbe = null;
-}
 
 function probeJavaOnPath(): Promise<boolean | undefined> {
   const memo = javaAvailabilityLatch.read();
@@ -202,31 +194,27 @@ async function runJavaProbe(): Promise<boolean | undefined> {
   return outcome === "transient" ? undefined : false;
 }
 
-function cacheJavaRuntimeEnv(
-  generation: number,
-  value: NodeJS.ProcessEnv | undefined,
-): NodeJS.ProcessEnv | undefined {
-  if (generation === cacheGeneration) _cachedEnv = { value };
+function cacheJavaRuntimeEnv(value: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv | undefined {
+  _cachedEnv = { value };
   return value;
 }
 
 export async function resolveJavaRuntimeEnv(): Promise<NodeJS.ProcessEnv | undefined> {
   if (_cachedEnv) return _cachedEnv.value;
-  const generation = cacheGeneration;
 
   const javaOnPath = await probeJavaOnPath();
-  if (javaOnPath === true) return cacheJavaRuntimeEnv(generation, undefined);
+  if (javaOnPath === true) return cacheJavaRuntimeEnv(undefined);
 
   const home = await discoverJdkHome();
   if (home) {
     const binDir = path.join(home, "bin");
     const currentPath = process.env.PATH ?? process.env.Path ?? "";
-    return cacheJavaRuntimeEnv(generation, {
+    return cacheJavaRuntimeEnv({
       JAVA_HOME: home,
       PATH: binDir + path.delimiter + currentPath,
     });
   }
 
-  if (javaOnPath === false) return cacheJavaRuntimeEnv(generation, undefined);
+  if (javaOnPath === false) return cacheJavaRuntimeEnv(undefined);
   return undefined;
 }

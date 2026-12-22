@@ -47,21 +47,8 @@ let seqCounter = 0;
 
 const reportedDirtyPaths = new Set<string>();
 
-export function wireDiagnosticsBusEmitter(emitFn: BusEmitFn | undefined): void {
-  liveEmitter.wire(emitFn);
-}
-
 export function wireDiagnosticsBusEmitterGetter(getter: BusEmitGetter | undefined): void {
   liveEmitter.wireGetter(getter);
-}
-
-export function _resetDiagnosticsPublishForTests(): void {
-  liveEmitter.reset();
-  hasLoggedFailure = false;
-  hasLoggedUnwired = false;
-  hasLoggedDisabled = false;
-  seqCounter = 0;
-  reportedDirtyPaths.clear();
 }
 
 export interface PublishDiagnosticsFileInput {

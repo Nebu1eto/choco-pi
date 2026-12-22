@@ -50,12 +50,6 @@ export function isRecentTouchesEnabled(): boolean {
   return _enabledCache;
 }
 
-export function _resetRecentTouchesForTests(): void {
-  _enabledCache = undefined;
-  _lastSeenMtimeMs = undefined;
-  _lastConsumedCursor.clear();
-}
-
 async function readRecentTouchesAsync(cwd: string): Promise<RecentTouchesFile> {
   try {
     const raw = await fs.promises.readFile(await recentTouchesPath(cwd), "utf-8");

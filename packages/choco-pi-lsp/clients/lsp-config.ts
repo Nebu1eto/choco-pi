@@ -95,10 +95,6 @@ function warnInvalidGlobalConfigOnce(configPath: string, reason: string): void {
   notifyUserDegradation(`choco-pi-lsp: ${message}`);
 }
 
-export function resetGlobalConfigWarnCache(): void {
-  warnedInvalidGlobalConfigs.clear();
-}
-
 const runtimeFlagOverrides = new Map<string, boolean | string>();
 
 export function setRuntimeLensFlagOverride(
@@ -107,10 +103,6 @@ export function setRuntimeLensFlagOverride(
 ): void {
   if (value === undefined) runtimeFlagOverrides.delete(name);
   else runtimeFlagOverrides.set(name, value);
-}
-
-export function getRuntimeLensFlagOverride(name: string): boolean | string | undefined {
-  return runtimeFlagOverrides.get(name);
 }
 
 function configDocumentFromText(text: string): Record<string, LspDictionaryValue> {
@@ -353,10 +345,6 @@ export async function loadGlobalIgnorePatterns(
   } catch {
     return [];
   }
-}
-
-export async function getGlobalWidgetDefaultVisible(configPath?: string): Promise<boolean> {
-  return (await readPiLensGlobalConfigAsync(configPath))?.widget?.visible !== false;
 }
 
 export async function getGlobalActionableWarningMaxFixesAsync(

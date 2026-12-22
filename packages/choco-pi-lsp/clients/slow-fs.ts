@@ -106,11 +106,6 @@ export async function isSlowFsAsync(cwd: string): Promise<boolean> {
   return (await getSlowFsVerdictAsync(cwd)).slow;
 }
 
-export function _resetSlowFsForTests(): void {
-  slowFsVerdictCache.clear();
-  inFlightSlowFsProbes.clear();
-}
-
 export const SLOW_FS_REDUCED_MAX_FILES = 500;
 
 export function slowFsDegradationNotice(): string {

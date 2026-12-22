@@ -5,10 +5,6 @@ export const DEFAULT_PROJECT_SCALE_BASE = 2_000;
 
 const _envBase = lazyEnvNumber("CHOCO_PI_LSP_MAX_PROJECT_FILES", DEFAULT_PROJECT_SCALE_BASE);
 
-export function _resetProjectScaleBaseForTests(): void {
-  _envBase._resetForTests();
-}
-
 export function getProjectScaleBase(cwd?: string): number {
   if (cwd) {
     const config = loadPiLensProjectConfig(cwd);
@@ -63,10 +59,6 @@ export function getReviewGraphMaxFilesDerived(cwd?: string): number {
 
 export function getStartupScanMaxSourceFilesDerived(cwd?: string): number {
   return deriveBudget(PROJECT_SCALE_RATIOS.startupScan, cwd);
-}
-
-export function getJscpdMaxEntriesDerived(cwd?: string): number {
-  return deriveBudget(PROJECT_SCALE_RATIOS.jscpd, cwd);
 }
 
 export function getWordIndexMaxFilesDerived(cwd?: string): number {

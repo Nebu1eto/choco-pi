@@ -11,7 +11,7 @@ import { getProjectDataDirAsync } from "../../file-utils.ts";
 import { pathExists } from "../../path-exists.ts";
 import { resolveGitIdentityAsync, type GitIdentity } from "../git-identity.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
-import { rebuildIndexes } from "./graph-state.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import { gunzipAsync } from "./gzip-async.ts";
 import { REVIEW_GRAPH_VERSION } from "./workspace-cache.ts";
 

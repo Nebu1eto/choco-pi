@@ -1,6 +1,6 @@
 import * as asyncHooks from "node:async_hooks";
 import * as path from "node:path";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { createNdjsonLogger, type NdjsonLogger } from "./ndjson-logger.ts";
 
@@ -30,10 +30,6 @@ function trimStack(raw: string | undefined): string {
 }
 
 let trackedEvictedCount = 0;
-
-export function _evictedCountForTest(): number {
-  return trackedEvictedCount;
-}
 
 function recordTrackedInit(map: Map<number, TrackedResource>, asyncId: number, type: string): void {
   if (!TRACKED_TYPE_RE.test(type)) return;
@@ -79,18 +75,6 @@ const writer: NdjsonLogger | null = DEBUG_HANDLES_ENABLED
       maxBytes: getMaxLogSizeMB() * 1024 * 1024,
     })
   : null;
-
-export function isDebugHandlesEnabled(): boolean {
-  return DEBUG_HANDLES_ENABLED;
-}
-
-export function getDebugHandlesLogPath(): string {
-  return DEBUG_HANDLES_LOG_FILE;
-}
-
-export function flushDebugHandlesLog(): Promise<void> {
-  return writer ? writer.flush() : Promise.resolve();
-}
 
 function safeGetActiveResourcesInfo(): string[] {
   try {
@@ -148,17 +132,4 @@ export function dumpActiveHandles(label: string): void {
     entry.evictedCount = trackedEvictedCount;
   }
   writer.log(entry);
-}
-
-export function _trackedResourceCountForTest(): number {
-  return trackedResources?.size ?? 0;
-}
-
-export function _isTrackedForTest(asyncId: number): boolean {
-  return trackedResources?.has(asyncId) ?? false;
-}
-
-export function _simulateTrackedInitForTest(asyncId: number, type: string): void {
-  if (!trackedResources) return;
-  recordTrackedInit(trackedResources, asyncId, type);
 }

@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
 const AW_LOG_DIR = getGlobalPiLensDir();
@@ -37,12 +37,4 @@ export function logActionableWarningsEvent(entry: ActionableWarningsLogEntry): v
     return;
   }
   writer.log({ ts: new Date().toISOString(), ...entry });
-}
-
-export function getActionableWarningsLogPath(): string {
-  return AW_LOG_FILE;
-}
-
-export function flushActionableWarningsLog(): Promise<void> {
-  return writer.flush();
 }

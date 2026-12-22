@@ -1,11 +1,5 @@
-import type { RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeFunction, isRuntimeNumber } from "./runtime-values.ts";
+import { type RuntimeValue, isRuntimeFunction, isRuntimeNumber } from "./runtime-values.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
-
-export type ToolUpdate = (update: {
-  content: Array<{ type: "text"; text: string }>;
-  details?: unknown;
-}) => void;
 
 export function scanningSummaryLine(details: RuntimeValue, text: string): string | null {
   if (readObjectProperty(details, "phase") !== "scanning") return null;

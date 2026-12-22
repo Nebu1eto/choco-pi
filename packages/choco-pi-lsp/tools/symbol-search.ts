@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { arr, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
 import { symbolSearch, type SymbolSearchResult } from "../clients/lsp-engine.ts";
-import { baseName, compactRenderResult } from "./render-compact.ts";
+import { compactRenderResult } from "./render-compact.ts";
 import { stringifySnakeCase } from "./output-keys.ts";
 
 function suggestedNext(relPath: string) {
@@ -194,5 +194,3 @@ export function createSymbolSearchTool(getProjectRoot: () => string) {
     },
   };
 }
-
-export { baseName };

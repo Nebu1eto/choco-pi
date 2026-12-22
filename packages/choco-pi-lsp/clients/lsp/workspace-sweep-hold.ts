@@ -77,12 +77,6 @@ export function clearWorkspaceSweepHoldForSessionStart(): void {
   flushIdleWaitersIfEmpty();
 }
 
-export function _resetWorkspaceSweepHoldForTests(): void {
-  holds = new Map();
-  idleWaiters = [];
-  nextHoldId = 1;
-}
-
 export function getFullScanWallClockMs(): number {
   const raw = Number(process.env.CHOCO_PI_LSP_LENS_DIAGNOSTICS_FULL_TIMEOUT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : 300_000;

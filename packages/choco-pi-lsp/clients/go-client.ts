@@ -5,17 +5,6 @@ import {
   createToolchainAvailability,
 } from "./dispatch/runners/utils/toolchain-availability.ts";
 
-export interface GoDiagnostic {
-  line: number;
-  column: number;
-  endLine: number;
-  endColumn: number;
-  severity: "error" | "warning" | "info";
-  message: string;
-  rule?: string;
-  file: string;
-}
-
 const GO_WINDOWS_PATHS = ["C:\\Program Files\\Go\\bin\\go.exe", "C:\\Go\\bin\\go.exe", "go.exe"];
 
 const PROBE_TIMEOUT_MS = 3_000;

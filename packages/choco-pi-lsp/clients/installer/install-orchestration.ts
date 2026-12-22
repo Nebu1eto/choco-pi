@@ -56,7 +56,7 @@ async function installNpmAndStamp(
 ): Promise<string | undefined> {
   const npmPath = await installNpmTool(packageName, binaryName);
   if (npmPath !== undefined) {
-    await import("./managed-tool-refresh.ts")
+    await import("./refresh-stamp.ts")
       .then((m) => m.stampManagedToolInstalled(toolId, packageName))
       .catch(() => {});
   }
@@ -421,26 +421,6 @@ function buildToolEnvironment(): NodeJS.ProcessEnv {
   }
 
   return env;
-}
-
-export async function checkAllTools(): Promise<
-  Array<{ id: string; name: string; installed: boolean; path?: string }>
-> {
-  const results = [];
-  for (const tool of TOOLS) {
-    const path = await getToolPath(tool.id);
-    results.push({
-      id: tool.id,
-      name: tool.name,
-      installed: path !== undefined,
-      path,
-    });
-  }
-  return results;
-}
-
-export function isKnownToolId(toolId: string): boolean {
-  return TOOLS.some((tool) => tool.id === toolId);
 }
 
 export function getToolInstallStrategy(

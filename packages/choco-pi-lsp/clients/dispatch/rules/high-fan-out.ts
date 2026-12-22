@@ -3,15 +3,6 @@ import type { Diagnostic } from "../types.ts";
 import { isTestFrameworkNoiseCall, isTestSuiteOrganizer } from "./framework-call-noise.ts";
 
 export const DEFAULT_HIGH_FAN_OUT_THRESHOLD = 20;
-let fanOutThreshold = DEFAULT_HIGH_FAN_OUT_THRESHOLD;
-
-export function setHighFanOutThreshold(n: number): void {
-  if (Number.isFinite(n) && n > 0) fanOutThreshold = n;
-}
-
-export function resetHighFanOutThreshold(): void {
-  fanOutThreshold = DEFAULT_HIGH_FAN_OUT_THRESHOLD;
-}
 
 export const highFanOutRule: FactRule = {
   id: "high-fan-out",
@@ -24,7 +15,7 @@ export const highFanOutRule: FactRule = {
 
     const diagnostics: Diagnostic[] = [];
     const configuredFanOutThreshold = ctx.projectConfig?.rules["high-fan-out"]?.threshold;
-    const activeFanOutThreshold = configuredFanOutThreshold ?? fanOutThreshold;
+    const activeFanOutThreshold = configuredFanOutThreshold ?? DEFAULT_HIGH_FAN_OUT_THRESHOLD;
 
     for (const f of fns) {
       if (isTestSuiteOrganizer(f.outgoingCalls)) continue;

@@ -7,12 +7,9 @@ import type { LSPService } from "./index.ts";
 
 import {
   classifyCascadeWaitTier as classifySharedCascadeWaitTier,
-  classifyServerWaitTier,
   resolvePrimaryServerForWaitPolicy,
   type CascadeWaitTier as SharedCascadeWaitTier,
 } from "./wait-policy/classification.ts";
-
-export { classifyServerWaitTier };
 
 export type CascadeWaitTier = SharedCascadeWaitTier | "collect-later";
 
@@ -40,10 +37,6 @@ export function isTierAwareCascadeEnabled(): boolean {
   return _enabledCache;
 }
 
-export function _resetTierAwareCascadeEnabledForTests(): void {
-  _enabledCache = undefined;
-}
-
 interface OutstandingTouch {
   filePath: string;
   serverId: string;
@@ -54,14 +47,6 @@ const _outstandingTouches = new Map<string, OutstandingTouch>();
 
 export function recordOutstandingCascadeTouch(entry: OutstandingTouch): void {
   _outstandingTouches.set(normalizeFilePath(entry.filePath), entry);
-}
-
-export function _resetOutstandingCascadeTouchesForTests(): void {
-  _outstandingTouches.clear();
-}
-
-export function _getOutstandingCascadeTouchesForTests(): OutstandingTouch[] {
-  return [..._outstandingTouches.values()];
 }
 
 export interface ReconcileOutcome {
@@ -224,8 +209,4 @@ export function registerCascadeTierReconcileTask(
       },
     });
   });
-}
-
-export function _resetCascadeTierReconcileRegistrationForTests(): void {
-  _reconcileTaskRegistered = false;
 }

@@ -20,11 +20,7 @@ import {
 import { resolveHostToolPathVariantsAsync } from "./path-utils.ts";
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
-export {
-  PREFLIGHT_AVAILABLE_CHANNEL,
-  PREFLIGHT_REQUEST_CHANNEL,
-  type PreflightEventBus,
-} from "./code-mode-broker.ts";
+export { PREFLIGHT_AVAILABLE_CHANNEL, PREFLIGHT_REQUEST_CHANNEL } from "./code-mode-broker.ts";
 
 /** Enforcement level for the semantic-first code exploration gate. */
 export type CodeExplorationGateMode = "off" | "warn" | "block";

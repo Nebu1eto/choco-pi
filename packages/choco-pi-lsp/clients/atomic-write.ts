@@ -1,7 +1,5 @@
-import * as fs from "node:fs";
-export { STAGE_TMP_PATTERN, stageOwnerPidFromName, stagePathFor } from "./atomic-write-staging.ts";
 import { stagePathFor } from "./atomic-write-staging.ts";
-
+import * as fs from "node:fs";
 export interface WriteFileAtomicOptions {
   bestEffort?: boolean;
   mode?: number;

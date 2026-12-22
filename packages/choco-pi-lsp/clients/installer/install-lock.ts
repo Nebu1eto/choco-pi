@@ -4,7 +4,7 @@ import { unlinkSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 
 export const _installerRequire = createRequire(import.meta.url);
 

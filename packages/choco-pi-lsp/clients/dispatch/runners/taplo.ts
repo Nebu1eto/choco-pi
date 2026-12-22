@@ -3,15 +3,15 @@ import { arr, obj, opt, str, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { findLocalBinUpwardsAsync } from "../../package-manager.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 import {
   createAvailabilityChecker,
   lspPrimaryCoversFile,
   resolveToolCommandWithInstallFallback,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
-import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 
 const taplo = createAvailabilityChecker("taplo", ".exe");
 
@@ -71,8 +71,7 @@ const taploRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("taplo")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "taplo")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

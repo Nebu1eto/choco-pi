@@ -1,4 +1,4 @@
-import type { WordIndex } from "./word-index.ts";
+import type { WordIndex } from "./word-index-codec.ts";
 import { getSharedTreeSitterClient } from "./tree-sitter-shared.ts";
 import { getReviewGraphWorkspaceCacheSnapshot } from "./review-graph/builder.ts";
 import { getDispatchCascadeCacheStats } from "./dispatch/integration.ts";

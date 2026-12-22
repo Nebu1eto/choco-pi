@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
@@ -52,12 +52,4 @@ export function logWordIndex(entry: WordIndexLogEntry): void {
     return;
   }
   writer.log({ ts: new Date().toISOString(), ...entry });
-}
-
-export function getWordIndexLogPath(): string {
-  return WORD_INDEX_LOG_FILE;
-}
-
-export function flushWordIndexLog(): Promise<void> {
-  return writer.flush();
 }

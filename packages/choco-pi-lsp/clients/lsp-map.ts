@@ -1148,8 +1148,6 @@ function resolveMaxNodes(): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_MAX_MAP_NODES;
 }
 
-export { parseUntrackedIgnoredOutput } from "./git-tracked-ignore.ts";
-
 function toDisplayPath(p: string, projectRoot: string): string {
   return toProjectRelativePath(p, projectRoot);
 }

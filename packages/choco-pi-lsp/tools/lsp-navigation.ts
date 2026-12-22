@@ -763,6 +763,7 @@ const LSP_NAVIGATION_DESCRIPTION =
   "Line and character are 1-based (as shown in editors). For position-based operations, prefer passing symbol when you know the line but not the exact character; character can be omitted or -1 and choco-pi-lsp will resolve the symbol column. Use symbol#N for repeated symbols on the same line (1-based occurrence).";
 
 interface NavigationRenderDetails {
+  failureKind?: string;
   operation?: string;
   resultCount?: number;
   supported?: boolean;

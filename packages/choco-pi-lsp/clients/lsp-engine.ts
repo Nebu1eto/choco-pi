@@ -2,21 +2,11 @@ import { assignOptionalProperties } from "./optional-properties.ts";
 import { isFiniteNumber } from "./runtime-guards.ts";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
-import { getDiagnosticTracker } from "./diagnostic-tracker.ts";
-import { type DispatchLatencyReport, getLatencyReports } from "./dispatch/integration.ts";
-import {
-  getResourceFootprint as getResourceFootprintSnapshot,
-  type ResourceFootprint,
-} from "./instance-registry.ts";
-import { initLSPConfig } from "./lsp/config.ts";
-import { getLSPService } from "./lsp/index.ts";
 import { acquireWarmWordIndexAsync } from "./mcp/analyze.ts";
 import { normalizeMapKey } from "./path-utils.ts";
-import { scanProjectDiagnostics } from "./project-diagnostics/scanner.ts";
 import type { ProjectDiagnosticsSnapshot } from "./project-diagnostics/types.ts";
 import { loadProjectSnapshotWithoutWordIndexAsync } from "./project-snapshot.ts";
 import type { ReviewGraph } from "./review-graph/types.ts";
-import { getTreeSitterRuntimeStatus, type TreeSitterRuntimeStatus } from "./tree-sitter-shared.ts";
 import {
   centralityFromReverseDeps,
   getWordIndexBuildStatus,
@@ -25,86 +15,7 @@ import {
   triggerBackgroundWordIndexBuild,
 } from "./word-index.ts";
 
-export { type AnalyzeFileOptions, analyzeFile, type McpAnalyzeResult } from "./mcp/analyze.ts";
-export { createMcpHost } from "./mcp/host-shim.ts";
-export {
-  createWarmIpcLineReader,
-  createWarmIpcRequestQueue,
-  ipcPathForCwd,
-  readTurnEndStatus,
-  requestWarmAnalyze,
-  type TurnEndStatus,
-  WARM_TURN_END_SCHEMA_VERSION,
-  type WarmAnalyzeRequest,
-  type WarmTurnEndRequest,
-  type WarmTurnEndResponse,
-} from "./mcp/ipc.ts";
-export {
-  analyzeFileFresh,
-  canRebuildPiLens,
-  REBUILD_UNAVAILABLE_MESSAGE,
-  resolveRebuildScript,
-  runRebuild,
-  type ScanDiagnostic,
-  summarizeScan,
-} from "./mcp/review.ts";
-export {
-  acknowledgeTurnEnd,
-  runSessionStart,
-  runTurnEnd,
-  runTurnEndForIpc,
-  type SessionStartOutcome,
-  type TurnEndDelivery,
-  type TurnEndOutcome,
-} from "./mcp/session.ts";
-export {
-  type ModuleReport,
-  type ModuleReportOptions,
-  type ModuleSymbolEntry,
-  moduleReport,
-  type ReadEnclosingOptions,
-  type ReadEnclosingResult,
-  type ReadSymbolResult,
-  type RecommendedRead,
-  readEnclosing,
-  readSymbol,
-  renderCompactModuleReport,
-} from "./module-report.ts";
-export {
-  type ProjectReport,
-  type ProjectReportOptions,
-  projectReport,
-  renderCompactProjectReport,
-} from "./project-report.ts";
-export {
-  createDefaultHostPorts,
-  type HostLogSink,
-  type HostPorts,
-  type HostPortsOverrides,
-} from "./host-ports.ts";
-
-export function recentLatency(limit = 5, fileFilter?: string): DispatchLatencyReport[] {
-  let reports = getLatencyReports();
-  if (fileFilter) {
-    const needle = fileFilter.replace(/\\/g, "/");
-    reports = reports.filter((report) => report.filePath.replace(/\\/g, "/").endsWith(needle));
-  }
-  return reports.slice(-limit).reverse();
-}
-
-export function projectScan(
-  cwd: string,
-  maxFiles?: number,
-  includeGenerated?: boolean,
-): Promise<ProjectDiagnosticsSnapshot> {
-  return scanProjectDiagnostics({
-    cwd,
-    tier: "cheap",
-    maxFiles,
-    includeGenerated,
-  });
-}
-
+export { type ProjectReport, projectReport, renderCompactProjectReport } from "./project-report.ts";
 export function scanTruncationNotice(
   snapshot: Pick<ProjectDiagnosticsSnapshot, "scanTruncated" | "filesScanned" | "treeSitterStatus">,
 ): string | undefined {
@@ -138,57 +49,6 @@ export function generatedSkipNotice(
     "pass include_generated: true to diagnostics_report " +
     "to scan without this filter if you suspect a false skip."
   );
-}
-
-export function treeSitterRuntimeStatus(): TreeSitterRuntimeStatus {
-  return getTreeSitterRuntimeStatus();
-}
-
-export interface LspStatus {
-  aliveClients: number;
-  servers: Array<{
-    serverId: string;
-    root: string;
-    connected: boolean;
-    pullFailureHistory: Array<{
-      timestamp: number;
-      method: string;
-      code?: number | string;
-      message: string;
-    }>;
-  }>;
-  brokenServers: ReturnType<ReturnType<typeof getLSPService>["getBrokenStatus"]>;
-}
-
-export function lspStatus(): LspStatus {
-  const lsp = getLSPService();
-  return {
-    aliveClients: lsp.getAliveClientCount(),
-    servers: lsp.getStatus(),
-    brokenServers: lsp.getBrokenStatus(),
-  };
-}
-
-export function renderLspBrokenStatusLines(brokenServers: LspStatus["brokenServers"]): string[] {
-  return brokenServers.map((server) =>
-    server.permanentlyBroken
-      ? `  ✗ ${server.serverId} — disabled after ${server.failures} failures (${server.root})`
-      : `  ✗ ${server.serverId} — cooling down after ${server.failures} failure(s) until ${new Date(server.cooldownUntil).toISOString()} (${server.root})`,
-  );
-}
-
-export function diagnosticStats(): ReturnType<ReturnType<typeof getDiagnosticTracker>["getStats"]> {
-  return getDiagnosticTracker().getStats();
-}
-
-export function ensureLspConfig(cwd: string): Promise<void> {
-  return initLSPConfig(cwd);
-}
-
-export type { ResourceFootprint } from "./instance-registry.ts";
-
-export function resourceFootprint(): Promise<ResourceFootprint> {
-  return getResourceFootprintSnapshot();
 }
 
 export interface SymbolSearchHit {

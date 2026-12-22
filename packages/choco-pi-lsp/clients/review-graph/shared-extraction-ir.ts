@@ -43,8 +43,6 @@ export function reviewGraphIrContentHash(content: string): string {
 const MAX_ROOTS = 8;
 const MAX_FILES_PER_ROOT = 20_000;
 const roots = new Map<string, Map<string, ReviewGraphFileIr>>();
-let accepted = 0;
-let rejected = 0;
 
 function rootKey(cwd: string): string {
   return normalizeMapKey(cwd);
@@ -83,24 +81,13 @@ export function getFreshReviewGraphFileIr(
   const entry = files?.get(fileKey);
   if (!entry) return undefined;
   if (entry.contentHash !== contentHash) {
-    rejected++;
     return undefined;
   }
   files?.delete(fileKey);
-  accepted++;
   return entry;
 }
 
 export function clearReviewGraphFileIr(cwd?: string): void {
   if (cwd === undefined) roots.clear();
   else roots.delete(rootKey(cwd));
-}
-
-export function getReviewGraphIrStats() {
-  return { accepted, rejected };
-}
-
-export function resetReviewGraphIrStats(): void {
-  accepted = 0;
-  rejected = 0;
 }

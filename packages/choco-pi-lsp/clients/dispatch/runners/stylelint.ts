@@ -2,12 +2,14 @@ import * as path from "node:path";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync, hasStylelintConfigAsync } from "../../tool-policy.ts";
+import { hasStylelintConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { lintResult } from "./utils/lint-result.ts";
 import {
   createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
+  resolveCheckedToolCommand,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
 
 const stylelint = createAvailabilityChecker("stylelint", ".cmd");
@@ -105,8 +107,7 @@ const stylelintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("stylelint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "stylelint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
     const fileDir = path.dirname(path.resolve(cwd, ctx.filePath));
@@ -116,12 +117,7 @@ const stylelintRunner: RunnerDefinition = {
       ctx.log("stylelint: no config detected, running with default rules");
     }
 
-    let cmd: string | null = null;
-    if (await stylelint.isAvailableAsync(cwd)) {
-      cmd = stylelint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "stylelint");
-    }
+    const cmd = await resolveCheckedToolCommand(stylelint, "stylelint", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
@@ -132,16 +128,7 @@ const stylelintRunner: RunnerDefinition = {
 
     const raw = result.stdout ?? "";
     const diagnostics = parseStylelintJson(raw, ctx.filePath);
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

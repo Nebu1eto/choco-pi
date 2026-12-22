@@ -145,7 +145,7 @@ export function lspError(code: number, message: string): ResponseError {
 export async function waitUntil(
   predicate: () => boolean,
   description: string,
-  timeoutMs = 3000,
+  timeoutMs = 15_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {

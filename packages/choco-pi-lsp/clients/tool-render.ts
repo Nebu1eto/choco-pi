@@ -46,12 +46,16 @@ function captureComponentText(component: Component): string {
   }
 }
 
-export function wrapToolForCompactLine<T extends ToolDefinition<any, any>>(tool: T): T {
+export function wrapToolForCompactLine<
+  TParams extends ToolDefinition["parameters"],
+  TDetails,
+  TState,
+>(tool: ToolDefinition<TParams, TDetails, TState>): ToolDefinition<TParams, TDetails, TState> {
   const originalRenderResult = tool.renderResult;
   if (!originalRenderResult) return tool;
   const originalRenderCall = tool.renderCall;
 
-  const renderCall: ToolDefinition<any, any>["renderCall"] = (args, theme, context) => {
+  const renderCall: typeof tool.renderCall = (args, theme, context) => {
     if (!context.expanded && !context.isPartial) {
       return EMPTY_COMPONENT;
     }
@@ -63,12 +67,7 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any>>(tool:
     };
   };
 
-  const renderResult: ToolDefinition<any, any>["renderResult"] = (
-    result,
-    options,
-    theme,
-    context,
-  ) => {
+  const renderResult: typeof tool.renderResult = (result, options, theme, context) => {
     if (options.expanded) {
       return originalRenderResult(result, options, theme, context);
     }
@@ -99,10 +98,4 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any>>(tool:
   };
 
   return { ...tool, renderCall, renderResult };
-}
-
-export function wrapToolsForCompactLine<T extends ToolDefinition<any, any>>(
-  tools: readonly T[],
-): T[] {
-  return tools.map((tool) => wrapToolForCompactLine(tool));
 }

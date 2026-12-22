@@ -2,11 +2,15 @@ import * as path from "node:path";
 import { arr, bool, compile, map, nullable, obj, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync, hasPhpstanConfigAsync } from "../../tool-policy.ts";
+import { hasPhpstanConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { createAvailabilityChecker, resolveVendorToolCommand } from "./utils/runner-helpers.ts";
 import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
+import {
+  createAvailabilityChecker,
+  resolveVendorToolCommand,
+  isExcludedByLinterPolicy,
+} from "./utils/runner-helpers.ts";
 
 const phpstan = createAvailabilityChecker("phpstan", ".phar");
 
@@ -71,8 +75,7 @@ const phpstanRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("phpstan")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "phpstan")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

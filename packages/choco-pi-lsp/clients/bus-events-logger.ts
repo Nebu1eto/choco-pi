@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -70,10 +70,6 @@ export function logBusEvent(entry: Omit<BusEventLogEntry, "ts">): void {
   writer.log({ ts: new Date().toISOString(), ...entry });
 }
 
-export function getBusEventRollupCounts(): Record<string, Record<BusEventRollupOutcome, number>> {
-  return Object.fromEntries(eventRollupCounts);
-}
-
 export function resetBusEventRollupCounts(): void {
   eventRollupCounts.clear();
 }
@@ -89,12 +85,4 @@ export function emitBusEventRollupAtSessionEnd(cwd: string): void {
     });
   }
   resetBusEventRollupCounts();
-}
-
-export function getBusEventsLogPath(): string {
-  return BUS_EVENTS_LOG_FILE;
-}
-
-export function flushBusEventsLog(): Promise<void> {
-  return writer.flush();
 }

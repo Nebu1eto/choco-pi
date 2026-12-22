@@ -130,12 +130,6 @@ export async function getAstGrepRuleSourcesAsync(
   return sources;
 }
 
-export async function shippedRuleDirsInPrecedenceOrder(
-  projectRoot = process.cwd(),
-): Promise<string[]> {
-  return (await getAstGrepRuleSourcesAsync(projectRoot)).map((source) => source.dir);
-}
-
 function isYamlFileEntry(entry: Dirent): boolean {
   return entry.isFile() && /\.ya?ml$/i.test(entry.name);
 }

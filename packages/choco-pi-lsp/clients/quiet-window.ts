@@ -1,13 +1,8 @@
+import { isQuietWindowEnabled, quietWindowWaitMs } from "./quiet-window-config.ts";
 import { type HeartbeatPatch, readInstanceRegistry, updateHeartbeat } from "./instance-registry.ts";
 import { logLatency } from "./latency-logger.ts";
 import { sampleProcesses } from "./resource-sampler.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
-import {
-  _resetQuietWindowEnabledForTests,
-  isQuietWindowEnabled,
-  quietWindowWaitMs,
-} from "./quiet-window-config.ts";
-
 export interface QuietWindowTaskResult {
   name: string;
   durationMs: number;
@@ -26,12 +21,6 @@ const _tasks: RegisteredTask[] = [];
 export function registerQuietWindowTask(name: string, fn: QuietWindowTask): void {
   _tasks.push({ name, fn });
 }
-
-export function _resetQuietWindowTasksForTests(): void {
-  _tasks.length = 0;
-}
-
-export { isQuietWindowEnabled, quietWindowWaitMs, _resetQuietWindowEnabledForTests };
 
 let _inProgress = false;
 
@@ -154,8 +143,4 @@ async function buildHeartbeatResourcePatch(): Promise<HeartbeatPatch> {
   } catch {
     return {};
   }
-}
-
-export function _resetBuiltinQuietWindowRegistrationForTests(): void {
-  _builtinsRegistered = false;
 }

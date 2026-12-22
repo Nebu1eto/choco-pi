@@ -1,20 +1,20 @@
+import { type LSPCapabilitySnapshot } from "./wait-policy/index.ts";
+import type {
+  SpawnedServer,
+  LSPTouchFileOptions,
+  LSPDiagnosticsHealth,
+  LSPDiagnosticsMode,
+  LSPRenameFileResult,
+  LSPWorkspaceDiagnosticResult,
+} from "./service-types.ts";
 import path from "node:path";
 import { clearWorkspaceSweepHoldForSessionStart } from "./workspace-sweep-hold.ts";
 import type { LSPPullFailure, LSPShutdownOptions } from "./client.ts";
 import { type LspMutationContext } from "../lsp-mutation.ts";
 import { type DiagnosticBinding, type TouchFileResult } from "./diagnostic-binding.ts";
 import { resetClassicTsRepairGuard } from "./server.ts";
-import { type LSPCapabilitySnapshot } from "./wait-policy/index.ts";
 import { createLSPServiceInternals, type LSPServiceInternals } from "./service-internals.ts";
 import { getMaxWorkspaceDiagnosticFiles } from "./service-tunables.ts";
-import type {
-  LSPDiagnosticsHealth,
-  LSPDiagnosticsMode,
-  LSPRenameFileResult,
-  LSPTouchFileOptions,
-  LSPWorkspaceDiagnosticResult,
-  SpawnedServer,
-} from "./service-types.ts";
 import { collectWorkspaceDiagnosticFiles } from "./service-workspace-files.ts";
 import * as clients from "./service-clients.ts";
 import * as documents from "./service-documents.ts";
@@ -25,24 +25,9 @@ import * as renaming from "./service-rename.ts";
 import * as warmup from "./service-warmup.ts";
 import * as workspace from "./service-workspace.ts";
 import * as lifecycle from "./service-lifecycle.ts";
-export type { LSPCapabilitySnapshot } from "./wait-policy/index.ts";
 export { mergeInitializationOptions } from "./initialization-options.ts";
-export type { LspInitializationOptions, LspInitializationValue } from "./initialization-options.ts";
 export { getLspClientCeiling, getTypeScriptIdleEvictMs } from "./service-tunables.ts";
-export type {
-  LSPDiagnosticsHealth,
-  LSPDiagnosticsMode,
-  LSPRenameFileResult,
-  LSPState,
-  LSPTouchClientScope,
-  LSPTouchFileOptions,
-  LSPWorkspaceDiagnosticResult,
-  LSPWorkspaceUnconfirmedReason,
-  RenameNotifyDisposition,
-  RenameNotifyFailure,
-  SpawnedServer,
-  SweepIndexGate,
-} from "./service-types.ts";
+export type { LSPWorkspaceUnconfirmedReason } from "./service-types.ts";
 export {
   createSweepIndexGate,
   groupFilesByPrimaryServer,

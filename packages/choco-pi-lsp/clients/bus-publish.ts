@@ -35,20 +35,8 @@ let hasLoggedFailure = false;
 let hasLoggedUnwired = false;
 let hasLoggedDisabled = false;
 
-export function wireBusEmitter(emitFn: BusEmitFn | undefined): void {
-  liveEmitter.wire(emitFn);
-}
-
 export function wireBusEmitterGetter(getter: BusEmitGetter | undefined): void {
   liveEmitter.wireGetter(getter);
-}
-
-export function _resetForTests(): void {
-  liveEmitter.reset();
-  hasLoggedFailure = false;
-  hasLoggedUnwired = false;
-  hasLoggedDisabled = false;
-  _envCache = undefined;
 }
 
 let _envCache: boolean | undefined;

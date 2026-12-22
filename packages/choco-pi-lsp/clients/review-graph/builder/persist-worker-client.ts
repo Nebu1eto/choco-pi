@@ -1,3 +1,21 @@
+import {
+  _pendingPersist,
+  _persistTimers,
+  settleReviewGraphPersistQueue,
+  isPersistExitHookRegistered,
+  registerPersistExitHook,
+  unregisterPersistExitHook,
+  type PendingPersist,
+  _persistGenerations,
+  _workerRequests,
+  _mainThreadWrites,
+  _retiredPersistWorkers,
+  type PendingCheckpointWrite,
+  _checkpointGenerations,
+  _checkpointWorkerRequests,
+  persistedData,
+  persistObservability,
+} from "./persist-queue.ts";
 import { includePropertiesWhen } from "../../optional-properties.ts";
 import * as fs from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
@@ -10,22 +28,17 @@ import {
   buildReverseDependencyIndexFromGraph,
   rankFilesByReverseDependencyCentrality,
 } from "../../reverse-deps.ts";
-import {
-  flushReviewGraphLogSync,
-  logReviewGraph,
-  type ReviewGraphBuildMetadata,
-  type ReviewGraphPersistenceMetadata,
-} from "../../review-graph-logger.ts";
+import { flushReviewGraphLogSync, logReviewGraph } from "../../review-graph-logger.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import type {
   ReviewGraphPersistWorkerRequest,
   ReviewGraphPersistWorkerResult,
 } from "../persist-worker.ts";
 import { reviewGraphBuilderState } from "./state.ts";
-import { rebuildIndexes } from "./graph-state.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import { gzipAsync } from "./gzip-async.ts";
 import { flushReviewGraphPersist } from "./persist-flush.ts";
-import { LEGACY_GRAPH_CACHE_FILENAME, type PersistedGraphData } from "./persist-load.ts";
+import { LEGACY_GRAPH_CACHE_FILENAME } from "./persist-load.ts";
 import { recordPersistFailure } from "./source-files.ts";
 
 const GRAPH_PERSIST_DEBOUNCE_MS_DEFAULT = 1500;
@@ -41,56 +54,9 @@ export function graphPersistMaxElements(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : GRAPH_PERSIST_MAX_ELEMENTS_DEFAULT;
 }
 
-export interface PendingPersist {
-  cacheDir: string;
-  cachePath: string;
-  signature: string;
-  fileSignatures: Map<string, string>;
-  fileHashes?: Map<string, string>;
-  graph: ReviewGraph;
-  gitStamp?: { headCommit: string; worktreeRoot: string };
-  elementCount: number;
-  generation: number;
-  attemptId: number;
-  graphMetadata: ReviewGraphBuildMetadata;
-  persistenceMetadata: ReviewGraphPersistenceMetadata;
-}
-export const _pendingPersist = new Map<string, PendingPersist>();
-export const _persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
-export const _persistGenerations = new Map<string, number>();
-export const _workerRequests = new Map<number, { key: string; pending: PendingPersist }>();
-export const _mainThreadWrites = new Map<number, { key: string; pending: PendingPersist }>();
 const _promotionTails = new Map<string, Promise<void>>();
 const _promotingCheckpointIds = new Set<number>();
-const _retiredPersistWorkers = new WeakSet<Worker>();
 const _loggedUnavailableReasons = new Set<string>();
-
-interface PendingCheckpointWrite {
-  cwd: string;
-  generation: number;
-  checkpointPath: string;
-  stagePath: string;
-  nodes: number;
-  edges: number;
-  processed: number;
-  target: number;
-}
-export const _checkpointGenerations = new Map<string, number>();
-export const _checkpointWorkerRequests = new Map<number, PendingCheckpointWrite>();
-
-export function persistedData(pending: PendingPersist): PersistedGraphData {
-  return {
-    version: pending.graph.version,
-    builtAt: pending.graph.builtAt,
-    signature: pending.signature,
-    fileSignatures: Array.from(pending.fileSignatures.entries()),
-    fileHashes: pending.fileHashes ? Array.from(pending.fileHashes.entries()) : undefined,
-    nodes: Array.from(pending.graph.nodes.entries()),
-    edges: pending.graph.edges,
-    coverage: pending.graph.persistCoverage,
-    gitStamp: pending.gitStamp,
-  };
-}
 
 export function countRetainedSourceFiles(
   graph: ReviewGraph,
@@ -223,16 +189,6 @@ export function capGraphForPersist(
   coverage.persistedFiles = countRetainedSourceFiles(capped, options.sourceFilePaths);
   capped.persistCoverage = coverage;
   return capped;
-}
-
-export function persistObservability(
-  pending: PendingPersist,
-  patch: Partial<ReviewGraphPersistenceMetadata>,
-) {
-  return {
-    graph: pending.graphMetadata,
-    persistence: { ...pending.persistenceMetadata, ...patch },
-  };
 }
 
 function logPersistSuccess(
@@ -708,12 +664,8 @@ async function writePendingWhenWorkerKnown(key: string): Promise<void> {
   }
 }
 
-let _persistExitHookRegistered = false;
 function flushPendingReviewGraphPersistsAtExit(): void {
-  if (_persistExitHookRegistered) {
-    _persistExitHookRegistered = false;
-    process.off("exit", flushPendingReviewGraphPersistsAtExit);
-  }
+  unregisterPersistExitHook();
   const keys = new Set([
     ..._pendingPersist.keys(),
     ...[..._workerRequests.values()].map((request) => request.key),
@@ -731,37 +683,30 @@ export function flushReviewGraphPersistsForExitForTests(): void {
 }
 
 export function ensurePersistExitHook(): void {
-  if (_persistExitHookRegistered) return;
-  _persistExitHookRegistered = true;
-  process.once("exit", flushPendingReviewGraphPersistsAtExit);
-}
-
-export function settleReviewGraphPersistQueue(): void {
-  if (
-    _pendingPersist.size > 0 ||
-    _workerRequests.size > 0 ||
-    _checkpointWorkerRequests.size > 0 ||
-    _mainThreadWrites.size > 0
-  ) {
-    return;
-  }
-  if (_persistExitHookRegistered) {
-    _persistExitHookRegistered = false;
-    process.off("exit", flushPendingReviewGraphPersistsAtExit);
-  }
-  const worker = reviewGraphBuilderState._persistWorker;
-  if (!worker) return;
-  reviewGraphBuilderState._persistWorker = undefined;
-  _retiredPersistWorkers.add(worker);
-  void worker.terminate();
+  registerPersistExitHook(flushPendingReviewGraphPersistsAtExit);
 }
 
 export function getReviewGraphPersistLifetimeForTests() {
   return {
     workerAlive: reviewGraphBuilderState._persistWorker !== undefined,
-    exitHookRegistered: _persistExitHookRegistered,
+    exitHookRegistered: isPersistExitHookRegistered(),
     pendingPersists: _pendingPersist.size,
     inFlightRequests:
       _workerRequests.size + _checkpointWorkerRequests.size + _mainThreadWrites.size,
   };
+}
+
+export async function flushReviewGraphPersistsForTests(): Promise<void> {
+  const writes: Promise<void>[] = [];
+  for (const key of Array.from(_pendingPersist.keys())) {
+    const pending = _pendingPersist.get(key);
+    if (!pending) continue;
+    _pendingPersist.delete(key);
+    const timer = _persistTimers.get(key);
+    if (timer) clearTimeout(timer);
+    _persistTimers.delete(key);
+    writes.push(writePendingOnMainThread(key, pending));
+  }
+  await Promise.all(writes);
+  settleReviewGraphPersistQueue();
 }

@@ -62,7 +62,3 @@ export function getSubagentIdentity(): SubagentIdentity | undefined {
 export function subagentLightModeNotice(): string {
   return "subagent session — skipped background code-quality scans (set CHOCO_PI_LSP_SUBAGENT_FULL=1 to override)";
 }
-
-export function _resetSubagentModeForTests(): void {
-  cachedClassification = undefined;
-}

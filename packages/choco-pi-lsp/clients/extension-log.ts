@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isFunction } from "@choco-pi/shared/runtime-values";
 import { isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { readHostMember } from "./host-member.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
@@ -80,19 +80,6 @@ export function createSubsystemLogger(
   });
 }
 
-export function noopSubsystemLogger(): SubsystemLogger {
-  const noop = () => {};
-  return Object.assign(noop, { error: noop, warn: noop, debug: noop });
-}
-
-export function getExtensionLogPath(): string {
-  return EXTENSION_LOG_FILE;
-}
-
-export function flushExtensionLog(): Promise<void> {
-  return writer.flush();
-}
-
 const CONSOLE_METHODS = ["log", "info", "warn", "error", "debug", "trace", "dir"] as const;
 
 type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
@@ -101,8 +88,6 @@ type RuntimeValue = LspBoundaryValue;
 type ConsoleFn = (...args: RuntimeValue[]) => void;
 
 let consoleGuardInstalled = false;
-const originalConsoleMethods = new Map<ConsoleMethod, ConsoleFn>();
-const installedConsoleMethods = new Map<ConsoleMethod, ConsoleFn>();
 
 let consoleCaptureStorage: AsyncLocalStorage<true> | undefined;
 
@@ -234,7 +219,6 @@ export function installConsoleGuard(): boolean {
   for (const method of CONSOLE_METHODS) {
     const originalFn: LspBoundaryValue = console[method];
     if (!isFunction(originalFn)) continue;
-    originalConsoleMethods.set(method, originalFn);
     const replacement: ConsoleFn = (...args: RuntimeValue[]): void => {
       if (!isConsoleCaptureActive()) {
         originalFn.apply(console, args);
@@ -247,28 +231,7 @@ export function installConsoleGuard(): boolean {
         metadata: { method },
       });
     };
-    installedConsoleMethods.set(method, replacement);
     console[method] = replacement;
   }
   return true;
-}
-
-export function uninstallConsoleGuard(): boolean {
-  if (!consoleGuardInstalled) return false;
-  consoleGuardInstalled = false;
-  for (const [method, original] of originalConsoleMethods) {
-    if (console[method] === installedConsoleMethods.get(method)) {
-      console[method] = original;
-    }
-  }
-  originalConsoleMethods.clear();
-  installedConsoleMethods.clear();
-  return true;
-}
-
-export function _resetConsoleGuardForTests(): void {
-  uninstallConsoleGuard();
-  consoleGuardInstalled = false;
-  consoleCaptureStorage = undefined;
-  moduleLoadWindowOpen = false;
 }

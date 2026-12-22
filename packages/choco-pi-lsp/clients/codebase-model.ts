@@ -1,5 +1,3 @@
-import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
-import { arr, compile, lit, obj, oneOf, str } from "@earendil-works/pi-schema";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
 import { getProjectDataDirAsync } from "./file-utils.ts";
@@ -37,34 +35,6 @@ const MAX_CALLS_PER_SYMBOL = 10;
 const MIN_IN_DEGREE = 0.5;
 
 export const CODEBASE_MODEL_VERSION = 1;
-
-const CodebaseModelSchema = obj(
-  {
-    version: lit(CODEBASE_MODEL_VERSION),
-    reviewGraphVersion: str({ minLength: 1 }),
-    reviewGraphSignature: str({ minLength: 1 }),
-    generatedAt: str(),
-    totalSymbols: finite(),
-    totalFiles: finite(),
-    entries: arr(
-      obj(
-        {
-          file: str(),
-          name: str(),
-          kind: oneOf(["function", "method", "class", "unknown"]),
-          calls: arr(str()),
-          calledBy: arr(str()),
-          inDegree: finite(),
-          tokens: finite(),
-        },
-        { open: true },
-      ),
-    ),
-    totalTokens: finite(),
-  },
-  { open: true },
-);
-const isCodebaseModel = compile(CodebaseModelSchema).check;
 
 function inferKind(symbolKey: SymbolKey): ModelEntry["kind"] {
   const parsed = parseSymbolKey(symbolKey);
@@ -239,23 +209,4 @@ export async function saveCodebaseModelAsync(cwd: string, model: CodebaseModel):
     await writeFileAtomicAsync(cacheFile, serialized);
     await writeFileAtomicAsync(metaFile, metaJson);
   } catch {}
-}
-
-export async function loadCodebaseModel(
-  cwd: string,
-  expectedIdentity: CallGraphCacheIdentity,
-): Promise<CodebaseModel | undefined> {
-  try {
-    const { cacheFile } = codebaseModelCachePathsIn(await getProjectDataDirAsync(cwd));
-    const raw: LspBoundaryValue = JSON.parse(await fsp.readFile(cacheFile, "utf-8"));
-    if (!isCodebaseModel(raw)) return undefined;
-    if (
-      raw.reviewGraphVersion !== expectedIdentity.reviewGraphVersion ||
-      raw.reviewGraphSignature !== expectedIdentity.reviewGraphSignature
-    )
-      return undefined;
-    return raw;
-  } catch {
-    return undefined;
-  }
 }

@@ -11,7 +11,3 @@ export function warmDispatchIntegration(): Promise<DispatchIntegration> {
 export function loadDispatchIntegration(): Promise<DispatchIntegration> {
   return warmDispatchIntegration();
 }
-
-export function resetDispatchIntegrationForTests(): void {
-  lazyIntegration.resetForTests();
-}

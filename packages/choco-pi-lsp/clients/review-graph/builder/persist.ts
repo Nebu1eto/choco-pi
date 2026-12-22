@@ -2,7 +2,7 @@ import { includePropertiesWhen } from "../../optional-properties.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getProjectDataDirAsync } from "../../file-utils.ts";
-import { realIsPidAlive } from "../../instance-reaper.ts";
+import { realIsPidAlive } from "../../process-identity.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import {
@@ -16,18 +16,20 @@ import { reviewGraphBuilderState } from "./state.ts";
 import { graphLogMetadata } from "./build-info.ts";
 import { GRAPH_CACHE_FILENAME } from "./persist-load.ts";
 import {
-  _pendingPersist,
-  _persistGenerations,
-  _persistTimers,
   capGraphForPersist,
   ensurePersistExitHook,
   graphCoverage,
   graphPersistDebounceMs,
   graphPersistMaxElements,
-  persistObservability,
   writePending,
-  type PendingPersist,
 } from "./persist-worker-client.ts";
+import {
+  _pendingPersist,
+  _persistGenerations,
+  _persistTimers,
+  persistObservability,
+  type PendingPersist,
+} from "./persist-queue.ts";
 
 const _sweptStageDirs = new Set<string>();
 const REVIEW_GRAPH_ARTIFACT_PREFIX = "review-graph.";

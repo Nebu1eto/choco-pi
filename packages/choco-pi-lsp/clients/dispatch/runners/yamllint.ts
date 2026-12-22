@@ -1,10 +1,12 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync, hasYamllintConfigAsync } from "../../tool-policy.ts";
+import { hasYamllintConfigAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { lintResult } from "./utils/lint-result.ts";
 import {
   createAvailabilityChecker,
-  resolveToolCommandWithInstallFallback,
+  resolveCheckedToolCommand,
+  isExcludedByLinterPolicy,
 } from "./utils/runner-helpers.ts";
 
 const yamllint = createAvailabilityChecker("yamllint", ".exe");
@@ -41,8 +43,7 @@ const yamllintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("yamllint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "yamllint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
     const hasConfig = await hasYamllintConfigAsync(cwd);
@@ -50,12 +51,7 @@ const yamllintRunner: RunnerDefinition = {
       ctx.log("yamllint: no config detected, running with default rules");
     }
 
-    let cmd: string | null = null;
-    if (await yamllint.isAvailableAsync(cwd)) {
-      cmd = yamllint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "yamllint");
-    }
+    const cmd = await resolveCheckedToolCommand(yamllint, "yamllint", cwd);
 
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
@@ -67,16 +63,7 @@ const yamllintRunner: RunnerDefinition = {
       `${result.stdout ?? ""}${result.stderr ?? ""}`,
       ctx.filePath,
     );
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

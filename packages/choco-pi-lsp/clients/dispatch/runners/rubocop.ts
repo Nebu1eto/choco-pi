@@ -1,14 +1,14 @@
 import { arr, bool, compile, obj, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import {
-  getAutofixCapability,
-  getLinterPolicyForCwdAsync,
-  getRubocopCommandAsync,
-} from "../../tool-policy.ts";
+import { getAutofixCapability, getRubocopCommandAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { resolveCommandArgsWithInstallFallback } from "./utils/runner-helpers.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import {
+  resolveCommandArgsWithInstallFallback,
+  isExcludedByLinterPolicy,
+} from "./utils/runner-helpers.ts";
 
 const RubocopOutputSchema = obj(
   {
@@ -90,8 +90,7 @@ const rubocopRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("rubocop")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "rubocop")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
     const resolved = await resolveCommandArgsWithInstallFallback(
@@ -121,16 +120,7 @@ const rubocopRunner: RunnerDefinition = {
     }
 
     const diagnostics = parseRubocopJson(result.stdout, ctx.filePath);
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasErrors = diagnostics.some((d) => d.semantic === "blocking");
-    return {
-      status: hasErrors ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasErrors ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

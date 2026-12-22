@@ -80,12 +80,6 @@ export interface StructuralMatch {
   captures: Record<string, string>;
 }
 
-export interface SearchPattern {
-  pattern: string;
-  language: string;
-  metavars: string[];
-}
-
 export interface TreeSitterParserCounters {
   parserInvocations: number;
   parserDurationMs: number;

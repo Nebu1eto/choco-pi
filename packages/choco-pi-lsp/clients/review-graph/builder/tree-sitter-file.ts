@@ -9,23 +9,20 @@ import { detectFileRole } from "../../file-role.ts";
 import { containerNameChain, lspSymbolKindName } from "../../lsp-document-symbols.ts";
 import type { LSPSymbol } from "../../lsp/client.ts";
 import { normalizeMapKey, toProjectRelativePath } from "../../path-utils.ts";
-import { resolveImportToFiles } from "../import-resolvers.ts";
 import { buildQualifiedName, findOwnerName } from "../../symbol-containment.ts";
-import { getSharedTreeSitterClient } from "../../tree-sitter-shared.ts";
 import {
   type ExtractedSymbols,
   TreeSitterSymbolExtractor,
 } from "../../tree-sitter-symbol-extractor.ts";
-import { withTreeSitterRoot } from "../../tree-sitter-shared.ts";
+import { getSharedTreeSitterClient, withTreeSitterRoot } from "../../tree-sitter-shared.ts";
 import { buildSymbolId } from "../symbol-id.ts";
 import type { ReviewGraph } from "../types.ts";
-import type { ImportResolution } from "../import-resolvers.ts";
+import { resolveImportToFiles, type ImportResolution } from "../import-resolvers.ts";
 import type {
   ReviewGraphExtractionStatus,
   ReviewGraphStructuralIr,
 } from "../shared-extraction-ir.ts";
-import { ensureFileNode } from "./file-update.ts";
-import { addEdge, addNode } from "./graph-state.ts";
+import { ensureFileNode, addEdge, addNode } from "./graph-state.ts";
 import { ensureReviewGraphFacts } from "./js-ts-file.ts";
 import { MAIN_KINDS, extractorCache } from "./workspace-cache.ts";
 

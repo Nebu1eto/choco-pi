@@ -3,7 +3,8 @@ import {
   isInstanceRegistryEnabled,
   readInstanceRegistry,
 } from "./instance-registry.ts";
-import { realIsPidAlive, STALE_HEARTBEAT_MS } from "./instance-reaper.ts";
+import { STALE_HEARTBEAT_MS } from "./instance-reaper.ts";
+import { realIsPidAlive } from "./process-identity.ts";
 import { logLatency } from "./latency-logger.ts";
 
 export const DEFAULT_LSP_BUDGET_CEILING = 16;
@@ -103,10 +104,6 @@ export function shouldShortenLspIdleTimeout(): boolean {
 
 export function shouldPreferPullOnlyDiagnostics(): boolean {
   return cachedDecision?.preferPullOnly ?? false;
-}
-
-export function _resetLspBudgetDecisionForTests(): void {
-  cachedDecision = undefined;
 }
 
 export async function checkCrossProcessLspBudget(

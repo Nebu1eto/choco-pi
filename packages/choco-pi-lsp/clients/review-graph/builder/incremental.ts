@@ -26,11 +26,11 @@ import {
   confirmContentChanged,
   contentHashEntry,
   diffSignatureMaps,
-  rebuildIndexes,
   refreshGraphBuiltAt,
   sourceSignatureEntry,
   sourceSignatureFromMap,
 } from "./graph-state.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import { upsertChangedSymbols } from "./js-ts-file.ts";
 import { persistGraph } from "./persist.ts";
 import {

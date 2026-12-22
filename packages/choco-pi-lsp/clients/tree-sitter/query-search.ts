@@ -3,11 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Query, QueryCapture, QueryMatch } from "../deps/web-tree-sitter.ts";
 import { recordDegradationOnce } from "../degradation-ledger.ts";
-import {
-  isExcludedDirName,
-  loadProjectIgnoreMatcher,
-  type ProjectIgnoreMatcher,
-} from "../file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "../file-utils.ts";
+import { isExcludedDirName } from "../excluded-dirs.ts";
 import { logTreeSitterDiagnostic } from "../tree-sitter-logger.ts";
 import type { TreeSitterQuery } from "../tree-sitter-query-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";

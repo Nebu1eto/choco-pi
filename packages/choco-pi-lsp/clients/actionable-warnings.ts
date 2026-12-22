@@ -114,10 +114,6 @@ const isWarningStateFile = compile(WarningStateFileSchema).check;
 
 let beforeWarningStateLockForTests: (() => void) | null = null;
 
-export function _setBeforeWarningStateLockForTests(hook: (() => void) | null): void {
-  beforeWarningStateLockForTests = hook;
-}
-
 function normalizeMessage(message: string): string {
   return message.replace(/\s+/g, " ").trim().toLowerCase();
 }

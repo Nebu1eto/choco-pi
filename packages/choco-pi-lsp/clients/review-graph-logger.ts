@@ -1,7 +1,7 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 import type { ReviewGraph, ReviewGraphPersistCoverage } from "./review-graph/types.ts";
 
@@ -144,14 +144,6 @@ export function logReviewGraph(entry: ReviewGraphLogEntry): void {
     return;
   }
   writer.log({ ts: new Date().toISOString(), ...entry, pid: process.pid });
-}
-
-export function getReviewGraphLogPath(): string {
-  return REVIEW_GRAPH_LOG_FILE;
-}
-
-export function flushReviewGraphLog(): Promise<void> {
-  return writer.flush();
 }
 
 export function flushReviewGraphLogSync(): void {

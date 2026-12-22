@@ -767,20 +767,6 @@ export function getAutofixCapability(toolId: string): AutofixCapability | undefi
   return AUTOFIX_CAPABILITIES.get(toolId);
 }
 
-export function listSafePipelineAutofixTools(): string[] {
-  return [...AUTOFIX_CAPABILITIES.entries()]
-    .filter(([, cap]) => cap.safePipelineAutofix)
-    .map(([id]) => id);
-}
-
-export function canToolAutoFix(toolId: string): boolean {
-  return getAutofixCapability(toolId)?.toolSupportsFix ?? false;
-}
-
-export function isSafePipelineAutofixTool(toolId: string): boolean {
-  return getAutofixCapability(toolId)?.safePipelineAutofix ?? false;
-}
-
 export function getToolCommandSpec(toolId: string): ToolCommandSpec | undefined {
   return TOOL_COMMAND_SPECS.get(toolId);
 }
@@ -1609,11 +1595,6 @@ interface SpotlessKotlinConfigCacheEntry {
 }
 
 const spotlessKotlinConfigCache = new Map<string, SpotlessKotlinConfigCacheEntry>();
-let spotlessGradleReadCount = 0;
-
-export function _getSpotlessGradleReadCountForTests(): number {
-  return spotlessGradleReadCount;
-}
 
 type GradleLexState = "code" | "line-comment" | "block-comment" | "string";
 
@@ -1733,7 +1714,6 @@ function cacheSpotlessKotlinConfig(
   gradleText: string,
 ): SpotlessKotlinConfigCacheEntry {
   const source = stripGradleCommentsAndStrings(gradleText);
-  spotlessGradleReadCount += 1;
   const kotlinBodies = namedGradleBlockBodies(source, "spotless").flatMap((spotless) =>
     namedGradleBlockBodies(spotless, "kotlin"),
   );

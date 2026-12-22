@@ -89,11 +89,3 @@ export function shouldLogWorstBlock(
 export function shouldLogLoopBlock(maxMs: number, minMs = 60): boolean {
   return maxMs >= minMs;
 }
-
-export function _stopEventLoopMonitorForTest(): void {
-  histogram?.disable();
-  histogram = undefined;
-  monitorUnavailable = false;
-  windowStartWallMs = 0;
-  windowStartCpuMs = 0;
-}

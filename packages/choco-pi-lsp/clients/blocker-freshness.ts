@@ -77,12 +77,6 @@ async function resolveForwardImportsMemoized(
   return imports;
 }
 
-export function _resetBlockerFreshnessForTests(): void {
-  extractorCache.clear();
-  importResolutionMemo.clear();
-  importResolutionMemoTurnIndex = undefined;
-}
-
 export async function extractForwardImportPaths(cwd: string, filePath: string): Promise<string[]> {
   const languageId = resolveTreeSitterLanguage(filePath);
   if (!languageId) return [];

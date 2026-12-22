@@ -10,11 +10,6 @@ import { getScratchTreeDirNames } from "./scratch-tree-policy.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
 import { SecurityScanClient } from "./security-scan-client.ts";
 
-export interface OpengrepPosition {
-  line: number;
-  col: number;
-}
-
 export interface OpengrepFinding {
   checkId: string;
   path: string;

@@ -31,12 +31,6 @@ const _touched = new Map<string, AccumulatedFile>();
 
 let _relevanceFilteredCount = 0;
 
-export function _resetAgentNudgeForTests(): void {
-  _touched.clear();
-  _relevanceFilteredCount = 0;
-  _enabledCache = undefined;
-}
-
 let _enabledCache: boolean | undefined;
 
 export function isAgentNudgeEnabled(): boolean {

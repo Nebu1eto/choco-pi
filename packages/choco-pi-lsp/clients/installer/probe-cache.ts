@@ -6,7 +6,7 @@ import path from "node:path";
 import { BoundedLruCache } from "../bounded-cache.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { commitDurableStoreAsync } from "../durable-store.ts";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { TRANSIENT_MAX_COOLDOWN_MS } from "../dispatch/runners/utils/availability-policy.ts";
 import { lastManagedInstallVersion, resetPathWalkMemo, runVersionProbe } from "./command-probe.ts";

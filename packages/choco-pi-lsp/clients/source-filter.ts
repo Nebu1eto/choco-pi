@@ -24,13 +24,6 @@ type CreateKeptFilesAccumulatorResultContract = {
   list(): string[];
 };
 type ClassifyEntryResultContract = { recurseInto?: string; keepFile?: string };
-type GetFilterStatsResultContract = {
-  total: number;
-  kept: number;
-  skipped: number;
-  byType: Record<string, number>;
-};
-
 export type ArtifactProbeCache = Map<string, boolean>;
 
 export function createArtifactProbeCache(): ArtifactProbeCache {
@@ -215,16 +208,6 @@ function classifySkipGeneratedOrArtifact(
   });
 }
 
-async function shouldSkipGeneratedOrArtifact(
-  filePath: string,
-  options?: Pick<
-    SourceCollectionOptions,
-    "includeGenerated" | "includeDeclarationFiles" | "inspectGeneratedHeaders"
-  >,
-): Promise<boolean> {
-  return (await classifySkipGeneratedOrArtifact(filePath, options)).verdict === "generated";
-}
-
 function getBasename(filePath: string): string {
   const ext = path.extname(filePath);
   return path.basename(filePath, ext);
@@ -265,31 +248,6 @@ export async function isBuildArtifact(
   probeCache?: ArtifactProbeCache,
 ): Promise<boolean> {
   return (await findSourceSibling(filePath, probeCache)) !== null;
-}
-
-export async function filterSourceFiles(
-  filePaths: string[],
-  options?: Pick<
-    SourceCollectionOptions,
-    "includeGenerated" | "includeDeclarationFiles" | "inspectGeneratedHeaders"
-  >,
-): Promise<string[]> {
-  const keep: string[] = [];
-  const skipReasons = new Map<string, string>();
-  const probeCache = createArtifactProbeCache();
-
-  for (const filePath of filePaths) {
-    const sourceSibling = await findSourceSibling(filePath, probeCache);
-    if (sourceSibling) {
-      skipReasons.set(filePath, sourceSibling);
-    } else if (await shouldSkipGeneratedOrArtifact(filePath, options)) {
-      skipReasons.set(filePath, "generated-or-artifact");
-    } else {
-      keep.push(filePath);
-    }
-  }
-
-  return keep;
 }
 
 interface ResolvedCollectionConfig {
@@ -519,27 +477,5 @@ export async function collectSourceFilesWithBudgetAsync(
     generatedDirSkips: skipCounters.generatedDirSkips,
     generatedNameOverrides: skipCounters.generatedNameOverrides,
     generatedNameOnlySkips: skipCounters.generatedNameOnlySkips,
-  };
-}
-
-export function getFilterStats(
-  allFiles: string[],
-  filteredFiles: string[],
-): GetFilterStatsResultContract {
-  const skipped = allFiles.length - filteredFiles.length;
-  const byType: Record<string, number> = {};
-
-  for (const file of allFiles) {
-    if (!filteredFiles.includes(file)) {
-      const ext = path.extname(file).toLowerCase();
-      byType[ext] = (byType[ext] || 0) + 1;
-    }
-  }
-
-  return {
-    total: allFiles.length,
-    kept: filteredFiles.length,
-    skipped,
-    byType,
   };
 }

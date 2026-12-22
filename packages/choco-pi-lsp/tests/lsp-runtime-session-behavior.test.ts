@@ -57,7 +57,7 @@ interface SessionHarness {
   logs: string[];
   ensured: string[];
   lspResets: number;
-  start(options?: { lsp?: boolean }): Promise<void>;
+  start(options?: { lsp?: boolean; warmup?: boolean }): Promise<void>;
   takeDbg(): string[];
   waitForDbg(line: string): Promise<void>;
 }
@@ -117,7 +117,8 @@ function createSessionHarness(cwd: string): SessionHarness {
     start: (options = {}) =>
       handleSessionStart({
         ctxCwd: cwd,
-        getFlag: (name) => name === "no-lsp" && !options.lsp,
+        getFlag: (name) =>
+          name === "no-lsp" ? !options.lsp : name === "lsp-warmup" && options.warmup,
         notify: (msg, level) => harness.notices.push(`${level}: ${normalize(msg, cwd)}`),
         dbg: (msg) => harness.dbg.push(normalize(msg, cwd)),
         log: (msg) => harness.logs.push(msg),
@@ -277,4 +278,50 @@ test("session_start in quick mode runs the one-time background warmup", async ()
       ]);
     },
   );
+});
+
+const WARMUP_ENV = { CHOCO_PI_LSP_COLD_START_QUICK: undefined, CHOCO_PI_LSP_WARMUP_DELAY_MS: "0" };
+const WARM_FILES_TRIED = "session_start lsp-warm: 0/1 opened (1 err)";
+
+async function removeProjectMarkers(cwd: string): Promise<void> {
+  await Promise.all(["package.json", "tsconfig.json"].map((name) => rm(join(cwd, name))));
+}
+
+for (const [mode, disabledLine] of [
+  ["full", "session_start lsp-warm: skipping pre-warm (warmup disabled)"],
+  ["quick", "warmup: skipping LSP pre-warm (warmup disabled)"],
+] as const) {
+  const env = { ...WARMUP_ENV, CHOCO_PI_LSP_STARTUP_MODE: mode };
+
+  test(`session_start in ${mode} mode warms configured files while automatic warmup is off`, async () => {
+    for (const warmable of [true, false]) {
+      globalThis.__piLensScheduledWarmup = undefined;
+      await withSessionHarness(env, async (harness) => {
+        await writeFile(join(harness.cwd, "pi-lsp.json"), '{"warmFiles":["src/missing.ts"]}');
+        if (!warmable) await removeProjectMarkers(harness.cwd);
+        await harness.start({ lsp: true });
+        await harness.waitForDbg(WARM_FILES_TRIED);
+        assert.ok(!harness.dbg.includes(disabledLine), harness.dbg.join("\n"));
+      });
+    }
+  });
+
+  test(`session_start in ${mode} mode warms nothing without warm files or automatic warmup`, async () => {
+    globalThis.__piLensScheduledWarmup = undefined;
+    await withSessionHarness(env, async (harness) => {
+      await harness.start({ lsp: true });
+      await harness.waitForDbg(disabledLine);
+      assert.ok(!harness.dbg.some((line) => line.includes("opened (")), harness.dbg.join("\n"));
+    });
+  });
+}
+
+test("automatic warmup skips a directory that is not a project", async () => {
+  await withSessionHarness({ CHOCO_PI_LSP_STARTUP_MODE: "full" }, async (harness) => {
+    await removeProjectMarkers(harness.cwd);
+    await harness.start({ lsp: true, warmup: true });
+    await harness.waitForDbg(
+      "session_start lsp-warm: skipping dominant-language auto-warm (no-project-root)",
+    );
+  });
 });

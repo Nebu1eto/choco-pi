@@ -1,6 +1,6 @@
 import { logSessionStart } from "./sessionstart-logger.ts";
 import type { InstanceEntry } from "./instance-registry.ts";
-import { realIsPidAlive } from "./instance-reaper.ts";
+import { realIsPidAlive } from "./process-identity.ts";
 
 export interface VanishedInstance {
   pid: number;

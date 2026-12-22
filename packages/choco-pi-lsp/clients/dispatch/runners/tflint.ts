@@ -2,12 +2,16 @@ import * as path from "node:path";
 import { arr, obj, str, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { findNearestDirWithAnyBasename } from "../../workspace-topology.ts";
-import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { PRIORITY } from "../priorities.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import {
+  createAvailabilityChecker,
+  resolveAvailableOrInstall,
+  isExcludedByLinterPolicy,
+} from "./utils/runner-helpers.ts";
 
 const tflint = createAvailabilityChecker("tflint", ".exe");
 
@@ -78,8 +82,7 @@ const tflintRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("tflint")) {
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "tflint")) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
@@ -109,16 +112,7 @@ const tflintRunner: RunnerDefinition = {
     }
 
     const diagnostics = parseTflintOutput(result.stdout || "", ctx.filePath);
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasErrors = diagnostics.some((d) => d.severity === "error");
-    return {
-      status: hasErrors ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasErrors ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

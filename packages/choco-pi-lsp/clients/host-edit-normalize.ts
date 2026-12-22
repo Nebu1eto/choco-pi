@@ -1,5 +1,3 @@
-export const HOST_EDIT_DIFF_SDK_FLOOR = "0.79.9";
-
 export const HOST_SMART_SINGLE_QUOTES = [0x2018, 0x2019, 0x201a, 0x201b];
 export const HOST_SMART_DOUBLE_QUOTES = [0x201c, 0x201d, 0x201e, 0x201f];
 export const HOST_UNICODE_DASHES = [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212];

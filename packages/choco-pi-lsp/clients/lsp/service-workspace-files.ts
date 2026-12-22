@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
 import path from "node:path";
-import { isExcludedDirName, loadProjectIgnoreMatcher } from "../file-utils.ts";
+import { loadProjectIgnoreMatcher } from "../file-utils.ts";
+import { isExcludedDirName } from "../excluded-dirs.ts";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getMaxWorkspaceDiagnosticFiles } from "./service-tunables.ts";

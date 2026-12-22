@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as v8 from "node:v8";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { createNdjsonLogger, type NdjsonLogger } from "./ndjson-logger.ts";
 
@@ -24,14 +24,6 @@ const writer: NdjsonLogger | null = DEBUG_HEAP_ENABLED
 
 export function isDebugHeapEnabled(): boolean {
   return DEBUG_HEAP_ENABLED;
-}
-
-export function getHeapSnapshotLogPath(): string {
-  return HEAP_SNAPSHOT_LOG_FILE;
-}
-
-export function flushHeapSnapshotLog(): Promise<void> {
-  return writer ? writer.flush() : Promise.resolve();
 }
 
 export function snapshotFileName(pid: number, isoTs: string): string {

@@ -6,7 +6,7 @@ import {
 } from "./runtime-guards.ts";
 import fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 
 interface CountRecentSmellsResultContract extends SmellsRollupCounts {}
 

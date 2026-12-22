@@ -1,9 +1,8 @@
 import { logExtension } from "../extension-log.ts";
 import { open, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
-import type { FileKind } from "../file-kinds.ts";
 import { recordRunner } from "../widget-state.ts";
-import { detectFileKind } from "../file-kinds.ts";
+import { type FileKind, detectFileKind } from "../file-kinds.ts";
 import { detectFileRole } from "../file-role.ts";
 import { isTestFile } from "../file-utils.ts";
 import { getPrimaryDispatchGroup } from "../language-policy.ts";
@@ -1053,32 +1052,4 @@ async function runRunner(
       failureMessage: message.slice(0, 200),
     };
   }
-}
-
-export async function dispatchLint(
-  filePath: string,
-  cwd: string,
-  pi: PiAgentAPI,
-  facts: FactStore,
-  registry: RunnerRegistryContract,
-): Promise<string> {
-  await loadDispatchProjectConfig(filePath, cwd);
-  const inputs = await loadDispatchFileInputs(filePath, cwd);
-  const ctx = createDispatchContext(pi, facts, { ...inputs, blockingOnly: true });
-
-  if (!ctx.kind) return "";
-  const runners = registry.getForKind(ctx.kind, ctx.filePath);
-  if (runners.length === 0) {
-    return "";
-  }
-
-  const groups: RunnerGroup[] = [
-    {
-      mode: "fallback",
-      runnerIds: runners.map((r) => r.id),
-    },
-  ];
-
-  const result = await dispatchForFile(ctx, groups, registry);
-  return result.output;
 }

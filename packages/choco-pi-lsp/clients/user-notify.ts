@@ -15,14 +15,6 @@ export function wireUserNotifier(
         };
 }
 
-export function resetUserNotifier(): void {
-  notifierGetter = undefined;
-}
-
-export function hasUserNotifier(): boolean {
-  return notifierGetter !== undefined;
-}
-
 export function notifyUserDegradation(message: string, level: UserNotifyLevel = "warning"): void {
   try {
     const notify = notifierGetter?.();

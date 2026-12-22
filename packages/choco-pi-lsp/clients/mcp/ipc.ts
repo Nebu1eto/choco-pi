@@ -12,31 +12,15 @@ import {
   unknown,
 } from "@earendil-works/pi-schema";
 import type { RuntimeGuard, RuntimeValue } from "../../tools/runtime-values.ts";
-import { isRuntimeNumber, isRuntimeString } from "../../tools/runtime-values.ts";
 import { isObjectRecord, type LspBoundaryValue } from "../runtime-guards.ts";
 import { LspDiagnosticSchema, LspWireDiagnosticSchema } from "../lsp/client/schemas.ts";
-import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
-
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
 import * as net from "node:net";
-import * as os from "node:os";
-import * as path from "node:path";
-import { writeFileAtomicAsync } from "../atomic-write.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "../lsp/client.ts";
-import type { McpAnalyzeResult } from "./analyze.ts";
-import { diagnosticsIpcPathForCwd, isOwnSocket, workspaceHash } from "./warm-socket-path.ts";
+import { diagnosticsIpcPathForCwd, isOwnSocket } from "./warm-socket-path.ts";
 
 export const WARM_DIAGNOSTICS_SCHEMA_VERSION = 1;
 export const WARM_CODE_ACTION_LOOKUP_LIMIT = 6;
-
-export function ipcPathForCwd(cwd: string): string {
-  const hash = workspaceHash(cwd);
-  if (process.platform === "win32") {
-    return `\\\\.\\pipe\\choco-pi-lsp-mcp-${hash}`;
-  }
-  return path.join(os.tmpdir(), `choco-pi-lsp-mcp-${hash}.sock`);
-}
 
 export interface WarmDiagnosticsRequest {
   route: "diagnostics";
@@ -142,23 +126,6 @@ const isWarmCodeActionsResponse: RuntimeGuard<WarmCodeActionsResponse> = compile
     },
     { open: true },
   ),
-).check;
-
-const isWarmTurnEndResponse: RuntimeGuard<WarmTurnEndResponse> = compile(
-  obj(
-    {
-      route: lit("turn-end"),
-      version: num(),
-      turnEnd: opt(str()),
-      tests: opt(str()),
-      deliveryId: opt(str()),
-    },
-    { open: true },
-  ),
-).check;
-
-const isWarmTurnEndAckResponse: RuntimeGuard<WarmTurnEndAckResponse> = compile(
-  obj({ route: lit("turn-end-ack"), version: num(), acknowledged: bool() }, { open: true }),
 ).check;
 
 const WarmDiagnosticsRequestSchema = obj(
@@ -356,166 +323,6 @@ export function requestWarmCodeActions(
   });
 }
 
-export interface WarmAnalyzeRequest {
-  file: string;
-  cwd: string;
-}
-
-export const WARM_TURN_END_SCHEMA_VERSION = 2;
-
-export interface WarmTurnEndRequest {
-  route: "turn-end";
-  version: number;
-  cwd: string;
-}
-
-export interface WarmTurnEndResponse {
-  route: "turn-end";
-  version: number;
-  turnEnd?: string;
-  tests?: string;
-  deliveryId?: string;
-}
-
-export interface WarmTurnEndAckRequest {
-  route: "turn-end-ack";
-  version: number;
-  cwd: string;
-  deliveryId: string;
-}
-
-export interface WarmTurnEndAckResponse {
-  route: "turn-end-ack";
-  version: number;
-  acknowledged: boolean;
-}
-
-export type WarmTurnEndResult =
-  | { available: true; response: WarmTurnEndResponse }
-  | { available: false; reason: WarmDiagnosticsFailureReason };
-
-export async function requestWarmTurnEnd(
-  cwd: string,
-  timeoutMs = 55_000,
-): Promise<WarmTurnEndResult> {
-  const startedAt = Date.now();
-  const first = await requestOverWarmIpc(ipcPathForCwd(cwd), timeoutMs, {
-    buildRequest: (): WarmTurnEndRequest => ({
-      route: "turn-end",
-      version: WARM_TURN_END_SCHEMA_VERSION,
-      cwd,
-    }),
-    isResponse: isWarmTurnEndResponse,
-    validate: (result) =>
-      result.route === "turn-end" && result.version === WARM_TURN_END_SCHEMA_VERSION
-        ? undefined
-        : "schema-mismatch",
-  });
-  if (!first.available) return first;
-  const { deliveryId } = first.response;
-  if (!deliveryId) return first;
-
-  const remainingMs = timeoutMs - (Date.now() - startedAt);
-  if (remainingMs <= 0) return { available: false, reason: "timeout" };
-  const ack = await requestOverWarmIpc(ipcPathForCwd(cwd), remainingMs, {
-    buildRequest: (): WarmTurnEndAckRequest => ({
-      route: "turn-end-ack",
-      version: WARM_TURN_END_SCHEMA_VERSION,
-      cwd,
-      deliveryId,
-    }),
-    isResponse: isWarmTurnEndAckResponse,
-    validate: (result) =>
-      result.route === "turn-end-ack" && result.acknowledged ? undefined : "ipc-error",
-  });
-  return ack.available
-    ? { available: true, response: first.response }
-    : { available: false, reason: ack.reason };
-}
-
-function warmAnalyzeResult(reply: LspBoundaryValue): McpAnalyzeResult | undefined {
-  if (!isObjectRecord(reply) || reply.error) return undefined;
-  const { result } = reply;
-  return isMcpAnalyzeResult(result) ? result : undefined;
-}
-
-export interface TurnEndStatus {
-  ran: number;
-  skipped: number;
-  lastSkipReason?: string;
-  lastRunAt?: string;
-  lastSkipAt?: string;
-}
-
-export function turnEndStatusPathForCwd(cwd: string): string {
-  return path.join(os.tmpdir(), `choco-pi-lsp-turn-end-${workspaceHash(cwd)}.json`);
-}
-
-export async function readTurnEndStatus(cwd: string): Promise<TurnEndStatus | undefined> {
-  try {
-    const raw = await fs.promises.readFile(turnEndStatusPathForCwd(cwd), "utf8");
-    const parsed: LspBoundaryValue = JSON.parse(raw);
-    if (!isObjectRecord(parsed)) return undefined;
-    const { ran, skipped, lastSkipReason, lastRunAt, lastSkipAt } = parsed;
-    return {
-      ran: isRuntimeNumber(ran) ? ran : 0,
-      skipped: isRuntimeNumber(skipped) ? skipped : 0,
-      lastSkipReason: isRuntimeString(lastSkipReason) ? lastSkipReason : undefined,
-      lastRunAt: isRuntimeString(lastRunAt) ? lastRunAt : undefined,
-      lastSkipAt: isRuntimeString(lastSkipAt) ? lastSkipAt : undefined,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-const turnEndStatusWrites = new Map<string, Promise<void>>();
-
-async function writeTurnEndOutcome(
-  cwd: string,
-  outcome: { ran: true } | { ran: false; reason: string },
-): Promise<void> {
-  try {
-    const now = new Date().toISOString();
-    const previous = (await readTurnEndStatus(cwd)) ?? { ran: 0, skipped: 0 };
-    const next: TurnEndStatus = outcome.ran
-      ? { ...previous, ran: previous.ran + 1, lastRunAt: now }
-      : {
-          ...previous,
-          skipped: previous.skipped + 1,
-          lastSkipReason: outcome.reason,
-          lastSkipAt: now,
-        };
-    await writeFileAtomicAsync(turnEndStatusPathForCwd(cwd), `${JSON.stringify(next)}\n`);
-  } catch {}
-}
-
-export function recordTurnEndOutcome(
-  cwd: string,
-  outcome: { ran: true } | { ran: false; reason: string },
-): Promise<void> {
-  const statusPath = turnEndStatusPathForCwd(cwd);
-  const previousWrite = turnEndStatusWrites.get(statusPath) ?? Promise.resolve();
-  const write = previousWrite.then(() => writeTurnEndOutcome(cwd, outcome));
-  turnEndStatusWrites.set(statusPath, write);
-  void write.then(() => {
-    if (turnEndStatusWrites.get(statusPath) === write) turnEndStatusWrites.delete(statusPath);
-  });
-  return write;
-}
-
-export function requestWarmAnalyze(
-  cwd: string,
-  file: string,
-  timeoutMs = 30_000,
-): Promise<McpAnalyzeResult | undefined> {
-  return exchangeWarmIpcLine<McpAnalyzeResult | undefined>(ipcPathForCwd(cwd), timeoutMs, {
-    request: (): WarmAnalyzeRequest => ({ file, cwd }),
-    decodeReply: warmAnalyzeResult,
-    fail: () => undefined,
-  });
-}
-
 export function createWarmIpcLineReader(onLine: (line: string) => void): (chunk: string) => void {
   let buffer = "";
   let dispatched = false;
@@ -526,16 +333,5 @@ export function createWarmIpcLineReader(onLine: (line: string) => void): (chunk:
     if (newline === -1) return;
     dispatched = true;
     onLine(buffer.slice(0, newline));
-  };
-}
-
-export function createWarmIpcRequestQueue() {
-  let chain: Promise<unknown> = Promise.resolve();
-  return {
-    enqueue<T>(work: () => Promise<T>): Promise<T> {
-      const next = chain.then(work);
-      chain = next.catch(() => undefined);
-      return next;
-    },
   };
 }

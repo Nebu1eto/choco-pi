@@ -20,7 +20,7 @@ import type { ProjectSnapshotFile, ProjectSnapshotSymbol } from "./project-snaps
 import type { RuleScanResult } from "./rules-scanner.ts";
 import { isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import type { StartupScanContext } from "./startup-scan.ts";
-import type { SerializedWordIndex } from "./word-index.ts";
+import type { SerializedWordIndex } from "./word-index-codec.ts";
 
 type FieldCheck<Value> = (value: LspBoundaryValue) => value is Value;
 

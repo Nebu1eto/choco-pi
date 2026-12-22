@@ -10,7 +10,6 @@ import {
   findNpmGlobalToolPath,
   findPipUserToolPath,
   getArchiveTreeBundlePath,
-  getToolPath,
 } from "./tool-resolution.ts";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
@@ -132,8 +131,4 @@ export async function getAllToolStatuses(): Promise<ToolStatus[]> {
     statuses.push(await resolveToolStatus(tool));
   }
   return statuses;
-}
-
-export async function isToolInstalled(toolId: string): Promise<boolean> {
-  return (await getToolPath(toolId)) !== undefined;
 }

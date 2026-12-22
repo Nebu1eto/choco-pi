@@ -8,10 +8,6 @@ export function isQuietWindowEnabled(): boolean {
   return _enabledCache;
 }
 
-export function _resetQuietWindowEnabledForTests(): void {
-  _enabledCache = undefined;
-}
-
 const DEFAULT_QUIET_WINDOW_WAIT_MS = 15_000;
 
 export function quietWindowWaitMs(): number {

@@ -1,7 +1,7 @@
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { logExtension } from "../extension-log.ts";
 import path from "node:path";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 
 export const GITHUB_BIN_DIR = path.join(getGlobalPiLensDir(), "bin");
 

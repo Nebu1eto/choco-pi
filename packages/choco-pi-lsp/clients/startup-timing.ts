@@ -12,10 +12,6 @@ export function markPiLensLoaded(): number {
   return loadMs;
 }
 
-export function getPiLensLoadMs(): number | undefined {
-  return loadMs;
-}
-
 export const CHOCO_PI_LSP_HOST_BOOT_MS = Math.round(CHOCO_PI_LSP_EVAL_STARTED_MS);
 
 export function getPiLensEvalMs(): number | undefined {

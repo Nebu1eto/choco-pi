@@ -11,7 +11,7 @@ import {
 } from "@choco-pi/shared/json";
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { BoundedLruCache } from "../bounded-cache.ts";
-import { getGlobalPiLensDir } from "../file-utils.ts";
+import { getGlobalPiLensDir } from "../global-dir.ts";
 import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { launchLSP } from "./launch.ts";
 import { createRootDetector, LSP_SERVERS, type LSPServerInfo } from "./server.ts";
@@ -324,10 +324,6 @@ export function getServerInitOverride(
   filePath: string,
 ): ServerInitOverride | undefined {
   return getConfigForFile(filePath).serverOverrides.get(serverId);
-}
-
-export function resetLSPConfigStateForTests(): void {
-  workspaceConfigs.clear();
 }
 
 export { getAllServers as getServersForFile };

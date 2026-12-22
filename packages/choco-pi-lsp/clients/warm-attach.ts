@@ -3,7 +3,8 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { type InstanceEntry, readInstanceRegistry } from "./instance-registry.ts";
-import { realIsPidAlive, STALE_HEARTBEAT_MS } from "./instance-reaper.ts";
+import { STALE_HEARTBEAT_MS } from "./instance-reaper.ts";
+import { realIsPidAlive } from "./process-identity.ts";
 import { logLatency } from "./latency-logger.ts";
 import { touchCoverageGap } from "./lsp/diagnostic-binding.ts";
 import { loadLspService } from "./lsp-lazy.ts";
@@ -337,11 +338,3 @@ export function _resetWarmAttachForTests(): void {
   state.local = true;
   state.servedDiagnosticHashes.clear();
 }
-
-export function _setWarmAttachForTests(cwd: string, incumbentPid: number): void {
-  state.cwd = path.resolve(cwd);
-  state.incumbentPid = incumbentPid;
-  state.local = false;
-}
-
-export const _serveWarmRequestForTests = serveRequest;

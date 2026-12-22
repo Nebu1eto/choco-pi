@@ -5,11 +5,15 @@ import { finiteNum, isFiniteNumber } from "../../lsp/schema-guards.ts";
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { pathsEqual } from "../../path-utils.ts";
-import { getLinterPolicyForCwdAsync } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 import { spawnFailedWithNoOutput } from "./utils/spawn-outcome.ts";
+import { lintResult } from "./utils/lint-result.ts";
+import {
+  createAvailabilityChecker,
+  resolveAvailableOrInstall,
+  isExcludedByLinterPolicy,
+} from "./utils/runner-helpers.ts";
 
 const terragrunt = createAvailabilityChecker("terragrunt", ".exe");
 
@@ -134,8 +138,7 @@ const terragruntRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-    const policy = await getLinterPolicyForCwdAsync(ctx.filePath, cwd);
-    if (policy && !policy.preferredRunners.includes("terragrunt")) return SKIPPED;
+    if (await isExcludedByLinterPolicy(ctx.filePath, cwd, "terragrunt")) return SKIPPED;
 
     let cmd: string | null = null;
     if (await terragrunt.isAvailableAsync(cwd)) {
@@ -157,16 +160,7 @@ const terragruntRunner: RunnerDefinition = {
     if (spawnFailedWithNoOutput(result)) return SKIPPED;
 
     const diagnostics = parseTerragruntOutput(result.stdout || "", ctx.filePath, absPath);
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasErrors = diagnostics.some((d) => d.severity === "error");
-    return {
-      status: hasErrors ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasErrors ? "blocking" : "warning",
-    };
+    return lintResult(diagnostics);
   },
 };
 

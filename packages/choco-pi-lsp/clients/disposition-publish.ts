@@ -5,7 +5,6 @@ import {
   createLiveBusEmitter,
   recordStaleBusFailure,
   resolveLiveBusEmitter,
-  type BusEmitFn,
   type BusEmitGetter,
 } from "./live-bus-emitter.ts";
 
@@ -30,19 +29,8 @@ let hasLoggedFailure = false;
 let hasLoggedUnwired = false;
 let hasLoggedDisabled = false;
 
-export function wireDispositionBusEmitter(emitFn: BusEmitFn | undefined): void {
-  liveEmitter.wire(emitFn);
-}
-
 export function wireDispositionBusEmitterGetter(getter: BusEmitGetter | undefined): void {
   liveEmitter.wireGetter(getter);
-}
-
-export function _resetDispositionPublishForTests(): void {
-  liveEmitter.reset();
-  hasLoggedFailure = false;
-  hasLoggedUnwired = false;
-  hasLoggedDisabled = false;
 }
 
 export interface PublishDispositionArgs {

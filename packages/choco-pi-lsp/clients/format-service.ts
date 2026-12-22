@@ -186,9 +186,3 @@ export function resetFormatService(): void {
   globalFormatService = null;
   currentSessionID = null;
 }
-
-export function clearFormatServiceAndFileState(): void {
-  resetFormatService();
-}
-
-export { clearAllSessions } from "./file-time.ts";

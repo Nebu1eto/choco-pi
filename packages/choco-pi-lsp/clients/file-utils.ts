@@ -1,6 +1,6 @@
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
 import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-ignore.ts";
@@ -39,55 +39,6 @@ function sharedProjectDataDir(configuredBase: string | undefined, normalized: st
   const identity = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
   return path.join(base.trim(), `${readable || "project"}-${identity}`);
 }
-
-export function getGlobalPiLensDir(): string {
-  const override = process.env.CHOCO_PI_LSP_HOME?.trim();
-  if (override) return path.resolve(override);
-  return path.join(os.homedir(), ".choco-pi-lsp");
-}
-
-export const EXCLUDED_DIRS = [
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  ".turbo",
-  ".cache",
-  "target",
-  "out",
-  ".parcel-cache",
-  ".svelte-kit",
-  ".nuxt",
-  ".yarn",
-  ".pnpm-store",
-  ".gradle",
-  ".next",
-  ".choco-pi-lsp",
-  ".pi",
-  ".ruff_cache",
-  ".worktrees",
-  ".claude",
-  ".codex",
-  ".rescue",
-  ".agents",
-  ".gstack",
-  ".superpowers",
-  ".guardrails",
-  ".playwright-cli",
-  ".playwright-mcp",
-  ".vscode",
-  "venv",
-  ".venv",
-  "coverage",
-  "__pycache__",
-  ".tox",
-  ".pytest_cache",
-  "*.dSYM",
-  "vendor",
-  "third_party",
-  "third-party",
-  "vendors",
-];
 
 export type GitignorePatternLayer = "global" | "gitignore" | "pilens";
 
@@ -674,57 +625,6 @@ export async function loadProjectIgnoreGlobs(rootDir: string): Promise<string[]>
     .flatMap((pattern) => expandGitignorePattern(pattern));
   projectIgnoreGlobsCache.set(resolvedRoot, { signature, globs });
   return globs;
-}
-
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "i");
-}
-
-export function isExcludedDirName(dirName: string, extraPatterns: string[] = []): boolean {
-  const candidate = dirName.trim();
-  if (!candidate) return false;
-
-  const patterns = [...EXCLUDED_DIRS, ...extraPatterns]
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
-  const candidateLower = candidate.toLowerCase();
-
-  for (const pattern of patterns) {
-    const patLower = pattern.toLowerCase();
-    if (!patLower.includes("*") && !patLower.includes("?")) {
-      if (candidateLower === patLower) return true;
-      continue;
-    }
-    if (globToRegExp(pattern).test(candidate)) return true;
-  }
-
-  return false;
-}
-
-export function getExcludedDirGlobs(): string[] {
-  return EXCLUDED_DIRS.map((dir) => `**/${dir}/**`);
-}
-
-export function getKnipIgnorePatterns(): string[] {
-  return [
-    ...getExcludedDirGlobs(),
-    "**/*.test.ts",
-    "**/*.test.tsx",
-    "**/*.test.js",
-    "**/*.test.jsx",
-    "**/*.spec.ts",
-    "**/*.spec.tsx",
-    "**/*.spec.js",
-    "**/*.spec.jsx",
-    "**/*.poc.test.ts",
-    "**/*.poc.test.tsx",
-    "**/__tests__/**",
-    "**/tests/**",
-  ];
 }
 
 export async function detectFileChangedAfterCommand(

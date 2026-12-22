@@ -49,10 +49,6 @@ export function resetZizmorTokenAvailability(): void {
   cachedToken = undefined;
 }
 
-export function _resetZizmorTokenCacheForTests(): void {
-  resetZizmorTokenAvailability();
-}
-
 function classifyGhTokenFailure(
   res: SpawnResult,
   hostStallMs: number,

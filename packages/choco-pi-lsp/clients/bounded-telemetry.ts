@@ -1,5 +1,4 @@
-import type { DegradationKind } from "./degradation-ledger.ts";
-import { incrementDegradationCount } from "./degradation-ledger.ts";
+import { type DegradationKind, incrementDegradationCount } from "./degradation-ledger.ts";
 import { type LatencyEntry, logLatency } from "./latency-logger.ts";
 
 export const BOUNDED_TELEMETRY_PHASES = [
@@ -16,12 +15,6 @@ export const BOUNDED_TELEMETRY_PHASES = [
 ] as const;
 
 export type BoundedPhase = (typeof BOUNDED_TELEMETRY_PHASES)[number];
-
-const REGISTERED_PHASES: ReadonlySet<string> = new Set(BOUNDED_TELEMETRY_PHASES);
-
-export function isBoundedTelemetryPhase(phase: string): phase is BoundedPhase {
-  return REGISTERED_PHASES.has(phase);
-}
 
 export interface TurnCap {
   limit: number;
@@ -110,8 +103,4 @@ function admitAgainstTurnCap(phase: string, cap: BoundedTelemetryOptions["capPer
 export function resetBoundedTelemetry(): void {
   turnCounts = new Map();
   countedTurnIndex = undefined;
-}
-
-export function _boundedTurnCountForTest(phase: string): number {
-  return turnCounts.get(phase) ?? 0;
 }

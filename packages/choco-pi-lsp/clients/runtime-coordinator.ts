@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import type { ActionableWarningRecord } from "./actionable-warnings.ts";
 import type { FunctionCallGraph } from "./call-graph.ts";
-import type { WordIndex } from "./word-index.ts";
+import type { WordIndex } from "./word-index-codec.ts";
 import type { CascadeRun } from "./cascade-types.ts";
 import { logCascade } from "./cascade-logger.ts";
 import type { CodeQualityWarningRecord } from "./code-quality-warnings.ts";

@@ -5,7 +5,6 @@ import path from "node:path";
 import test from "node:test";
 import { validateAdvisoryProvenanceAsync } from "../clients/advisory-provenance.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
-import { loadCodebaseModel } from "../clients/codebase-model.ts";
 import { renderDegradationLines } from "../clients/degradation-ledger.ts";
 import { readExtensionMode } from "../clients/extension-mode.ts";
 import { getProjectDataDirAsync } from "../clients/file-utils.ts";
@@ -25,55 +24,6 @@ async function withProject(run: (cwd: string, dataDir: string) => Promise<void>)
     await rm(root, { recursive: true, force: true });
   }
 }
-
-const identity = { reviewGraphVersion: "rg-1", reviewGraphSignature: "sig-1" };
-const modelFixture = {
-  version: 1,
-  reviewGraphVersion: "rg-1",
-  reviewGraphSignature: "sig-1",
-  generatedAt: "2026-01-01T00:00:00.000Z",
-  totalSymbols: 1,
-  totalFiles: 1,
-  entries: [
-    {
-      file: "a.ts",
-      name: "f",
-      kind: "function",
-      calls: ["g"],
-      calledBy: [],
-      inDegree: 0.5,
-      tokens: 12,
-      extraFromNewerWriter: true,
-    },
-  ],
-  totalTokens: 12,
-  extraTopLevel: "kept-open",
-};
-
-test("codebase model: HEAD-format file loads; open objects, missing and non-finite fields rejected", async () => {
-  await withProject(async (cwd, dataDir) => {
-    const file = path.join(dataDir, "cache", "codebase-model.json");
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, JSON.stringify(modelFixture));
-    assert.equal((await loadCodebaseModel(cwd, identity))?.entries[0]?.name, "f");
-
-    await writeFile(file, JSON.stringify({ ...modelFixture, reviewGraphVersion: "" }));
-    assert.equal(await loadCodebaseModel(cwd, { ...identity, reviewGraphVersion: "" }), undefined);
-
-    await writeFile(file, JSON.stringify({ ...modelFixture, version: 2 }));
-    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
-
-    const { totalTokens: _omitted, ...missing } = modelFixture;
-    await writeFile(file, JSON.stringify(missing));
-    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
-
-    await writeFile(
-      file,
-      JSON.stringify(modelFixture).replace('"totalTokens":12', '"totalTokens":1e999'),
-    );
-    assert.equal(await loadCodebaseModel(cwd, identity), undefined);
-  });
-});
 
 test("worklog: valid lines load, invalid lines are skipped, optional fields stay optional", async () => {
   await withProject(async (cwd) => {

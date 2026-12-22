@@ -5,17 +5,6 @@ import {
   createToolchainAvailability,
 } from "./dispatch/runners/utils/toolchain-availability.ts";
 
-export interface RustDiagnostic {
-  line: number;
-  column: number;
-  endLine: number;
-  endColumn: number;
-  severity: "error" | "warning" | "note" | "help";
-  message: string;
-  code?: string;
-  file: string;
-}
-
 const CARGO_WINDOWS_PATHS = [
   path.join(process.env.USERPROFILE ?? "", ".cargo", "bin", "cargo.exe"),
   path.join((process.env.SYSTEMDRIVE ?? "") || "C:", "\\cargo", "bin", "cargo.exe"),

@@ -32,21 +32,6 @@ export interface TreeCacheCounters {
   ghostHistoryDrops: number;
 }
 
-export const TREE_CACHE_COUNTER_KEYS = [
-  "lookups",
-  "hits",
-  "coldMisses",
-  "capacityMisses",
-  "contentChangedMisses",
-  "mtimeMisses",
-  "statFailedMisses",
-  "sets",
-  "replacements",
-  "evictions",
-  "clears",
-  "ghostHistoryDrops",
-] as const satisfies readonly (keyof TreeCacheCounters)[];
-
 export function createTreeCacheCounters(): TreeCacheCounters {
   return {
     lookups: 0,

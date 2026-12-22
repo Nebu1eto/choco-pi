@@ -109,18 +109,6 @@ function parseChangeLog(content: string): ProjectChangeEntry[] {
     .filter((entry): entry is ProjectChangeEntry => Boolean(entry));
 }
 
-export async function readChangesSince(
-  cwd: string,
-  seq: number,
-  maxEntries = 200,
-): Promise<ProjectChangeEntry[]> {
-  const limit = Math.max(1, maxEntries);
-  return (await readProjectChangesAsync(cwd))
-    .filter((entry) => entry.seq > seq)
-    .sort((a, b) => a.seq - b.seq)
-    .slice(-limit);
-}
-
 export interface ProjectSequenceIndex {
   projectSeq: number;
   fileSeqByPath: Map<string, number>;
@@ -132,16 +120,7 @@ export interface ProjectSequenceBase {
   sinceSeq: number;
 }
 
-let _sequenceFoldCountForTests = 0;
-export function getSequenceFoldCountForTests(): number {
-  return _sequenceFoldCountForTests;
-}
-export function resetSequenceFoldCountForTests(): void {
-  _sequenceFoldCountForTests = 0;
-}
-
 function foldEntry(entry: ProjectChangeEntry, fileSeqByPath: Map<string, number>): void {
-  _sequenceFoldCountForTests++;
   const key = normalizeMapKey(path.resolve(entry.filePath));
   fileSeqByPath.set(key, Math.max(fileSeqByPath.get(key) ?? 0, entry.fileSeq));
 }

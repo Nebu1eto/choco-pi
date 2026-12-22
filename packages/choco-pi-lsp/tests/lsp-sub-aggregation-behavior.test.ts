@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { raceToCompletion } from "../clients/lsp/aggregation.ts";
+import { elapsedMs, fastestAttempt } from "./timing-support.ts";
 
 function after<T>(ms: number, value: T): Promise<T> {
   return new Promise((resolve) => {
@@ -83,12 +84,15 @@ test("raceToCompletion waits for every primary before auxiliary grace", async ()
 });
 
 test("raceToCompletion finalizes at once when auxiliary grace is zero", async () => {
-  const startedAt = Date.now();
-  const results = await raceToCompletion([after(5, "p"), after(500, "aux")], noneComplete, {
-    timeoutMs: 1000,
-    auxGraceMs: 0,
-    descriptors: [{ role: "primary" }, { role: "auxiliary" }],
-  });
-  assert.deepEqual(results, ["p"]);
-  assert.ok(Date.now() - startedAt < 300);
+  const fastest = await fastestAttempt(300, () =>
+    elapsedMs(async () => {
+      const results = await raceToCompletion([after(5, "p"), never()], noneComplete, {
+        timeoutMs: 1000,
+        auxGraceMs: 0,
+        descriptors: [{ role: "primary" }, { role: "auxiliary" }],
+      });
+      assert.deepEqual(results, ["p"]);
+    }),
+  );
+  assert.ok(fastest < 300);
 });

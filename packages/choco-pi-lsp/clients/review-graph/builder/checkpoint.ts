@@ -22,12 +22,11 @@ import {
 import { isReviewGraphCheckpointData, type ReviewGraphCheckpointData } from "../graph-schemas.ts";
 import { isObjectRecord, type LspBoundaryValue } from "../../runtime-guards.ts";
 import {
-  _checkpointGenerations,
-  _checkpointWorkerRequests,
   countRetainedSourceFiles,
   ensurePersistExitHook,
   getLivePersistWorker,
 } from "./persist-worker-client.ts";
+import { _checkpointGenerations, _checkpointWorkerRequests } from "./persist-queue.ts";
 import { sweepStaleStageFiles } from "./persist.ts";
 import { REVIEW_GRAPH_VERSION } from "./workspace-cache.ts";
 

@@ -10,7 +10,7 @@ import { collectProjectSourceFilesWithBudgetAsync } from "../../project-scan-pol
 import { getReviewGraphMaxFilesDerived } from "../../project-scale.ts";
 import { RUNTIME_CONFIG } from "../../runtime-config.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
-import { persistObservability, type PendingPersist } from "./persist-worker-client.ts";
+import { persistObservability, type PendingPersist } from "./persist-queue.ts";
 import { MAIN_KINDS, MAIN_KIND_EXTENSIONS } from "./workspace-cache.ts";
 
 export function getReviewGraphMaxFiles(cwd?: string): number {

@@ -1,3 +1,5 @@
+import { featureHintMetadata } from "../../feature-hints.ts";
+import { rebuildIndexes } from "./graph-indexes.ts";
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "../../bounded-map.ts";
@@ -5,7 +7,7 @@ import type { FactStore } from "../../dispatch/fact-store.ts";
 import type { DispatchContext } from "../../dispatch/types.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
+import { normalizeMapKey, toProjectRelativePath } from "../../path-utils.ts";
 import type { ReviewGraph, ReviewGraphEdge, ReviewGraphNode } from "../types.ts";
 import { loadPersistedGraph, type LoadedPersistedGraph } from "./persist-load.ts";
 import { getReviewGraphSizeSkipVerdict } from "./source-files.ts";
@@ -194,27 +196,23 @@ export function addEdge(graph: ReviewGraph, edge: ReviewGraphEdge): void {
   graph.edgesByTo.set(edge.to, to);
 }
 
-export function rebuildIndexes(graph: ReviewGraph): void {
-  graph.edgesByFrom = new Map();
-  graph.edgesByTo = new Map();
-  graph.fileNodes = new Map();
-  graph.symbolNodesByFile = new Map();
-  for (const node of graph.nodes.values()) {
-    if (node.kind === "file" && node.filePath) {
-      graph.fileNodes.set(node.filePath, node.id);
-    }
-    if (node.kind === "symbol" && node.filePath) {
-      const ids = graph.symbolNodesByFile.get(node.filePath) ?? [];
-      ids.push(node.id);
-      graph.symbolNodesByFile.set(node.filePath, ids);
-    }
-  }
-  for (const edge of graph.edges) {
-    const from = graph.edgesByFrom.get(edge.from) ?? [];
-    from.push(edge);
-    graph.edgesByFrom.set(edge.from, from);
-    const to = graph.edgesByTo.get(edge.to) ?? [];
-    to.push(edge);
-    graph.edgesByTo.set(edge.to, to);
-  }
+export function ensureFileNode(
+  graph: ReviewGraph,
+  filePath: string,
+  cwd: string,
+  languageId: string,
+): string {
+  const normalized = normalizeMapKey(filePath);
+  const hintPath = toProjectRelativePath(normalized, cwd);
+  const existing = graph.fileNodes.get(normalized);
+  if (existing) return existing;
+  const fileNodeId = `file:${normalized}`;
+  addNode(graph, {
+    id: fileNodeId,
+    kind: "file",
+    language: languageId,
+    filePath: normalized,
+    metadata: featureHintMetadata(hintPath),
+  });
+  return fileNodeId;
 }

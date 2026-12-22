@@ -64,16 +64,6 @@ const blockingRulesCache = new BoundedLruCache<string, CachedRules>(64);
 const contentRulesCache = new BoundedLruCache<string, ContentCachedRules>(64);
 const contentBlockingRulesCache = new BoundedLruCache<string, ContentCachedRules>(64);
 const cachedRuleLoads = new Map<string, Promise<YamlRule[]>>();
-let rulesCacheEpoch = 0;
-
-export function clearRulesCache(): void {
-  rulesCacheEpoch += 1;
-  cachedRuleLoads.clear();
-  rulesCache.clear();
-  blockingRulesCache.clear();
-  contentRulesCache.clear();
-  contentBlockingRulesCache.clear();
-}
 
 export function loadYamlRules(ruleDir: string, severityFilter?: "error"): Promise<YamlRule[]> {
   return getCachedRules(ruleDir, severityFilter);
@@ -158,7 +148,6 @@ export async function loadYamlRulesFresh(
   ruleDir: string,
   severityFilter?: "error",
 ): Promise<YamlRule[]> {
-  const epoch = rulesCacheEpoch;
   const files = await findYamlRuleFiles(ruleDir);
   const contents = await readRuleFiles(files);
   const signature = ruleFilesSignature(ruleDir, files, contents);
@@ -166,7 +155,7 @@ export async function loadYamlRulesFresh(
   const cached = cache.get(ruleDir);
   if (cached?.signature === signature) return cached.rules;
   const rules = parseYamlRuleFiles(contents, severityFilter);
-  if (epoch === rulesCacheEpoch) cache.set(ruleDir, { rules, signature });
+  cache.set(ruleDir, { rules, signature });
   return rules;
 }
 
@@ -186,11 +175,10 @@ function loadMtimeCachedRules(
   const loadKey = `${severityFilter ?? "all"}\0${mtime}\0${ruleDir}`;
   const inFlight = cachedRuleLoads.get(loadKey);
   if (inFlight) return inFlight;
-  const epoch = rulesCacheEpoch;
   const cache = severityFilter === "error" ? blockingRulesCache : rulesCache;
   const load = loadYamlRulesUncached(ruleDir, severityFilter)
     .then((rules) => {
-      if (epoch === rulesCacheEpoch) cache.set(ruleDir, { rules, mtime });
+      cache.set(ruleDir, { rules, mtime });
       return rules;
     })
     .finally(() => {
@@ -274,14 +262,6 @@ export function isOverlyBroadPattern(pattern: string | YamlRichPattern | undefin
   if (!isRuntimeString(pattern)) return false;
   if (OVERLY_BROAD_PATTERNS.includes(pattern.trim())) return true;
   return /^\$[A-Z_]+$/i.test(pattern.trim());
-}
-
-export function isValidCondition(condition: YamlRuleCondition | undefined): boolean {
-  if (!condition) return false;
-  if (condition.all?.length === 0) return false;
-  if (condition.any?.length === 0) return false;
-  if (isOverlyBroadPattern(condition.pattern)) return false;
-  return true;
 }
 
 export function isStructuredRule(rule: YamlRule): boolean {

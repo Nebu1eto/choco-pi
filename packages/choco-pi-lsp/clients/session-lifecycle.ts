@@ -93,10 +93,6 @@ export function classifyCurrentSessionEmission(
   return "primary";
 }
 
-export function getSecondarySessionCount(): number {
-  return secondarySessionCount;
-}
-
 export function decrementSecondarySessionCount(): void {
   if (secondarySessionCount > 0) secondarySessionCount -= 1;
 }

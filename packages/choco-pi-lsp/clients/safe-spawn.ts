@@ -701,11 +701,6 @@ function ensureUtf8ConsoleCodePageOnce(): Promise<void> {
   return utf8ConsoleCodePageApplication;
 }
 
-export function resetUtf8ConsoleCodePageStateForTests(): void {
-  utf8ConsoleCodePageApplied = false;
-  utf8ConsoleCodePageApplication = undefined;
-}
-
 const EXIT_PIPE_IDLE_GRACE_MS = 100;
 const EXIT_PIPE_IDLE_MAX_WAIT_MS = 2000;
 const TERMINATION_GRACE_MS = 1000;
@@ -1256,27 +1251,6 @@ async function spawnToResult(
     }
     new SpawnRun(child, { command, options, timeout, abortSignal, isWindows, resolve }).attach();
   });
-}
-
-export async function safeSpawnBatch(
-  commands: Array<{
-    command: string;
-    args: string[];
-    options?: SafeSpawnOptions;
-  }>,
-  concurrency = 3,
-): Promise<SpawnResult[]> {
-  const results: SpawnResult[] = [];
-
-  for (let i = 0; i < commands.length; i += concurrency) {
-    const batch = commands.slice(i, i + concurrency);
-    const batchResults = await Promise.all(
-      batch.map(({ command, args, options }) => safeSpawnAsync(command, args, options)),
-    );
-    results.push(...batchResults);
-  }
-
-  return results;
 }
 
 export async function isCommandAvailableAsync(command: string): Promise<boolean> {

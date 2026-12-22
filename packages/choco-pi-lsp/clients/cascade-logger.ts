@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 
@@ -78,12 +78,4 @@ export function logCascade(entry: CascadeLogEntry): void {
     return;
   }
   writer.log({ ts: new Date().toISOString(), ...entry });
-}
-
-export function getCascadeLogPath(): string {
-  return CASCADE_LOG_FILE;
-}
-
-export function flushCascadeLog(): Promise<void> {
-  return writer.flush();
 }

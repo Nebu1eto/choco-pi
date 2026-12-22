@@ -197,6 +197,3 @@ export function resetDegradationLedger(): void {
   tallies.clear();
   ledgerGeneration++;
 }
-
-export const DEGRADATION_ENTRIES_PER_KIND = ENTRIES_PER_KIND;
-export const DEGRADATION_MAX_DISTINCT_KINDS = MAX_DISTINCT_KINDS;

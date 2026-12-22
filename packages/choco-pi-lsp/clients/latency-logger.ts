@@ -1,7 +1,7 @@
 import { type LspDictionaryValue } from "./runtime-guards.ts";
 import * as path from "node:path";
 import { isTestMode } from "./env-utils.ts";
-import { getGlobalPiLensDir } from "./file-utils.ts";
+import { getGlobalPiLensDir } from "./global-dir.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 
@@ -69,14 +69,6 @@ export function getRecentLoggedPhases(
   return recentPhases.slice(0, Math.min(limit, RECENT_PHASE_CAP));
 }
 
-export function _recentPhasesStorageLengthForTest(): number {
-  return recentPhases.length;
-}
-
-export function _setRecentPhasesForTest(entries: Array<{ phase: string; ts: string }>): void {
-  recentPhases = entries;
-}
-
 export function logLatency(entry: LatencyEntry): void {
   const ts = new Date().toISOString();
   if (entry.type === "phase" && entry.phase && !LAST_PHASE_EXCLUDED.has(entry.phase)) {
@@ -94,8 +86,4 @@ export function getLatencyLogPath(): string {
 
 export function flushLatencyLog(): Promise<void> {
   return writer.flush();
-}
-
-export function clearLatencyLog(): void {
-  writer.truncate();
 }

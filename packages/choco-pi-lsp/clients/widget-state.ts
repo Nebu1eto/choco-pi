@@ -2,14 +2,16 @@ import { isFiniteNumber } from "./runtime-guards.ts";
 import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { demotePastEofDiagnosticsAsync } from "./diagnostic-line-freshness.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { visibleWidth } from "./deps/pi-tui.ts";
 import { normalizeEphemeralMapKey, normalizeMapKey } from "./path-utils.ts";
 import { fitLine } from "./tui-fit.ts";
 import { WriteOrderingGuard } from "./write-ordering-guard.ts";
 import { collectForwardImportMtimes, MTIME_DRIFT_TOLERANCE_MS } from "./blocker-freshness.ts";
-import { PAST_EOF_STALE_MARKER } from "./diagnostic-line-freshness.ts";
+import {
+  demotePastEofDiagnosticsAsync,
+  PAST_EOF_STALE_MARKER,
+} from "./diagnostic-line-freshness.ts";
 import { STALE_LINE_MARKER } from "./stale-marker.ts";
 
 type CountDiagnosticsResultContract = {
@@ -568,20 +570,6 @@ export async function getFileDiagnosticsAsync(
   await applyPastEofGateAsync(rec);
   return rec.allDiagnostics.map((d) => ({ ...d }));
 }
-
-export const __testing = {
-  getWidgetStateSnapshot() {
-    return {
-      files: [...files.values()].map((rec) => ({
-        filePath: rec.filePath,
-        storedDiagnostics: rec.diagnostics.length,
-        blocking: rec.diagnosticCounts.blocking,
-        errors: rec.diagnosticCounts.errors,
-        warnings: rec.diagnosticCounts.warnings,
-      })),
-    };
-  },
-};
 
 function lspRecordStatus(status: LspSpawnEvent): LspRecord["status"] {
   if (status === "spawn_start") return "spawning";
