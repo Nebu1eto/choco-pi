@@ -61,6 +61,35 @@ test(
   },
 );
 
+test(
+  "a group that survives the final SIGKILL is reported within about a second",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const manager = new ShellManager();
+    const kill = process.kill.bind(process);
+    let groupPid: number | undefined;
+    t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+      if (groupPid === undefined || pid !== -groupPid) return kill(pid, signal);
+      if (signal === "SIGKILL") throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      return true;
+    });
+    try {
+      const startedAt = Date.now();
+      const { shellId, pid } = manager.start({ ownerId: "owner", command: "echo done", cwd });
+      groupPid = pid;
+      const { shell } = await waitFor(
+        () => readShell(manager, shellId),
+        (result) => isTerminal(result.shell),
+      );
+      assert.equal(shell.error, "Failed to send SIGKILL: kill EPERM");
+      assert.equal(shell.state, "failed");
+      assert.ok(Date.now() - startedAt < 3_000);
+    } finally {
+      await manager.dispose();
+    }
+  },
+);
+
 interface ManualTimer {
   delayMs: number;
   callback: () => void;

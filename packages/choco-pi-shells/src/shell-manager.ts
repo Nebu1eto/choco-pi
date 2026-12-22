@@ -431,7 +431,7 @@ export class ShellManager {
 
   private settleOnceGroupExits(record: ShellRecord, failure: Error, probesLeft: number): void {
     setTimeout(() => {
-      const stillPresent = sendSignal(record, 0) !== undefined;
+      const stillPresent = probeGroup(record) !== "absent";
       if (stillPresent && probesLeft > 1) {
         this.settleOnceGroupExits(record, failure, probesLeft - 1);
         return;
@@ -529,14 +529,27 @@ export class ShellManager {
   }
 }
 
-function sendSignal(record: ShellRecord, signal: NodeJS.Signals | 0): Error | undefined {
-  if (record.pid === undefined) return undefined;
+function sendSignal(record: ShellRecord, signal: NodeJS.Signals): Error | undefined {
+  const outcome = signalGroup(record, signal);
+  return outcome instanceof Error ? outcome : undefined;
+}
+
+function probeGroup(record: ShellRecord): "present" | "absent" | "not-permitted" {
+  const outcome = signalGroup(record, 0);
+  return outcome instanceof Error ? "not-permitted" : outcome;
+}
+
+function signalGroup(
+  record: ShellRecord,
+  signal: NodeJS.Signals | 0,
+): "present" | "absent" | Error {
+  if (record.pid === undefined) return "absent";
   try {
     if (process.platform === "win32") record.child?.kill(signal);
     else process.kill(-record.pid, signal);
-    return undefined;
+    return "present";
   } catch (cause) {
-    if (errorCode(cause) === "ESRCH") return undefined;
+    if (errorCode(cause) === "ESRCH") return "absent";
     return cause instanceof Error ? cause : new Error(errorMessage(cause));
   }
 }
