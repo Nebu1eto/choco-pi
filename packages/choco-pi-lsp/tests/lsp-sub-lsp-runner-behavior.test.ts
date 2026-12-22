@@ -72,7 +72,8 @@ async function runOnPythonFile(
 }
 
 const SKIPPED = { status: "skipped", diagnostics: [], semantic: "none" };
-const UNANSWERED = { ...SKIPPED, unanswered: true };
+const NO_SERVER = { ...SKIPPED, unanswered: "no-server" };
+const NO_ANSWER = { ...SKIPPED, unanswered: "no-answer" };
 const SOURCE = "value = 1\nother = value\n";
 
 test.afterEach(() => {
@@ -86,7 +87,7 @@ test("lsp runner skips when disabled, unsupported, empty, or without a ready cli
   resetLSPService();
 
   stubService({ supportsLsp: false, touch: { diags: [] } });
-  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED, "an untrusted project");
+  assert.deepEqual(await runOnPythonFile(SOURCE), NO_SERVER, "an untrusted project");
   const trusted = { sessionId: undefined, state: "trusted", projectDir: tmpdir() } as const;
   assert.deepEqual(await runWithProjectTrust(trusted, () => runOnPythonFile(SOURCE)), SKIPPED);
   resetLSPService();
@@ -97,7 +98,7 @@ test("lsp runner skips when disabled, unsupported, empty, or without a ready cli
   resetLSPService();
 
   const noClient = stubService({ touch: undefined });
-  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), NO_SERVER);
   assert.equal(noClient.touchCalls.length, 1);
   assert.equal(noClient.touchCalls[0].clientScope, "with-auxiliary");
   assert.ok((noClient.touchCalls[0].auxiliaryServerIds ?? []).length > 0);
@@ -121,13 +122,17 @@ test("lsp runner reports a server failure as a warning diagnostic", async () => 
 
 test("lsp runner withholds inconclusive or partially confirmed clean results", async () => {
   stubService({ touch: { diags: [diagnostic(1, 0, "boom")], inconclusive: true } });
-  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), NO_ANSWER);
+  resetLSPService();
+
+  stubService({ touch: { diags: [], inconclusive: true, inconclusiveServerIds: ["marksman"] } });
+  assert.deepEqual(await runOnPythonFile(SOURCE), SKIPPED, "silence is how it says clean");
   resetLSPService();
 
   stubService({
     touch: { diags: [], primaryUnavailable: true, unconfirmedServerIds: ["pyright"] },
   });
-  assert.deepEqual(await runOnPythonFile(SOURCE), UNANSWERED);
+  assert.deepEqual(await runOnPythonFile(SOURCE), NO_SERVER);
   resetLSPService();
 
   stubService({ touch: { diags: [], confirmation: "partial", unconfirmedServerIds: ["ruff"] } });

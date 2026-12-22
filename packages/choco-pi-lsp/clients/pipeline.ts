@@ -886,8 +886,13 @@ function buildAllClearOutput(
 ): string {
   const kind = detectFileKind(filePath);
   const langLabel = kind ? getFileKindLabel(kind) : path.extname(filePath);
-  if (dispatchResult.languageServerUnanswered) {
-    return `⚠ ${langLabel}: linters found nothing, but no language server checked this file · ${elapsed}ms`;
+  const { languageServerUnanswered } = dispatchResult;
+  if (languageServerUnanswered) {
+    const gap =
+      languageServerUnanswered === "no-server"
+        ? "no language server checked this file"
+        : "the language server did not answer in time";
+    return `⚠ ${langLabel}: linters found nothing, but ${gap} · ${elapsed}ms`;
   }
   const openBlockers = dispatchResult.openBlockerCount ?? 0;
   if (openBlockers > 0) {

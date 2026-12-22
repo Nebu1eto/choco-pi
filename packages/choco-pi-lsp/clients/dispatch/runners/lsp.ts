@@ -3,6 +3,7 @@ import { getLspCapableKinds } from "../../language-policy.ts";
 import { touchCoverageGap } from "../../lsp/diagnostic-binding.ts";
 import { getLSPService } from "../../lsp/index.ts";
 import { isProjectExecutionAllowed } from "../../project-trust.ts";
+import { getStrategy } from "../../lsp/wait-policy/index.ts";
 import { RUNTIME_CONFIG } from "../../runtime-config.ts";
 import { PRIORITY } from "../priorities.ts";
 import { resolveRunnerPathAsync } from "../runner-context.ts";
@@ -55,6 +56,7 @@ type LspTouchOutcome =
       kind: "touched";
       diags: LSPDiagnostic[];
       inconclusive: boolean;
+      inconclusiveServerIds: readonly string[];
       unconfirmedServerIds: readonly string[];
       primaryUnavailable: boolean;
       usedWarmAttach: boolean;
@@ -64,8 +66,15 @@ function skippedResult(): RunnerResult {
   return { status: "skipped", diagnostics: [], semantic: "none" };
 }
 
-function unansweredResult(): RunnerResult {
-  return { ...skippedResult(), unanswered: true };
+function unansweredResult(unanswered: RunnerResult["unanswered"]): RunnerResult {
+  return { ...skippedResult(), unanswered };
+}
+
+function inconclusiveResult(serverIds: readonly string[]): RunnerResult {
+  const isSilenceNormal =
+    serverIds.length > 0 &&
+    serverIds.every((id) => id !== "typescript" && getStrategy(id).silentOnClean === true);
+  return isSilenceNormal ? skippedResult() : unansweredResult("no-answer");
 }
 
 function exceedsLspFileLimits(content: string): boolean {
@@ -108,6 +117,8 @@ async function touchForDiagnostics(
       kind: "touched",
       diags: touched.diags,
       inconclusive: "inconclusive" in touched && touched.inconclusive === true,
+      inconclusiveServerIds:
+        "inconclusiveServerIds" in touched ? (touched.inconclusiveServerIds ?? []) : [],
       unconfirmedServerIds: touchCoverageGap(touched),
       primaryUnavailable: "primaryUnavailable" in touched && touched.primaryUnavailable === true,
       usedWarmAttach,
@@ -289,7 +300,7 @@ const lspRunner: RunnerDefinition = {
 
     const lspService = getLSPService();
     if (!lspService.supportsLSP(ctx.filePath)) {
-      return isProjectExecutionAllowed() ? skippedResult() : unansweredResult();
+      return isProjectExecutionAllowed() ? skippedResult() : unansweredResult("no-server");
     }
 
     const content = await readFileContentAsync(ctx.filePath);
@@ -300,8 +311,11 @@ const lspRunner: RunnerDefinition = {
       const diagnosticPath = await resolveRunnerPathAsync(ctx.cwd, ctx.filePath);
       return serverFailureResult(diagnosticPath, touched.reason);
     }
-    if (touched.kind === "no-client" || touched.inconclusive) return unansweredResult();
-    if (touched.diags.length === 0 && touched.primaryUnavailable) return unansweredResult();
+    if (touched.kind === "no-client") return unansweredResult("no-server");
+    if (touched.inconclusive) return inconclusiveResult(touched.inconclusiveServerIds);
+    if (touched.diags.length === 0 && touched.primaryUnavailable) {
+      return unansweredResult("no-server");
+    }
     if (touched.diags.length === 0) return cleanTouchResult(touched.unconfirmedServerIds);
     return diagnosticsResult(ctx, lspService, content, touched);
   },

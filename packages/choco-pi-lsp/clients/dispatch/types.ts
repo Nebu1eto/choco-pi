@@ -45,6 +45,8 @@ export interface Diagnostic {
   scanOrigin?: string;
 }
 
+export type ServerSilence = "no-server" | "no-answer";
+
 export interface DispatchResult {
   diagnostics: Diagnostic[];
   blockers: Diagnostic[];
@@ -55,7 +57,7 @@ export interface DispatchResult {
   output: string;
   blockerOutput: string;
   hasBlockers: boolean;
-  languageServerUnanswered?: boolean;
+  languageServerUnanswered?: ServerSilence;
   openBlockerCount?: number;
 }
 
@@ -76,7 +78,7 @@ export interface RunnerDefinition {
 
 export interface RunnerResult {
   status: "succeeded" | "failed" | "skipped";
-  unanswered?: boolean;
+  unanswered?: ServerSilence;
   diagnostics: Diagnostic[];
   semantic: OutputSemantic;
   rawOutput?: string;

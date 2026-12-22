@@ -419,7 +419,7 @@ export interface RunnerLatency {
   endTime: number;
   durationMs: number;
   status: "succeeded" | "failed" | "skipped" | "when_skipped";
-  unanswered?: boolean;
+  unanswered?: RunnerResult["unanswered"];
   diagnosticCount: number;
   semantic: string;
 }
@@ -661,7 +661,7 @@ function recordRunnerOutcome(
     endTime: runnerEnd,
     durationMs: duration,
     status: result.status,
-    ...(result.unanswered && { unanswered: true }),
+    ...(result.unanswered && { unanswered: result.unanswered }),
     diagnosticCount: result.diagnostics.length,
     semantic: result.semantic ?? semantic,
   });
@@ -962,7 +962,7 @@ export async function dispatchForFile(
     blockerOutput,
     hasBlockers: blockers.length > 0,
     openBlockerCount: visible.openBlockerCount,
-    languageServerUnanswered: merged.latencies.some((runner) => runner.unanswered === true),
+    languageServerUnanswered: merged.latencies.find((runner) => runner.unanswered)?.unanswered,
   };
 }
 
