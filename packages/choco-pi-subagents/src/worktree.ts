@@ -151,6 +151,12 @@ async function isOnDisk(file: string): Promise<boolean> {
 }
 
 async function exposeHiddenChanges(worktreePath: string): Promise<void> {
+  const isSparse =
+    (await git(
+      ["config", "--type=bool", "--default=false", "--get", "core.sparseCheckout"],
+      worktreePath,
+      10000,
+    )) === "true";
   const listing = await git([...FULL_CHECKOUT, "ls-files", "-v", "-z"], worktreePath, 10000);
   const assumedUnchanged: string[] = [];
   const skipped: string[] = [];
@@ -163,7 +169,8 @@ async function exposeHiddenChanges(worktreePath: string): Promise<void> {
       );
     }
     if (/^[a-z]/.test(entry)) assumedUnchanged.push(file);
-    if (/^s/i.test(entry) && (await isOnDisk(join(worktreePath, file)))) skipped.push(file);
+    if (!/^s/i.test(entry)) continue;
+    if (!isSparse || (await isOnDisk(join(worktreePath, file)))) skipped.push(file);
   }
   await clearIndexFlag(worktreePath, "--no-assume-unchanged", assumedUnchanged);
   await clearIndexFlag(worktreePath, "--no-skip-worktree", skipped);

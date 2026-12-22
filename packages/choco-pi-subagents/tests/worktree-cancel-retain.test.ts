@@ -213,6 +213,20 @@ for (const flags of [["--skip-worktree"], ["--skip-worktree", "--assume-unchange
   });
 }
 
+test("deleting a file flagged --skip-worktree is saved to a branch", async (t) => {
+  const { repo, git } = await createRepo(t);
+  const worktree = await createWorktree(repo, "flagged");
+  assert.ok(worktree, "worktree created");
+  t.after(() => rm(worktree.path, { recursive: true, force: true }));
+  await git(worktree.path, "update-index", "--skip-worktree", "README.md");
+  await rm(join(worktree.path, "README.md"));
+
+  const result = await cleanupWorktree(repo, worktree, "task");
+  assert.deepEqual(result, { hasChanges: true, branch: "pi-agent-flagged", path: worktree.path });
+  const changes = await git(repo, "diff", "--name-status", "HEAD", "pi-agent-flagged");
+  assert.equal(changes, "D\tREADME.md");
+});
+
 for (const edited of [false, true]) {
   test(`a sparse worktree ${edited ? "saves files written outside" : "without edits is removed despite absent files outside"} its folders`, async (t) => {
     const { repo, git } = await createRepo(t);
