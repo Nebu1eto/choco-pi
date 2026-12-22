@@ -104,6 +104,7 @@ async function rejection<T>(promise: Promise<T>): Promise<Error> {
 function wireBackend(act?: ComputerUsePlatformBackend["act"]): ComputerUsePlatformBackend {
   return {
     name: "macos",
+    actionSettleMs: 0,
     ensureReady: ensureMacosReady,
     listApps: macosBackend.listApps,
     listRoots: macosBackend.listRoots,
@@ -1674,7 +1675,7 @@ test("bridge: an unfinished foreground delivery keeps the section closed until t
   const fake = await startDaemon({
     script: "s6-grant",
     secondTarget: true,
-    foregroundHoldMs: 5_000,
+    foregroundHoldMs: 1_200,
     cancelBlockMs: 1_000,
   });
   await withGrantedBridge(async (ctx) => {
@@ -1930,8 +1931,8 @@ async function lostConnectionHoldsSection(fault: "helper_closed" | InjectedFault
   const fake = await startDaemon({
     script: "s6-grant",
     secondTarget: true,
-    foregroundHoldMs: 1_500,
-    cancelBlockMs: 1_000,
+    foregroundHoldMs: 700,
+    cancelBlockMs: 500,
     dropForegroundActConnection: fault === "helper_closed",
   });
   await withGrantedBridge(async (ctx) => {

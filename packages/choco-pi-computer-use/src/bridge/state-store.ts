@@ -511,7 +511,7 @@ export function settleMsForExecution(execution: ExecutionTrace): number {
   if (execution.variant === "stealth") {
     return 120;
   }
-  return ACTION_SETTLE_MS;
+  return currentPlatformBackend.actionSettleMs ?? ACTION_SETTLE_MS;
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {

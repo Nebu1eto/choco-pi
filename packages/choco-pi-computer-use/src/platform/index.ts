@@ -130,6 +130,9 @@ export const currentPlatformBackend: ComputerUsePlatformBackend = {
   shutdown() {
     return activePlatformBackend.shutdown?.();
   },
+  get actionSettleMs() {
+    return activePlatformBackend.actionSettleMs;
+  },
   get foregroundSection() {
     const section = activePlatformBackend.foregroundSection;
     return section

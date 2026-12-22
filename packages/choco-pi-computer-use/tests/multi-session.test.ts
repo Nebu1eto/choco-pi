@@ -232,7 +232,7 @@ test("a session's looks are reclaimed by its release and by a newer generation, 
 });
 
 test("release ends only the caller's session, and is refused while that session is busy", async () => {
-  await startDaemon({ script: "s4-slow-type", slowChunkMs: 300 });
+  await startDaemon({ script: "s4-slow-type", slowChunkMs: 300, slowHoldMs: 400 });
   const a = await client("session-a");
   const b = await client("session-b");
   const lookA = await look(a.client);
@@ -281,6 +281,7 @@ const ENV_KEYS = [
 function backend(): ComputerUsePlatformBackend {
   return {
     name: "macos",
+    actionSettleMs: 0,
     foregroundSection: macosForegroundSection,
     ensureReady: ensureMacosReady,
     listApps: macosBackend.listApps,

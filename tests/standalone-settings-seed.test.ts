@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -28,6 +37,8 @@ const runFile = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LAUNCHER = path.join(ROOT, "bin", "choco-pi");
 const NODE_DIR = path.dirname(process.execPath);
+const COLD_START = process.env.CHOCO_PI_TEST_COLD === "1";
+const COMPILE_CACHE = path.join(ROOT, "node_modules", ".cache", "choco-pi-test-compile-cache");
 const isTheme = compile(obj({ name: str() }, { open: true })).check;
 
 const NO_MODELS_WARNING = (() => {
@@ -47,6 +58,35 @@ async function scratch(t: test.TestContext): Promise<string> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), "choco-pi-seed-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
+}
+
+async function warmStartEnvironment(directory: string) {
+  const jitiCache = path.join(COMPILE_CACHE, "jiti");
+  await mkdir(jitiCache, { recursive: true });
+  await symlink(jitiCache, path.join(directory, "jiti"));
+  return {
+    NODE_COMPILE_CACHE: path.join(COMPILE_CACHE, "node"),
+    PI_CU_SOCKET_PATH: path.join(directory, "no-helper.sock"),
+  };
+}
+
+async function withoutRetryDelays<Result>(t: test.TestContext, body: () => Promise<Result>) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let settled = false;
+  const markSettled = () => {
+    settled = true;
+  };
+  const result = body();
+  result.then(markSettled, markSettled);
+  try {
+    while (!settled) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(250);
+    }
+  } finally {
+    t.mock.timers.reset();
+  }
+  return result;
 }
 
 async function readJson(file: string): Promise<JsonObject> {
@@ -299,7 +339,9 @@ test("a failed settings write after the state was saved is not retried: under-se
   const settingsPath = path.join(agentDir, "settings.json");
   const before = await readFile(settingsPath, "utf8");
   await mkdir(path.dirname(seedStatePath(agentDir)));
-  await whileReadOnly(agentDir, () => assert.rejects(applySettingsSeed(agentDir, seed), /EACCES/));
+  await whileReadOnly(agentDir, () =>
+    withoutRetryDelays(t, () => assert.rejects(applySettingsSeed(agentDir, seed), /EACCES/)),
+  );
   assert.equal(await readFile(settingsPath, "utf8"), before);
   assert.deepEqual(await readJson(seedStatePath(agentDir)), {
     schema: 1,
@@ -353,6 +395,7 @@ test("a fresh standalone setup prints next steps once and starts in RPC mode wit
     PATH: `${NODE_DIR}:/usr/bin:/bin`,
     PI_OFFLINE: "1",
   };
+  if (!COLD_START) Object.assign(environment, await warmStartEnvironment(directory));
   t.after(() => stopBridges(environment.HOME));
   const setup = () =>
     runFile(LAUNCHER, ["self", "setup"], { cwd: project, env: environment, timeout: 60_000 });

@@ -14,7 +14,7 @@ const AUTH: OpenAIResolvedAuth = {
   responsesUrl: "https://api.openai.invalid/v1/responses",
 };
 
-const OVER_ARGUMENT_LIMIT = 500_000;
+const OVER_ARGUMENT_LIMIT = 150_000;
 
 function respondWith(body: JsonObject): () => Promise<Response> {
   const text = JSON.stringify(body);
@@ -22,6 +22,8 @@ function respondWith(body: JsonObject): () => Promise<Response> {
 }
 
 test("OpenAI extraction reads response arrays larger than the call argument limit", async (t) => {
+  const spreadArguments = Array.from({ length: OVER_ARGUMENT_LIMIT }, () => "");
+  assert.throws(() => [""].push(...spreadArguments), RangeError);
   const content = Array.from({ length: OVER_ARGUMENT_LIMIT }, (_, index) => ({
     type: "output_text",
     text: index === 0 ? "answer" : "",

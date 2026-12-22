@@ -43,6 +43,7 @@ const runFile = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LAUNCHER = path.join(ROOT, "bin", "choco-pi");
 const NODE_DIR = path.dirname(process.execPath);
+const COMPILE_CACHE = path.join(ROOT, "node_modules", ".cache", "choco-pi-test-compile-cache");
 const FS_TRACE = path.join(ROOT, "tests", "helpers", "fs-trace.ts");
 const rootSkip = process.getuid?.() === 0 ? "root ignores directory permissions" : null;
 
@@ -50,6 +51,25 @@ async function scratch(t: test.TestContext): Promise<string> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), "choco-pi-import-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
+}
+
+async function withoutRetryDelays<Result>(t: test.TestContext, body: () => Promise<Result>) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let settled = false;
+  const markSettled = () => {
+    settled = true;
+  };
+  const result = body();
+  result.then(markSettled, markSettled);
+  try {
+    while (!settled) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(250);
+    }
+  } finally {
+    t.mock.timers.reset();
+  }
+  return result;
 }
 
 async function readJson(file: string): Promise<JsonObject> {
@@ -366,7 +386,9 @@ test("a failed settings write leaves no import record, so the import can run aga
   const settingsPath = path.join(agentDir, "settings.json");
   const before = await readFile(settingsPath, "utf8");
   const source = await piSettings(directory, { theme: "dracula" });
-  await whileReadOnly(agentDir, () => assert.rejects(importPiSettings(agentDir, source), /EACCES/));
+  await whileReadOnly(agentDir, () =>
+    withoutRetryDelays(t, () => assert.rejects(importPiSettings(agentDir, source), /EACCES/)),
+  );
   assert.equal(await readFile(settingsPath, "utf8"), before, "settings.json is unchanged");
   assert.equal(await readImportRecord(agentDir), null, "no record claims keys that never landed");
   assert.deepEqual((await importPiSettings(agentDir, source)).imported, ["theme"]);
@@ -447,6 +469,7 @@ async function tracedSetup(directory: string, home: string, args: readonly strin
       TMPDIR: directory,
       PATH: `${NODE_DIR}:/usr/bin:/bin`,
       PI_OFFLINE: "1",
+      NODE_COMPILE_CACHE: path.join(COMPILE_CACHE, "node"),
       NODE_OPTIONS: `--import=${pathToFileURL(FS_TRACE).href}`,
       FS_TRACE_ROOT: home,
       FS_TRACE_LOG: log,

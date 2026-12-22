@@ -206,6 +206,7 @@ function fakeBackend(
   let observationCount = 0;
   return {
     name: "macos",
+    actionSettleMs: 0,
     ensureReady(_ctx, state) {
       return Promise.resolve(state);
     },
@@ -2483,7 +2484,7 @@ test("an unfinished delivery keeps the foreground section closed until the helpe
       const first = await actOnState(context, stateId, coordinateClicks);
       assert.equal(first.details.status, "cancelled");
       const next = actOnce(context, [{ action: "click", x: 100, y: 100 }]);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 400));
       assert.equal(context.requests.length, 2, "no foreground act while delivery may continue");
       confirm({ settled: true, state: "stopped" });
       const details = await next;

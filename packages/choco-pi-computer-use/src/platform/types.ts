@@ -445,6 +445,8 @@ export interface PlatformWaitForResponse {
 
 export interface ComputerUsePlatformBackend {
   name: PlatformName;
+  /** Delay before the successor observation of a desktop action; defaults to the bridge's settle time. */
+  actionSettleMs?: number;
   shutdown?(): void | Promise<void>;
   foregroundSection?: (
     op: "acquire" | "release",
