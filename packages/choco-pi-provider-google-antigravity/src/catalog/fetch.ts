@@ -68,7 +68,7 @@ export type FetchAvailableModelsResponse = Static<typeof FetchAvailableModelsRes
 export type AntigravityModelDetails = Static<typeof ModelDetailsSchema>;
 export const fetchAvailableModelsValidator = compile(FetchAvailableModelsResponseSchema);
 
-export interface FetchAvailableModelsOptions {
+interface FetchAvailableModelsOptions {
   token: string;
   projectId: string;
   signal?: AbortSignal | undefined;

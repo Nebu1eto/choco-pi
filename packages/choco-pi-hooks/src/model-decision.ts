@@ -1,7 +1,7 @@
 import { isStringValue } from "./validation.ts";
 import type { HookEventName, HookHandler, HookOutput } from "./types.ts";
 
-export interface ModelDecision {
+interface ModelDecision {
   output?: HookOutput;
   modelBlock?: boolean;
 }

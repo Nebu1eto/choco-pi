@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { FigmaRecord } from "./figma-values.ts";
 
-export interface CodeConnectScanOptions {
+interface CodeConnectScanOptions {
   fileKey: string;
   nodeId?: string;
   componentKey?: string;
@@ -13,7 +13,7 @@ export interface CodeConnectScanOptions {
   maxFileBytes?: number;
 }
 
-export interface CodeConnectMatch extends FigmaRecord {
+interface CodeConnectMatch extends FigmaRecord {
   path: string;
   line: number;
   kind:

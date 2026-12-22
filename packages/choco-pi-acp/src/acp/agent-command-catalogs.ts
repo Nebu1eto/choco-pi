@@ -7,7 +7,7 @@ import {
   SessionCommandCatalog,
 } from "./pi-commands.ts";
 
-export type CommandCatalogOwner = {
+type CommandCatalogOwner = {
   proc: PiRpcProcessLike;
   catalog: SessionCommandCatalog;
 };

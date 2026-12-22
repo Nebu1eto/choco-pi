@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
 import { isBoundaryArray, isBoundaryRecord, isString, parseJsonLine } from "../boundary.ts";
 
-export type PiSessionListItem = {
+type PiSessionListItem = {
   sessionId: string;
   cwd: string;
   title: string | null;
@@ -36,7 +36,7 @@ async function readSessionDirFromSettings(agentDir: string): Promise<string | nu
   }
 }
 
-export async function getPiSessionsDir(): Promise<string> {
+async function getPiSessionsDir(): Promise<string> {
   const agentDir = getPiAgentDir();
   return (await readSessionDirFromSettings(agentDir)) ?? join(agentDir, "sessions");
 }
@@ -111,16 +111,19 @@ function parseSessionHeader(firstLine: string): PiSessionHeader | null {
   return { sessionId, cwd, parentSession };
 }
 
+function sessionInfoName(line: string): string | null {
+  const obj = parseJsonLine(line);
+  if (!isBoundaryRecord(obj) || obj.type !== "session_info" || !isString(obj.name)) return null;
+  return obj.name.trim() || null;
+}
+
 function pickTitleFromTail(tail: string): string | null {
   const lines = tail.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line) continue;
-    const obj = parseJsonLine(line);
-    if (isBoundaryRecord(obj) && obj.type === "session_info" && isString(obj.name)) {
-      const name = obj.name.trim();
-      if (name) return name;
-    }
+    const name = sessionInfoName(line);
+    if (name) return name;
   }
   return null;
 }
@@ -130,11 +133,8 @@ function lastSessionInfoName(head: string): string | null {
   for (const line0 of head.split(/\r?\n/)) {
     const line = line0.trim();
     if (!line) continue;
-    const obj = parseJsonLine(line);
-    if (isBoundaryRecord(obj) && obj.type === "session_info" && isString(obj.name)) {
-      const name = obj.name.trim();
-      if (name) lastName = name;
-    }
+    const name = sessionInfoName(line);
+    if (name) lastName = name;
   }
   return lastName;
 }
@@ -143,11 +143,8 @@ function firstSessionInfoName(head: string): string | null {
   for (const line0 of head.split(/\r?\n/)) {
     const line = line0.trim();
     if (!line) continue;
-    const obj = parseJsonLine(line);
-    if (isBoundaryRecord(obj) && obj.type === "session_info" && isString(obj.name)) {
-      const name = obj.name.trim();
-      if (name) return name;
-    }
+    const name = sessionInfoName(line);
+    if (name) return name;
   }
   return null;
 }
@@ -343,8 +340,4 @@ async function fileModifiedAt(file: string): Promise<string | null> {
 export async function findPiSession(sessionId: string): Promise<PiSessionListItem | null> {
   const all = await listPiSessions();
   return all.find((s) => s.sessionId === sessionId) ?? null;
-}
-
-export async function findPiSessionFile(sessionId: string): Promise<string | null> {
-  return (await findPiSession(sessionId))?.sessionFile ?? null;
 }

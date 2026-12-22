@@ -5,10 +5,10 @@ const MAX_DATA_URI_HEADER_CHARS = 1024;
 const MAX_MIME_CHARS = 127;
 const MAX_MARKER_SOURCE_CHARS = 180;
 
-export type DataUriEncoding = "base64" | "percent-encoded";
-export type DigestBasis = "decoded" | "encoded";
+type DataUriEncoding = "base64" | "percent-encoded";
+type DigestBasis = "decoded" | "encoded";
 
-export interface DataUriOmission {
+interface DataUriOmission {
   ordinal: number;
   sourcePath: string;
   mimeType: string;

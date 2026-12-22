@@ -46,7 +46,7 @@ const IneligibleTierSchema = obj(
   { open: true },
 );
 
-export const LoadCodeAssistResponseSchema = obj(
+const LoadCodeAssistResponseSchema = obj(
   {
     currentTier: opt(UserTierSchema),
     allowedTiers: opt(arr(UserTierSchema)),
@@ -56,7 +56,7 @@ export const LoadCodeAssistResponseSchema = obj(
   },
   { open: true },
 );
-export type LoadCodeAssistResponse = Static<typeof LoadCodeAssistResponseSchema>;
+type LoadCodeAssistResponse = Static<typeof LoadCodeAssistResponseSchema>;
 export type AntigravityUserTier = Static<typeof UserTierSchema>;
 const loadCodeAssistValidator = compile(LoadCodeAssistResponseSchema);
 
@@ -79,7 +79,7 @@ export interface AntigravityProjectInfo {
   paidTierName?: string | undefined;
 }
 
-export interface CodeAssistRequestOptions {
+interface CodeAssistRequestOptions {
   token: string;
   fetch?: FetchLike | undefined;
   signal?: AbortSignal | undefined;
@@ -87,7 +87,7 @@ export interface CodeAssistRequestOptions {
   timeoutMs?: number | undefined;
 }
 
-export interface DiscoverProjectOptions extends CodeAssistRequestOptions {
+interface DiscoverProjectOptions extends CodeAssistRequestOptions {
   configuredProjectId?: string | undefined;
   onboardPollIntervalMs?: number | undefined;
   onboardMaxAttempts?: number | undefined;

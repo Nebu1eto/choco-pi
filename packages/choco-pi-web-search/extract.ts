@@ -79,11 +79,7 @@ export {
   WEB_ACCESS_SCOPE_SYMBOL,
   WebAccessScope,
   type ContentExtractor,
-  type ContentExtractorContext,
-  type ContentExtractorStage,
   type FetchTransport,
-  type FetchTransportContext,
-  type FetchTransportResult,
 } from "./fetch-registry.ts";
 
 function errorMessage(cause: unknown): string {

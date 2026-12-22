@@ -65,15 +65,6 @@ import {
   type TurnSettlement,
 } from "./session-turns.ts";
 
-export {
-  DEFAULT_PI_ACP_MAX_LIVE_SESSIONS,
-  DEFAULT_PI_ACP_SESSION_IDLE_MS,
-  PI_ACP_MAX_LIVE_SESSIONS,
-  boundedSessionIdleMs,
-  PI_ACP_SESSION_IDLE_MS,
-  SessionManager,
-} from "./session-manager.ts";
-
 export { sanitizeExtensionUiText } from "./session-extension-ui.ts";
 
 export type AcpConnection = {

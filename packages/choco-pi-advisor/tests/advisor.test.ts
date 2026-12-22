@@ -22,7 +22,7 @@ import {
   str,
   union,
 } from "@earendil-works/pi-schema";
-import { toCodeModeToolResult } from "../../choco-pi-code-mode/src/tools/code-mode/tool-result.ts";
+import { formatRuntimeResponseWithArtifacts } from "../../choco-pi-code-mode/src/tools/code-mode/tool-result.ts";
 import type { RuntimeToolTrace } from "../../choco-pi-code-mode/src/tools/code-mode/types.ts";
 import type { AgentMessageParams } from "../../choco-pi-subagents/src/agent-message.ts";
 import { AGENT_MESSAGE_TYPES as SUBAGENT_MESSAGE_TYPES } from "../../choco-pi-subagents/src/messaging.ts";
@@ -53,8 +53,8 @@ import {
 import { selectAdvisorModel } from "../src/select-model.ts";
 import {
   buildAdvisorPreferencesSection,
-  drainWriteQueueForTests,
   listAdvisorModelChoices,
+  waitForAdvisorWrites,
 } from "../src/preferences-section.ts";
 import {
   DEFAULT_SETTINGS,
@@ -457,7 +457,7 @@ test("agent_message schema accepts, rejects, is open, and treats type as optiona
 
 function codeResult(
   toolName: string,
-  produced: ReturnType<typeof toCodeModeToolResult>,
+  produced: Awaited<ReturnType<typeof formatRuntimeResponseWithArtifacts>>,
 ): SessionEntry {
   const details: unknown = JSON.parse(JSON.stringify(produced.details));
   assert.ok(isJsonValue(details));
@@ -552,8 +552,8 @@ test("excerpt renders other tool args one-line, capped, and redacted", () => {
   );
 });
 
-test("excerpt lists nested calls from a real code-mode exec result", () => {
-  const produced = toCodeModeToolResult({
+test("excerpt lists nested calls from a real code-mode exec result", async () => {
+  const produced = await formatRuntimeResponseWithArtifacts({
     kind: "result",
     cellId: "1",
     contentItems: [{ type: "input_text", text: "out" }],
@@ -598,14 +598,14 @@ test("excerpt lists nested calls from a real code-mode exec result", () => {
   assert.ok(!excerpt.includes("nested output"));
 });
 
-test("excerpt caps code-mode result text, nested lines, and the entry", () => {
+test("excerpt caps code-mode result text, nested lines, and the entry", async () => {
   const traces = Array.from({ length: 30 }, (_, i) => ({
     id: String(i),
     name: "exec_command",
     input: { cmd: `c${i} ${"y".repeat(150)}`, description: "z".repeat(150) },
     status: "done" as const,
   }));
-  const produced = toCodeModeToolResult({
+  const produced = await formatRuntimeResponseWithArtifacts({
     kind: "result",
     cellId: "1",
     contentItems: [{ type: "input_text", text: "o".repeat(1000) }],
@@ -722,7 +722,7 @@ test("turn cap counts only advisor tool results after the last user", () => {
   assert.equal(DEFAULT_SETTINGS.maxUses, undefined);
 });
 
-test("turn cap counts advisor calls nested in code-mode results once", () => {
+test("turn cap counts advisor calls nested in code-mode results once", async () => {
   const skipped = sameModelDisabledMessage({ provider: "anthropic", id: "claude-fable" });
   const consult = (id: string, text?: string): RuntimeToolTrace => {
     const trace: RuntimeToolTrace = {
@@ -736,17 +736,21 @@ test("turn cap counts advisor calls nested in code-mode results once", () => {
     trace.result = { content: [{ type: "text", text }] };
     return trace;
   };
-  const cell = (
+  const cell = async (
     toolName: string,
     kind: "yielded" | "result",
     traces: ReturnType<typeof consult>[],
-  ) => codeResult(toolName, toCodeModeToolResult({ kind, cellId: "1", contentItems: [], traces }));
+  ) =>
+    codeResult(
+      toolName,
+      await formatRuntimeResponseWithArtifacts({ kind, cellId: "1", contentItems: [], traces }),
+    );
 
   const turn = [
     user("question"),
     result("advisor"),
-    cell("exec", "yielded", [consult("a", "advice"), consult("b")]),
-    cell("wait", "result", [
+    await cell("exec", "yielded", [consult("a", "advice"), consult("b")]),
+    await cell("wait", "result", [
       consult("a", "advice"),
       consult("b", "more advice"),
       consult("c", skipped),
@@ -757,7 +761,7 @@ test("turn cap counts advisor calls nested in code-mode results once", () => {
     countAdvisorCallsThisTurn([
       ...turn,
       user("next"),
-      cell("wait", "result", [consult("a", "advice"), consult("d", "advice")]),
+      await cell("wait", "result", [consult("a", "advice"), consult("d", "advice")]),
       nestedResult({
         calls: [{ id: "n1", name: "advisor", status: "ok" }],
         complete: true,
@@ -767,39 +771,36 @@ test("turn cap counts advisor calls nested in code-mode results once", () => {
   );
 });
 
-test("same-model gate matches provider and id case-insensitively", () => {
-  assert.equal(
-    isSameModel(
-      { provider: "Anthropic", id: "Claude-Fable" },
-      { provider: "anthropic", id: "claude-fable" },
-    ),
-    true,
-  );
-});
-
-test("same-model gate rejects a different id", () => {
-  assert.equal(
-    isSameModel(
-      { provider: "anthropic", id: "claude-fable" },
-      { provider: "anthropic", id: "claude-opus" },
-    ),
-    false,
-  );
-});
-
-test("same-model gate rejects a different provider with the same id", () => {
-  assert.equal(
-    isSameModel(
-      { provider: "anthropic", id: "shared-id" },
-      { provider: "openai", id: "shared-id" },
-    ),
-    false,
-  );
-});
-
-test("same-model gate permits an undefined session model", () => {
-  assert.equal(isSameModel(undefined, { provider: "anthropic", id: "claude-fable" }), false);
-});
+for (const { name, session, advisor, same } of [
+  {
+    name: "matches provider and id case-insensitively",
+    session: { provider: "Anthropic", id: "Claude-Fable" },
+    advisor: { provider: "anthropic", id: "claude-fable" },
+    same: true,
+  },
+  {
+    name: "rejects a different id",
+    session: { provider: "anthropic", id: "claude-fable" },
+    advisor: { provider: "anthropic", id: "claude-opus" },
+    same: false,
+  },
+  {
+    name: "rejects a different provider with the same id",
+    session: { provider: "anthropic", id: "shared-id" },
+    advisor: { provider: "openai", id: "shared-id" },
+    same: false,
+  },
+  {
+    name: "permits an undefined session model",
+    session: undefined,
+    advisor: { provider: "anthropic", id: "claude-fable" },
+    same: false,
+  },
+]) {
+  test(`same-model gate ${name}`, () => {
+    assert.equal(isSameModel(session, advisor), same);
+  });
+}
 
 test("same-model skips do not consume the per-turn cap", () => {
   const message = sameModelDisabledMessage({ provider: "anthropic", id: "claude-fable" });
@@ -902,10 +903,10 @@ test("preferences expose four rows and serialize global writes", async () => {
     );
     section.handleChange("advisor.effort", "max");
     section.handleChange("advisor.maxUses", "4");
-    await drainWriteQueueForTests();
+    await waitForAdvisorWrites();
     assert.equal((await loadAdvisorSettings(dirs.global)).settings.maxUses, 4);
     section.handleChange("advisor.maxUses", "0");
-    await drainWriteQueueForTests();
+    await waitForAdvisorWrites();
     assert.deepEqual((await loadAdvisorSettings(dirs.global)).settings, {
       enabled: true,
       model: "p/m",
@@ -914,7 +915,7 @@ test("preferences expose four rows and serialize global writes", async () => {
     assert.ok(!(await readFile(settingsPath(dirs.global), "utf8")).includes("maxUses"));
     assert.equal(section.handleChange("advisor.maxUses", "-1").kind, "rebuild");
     section.handleChange("advisor.maxUses", "");
-    await drainWriteQueueForTests();
+    await waitForAdvisorWrites();
   } finally {
     await rm(dirs.root, { recursive: true, force: true });
   }
@@ -937,7 +938,7 @@ test("preferences notify immediately and revert after a failed write", async () 
       isActive: () => true,
     });
     assert.equal(section.handleChange("advisor.enabled", "on").kind, "rebuild");
-    await drainWriteQueueForTests();
+    await waitForAdvisorWrites();
     assert.equal(section.buildItems()[0]?.currentValue, "off");
     assert.equal(settings.enabled, false);
     assert.match(notifications[0] ?? "", /Could not save advisor settings/);
@@ -1081,11 +1082,20 @@ test("advisor prefers the access-program variant only when the account can use i
   }
 });
 
-test("loadPreferredVariants reads the project table and fails open", async () => {
-  const variants = await loadPreferredVariants();
-  assert.equal(variants.get("anthropic/claude-fable-5-2"), "anthropic/claude-mythos-5-2");
-  assert.equal(variants.get("anthropic/claude-fable-5-1"), "anthropic/claude-mythos-5-1");
-  assert.equal((await loadPreferredVariants(join(defaultFallbacksPath(), "missing.json"))).size, 0);
+test("loadPreferredVariants reads the given table and fails open", async () => {
+  const { root, project } = await fixture();
+  try {
+    const table = join(project, ".pi", "model-fallbacks.json");
+    assert.deepEqual(await loadPreferredVariants(table), new Map());
+    await writeFile(table, JSON.stringify({ preferWhenAvailable: { "p/base": "p/variant" } }));
+    assert.deepEqual(await loadPreferredVariants(table), new Map([["p/base", "p/variant"]]));
+    await writeFile(table, JSON.stringify({ preferWhenAvailable: { "p/base": 1 } }));
+    assert.deepEqual(await loadPreferredVariants(table), new Map());
+    await writeFile(table, "{");
+    assert.deepEqual(await loadPreferredVariants(table), new Map());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("advisor stays disabled, without consuming the cap, when no alternate resolves", async () => {

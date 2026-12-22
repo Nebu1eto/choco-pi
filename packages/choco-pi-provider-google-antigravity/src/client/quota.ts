@@ -33,7 +33,7 @@ const QuotaSummaryResponseSchema = obj(
 );
 const quotaSummaryValidator = compile(QuotaSummaryResponseSchema);
 
-export interface AntigravityQuotaBucket {
+interface AntigravityQuotaBucket {
   bucketId: string;
   displayName: string;
   window: string;
@@ -43,13 +43,13 @@ export interface AntigravityQuotaBucket {
   resetTime?: string | undefined;
 }
 
-export interface AntigravityQuotaGroup {
+interface AntigravityQuotaGroup {
   displayName: string;
   description?: string | undefined;
   buckets: AntigravityQuotaBucket[];
 }
 
-export type AntigravityQuotaSummary =
+type AntigravityQuotaSummary =
   | {
       kind: "summary";
       groups: AntigravityQuotaGroup[];
@@ -60,7 +60,7 @@ export type AntigravityQuotaSummary =
       detail?: string | undefined;
     };
 
-export interface QuotaRequestOptions {
+interface QuotaRequestOptions {
   token: string;
   projectId: string;
   signal?: AbortSignal | undefined;
@@ -121,13 +121,13 @@ export async function readQuotaSummary(
   return { kind: "summary", groups, description: response.description };
 }
 
-export interface AntigravityCredits {
+interface AntigravityCredits {
   creditType: string;
   creditAmount?: number | undefined;
   minimumCreditAmountForUsage?: number | undefined;
 }
 
-export interface AntigravityTier {
+interface AntigravityTier {
   planLabel: string;
   tierId?: string | undefined;
   paidTierId?: string | undefined;
@@ -144,7 +144,7 @@ function creditsOf(tier: AntigravityUserTier | undefined): AntigravityCredits[] 
   }));
 }
 
-export interface TierRequestOptions {
+interface TierRequestOptions {
   token: string;
   signal?: AbortSignal | undefined;
   fetch?: FetchLike | undefined;

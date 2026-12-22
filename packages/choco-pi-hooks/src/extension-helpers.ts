@@ -187,7 +187,7 @@ function isAdoptionSignal<T>(value: T): value is T & AdoptionSignal {
     value.isAdoption instanceof Function
   );
 }
-export function isCallback(value: RuntimeValue): value is () => void {
+function isCallback(value: RuntimeValue): value is () => void {
   return value instanceof Function;
 }
 export interface AwaitedEventBus {
@@ -235,7 +235,7 @@ function sourceHookRows(source: HookSource): string[] {
 export function warnBlockedReason(ctx: ExtensionContext, reason: string | undefined): void {
   if (reason && ctx.hasUI) ctx.ui.notify(reason, "warning");
 }
-export type HookWorktree =
+type HookWorktree =
   | { kind: "none" }
   | { kind: "created"; path: string }
   | { kind: "blocked"; reason: string };
@@ -276,7 +276,7 @@ export function subagentInputFields(identity: SubagentIdentity | undefined): Jso
   };
 }
 
-export interface ModelSwitchUsage {
+interface ModelSwitchUsage {
   contextTokens: number;
   idleSeconds: number;
 }
@@ -304,7 +304,7 @@ export function sessionEndHandlers(sources: HookSource[]) {
   );
 }
 
-export interface RepoRootRequest {
+interface RepoRootRequest {
   directory: string;
   complete(): void;
 }

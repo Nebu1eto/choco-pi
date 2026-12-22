@@ -102,7 +102,7 @@ export async function runWithAuthRetry<T>(
   }
 }
 
-export async function configureAuthToken(
+async function configureAuthToken(
   ctx: ExtensionContext | ExtensionCommandContext,
   options: AuthConfiguratorOptions,
   params: ConfigureAuthParams = {},
@@ -157,7 +157,7 @@ export async function writeAuthToken(options: {
   await safeChmod(authFile, 0o600);
 }
 
-export function isAuthError(cause: unknown): boolean {
+function isAuthError(cause: unknown): boolean {
   if (cause instanceof MissingAuthTokenError) return true;
   if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) return true;
   const message = cause instanceof Error ? cause.message : String(cause);

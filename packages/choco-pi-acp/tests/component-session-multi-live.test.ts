@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { SessionManager } from "../src/acp/session.ts";
+import { SessionManager } from "../src/acp/session-manager.ts";
 import type { PiPromptDisposition, PiRpcProcessLike } from "../src/pi-rpc/process.ts";
 import { FakeAgentSideConnection, asAgentConn } from "./helpers-fakes.ts";
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionNotification, SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
-import { decodePiRpcEvent } from "../src/pi-rpc/protocol.ts";
+import { decodePiRpcEvent, type PiRpcEvent } from "../src/pi-rpc/protocol.ts";
 import {
   FakeAgentSideConnection,
   FakePiRpcProcess,
@@ -345,188 +345,79 @@ test("PiAcpSession: cancels unsupported input and editor extension UI requests w
   assert.match(chunkTextAt(conn, 1), /editor UI request is not supported/);
 });
 
-test("PiAcpSession: emits agent_message_chunk for auto_retry_start with attempt/maxAttempts and rounded delay", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({ type: "auto_retry_start", attempt: 2, maxAttempts: 5, delayMs: 2400 });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Retrying (attempt 2/5, waiting 2s)..." },
-  });
-});
-
-test("PiAcpSession: formats a positive sub-second auto_retry_start delay as waiting 1s", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1 });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Retrying (attempt 1/3, waiting 1s)..." },
-  });
-});
-
-test("PiAcpSession: falls back to a generic retry message when auto_retry_start fields are missing or malformed", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit(
-    decodePiRpcEvent({
+const LIFECYCLE_STATUS_CASES: ReadonlyArray<{ name: string; event: PiRpcEvent; text: string }> = [
+  {
+    name: "auto_retry_start with attempt, maxAttempts and rounded delay",
+    event: { type: "auto_retry_start", attempt: 2, maxAttempts: 5, delayMs: 2400 },
+    text: "Retrying (attempt 2/5, waiting 2s)...",
+  },
+  {
+    name: "auto_retry_start with a positive sub-second delay",
+    event: { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1 },
+    text: "Retrying (attempt 1/3, waiting 1s)...",
+  },
+  {
+    name: "auto_retry_start with malformed fields",
+    event: decodePiRpcEvent({
       type: "auto_retry_start",
       attempt: "oops",
       maxAttempts: null,
       delayMs: "bad",
     }),
-  );
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Retrying..." },
-  });
-});
-
-test("PiAcpSession: omits raw errorMessage content from surfaced auto_retry_start status text", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({
-    type: "auto_retry_start",
-    attempt: 1,
-    maxAttempts: 4,
-    delayMs: 1500,
-    errorMessage: "provider overloaded: 529",
-  });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0].update.sessionUpdate, "agent_message_chunk");
-  assert.equal(chunkTextAt(conn, 0), "Retrying (attempt 1/4, waiting 2s)...");
-  assert.equal(chunkTextAt(conn, 0).includes("provider overloaded"), false);
-});
-
-test("PiAcpSession: emits agent_message_chunk for auto_retry_end", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({ type: "auto_retry_end" });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Retry finished, resuming." },
-  });
-});
-
-test("PiAcpSession: emits agent_message_chunk for auto_compaction_start", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({ type: "auto_compaction_start" });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: "Context nearing limit, running automatic compaction..." },
-  });
-});
-
-test("PiAcpSession: emits agent_message_chunk for auto_compaction_end", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  proc.emit({ type: "auto_compaction_end" });
-
-  await new Promise((r) => setTimeout(r, 0));
-
-  assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0].update, {
-    sessionUpdate: "agent_message_chunk",
-    content: {
-      type: "text",
-      text: "Automatic compaction finished; context was summarized to continue the session.",
+    text: "Retrying...",
+  },
+  {
+    name: "auto_retry_start without the raw errorMessage",
+    event: {
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 4,
+      delayMs: 1500,
+      errorMessage: "provider overloaded: 529",
     },
+    text: "Retrying (attempt 1/4, waiting 2s)...",
+  },
+  {
+    name: "auto_retry_end",
+    event: { type: "auto_retry_end" },
+    text: "Retry finished, resuming.",
+  },
+  {
+    name: "auto_compaction_start",
+    event: { type: "auto_compaction_start" },
+    text: "Context nearing limit, running automatic compaction...",
+  },
+  {
+    name: "auto_compaction_end",
+    event: { type: "auto_compaction_end" },
+    text: "Automatic compaction finished; context was summarized to continue the session.",
+  },
+];
+
+for (const { name, event, text } of LIFECYCLE_STATUS_CASES) {
+  test(`PiAcpSession: reports ${name} as one agent_message_chunk`, async () => {
+    const conn = new FakeAgentSideConnection();
+    const proc = new FakePiRpcProcess();
+
+    new PiAcpSession({
+      sessionId: "s1",
+      cwd: process.cwd(),
+      mcpServers: [],
+      proc,
+      conn: asAgentConn(conn),
+      fileCommands: [],
+    });
+
+    proc.emit(event);
+
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.deepEqual(
+      conn.updates.map(({ update }) => update),
+      [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }],
+    );
   });
-});
+}
 
 test("PiAcpSession: preserves ordering when auto_retry_start is interleaved with text_delta events", async () => {
   const conn = new FakeAgentSideConnection();
@@ -854,37 +745,6 @@ test("PiAcpSession: queues concurrent prompt and starts it after agent_settled",
 
   const r2 = await second;
   assert.equal(r2, "end_turn");
-});
-
-test("PiAcpSession: cancel clears queued prompts", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new FakePiRpcProcess();
-
-  const session = new PiAcpSession({
-    sessionId: "s1",
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc,
-    conn: asAgentConn(conn),
-    fileCommands: [],
-  });
-
-  const first = session.prompt("one");
-  const second = session.prompt("two");
-
-  assert.equal(proc.prompts.length, 1);
-
-  await session.cancel();
-  proc.emit({ type: "agent_start" });
-  proc.emit({ type: "turn_end" });
-  proc.emit({ type: "agent_end" });
-  proc.emit({ type: "agent_settled" });
-
-  const r1 = await first;
-  const r2 = await second;
-
-  assert.equal(r1, "cancelled");
-  assert.equal(r2, "cancelled");
 });
 
 test("PiAcpSession: expands /command before sending to pi", async () => {

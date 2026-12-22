@@ -31,9 +31,9 @@ const FILE_STATUSES = [
   "conflicted",
   "type-changed",
 ] as const;
-export type NativeDiffFileStatus = (typeof FILE_STATUSES)[number];
+type NativeDiffFileStatus = (typeof FILE_STATUSES)[number];
 
-export type NativeDiffFile = {
+type NativeDiffFile = {
   path: string;
   displayPath: string;
   oldPath?: string;
@@ -45,9 +45,9 @@ export type NativeDiffFile = {
   deletions?: number | null;
 };
 
-export type NativeDiffSkip = { path: string; reason: string };
+type NativeDiffSkip = { path: string; reason: string };
 
-export type NativeDiffPresentation = {
+type NativeDiffPresentation = {
   title: string;
   files: NativeDiffFile[];
   skipped: NativeDiffSkip[];
@@ -250,7 +250,7 @@ function isBidiControl(code: number): boolean {
   );
 }
 
-export function visibleText(text: string): string {
+function visibleText(text: string): string {
   let result = "";
   for (const character of text) {
     const code = character.codePointAt(0) ?? 0;
@@ -262,7 +262,7 @@ export function visibleText(text: string): string {
   return result;
 }
 
-export function markdownText(text: string): string {
+function markdownText(text: string): string {
   const escaped = text.replace(/[!-/:-@[-`{-~]/gu, (character) => `\\${character}`);
   return escaped.replace(/^ +/u, (spaces) => "&#32;".repeat(spaces.length));
 }
@@ -277,7 +277,7 @@ function longestRun(text: string, character: string): number {
   return longest;
 }
 
-export function markdownName(name: string): string {
+function markdownName(name: string): string {
   const visible = visibleText(name);
   const delimiter = "`".repeat(longestRun(visible, "`") + 1);
   return `${delimiter} ${visible} ${delimiter}`;
@@ -307,7 +307,7 @@ function fileLine(file: NativeDiffFile): string {
   return facts === "" ? name : `${name} — ${facts}`;
 }
 
-export function nativeDiffSummary(
+function nativeDiffSummary(
   presentation: NativeDiffPresentation,
   sanitize: (text: string) => string,
 ): string {
@@ -341,7 +341,7 @@ export function nativeDiffSummary(
   return blocks.join("\n\n");
 }
 
-export type NativeDiffToolCallBody = {
+type NativeDiffToolCallBody = {
   content: ToolCallContent[];
   locations: ToolCallLocation[];
 };

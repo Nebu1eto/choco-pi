@@ -32,7 +32,7 @@ import {
 
 export type { PiPromptDisposition, PiRpcEvent } from "./protocol.ts";
 
-export type PiRpcSpawnErrorOptions = {
+type PiRpcSpawnErrorOptions = {
   code?: string;
   cause?: BoundaryValue;
 };
@@ -77,7 +77,6 @@ type PiRpcCommand =
   | { type: "get_session_stats"; id?: string }
   | { type: "set_session_name"; id?: string; name: string }
   | { type: "export_html"; id?: string; outputPath?: string }
-  | { type: "switch_session"; id?: string; sessionPath: string }
   | { type: "get_messages"; id?: string }
   | { type: "get_commands"; id?: string };
 
@@ -87,15 +86,9 @@ type SpawnParams = {
   sessionPath?: string;
 };
 
-export type PiRpcInitialState = {
-  state: PiState;
-  availableModels: PiAvailableModels;
-  commands: PiCommands;
-};
-
 export type PiRpcExit = { code: number | null; signal: NodeJS.Signals | null };
 
-export type PiRpcPrelude = {
+type PiRpcPrelude = {
   lines: string[];
   truncated: boolean;
 };
@@ -127,7 +120,7 @@ export type PiRpcProcessLike = {
   dispose?(): void;
 };
 
-export const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
+const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 export const PI_RPC_PRELUDE_MAX_BYTES = 64 * 1_024;
 export const PI_RPC_PRELUDE_MAX_LINES = 256;
 
@@ -494,11 +487,6 @@ export class PiRpcProcess {
     const res = await this.request({ type: "export_html", outputPath });
     if (!res.success) throw new Error(`pi export_html failed: ${failureText(res)}`);
     return decodePiExportHtml(res.data);
-  }
-
-  async switchSession(sessionPath: string): Promise<void> {
-    const res = await this.request({ type: "switch_session", sessionPath });
-    if (!res.success) throw new Error(`pi switch_session failed: ${failureText(res)}`);
   }
 
   async getMessages(): Promise<PiMessages> {

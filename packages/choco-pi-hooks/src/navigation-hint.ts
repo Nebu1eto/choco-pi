@@ -6,7 +6,7 @@ import {
   type RuntimeValue,
 } from "@choco-pi/shared/runtime-values";
 
-export interface NavigationHintCall {
+interface NavigationHintCall {
   readonly toolName: string;
   readonly input: RuntimeRecord;
   readonly cwd: string;

@@ -47,12 +47,12 @@ import {
   type FigmaValue,
 } from "./figma-values.ts";
 
-export interface FigmaClientOptions {
+interface FigmaClientOptions {
   baseUrl?: string;
   timeoutMs?: number;
 }
 
-export interface RenderNodesOptions {
+interface RenderNodesOptions {
   format?: "png" | "jpg" | "svg" | "pdf";
   scale?: number;
   outputDir?: string;
@@ -60,21 +60,21 @@ export interface RenderNodesOptions {
   cwd: string;
 }
 
-export interface FigmaGetNodesOptions {
+interface FigmaGetNodesOptions {
   depth?: number;
 }
 
-export interface ParsedFigmaUrl extends FigmaRecord {
+interface ParsedFigmaUrl extends FigmaRecord {
   fileKey: string;
   nodeId?: string;
 }
 
-export interface RenderNodesResult extends FigmaRecord {
+interface RenderNodesResult extends FigmaRecord {
   images: Record<string, string | null>;
   savedFiles: Array<{ nodeId: string; path: string }>;
 }
 
-export interface ExtractAssetsOptions {
+interface ExtractAssetsOptions {
   depth?: number;
   assetTypes?: FigmaAssetType[];
   outputDir?: string;
@@ -83,7 +83,7 @@ export interface ExtractAssetsOptions {
   cwd: string;
 }
 
-export interface ComponentHintsOptions extends FigmaImplementationContextOptions {
+interface ComponentHintsOptions extends FigmaImplementationContextOptions {
   includeCodeConnect?: boolean;
   includeSnippet?: boolean;
   rootDir?: string;
@@ -640,7 +640,7 @@ export class FigmaClient {
   }
 }
 
-export function readFigmaToken(): Promise<string> {
+function readFigmaToken(): Promise<string> {
   return readAuthToken({ envName: "FIGMA_TOKEN", authPath: ["figma", "token"] });
 }
 
@@ -655,11 +655,11 @@ export function parseFigmaUrl(url: string): ParsedFigmaUrl {
   return { fileKey, nodeId: nodeId ? normalizeNodeId(nodeId) : undefined };
 }
 
-export function normalizeNodeId(nodeId: string): string {
+function normalizeNodeId(nodeId: string): string {
   return nodeId.replace(/-/g, ":");
 }
 
-export function normalizeNodeIds(nodeIds: readonly string[]): string[] {
+function normalizeNodeIds(nodeIds: readonly string[]): string[] {
   return nodeIds.map(normalizeNodeId);
 }
 

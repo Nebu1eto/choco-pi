@@ -9,11 +9,7 @@ import chocoPiHooks from "../src/extension.ts";
 import { HookEngine, mergeResults } from "../src/engine.ts";
 import type { HookInput, HookOutput, JsonObject } from "../src/types.ts";
 import { isStringValue } from "../src/validation.ts";
-import {
-  readStopState,
-  STOP_CONTROL_PROTOCOL,
-  STOP_CONTROL_REGISTRY_KEY,
-} from "@choco-pi/shared/stop-control";
+import { STOP_CONTROL_PROTOCOL, STOP_CONTROL_REGISTRY_KEY } from "@choco-pi/shared/stop-control";
 
 interface StopStateFixture {
   epoch: number;
@@ -107,17 +103,6 @@ function mockStop(t: test.TestContext, beforeReturn?: () => void): HookInput[] {
   });
   return inputs;
 }
-
-test("registry guard: absent, malformed and throwing registries read as open epoch 0", () => {
-  Reflect.deleteProperty(globalThis, STOP_CONTROL_REGISTRY_KEY);
-  assert.deepEqual(readStopState("s"), { epoch: 0, closed: false });
-  Object.defineProperty(globalThis, STOP_CONTROL_REGISTRY_KEY, {
-    configurable: true,
-    value: { protocol: "other", state: () => ({ epoch: 1, closed: true }) },
-  });
-  assert.deepEqual(readStopState("s"), { epoch: 0, closed: false });
-  Reflect.deleteProperty(globalThis, STOP_CONTROL_REGISTRY_KEY);
-});
 
 test("control: an open session still sends the Stop continuation", async (t) => {
   installRegistry();

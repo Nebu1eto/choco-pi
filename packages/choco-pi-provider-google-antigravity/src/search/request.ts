@@ -18,7 +18,7 @@ export function searchQueries(request: SearchRequest): string[] {
   return [];
 }
 
-export type GoogleSearchTool = {
+type GoogleSearchTool = {
   includedDomains?: string[];
   excludeDomains?: string[];
   timeRangeFilter?: { startTime: string; endTime: string };
@@ -66,7 +66,7 @@ function toolJson(tool: GoogleSearchTool): GoogleSearchTool {
   return json;
 }
 
-export interface GroundingRequestInput {
+interface GroundingRequestInput {
   projectId: string;
   model: string;
   queries: readonly string[];

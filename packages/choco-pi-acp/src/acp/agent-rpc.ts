@@ -1,6 +1,6 @@
 import { type BoundaryValue, errorMessage } from "../boundary.ts";
 
-export type RpcAttempt<Value> = {
+type RpcAttempt<Value> = {
   value: Value | null;
   error: BoundaryValue;
 };

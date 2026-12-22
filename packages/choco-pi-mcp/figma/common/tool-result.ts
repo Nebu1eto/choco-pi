@@ -1,7 +1,7 @@
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { FigmaRecord } from "../src/figma-values.ts";
 
-export interface ToolResultOptions {
+interface ToolResultOptions {
   maxChars?: number;
 }
 

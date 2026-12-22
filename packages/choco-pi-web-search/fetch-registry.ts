@@ -4,7 +4,7 @@ import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 
 /** Global symbol key for the shared `WebAccessScope` registry across jiti `moduleCache: false` extensions. */
 export const WEB_ACCESS_SCOPE_SYMBOL = Symbol.for("choco-pi:web-access/v1");
-export const WEB_ACCESS_SCOPE_VERSION = 1;
+const WEB_ACCESS_SCOPE_VERSION = 1;
 
 /** Pipeline stage at which a `ContentExtractor` runs: before fetching or on the HTTP response. */
 export type ContentExtractorStage = "pre-fetch" | "response";
@@ -112,19 +112,7 @@ export class WebAccessScope {
   }
 }
 
-/** Structural duck-type shape used to validate an existing `WebAccessScope` across module reloads. */
-export interface WebAccessScopeCandidate {
-  readonly scopeVersion?: number;
-  readonly extractors?: object;
-  readonly transports?: object;
-  readonly registerContentExtractor?: object;
-  readonly registerFetchTransport?: object;
-  readonly listContentExtractors?: object;
-  readonly getFetchTransport?: object;
-  readonly listFetchTransports?: object;
-}
-
-export function isWebAccessScopeLike(candidate: RuntimeValue): candidate is WebAccessScope {
+function isWebAccessScopeLike(candidate: RuntimeValue): candidate is WebAccessScope {
   return (
     candidate instanceof Object &&
     isRuntimeRecord(candidate) &&

@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import type { MergedHookResult } from "./types.ts";
 
-export const HOOK_TEXT_LIMIT = 10_000;
+const HOOK_TEXT_LIMIT = 10_000;
 const PREVIEW_LENGTH = 2_000;
 
 export function hookOutputDirectory(sessionId: string): string {
   return path.join(os.tmpdir(), "choco-pi-hooks", sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_"));
 }
 
-export function escapeSystemReminder(text: string): string {
+function escapeSystemReminder(text: string): string {
   return text.replace(/<(\/?system-reminder)/g, "&lt;$1");
 }
 

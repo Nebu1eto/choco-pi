@@ -23,8 +23,8 @@ import {
 } from "./security.ts";
 import { errorCode, isBoundaryRecord, isString, type BoundaryValue } from "./runtime-values.ts";
 
-export const EDITOR_CONTEXT_DIRECTORY_NAME = "editor-context";
-export const DEFAULT_CONTEXT_CLEANUP_LIMIT = 64;
+const EDITOR_CONTEXT_DIRECTORY_NAME = "editor-context";
+const DEFAULT_CONTEXT_CLEANUP_LIMIT = 64;
 
 export type ContextStoreDiagnostic =
   | EditorContextDiagnostic

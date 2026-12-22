@@ -23,14 +23,14 @@ import {
   type JsonValue,
 } from "./contract.ts";
 
-export function stringEnum<const V extends readonly string[]>(values: V): Schema<V[number]> {
+function stringEnum<const V extends readonly string[]>(values: V): Schema<V[number]> {
   return { type: "string", enum: [...values] };
 }
 
 const ProviderFamilySchema = stringEnum(searchProviderFamilies);
 const ProviderNameSchema = stringEnum(searchProviderSelections);
 const OpenProviderFamilyStringSchema = str({ minLength: 1, pattern: "^[a-z][a-z0-9-]*$" });
-export const SearchActionSchema = stringEnum(["search", "image", "open", "click", "find"] as const);
+const SearchActionSchema = stringEnum(["search", "image", "open", "click", "find"] as const);
 export const SearchErrorKindSchema = stringEnum([
   "auth",
   "config",
@@ -168,7 +168,7 @@ export function isRuntimeSearchRequest(value: RuntimeValue): boolean {
   return isValidSearchProviderFamily(provider);
 }
 
-export const SharedSearchErrorSchema = obj(
+const SharedSearchErrorSchema = obj(
   {
     name: lit("SearchError"),
     message: str(),

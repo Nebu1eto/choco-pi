@@ -10,7 +10,7 @@ interface SummarySettings {
   enabledModels?: JsonData;
 }
 
-export interface SummaryModelSelector {
+interface SummaryModelSelector {
   value: string;
   thinkingLevel?: SummaryThinkingLevel;
 }
@@ -20,7 +20,7 @@ interface SummaryModelScopeContext {
   isProjectTrusted(): boolean;
 }
 
-export interface ModelLike {
+interface ModelLike {
   provider: string;
   id: string;
 }
@@ -40,7 +40,7 @@ export const PREFERRED_SUMMARY_MODELS: readonly Readonly<ModelLike>[] = [
   { provider: "deepseek", id: "deepseek-v4-flash" },
 ];
 
-export interface ModelRegistryLike<T extends ModelLike = ModelLike> {
+interface ModelRegistryLike<T extends ModelLike = ModelLike> {
   find(provider: string, id: string): T | undefined;
   getAvailable(): readonly T[];
 }
@@ -96,7 +96,7 @@ export function loadEnabledModelPatterns(ctx: SummaryModelScopeContext): string[
     .filter(Boolean);
 }
 
-export function summaryModelValue(model: ModelLike): string {
+function summaryModelValue(model: ModelLike): string {
   return `${model.provider}/${model.id}`;
 }
 

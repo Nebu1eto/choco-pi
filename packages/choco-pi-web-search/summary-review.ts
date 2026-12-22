@@ -103,7 +103,7 @@ function summarizeQueryResult(result: QueryResultData): string {
   return lines.join("\n");
 }
 
-export function buildSummaryPrompt(results: QueryResultData[], feedback?: string): string {
+function buildSummaryPrompt(results: QueryResultData[], feedback?: string): string {
   const sections = [
     "You are writing the final web search summary for a coding assistant.",
     "Write a concise, factual summary using only the provided search results.",
@@ -206,7 +206,7 @@ function buildDeterministicSummaryLines(results: QueryResultData[]): string[] {
   return lines;
 }
 
-export function buildDeterministicSummary(results: QueryResultData[]): SummaryDraft {
+function buildDeterministicSummary(results: QueryResultData[]): SummaryDraft {
   const summary = buildDeterministicSummaryLines(results).join("\n").trim();
   const nonEmptySummary =
     summary.length > 0 ? summary : "No completed search results were available.\n\nSources\n- None";

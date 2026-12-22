@@ -1,4 +1,4 @@
-export interface FetchSummaryEntry {
+interface FetchSummaryEntry {
   url: string;
   title: string;
   content: string;
@@ -10,7 +10,7 @@ export type FetchSummaryRetrieval =
   | { kind: "unregistered" }
   | { kind: "cache-off" };
 
-export interface ContinuationSlice {
+interface ContinuationSlice {
   toolName: string;
   responseId: string;
   urlIndex: number;
@@ -18,7 +18,7 @@ export interface ContinuationSlice {
   limit: number;
 }
 
-export function continuationCall(slice: ContinuationSlice): string {
+function continuationCall(slice: ContinuationSlice): string {
   return `${slice.toolName}({ response_id: ${JSON.stringify(slice.responseId)}, url_index: ${slice.urlIndex}, offset: ${slice.offset}, limit: ${slice.limit} })`;
 }
 

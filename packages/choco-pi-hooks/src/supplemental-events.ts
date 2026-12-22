@@ -23,7 +23,7 @@ interface SupplementalLifecycle {
   dispose(): void;
 }
 
-export interface SupplementalOptions {
+interface SupplementalOptions {
   isSubagentSession?: () => boolean;
 }
 

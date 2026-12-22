@@ -14,7 +14,7 @@ const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const LOOPBACK_ALLOW_RANGES = ["127.0.0.0/8", "::1", "::ffff:127.0.0.0/104"];
 
-export type LookupAddress = { address: string; family: number };
+type LookupAddress = { address: string; family: number };
 export type Lookup = (hostname: string) => Promise<LookupAddress[]>;
 type Fetch = typeof fetch;
 type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
@@ -63,7 +63,7 @@ export interface DomainPolicy {
 
 const DEFAULT_DOMAIN_POLICY: DomainPolicy = { allow: [], deny: [] };
 
-export interface FetchPolicy {
+interface FetchPolicy {
   ssrf: SsrfConfig;
   domainPolicy: DomainPolicy;
 }

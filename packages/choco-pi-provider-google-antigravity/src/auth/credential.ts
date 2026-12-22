@@ -35,13 +35,13 @@ const ApiKeySchema = obj({
 });
 const isApiKey = compile(ApiKeySchema).check;
 
-export interface AntigravityApiKey {
+interface AntigravityApiKey {
   token: string;
   projectId: string;
   accountKey?: string | undefined;
 }
 
-export interface AntigravityAccountIdentity {
+interface AntigravityAccountIdentity {
   refresh: string;
   email?: string | undefined;
 }

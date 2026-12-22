@@ -25,7 +25,7 @@ interface QuotasClient {
   quotas(options?: { signal?: AbortSignal }): Promise<QuotasResult>;
 }
 
-export interface QuotasCommandDependencies {
+interface QuotasCommandDependencies {
   ensureConfig: typeof ensureSyntheticConfig;
   buildClient: (
     config: SyntheticUtilityApiConfig,

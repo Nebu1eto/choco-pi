@@ -9,7 +9,7 @@ import { persistModels, readStoredModels } from "./refresh-store-compat";
 type StaticModels = ReturnType<typeof buildSyntheticProviderModels>;
 type BuiltModels = ReturnType<typeof buildSyntheticProviderModelsFromApi>;
 
-export type FetchSyntheticApiModels = (
+type FetchSyntheticApiModels = (
   apiKey: string | undefined,
   signal?: AbortSignal,
 ) => Promise<readonly unknown[]>;

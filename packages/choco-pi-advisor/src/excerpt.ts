@@ -214,7 +214,7 @@ function appendNestedCalls(head: string, nested: NestedCalls, entryCap: number):
   return lines.join("\n").slice(0, entryCap);
 }
 
-export interface ExcerptOptions {
+interface ExcerptOptions {
   maxMessages?: number;
   maxEntryChars?: number;
   maxToolResultChars?: number;
@@ -268,7 +268,7 @@ function consultRecordOf(entry: SessionEntry): ConsultRecord | undefined {
   return isConsultRecord(entry.data) ? entry.data : undefined;
 }
 
-export interface RecordedAdvisorCalls {
+interface RecordedAdvisorCalls {
   turn: string | undefined;
   direct: string[];
   started: ConsultRecord[];

@@ -5,7 +5,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PiAcpAgent, type SessionStoreLike } from "../src/acp/agent.ts";
-import { PiAcpSession, SessionManager } from "../src/acp/session.ts";
+import { PiAcpSession } from "../src/acp/session.ts";
+import { SessionManager } from "../src/acp/session-manager.ts";
 import type { SessionStoreEntry } from "../src/acp/session-store.ts";
 import type {
   PiAvailableModels,

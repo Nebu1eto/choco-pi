@@ -53,8 +53,8 @@ interface WebSearchConfig extends OpenAIJsonObject {
 
 type ProviderHeaders = Record<string, string | null>;
 
-export type OpenAITransport = "codex-subscription" | "responses-api";
-export type OpenAIBilling = "subscription" | "api";
+type OpenAITransport = "codex-subscription" | "responses-api";
+type OpenAIBilling = "subscription" | "api";
 
 export interface OpenAIResolvedAuth {
   provider: string;

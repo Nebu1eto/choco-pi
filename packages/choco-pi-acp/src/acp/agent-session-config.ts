@@ -4,40 +4,40 @@ import type { PiRpcProcessLike } from "../pi-rpc/process.ts";
 import { missingPiCapability } from "./agent-rpc.ts";
 import type { AcpConnection } from "./session.ts";
 
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
-export type AdvertisedModel = {
+type AdvertisedModel = {
   modelId: string;
   name: string;
   description?: string | null;
 };
 
-export type SessionModeDescriptor = {
+type SessionModeDescriptor = {
   id: string;
   name: string;
   description?: string | null;
 };
 
-export type ThinkingState = {
+type ThinkingState = {
   availableModes: SessionModeDescriptor[];
   currentModeId: string;
 };
 
-export type ModelState = {
+type ModelState = {
   availableModels: AdvertisedModel[];
   currentModelId: string;
 };
 
-export type SessionConfigState = {
+type SessionConfigState = {
   models: ModelState | null;
   modes: ThinkingState;
 };
 
-export type SessionConfiguration = SessionConfigState & {
+type SessionConfiguration = SessionConfigState & {
   configOptions: SessionConfigOption[];
 };
 
-export type PiPreloadedState = {
+type PiPreloadedState = {
   state?: PiState | null;
   availableModels?: PiAvailableModels | null;
 };
@@ -52,7 +52,7 @@ export function isThinkingLevel(x: string): x is ThinkingLevel {
   );
 }
 
-export async function getThinkingState(
+async function getThinkingState(
   proc: PiRpcProcessLike,
   pre?: Pick<PiPreloadedState, "state">,
 ): Promise<ThinkingState> {
@@ -100,7 +100,7 @@ export async function getSessionConfiguration(
   };
 }
 
-export function buildConfigOptions(state: SessionConfigState): SessionConfigOption[] {
+function buildConfigOptions(state: SessionConfigState): SessionConfigOption[] {
   const configOptions: SessionConfigOption[] = [
     {
       type: "select",
@@ -136,7 +136,7 @@ export function buildConfigOptions(state: SessionConfigState): SessionConfigOpti
   return configOptions;
 }
 
-export async function getModelState(
+async function getModelState(
   proc: PiRpcProcessLike,
   pre?: PiPreloadedState,
 ): Promise<ModelState | null> {

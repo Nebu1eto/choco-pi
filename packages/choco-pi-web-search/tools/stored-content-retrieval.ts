@@ -20,7 +20,7 @@ import {
   searchDiagnosticDetails,
 } from "../search-formatting.ts";
 
-export type FindMode = "exact" | "case-insensitive" | "fuzzy";
+type FindMode = "exact" | "case-insensitive" | "fuzzy";
 
 export interface GetSearchContentParams {
   response_id: string;

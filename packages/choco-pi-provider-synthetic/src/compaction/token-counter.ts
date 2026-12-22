@@ -14,7 +14,7 @@ function toOutcome(result: CountTokensResult): CompactionTokenCountOutcome {
     : { ok: false, code: result.code, status: result.status };
 }
 
-export const syntheticCompactionTokenCounter: CompactionTokenCounter = {
+const syntheticCompactionTokenCounter: CompactionTokenCounter = {
   async countTokens(request) {
     const { countSyntheticTokens } = await import("../client/count-tokens.ts");
     return toOutcome(

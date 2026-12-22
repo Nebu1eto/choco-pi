@@ -41,9 +41,6 @@ export {
   antigravityAccountKey,
   parseAntigravityApiKey,
   readAntigravityApiKey,
-  type AntigravityAccountIdentity,
-  type AntigravityApiKey,
-  type StoredAntigravityCredential,
 } from "./credential.ts";
 
 export type AntigravityOAuthConfig = NonNullable<ProviderConfig["oauth"]>;

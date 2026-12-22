@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isFunction, isObject, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { AdvisorEffort } from "./settings.ts";
 
-export interface AdvisorSpawnOptions {
+interface AdvisorSpawnOptions {
   description: string;
   model: Model<Api>;
   thinkingLevel: AdvisorEffort;
@@ -11,13 +11,13 @@ export interface AdvisorSpawnOptions {
   signal: AbortSignal | undefined;
   onTextDelta: (delta: string, fullText: string) => void;
 }
-export interface AdvisorRecord {
+interface AdvisorRecord {
   promise: Promise<unknown>;
   result?: string;
   status?: string;
   error?: string;
 }
-export interface AdvisorManager {
+interface AdvisorManager {
   spawnInternal(
     pi: ExtensionAPI,
     ctx: ExtensionContext,

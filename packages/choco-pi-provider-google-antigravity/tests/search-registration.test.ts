@@ -13,10 +13,8 @@ import {
 } from "../../choco-pi-web-search/index.ts";
 import { registeredCanonicalSearchFrontend } from "../../choco-pi-web-search/tests/fixtures/registered-canonical-tool.ts";
 import googleAntigravityWebSearch from "../extensions/web-search/index.ts";
-import {
-  createGoogleSearchRegistrationGate,
-  GOOGLE_SEARCH_ADAPTER_ID,
-} from "../src/search/adapter.ts";
+import { createGoogleSearchRegistrationGate } from "../src/search/adapter.ts";
+import { GOOGLE_SEARCH_ADAPTER_ID } from "../src/search/runtime.ts";
 import { signInRegistry, type GoogleSignIn } from "./helpers.ts";
 
 const CWD = "/tmp/choco-pi-google-search-registration";

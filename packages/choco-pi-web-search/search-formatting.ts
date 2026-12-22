@@ -309,27 +309,6 @@ export function formatSourceCheckResult(
   return lines.join("\n");
 }
 
-export function duplicateQuerySet(results: QueryResultData[]): Set<string> {
-  const counts = new Map<string, number>();
-  for (const result of results) {
-    counts.set(result.query, (counts.get(result.query) ?? 0) + 1);
-  }
-  const duplicates = new Set<string>();
-  for (const [query, count] of counts) {
-    if (count > 1) duplicates.add(query);
-  }
-  return duplicates;
-}
-
-export function formatQueryHeader(
-  query: string,
-  provider: string | undefined,
-  duplicateQueries: Set<string>,
-): string {
-  const suffix = duplicateQueries.has(query) && provider ? ` (${provider})` : "";
-  return `## Query: "${query}"${suffix}\n\n`;
-}
-
 export function hasFullInlineCoverage(
   urls: string[],
   inlineContent: ExtractedContent[] | undefined,
@@ -355,14 +334,6 @@ export function formatFullResults(queryData: QueryResultData): string {
   const diagnostics = formatSearchDiagnostics(queryData);
   if (diagnostics.length > 0) output += `**Search diagnostics:**\n${diagnostics.join("\n")}\n\n`;
   return output;
-}
-
-export function extractDomain(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return url;
-  }
 }
 
 export function updateWidget(ctx: ExtensionContext, sessionId: string): void {

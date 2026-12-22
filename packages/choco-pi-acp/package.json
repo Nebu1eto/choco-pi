@@ -9,7 +9,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.ts",
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-acp/tests/*.test.ts\"",
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {

@@ -14,7 +14,7 @@ export interface ActivityEntry {
   error?: string;
 }
 
-export interface RateLimitInfo {
+interface RateLimitInfo {
   used: number;
   max: number;
   oldestTimestamp: number | null;
@@ -32,7 +32,7 @@ interface ActivityListener {
   readonly callback: () => void;
 }
 
-export class ActivityMonitor {
+class ActivityMonitor {
   private readonly entriesBySession = new Map<string | undefined, ActivityEntry[]>();
   private readonly maxEntries = 10;
   private readonly listeners = new Set<ActivityListener>();

@@ -9,7 +9,7 @@ import type {
   ProgrammaticCodeModeToolDefinition,
 } from "./types.ts";
 import { isBoundaryValue } from "../../adapter/runtime-values.ts";
-import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
+import { CATALOG_TOOL_NAME } from "./catalog-tool-name.ts";
 import { toolCallSignature } from "./tool-signature.ts";
 
 export const DEFAULT_INLINE_TOKEN_BUDGET = 0;

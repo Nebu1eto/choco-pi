@@ -2,7 +2,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 
 import { type BoundaryValue, isBoundaryArray, isBoundaryRecord } from "../../boundary.ts";
 
-export type PiImage = {
+type PiImage = {
   type: "image";
   mimeType: string;
   data: string;

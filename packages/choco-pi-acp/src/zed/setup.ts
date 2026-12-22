@@ -18,7 +18,7 @@ const EMBEDDED_CONTEXT_ENV = "PI_ACP_ENABLE_EMBEDDED_CONTEXT";
 
 type Output = (line: string) => void;
 
-export interface ZedSetupDependencies {
+interface ZedSetupDependencies {
   adapterPath?: string;
   commandPath?: string;
   environment?: NodeJS.ProcessEnv;

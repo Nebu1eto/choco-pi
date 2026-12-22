@@ -32,7 +32,7 @@ export interface FigmaAssetManifestEntry extends FigmaAssetCandidate {
   bytes?: number;
 }
 
-export interface FigmaAssetCollectionResult extends FigmaRecord {
+interface FigmaAssetCollectionResult extends FigmaRecord {
   assets: FigmaAssetCandidate[];
   metadata: { truncated: boolean; truncatedReasons: string[]; nextSteps: string[] };
 }

@@ -1,6 +1,6 @@
 import { parseJsonValue } from "@choco-pi/shared/json";
 
-export interface RSCExtractResult {
+interface RSCExtractResult {
   title: string;
   content: string;
 }

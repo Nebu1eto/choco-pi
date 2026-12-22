@@ -15,7 +15,7 @@ import { nonEmptyText } from "../text.ts";
 
 const LENGTH_REASONS: ReadonlySet<string> = new Set(["MAX_TOKENS", "CONTINUATION"]);
 
-export function stopReasonFor(finishReason: string): StopReason {
+function stopReasonFor(finishReason: string): StopReason {
   if (finishReason === "STOP") return "stop";
   if (LENGTH_REASONS.has(finishReason)) return "length";
   return "error";

@@ -18,12 +18,14 @@ import type { FetchLike } from "../src/client/http.ts";
 import { ANTIGRAVITY_ERROR_KINDS, AntigravityError } from "../src/errors.ts";
 import {
   createGoogleSearchAdapter,
-  GOOGLE_SEARCH_ADAPTER_ID,
-  searchErrorFromAntigravity,
   type GoogleSearchAdapterOptions,
-  type GoogleSearchRegistry,
 } from "../src/search/adapter.ts";
 import { FALLBACK_WEB_SEARCH_MODEL_ID } from "../src/search/request.ts";
+import {
+  GOOGLE_SEARCH_ADAPTER_ID,
+  searchErrorFromAntigravity,
+  type GoogleSearchRegistry,
+} from "../src/search/runtime.ts";
 import {
   fakeFetch,
   fixture,

@@ -1,13 +1,12 @@
 import { execFile } from "node:child_process";
 import { pbkdf2Sync, createDecipheriv } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { access, copyFile, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { isBrowserCookieAccessAllowed } from "./gemini-web-config.ts";
 import { parseJsonValue } from "@choco-pi/shared/json";
 
-export type CookieMap = Record<string, string>;
+type CookieMap = Record<string, string>;
 
 interface BrowserConfig {
   name: string;
@@ -255,9 +254,9 @@ async function scanBrowserProfiles(
 ): Promise<BrowserCookieResult | null> {
   const profiles = request.requestedProfile
     ? [request.requestedProfile]
-    : listBrowserProfiles(request.home, config);
+    : await listBrowserProfiles(request.home, config);
   for (const profile of profiles) {
-    const cookiesPath = locateCookieDatabase(request, config, profile, scan);
+    const cookiesPath = await locateCookieDatabase(request, config, profile, scan);
     if (!cookiesPath) continue;
     const result = await readProfileCookies(request, config, cookiesPath, scan);
     if (result) return result;
@@ -265,19 +264,19 @@ async function scanBrowserProfiles(
   return null;
 }
 
-function locateCookieDatabase(
+async function locateCookieDatabase(
   request: CookieRequest,
   config: BrowserConfig,
   profile: string,
   scan: CookieScan,
-): string | null {
-  const profilePath = resolveProfilePath(request.home, config, profile);
+): Promise<string | null> {
+  const profilePath = await resolveProfilePath(request.home, config, profile);
   if (profilePath === "outside-root") {
     scan.sawUnsafeProfilePath = true;
     return null;
   }
   if (!profilePath) return null;
-  const cookiesPath = cookieDatabasePath(profilePath, config);
+  const cookiesPath = await cookieDatabasePath(profilePath, config);
   if (!cookiesPath) return null;
   scan.sawCookieDatabase = true;
   return cookiesPath;
@@ -480,13 +479,17 @@ function normalizeProfileName(value: string | undefined): string | undefined {
   return normalized;
 }
 
-function resolveProfilePath(home: string, config: BrowserConfig, profile: string): string | null {
+async function resolveProfilePath(
+  home: string,
+  config: BrowserConfig,
+  profile: string,
+): Promise<string | null> {
   const basePath = browserBasePath(home, config);
   const profilePath = join(basePath, profile);
-  if (!cookieDatabasePath(profilePath, config)) return null;
+  if (!(await cookieDatabasePath(profilePath, config))) return null;
   try {
-    const baseRealPath = realpathSync(basePath);
-    const profileRealPath = realpathSync(profilePath);
+    const baseRealPath = await realpath(basePath);
+    const profileRealPath = await realpath(profilePath);
     if (profileRealPath !== baseRealPath && !profileRealPath.startsWith(`${baseRealPath}${sep}`))
       return "outside-root";
     return profileRealPath;
@@ -495,11 +498,23 @@ function resolveProfilePath(home: string, config: BrowserConfig, profile: string
   }
 }
 
-function cookieDatabasePath(profilePath: string, config: BrowserConfig): string | null {
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cookieDatabasePath(
+  profilePath: string,
+  config: BrowserConfig,
+): Promise<string | null> {
   const networkCookies = join(profilePath, "Network", "Cookies");
-  if (config.usesLocalAppData && existsSync(networkCookies)) return networkCookies;
+  if (config.usesLocalAppData && (await pathExists(networkCookies))) return networkCookies;
   const legacyCookies = join(profilePath, "Cookies");
-  return existsSync(legacyCookies) ? legacyCookies : null;
+  return (await pathExists(legacyCookies)) ? legacyCookies : null;
 }
 
 function browserBasePath(home: string, config: BrowserConfig): string {
@@ -542,13 +557,13 @@ function normalizeHosts(hosts: string[]): string[] {
   ];
 }
 
-function listBrowserProfiles(home: string, config: BrowserConfig): string[] {
+async function listBrowserProfiles(home: string, config: BrowserConfig): Promise<string[]> {
   const basePath = browserBasePath(home, config);
-  if (!existsSync(basePath)) return ["Default"];
+  if (!(await pathExists(basePath))) return ["Default"];
   const profiles = new Set<string>();
   try {
-    for (const entry of readdirSync(basePath, { withFileTypes: true })) {
-      if (entry.isDirectory() && cookieDatabasePath(join(basePath, entry.name), config))
+    for (const entry of await readdir(basePath, { withFileTypes: true })) {
+      if (entry.isDirectory() && (await cookieDatabasePath(join(basePath, entry.name), config)))
         profiles.add(entry.name);
     }
   } catch {}
@@ -666,7 +681,7 @@ async function readWindowsEncryptionKey(
 ): Promise<Buffer | null> {
   try {
     const localState = parseJson(
-      readFileSync(join(browserBasePath(home, config), "Local State"), "utf8"),
+      await readFile(join(browserBasePath(home, config), "Local State"), "utf8"),
     );
     if (!isJsonObject(localState)) return null;
     const osCrypt = localState.os_crypt;
@@ -798,48 +813,29 @@ async function runSqliteQuery(dbPath: string, sql: string): Promise<QueryResult>
 }
 
 function runSqliteCli(dbPath: string, sql: string): Promise<QueryResult> {
-  return new Promise((resolve) => {
-    execFile(
-      "sqlite3",
-      ["-readonly", "-json", dbPath, sql],
-      { timeout: 5000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          resolve({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
-          return;
-        }
-        try {
-          const rows = parseJsonRows(parseJson(stdout || "[]"));
-          resolve(rows ? { status: "success", rows } : { status: "failure", failure: "query" });
-        } catch {
-          resolve({ status: "failure", failure: "query" });
-        }
-      },
-    );
-  });
+  return runSqliteCommand("sqlite3", ["-readonly", "-json", dbPath, sql]);
 }
 
 function runPythonSqlite(dbPath: string, sql: string): Promise<QueryResult> {
   const script =
     "import json,sqlite3,sys\ntry:\n c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\n c.row_factory=sqlite3.Row\n print(json.dumps([dict(r) for r in c.execute(sys.argv[2]).fetchall()]))\nexcept Exception:\n sys.exit(1)";
+  return runSqliteCommand("python3", ["-c", script, dbPath, sql]);
+}
+
+function runSqliteCommand(command: string, args: readonly string[]): Promise<QueryResult> {
   return new Promise((resolve) => {
-    execFile(
-      "python3",
-      ["-c", script, dbPath, sql],
-      { timeout: 5000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          resolve({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
-          return;
-        }
-        try {
-          const rows = parseJsonRows(parseJson(stdout || "[]"));
-          resolve(rows ? { status: "success", rows } : { status: "failure", failure: "query" });
-        } catch {
-          resolve({ status: "failure", failure: "query" });
-        }
-      },
-    );
+    execFile(command, args, { timeout: 5000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (err) {
+        resolve({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        return;
+      }
+      try {
+        const rows = parseJsonRows(parseJson(stdout || "[]"));
+        resolve(rows ? { status: "success", rows } : { status: "failure", failure: "query" });
+      } catch {
+        resolve({ status: "failure", failure: "query" });
+      }
+    });
   });
 }
 

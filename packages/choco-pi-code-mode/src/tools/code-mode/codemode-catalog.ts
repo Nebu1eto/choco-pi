@@ -17,6 +17,7 @@ import {
 } from "../../adapter/runtime-values.ts";
 import { isString } from "../../value-guards.ts";
 import type { BoundaryValue } from "../boundary.ts";
+import { CATALOG_TOOL_NAME } from "./catalog-tool-name.ts";
 import { answerApi, type ApiCatalog, type ApiTool } from "./codemode-api.ts";
 import { BRIDGE_EXCLUDED_TOOLS, UI_TOOL_NAMES } from "./registered-tool-bridge.ts";
 import { maskJavaScriptCommentsAndStrings } from "./tool-source.ts";
@@ -25,9 +26,6 @@ import type {
   CustomToolDefinition,
   ProgrammaticCodeModeToolDefinition,
 } from "./types.ts";
-
-/** Internal hidden delegate tool name backing `api`, `searchTools`, `describeTool`, and `describeNamespace`. */
-export const CATALOG_TOOL_NAME = "__pi_catalog";
 
 const DISCOVERY_GLOBALS: ReadonlySet<string> = new Set([
   "api",

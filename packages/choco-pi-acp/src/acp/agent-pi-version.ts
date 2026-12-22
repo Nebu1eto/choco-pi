@@ -5,11 +5,11 @@ import { standaloneHome, piAgentDir } from "@choco-pi/shared/pi-paths";
 import { resolvePiLaunch } from "../pi-rpc/command.ts";
 import { join, dirname } from "node:path";
 
-export function isSemver(v: string): boolean {
+function isSemver(v: string): boolean {
   return /^\d+\.\d+\.\d+(?:[-+].+)?$/.test(v);
 }
 
-export function compareSemver(a: string, b: string): number {
+function compareSemver(a: string, b: string): number {
   const pa = a
     .split(/[.-]/)
     .slice(0, 3)
@@ -27,9 +27,9 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export const execFileAsync = promisify(execFile);
+const execFileAsync = promisify(execFile);
 
-export const PI_VERSION_TIMEOUT_MS = 10_000;
+const PI_VERSION_TIMEOUT_MS = 10_000;
 
 export async function pathExists(path: string): Promise<boolean> {
   try {
@@ -40,10 +40,7 @@ export async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-export function piInfoCommand(
-  piCommand: string | undefined,
-  env: NodeJS.ProcessEnv,
-): string | undefined {
+function piInfoCommand(piCommand: string | undefined, env: NodeJS.ProcessEnv): string | undefined {
   return standaloneHome(env) === undefined ? "pi" : piCommand;
 }
 
@@ -96,7 +93,7 @@ export async function findPiChangelog(
   return null;
 }
 
-export async function readLatestPiVersion(env: NodeJS.ProcessEnv): Promise<string | null> {
+async function readLatestPiVersion(env: NodeJS.ProcessEnv): Promise<string | null> {
   if (standaloneHome(env) !== undefined) return null;
   try {
     const { stdout } = await execFileAsync(
@@ -110,7 +107,7 @@ export async function readLatestPiVersion(env: NodeJS.ProcessEnv): Promise<strin
   }
 }
 
-export function buildUpdateNotice(installed: string | null, latest: string | null): string | null {
+function buildUpdateNotice(installed: string | null, latest: string | null): string | null {
   if (!installed || !isSemver(installed)) return null;
   if (!latest || !isSemver(latest)) return null;
   if (compareSemver(latest, installed) <= 0) return null;
@@ -118,7 +115,7 @@ export function buildUpdateNotice(installed: string | null, latest: string | nul
   return `New version available: v${latest} (installed v${installed}). Run: \`npm i -g @earendil-works/pi-coding-agent\``;
 }
 
-export type PiStartupProbe = Readonly<{ piVersion: string | null; updateNotice: string | null }>;
+type PiStartupProbe = Readonly<{ piVersion: string | null; updateNotice: string | null }>;
 
 export async function probePiStartup(
   piCommand: string | undefined,
@@ -131,7 +128,7 @@ export async function probePiStartup(
   return { piVersion, updateNotice: buildUpdateNotice(piVersion, latest) };
 }
 
-export type StartupInfoAgentDirs = Readonly<{ prompts: string; extensions: string }>;
+type StartupInfoAgentDirs = Readonly<{ prompts: string; extensions: string }>;
 
 export function startupInfoAgentDirs(env: NodeJS.ProcessEnv = process.env): StartupInfoAgentDirs {
   const agentDir = piAgentDir(env, env.HOME ?? "");

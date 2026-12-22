@@ -3,7 +3,7 @@ import { arr, bool, compile, nullable, obj, opt, str, unknown } from "@earendil-
 import type { Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../src/schema.ts";
 
-export const SyntheticModelsStoreEntrySchema = obj(
+const SyntheticModelsStoreEntrySchema = obj(
   {
     models: arr(unknown()),
     lastModified: opt(nullable(finiteNum())),
@@ -15,7 +15,7 @@ export const SyntheticModelsStoreEntrySchema = obj(
 
 const isModelsStoreEntry = compile(SyntheticModelsStoreEntrySchema).check;
 
-export type SyntheticModelsStoreEntry = Static<typeof SyntheticModelsStoreEntrySchema>;
+type SyntheticModelsStoreEntry = Static<typeof SyntheticModelsStoreEntrySchema>;
 
 const isBoolean = compile(bool()).check;
 

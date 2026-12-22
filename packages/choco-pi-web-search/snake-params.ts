@@ -1,13 +1,13 @@
 import type { Static } from "@earendil-works/pi-schema";
 import type { SearchCapability, canonicalSearchParams } from "./index.ts";
 
-export type CanonicalSearchParams = Static<typeof canonicalSearchParams>;
+type CanonicalSearchParams = Static<typeof canonicalSearchParams>;
 
 export function camelToSnake(name: string): string {
   return name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 
-export const SEARCH_CAPABILITIES: readonly SearchCapability[] = [
+const SEARCH_CAPABILITIES: readonly SearchCapability[] = [
   "url",
   "lineno",
   "numResults",
@@ -32,7 +32,7 @@ const CAPABILITY_BY_SNAKE = new Map<string, SearchCapability>(
 
 export const SNAKE_CAPABILITY_NAMES: string[] = [...CAPABILITY_BY_SNAKE.keys()];
 
-export function internalCapability(value: string): SearchCapability {
+function internalCapability(value: string): SearchCapability {
   const capability = CAPABILITY_BY_SNAKE.get(value);
   if (capability === undefined) {
     throw new Error(
@@ -72,7 +72,7 @@ export type SnakeWebSearchParams = Omit<
   summary?: boolean;
 };
 
-export const LEGACY_WEB_SEARCH_PARAMS: readonly string[] = [
+const LEGACY_WEB_SEARCH_PARAMS: readonly string[] = [
   "imageQuery",
   "responseLength",
   "numResults",

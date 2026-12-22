@@ -8,14 +8,14 @@ import {
 
 type HeadersInput = ConstructorParameters<typeof Headers>[0];
 
-export interface HttpClientOptions {
+interface HttpClientOptions {
   baseUrl?: string;
   timeoutMs?: number;
   headers?: HeadersInput | (() => HeadersInput | Promise<HeadersInput>);
   service?: string;
 }
 
-export interface RequestJsonOptions extends Omit<RequestInit, "body" | "headers"> {
+interface RequestJsonOptions extends Omit<RequestInit, "body" | "headers"> {
   body?: FigmaValue;
   headers?: HeadersInput;
   timeoutMs?: number;

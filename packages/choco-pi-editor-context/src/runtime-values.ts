@@ -1,5 +1,4 @@
 import { compile, str } from "@earendil-works/pi-schema";
-import { errorMessage as formatErrorMessage } from "@choco-pi/shared/value-guards";
 
 export type BoundaryValue =
   | undefined
@@ -14,7 +13,7 @@ export type BoundaryValue =
   | BoundaryRecord
   | {};
 
-export type BoundaryEntry =
+type BoundaryEntry =
   | undefined
   | null
   | boolean
@@ -43,11 +42,7 @@ export function isNumber(value: BoundaryValue): value is number {
   );
 }
 
-export function isBoolean(value: BoundaryValue): value is boolean {
-  return value === true || value === false;
-}
-
-export function isObjectValue(value: BoundaryValue): value is object {
+function isObjectValue(value: BoundaryValue): value is object {
   return (
     value !== null &&
     Object(value) === value &&
@@ -58,10 +53,6 @@ export function isObjectValue(value: BoundaryValue): value is object {
 
 export function isBoundaryRecord(value: BoundaryValue): value is BoundaryRecord {
   return isObjectValue(value);
-}
-
-export function errorMessage(error: BoundaryValue): string {
-  return formatErrorMessage(error);
 }
 
 export function errorCode(error: BoundaryValue): string | undefined {

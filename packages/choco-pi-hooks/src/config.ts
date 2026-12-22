@@ -13,7 +13,7 @@ export interface LoadHooksOptions {
   runtimeDisableAllHooks?: boolean;
 }
 
-export interface LoadedHookSources {
+interface LoadedHookSources {
   sources: HookSource[];
   disabled: boolean;
   /** Settings files inside `cwd` that configure hooks, whether or not they were allowed to contribute. */

@@ -5,7 +5,7 @@ import type { SearchResult } from "./search-types.ts";
 import type { ExtractedContent } from "./extract.ts";
 import { nonEmptyString } from "./value-guards.ts";
 
-export type SourceQuality =
+type SourceQuality =
   | "official_docs"
   | "vendor_docs"
   | "repo_issue"
@@ -13,10 +13,10 @@ export type SourceQuality =
   | "forum"
   | "news"
   | "unknown";
-export type ClaimStatus = "supported" | "contradicted" | "unclear" | "missing-evidence";
+type ClaimStatus = "supported" | "contradicted" | "unclear" | "missing-evidence";
 export type RecencyFilter = "day" | "week" | "month" | "year";
 
-export interface ResearchSource {
+interface ResearchSource {
   rank: number;
   url: string;
   title: string;
@@ -28,7 +28,7 @@ export interface ResearchSource {
   fetch_error?: string;
 }
 
-export interface ResearchPassage {
+interface ResearchPassage {
   passage_id: string;
   source_url: string;
   source_rank: number;
@@ -37,7 +37,7 @@ export interface ResearchPassage {
   content_hash?: string;
 }
 
-export interface ClaimAssessment {
+interface ClaimAssessment {
   claim: string;
   status: ClaimStatus;
   supporting_passages: string[];
@@ -75,7 +75,7 @@ const NEWS_HOSTS =
   /(reuters\.com|bloomberg\.com|techcrunch\.com|theverge\.com|arstechnica\.com|wired\.com|cnet\.com|zdnet\.com)/i;
 const NEWS_PATHS = /\/news(\/|$)/i;
 
-export function classifySource(url: string): SourceQuality {
+function classifySource(url: string): SourceQuality {
   let host = "";
   let path = "";
   try {
@@ -303,7 +303,7 @@ interface RankedSearchResult extends SearchResult {
   rank?: number;
 }
 
-export interface BuildArtifactInput {
+interface BuildArtifactInput {
   query: string;
   provider?: string;
   backend?: string;

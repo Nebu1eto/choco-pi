@@ -10,7 +10,7 @@ import {
 import type { PiState } from "../pi-rpc/protocol.ts";
 import { type AcpConnection, PiAcpSession } from "./session.ts";
 
-export type SessionCreateParams = {
+type SessionCreateParams = {
   cwd: string;
   mcpServers: McpServer[];
   conn: AcpConnection;
@@ -18,13 +18,13 @@ export type SessionCreateParams = {
   piCommand?: string;
 };
 
-export const DEFAULT_PI_ACP_MAX_LIVE_SESSIONS = 8;
+const DEFAULT_PI_ACP_MAX_LIVE_SESSIONS = 8;
 
 export const DEFAULT_PI_ACP_SESSION_IDLE_MS = 10 * 60_000;
 
 const RETENTION_DELAY_MS = 1_000;
 
-export function integerSetting(value: BoundaryValue): number | undefined {
+function integerSetting(value: BoundaryValue): number | undefined {
   let parsed = Number.NaN;
   if (isNumber(value)) parsed = value;
   else if (isString(value) && /^[+-]?\d+$/.test(value.trim())) parsed = Number(value);
@@ -32,7 +32,7 @@ export function integerSetting(value: BoundaryValue): number | undefined {
   return parsed;
 }
 
-export function boundedMaxLiveSessions(value: BoundaryValue): number {
+function boundedMaxLiveSessions(value: BoundaryValue): number {
   const parsed = integerSetting(value);
   if (parsed === undefined) return DEFAULT_PI_ACP_MAX_LIVE_SESSIONS;
   return Math.max(1, Math.min(32, parsed));
@@ -48,9 +48,9 @@ export function boundedSessionIdleMs(value: BoundaryValue): number {
   return Math.max(60_000, Math.min(120 * 60_000, parsed));
 }
 
-export const PI_ACP_SESSION_IDLE_MS = boundedSessionIdleMs(process.env.PI_ACP_SESSION_IDLE_MS);
+const PI_ACP_SESSION_IDLE_MS = boundedSessionIdleMs(process.env.PI_ACP_SESSION_IDLE_MS);
 
-export async function shutdownSession(session: PiAcpSession, graceMs?: number): Promise<void> {
+async function shutdownSession(session: PiAcpSession, graceMs?: number): Promise<void> {
   await session.closeExtensionUi();
   await session.proc.shutdown?.(graceMs);
 }
@@ -238,12 +238,6 @@ export class SessionManager {
     }
 
     return this.register(sessionId, { cwd, mcpServers, proc, conn, fileCommands });
-  }
-
-  get(sessionId: string): PiAcpSession {
-    const s = this.sessions.get(sessionId);
-    if (!s) throw RequestError.invalidParams(`Unknown sessionId: ${sessionId}`);
-    return s;
   }
 
   getOrCreate(

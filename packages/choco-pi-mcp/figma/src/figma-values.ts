@@ -1,6 +1,6 @@
 import { type JsonData, parseJsonValue } from "@choco-pi/shared/json";
 
-export type FigmaScalar = string | number | boolean | null | undefined;
+type FigmaScalar = string | number | boolean | null | undefined;
 export type FigmaValue = FigmaScalar | FigmaValue[] | FigmaRecord;
 
 export interface FigmaRecord {
@@ -38,10 +38,39 @@ export function isFiniteNumberValue(value: FigmaValue): value is number {
   );
 }
 
-export function isObjectValue(value: FigmaValue): value is FigmaRecord | FigmaValue[] {
-  return Array.isArray(value) || isFigmaRecord(value);
-}
-
 export function isPropertyContainer(value: FigmaValue): value is FigmaRecord {
   return value !== null && Object(value) === value;
+}
+
+export function compactObject(value: FigmaRecord): FigmaRecord | undefined {
+  const out: FigmaRecord = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (raw === undefined || raw === null) continue;
+    if (Array.isArray(raw) && raw.length === 0) continue;
+    if (isFigmaRecord(raw) && Object.keys(raw).length === 0) continue;
+    out[key] = raw;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function getChildren(record: FigmaRecord): FigmaValue[] {
+  return Array.isArray(record.children) ? record.children : [];
+}
+
+export function normalizeText(value: FigmaValue): string | undefined {
+  if (!isStringValue(value)) return undefined;
+  const text = value.replace(/\s+/g, " ").trim();
+  return text || undefined;
+}
+
+export function numberValue(value: FigmaValue): number | undefined {
+  return isFiniteNumberValue(value) ? value : undefined;
+}
+
+export function stringValue(value: FigmaValue): string | undefined {
+  return isStringValue(value) ? value : undefined;
+}
+
+export function clampInteger(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.trunc(value)));
 }

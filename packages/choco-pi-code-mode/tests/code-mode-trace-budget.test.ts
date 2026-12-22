@@ -3,7 +3,10 @@ import test from "node:test";
 import { Container } from "@earendil-works/pi-tui";
 import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
 import { isObjectValue } from "../src/tools/boundary.ts";
-import { toCodeModeToolResult } from "../src/tools/code-mode/tool-result.ts";
+import {
+  formatRunningExecSessionGuidance,
+  formatRuntimeResponseWithArtifacts,
+} from "../src/tools/code-mode/tool-result.ts";
 import {
   budgetPersistedTraces,
   MAX_PERSISTED_TRACE_CHARS,
@@ -112,7 +115,7 @@ function largeSeeds(count: number): TraceSeed[] {
   return seeds;
 }
 
-test("final attach bounds persisted traces while preserving identity, guidance, and content", () => {
+test("final attach bounds persisted traces while preserving identity, guidance, and content", async () => {
   const store = new CodeModeTraceStore();
   const full = seedTraces(store, "cell", largeSeeds(20)).map(cloneTrace);
   assert.ok(JSON.stringify(full).length > MAX_PERSISTED_TRACE_CHARS * 4);
@@ -128,11 +131,11 @@ test("final attach bounds persisted traces while preserving identity, guidance, 
   assert.deepEqual(traces.map(identity), full.map(identity));
   assert.equal(attached.contentItems, response.contentItems);
   assert.deepEqual(traces[0]?.result?.details, { session_id: 7, omitted: TRACE_DETAILS_OMITTED });
-  assert.deepEqual(
-    toCodeModeToolResult(attached).content,
-    toCodeModeToolResult({ ...response, traces: full }).content,
-  );
-  assert.equal(toCodeModeToolResult(attached).content.length, 3);
+  assert.deepEqual((await formatRuntimeResponseWithArtifacts(attached)).content, [
+    { type: "text", text: "Script completed" },
+    { type: "text", text: formatRunningExecSessionGuidance(7) },
+    { type: "text", text: "model visible" },
+  ]);
   const rendered = renderTraces(traces);
   assert.match(rendered, /Label 19/);
   assert.match(rendered, /failure 3/);
@@ -165,14 +168,14 @@ function storeWithRunningSession(): CodeModeTraceStore {
   return store;
 }
 
-function assertRunningSession(attached: RuntimeResponse): void {
+async function assertRunningSession(attached: RuntimeResponse): Promise<void> {
   assert.ok(JSON.stringify(attached.traces ?? []).length <= MAX_PERSISTED_TRACE_CHARS);
-  const result = toCodeModeToolResult(attached);
+  const result = await formatRuntimeResponseWithArtifacts(attached);
   assert.match(JSON.stringify(result.content), /Session 7 still running/);
   assert.ok(!("runningExecSessionIds" in result.details));
 }
 
-test("JSON-escaped text compacts without evicting the running session trace", () => {
+test("JSON-escaped text compacts without evicting the running session trace", async () => {
   const store = storeWithRunningSession();
   for (let index = 0; index < 49; index++) {
     const trace = store.start("cell", String(index), "custom_tool", {});
@@ -183,7 +186,7 @@ test("JSON-escaped text compacts without evicting the running session trace", ()
   }
   for (const kind of ["yielded", "result"] as const) {
     const attached = store.attach({ kind, cellId: "cell", contentItems: [] });
-    assertRunningSession(attached);
+    await assertRunningSession(attached);
     assert.equal(attached.traces?.length, 50);
     assert.equal(attached.droppedTraceCount, undefined);
   }
@@ -273,7 +276,7 @@ test("eviction discards non-mutations before older mutations", () => {
   });
 });
 
-test("running session guidance survives FIFO eviction of the exec trace", () => {
+test("running session guidance survives FIFO eviction of the exec trace", async () => {
   const store = storeWithRunningSession();
   store.start("cell", "large", "custom_tool", {}, "x".repeat(MAX_PERSISTED_TRACE_CHARS)).status =
     "done";
@@ -285,7 +288,7 @@ test("running session guidance survives FIFO eviction of the exec trace", () => 
       attached.traces?.map((trace) => trace.id),
       ["last"],
     );
-    assertRunningSession(attached);
+    await assertRunningSession(attached);
   }
 });
 

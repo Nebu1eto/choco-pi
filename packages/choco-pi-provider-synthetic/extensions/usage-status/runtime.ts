@@ -18,7 +18,7 @@ import { readQuotas, requestQuotas } from "../_shared/quota-events.ts";
 
 const EXTENSION_ID = "synthetic-usage";
 
-export interface UsageStatusDependencies {
+interface UsageStatusDependencies {
   ensureConfig: typeof ensureSyntheticConfig;
   publishConfig: typeof publishSyntheticConfig;
   read: typeof readQuotas;

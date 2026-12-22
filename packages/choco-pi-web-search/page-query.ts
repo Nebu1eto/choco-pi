@@ -10,7 +10,7 @@ const CHARS_PER_TOKEN = 3;
 const FALLBACK_CONTEXT_TOKENS = 80_000;
 const SAFETY_TOKENS = 4_096;
 
-export interface PageAnswer {
+interface PageAnswer {
   text: string;
   model: string;
   inputChars: number;

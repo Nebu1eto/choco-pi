@@ -54,7 +54,7 @@ export function builtinAvailableCommands(): AvailableCommand[] {
   ];
 }
 
-export type BuiltinCommandContext = {
+type BuiltinCommandContext = {
   readonly piCommand: string | undefined;
   assertCurrent(): void;
 };

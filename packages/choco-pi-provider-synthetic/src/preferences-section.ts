@@ -14,20 +14,18 @@ import {
 } from "./config.ts";
 import { writeSyntheticSettings } from "./settings-store.ts";
 
-export const SYNTHETIC_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
-  "choco-pi.synthetic-preferences-provider",
-);
+const SYNTHETIC_PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.synthetic-preferences-provider");
 
-export type SyntheticSettingsChange = { kind: "update" } | { kind: "rebuild" };
+type SyntheticSettingsChange = { kind: "update" } | { kind: "rebuild" };
 
-export interface SyntheticPreferencesSection {
+interface SyntheticPreferencesSection {
   id: "synthetic";
   label: "Synthetic";
   buildItems: () => SettingItem[];
   handleChange: (id: string, newValue: string) => SyntheticSettingsChange;
 }
 
-export interface SyntheticPreferencesProvider {
+interface SyntheticPreferencesProvider {
   buildSections: (ctx: ExtensionContext) => SyntheticPreferencesSection[];
 }
 
@@ -35,7 +33,7 @@ type NotifyContext = Pick<ExtensionContext, "hasUI"> & {
   ui: Pick<ExtensionContext["ui"], "notify">;
 };
 
-export interface SyntheticPreferencesOptions {
+interface SyntheticPreferencesOptions {
   agentDir: string;
   getConfig: () => ResolvedSyntheticConfig;
   getLoadedFeatures: () => ReadonlySet<SyntheticFeatureId>;

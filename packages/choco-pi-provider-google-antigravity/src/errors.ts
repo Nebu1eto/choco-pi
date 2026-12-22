@@ -52,7 +52,7 @@ const KIND_PHRASES = {
 const MESSAGE_PREFIX = "Google Antigravity";
 const MAX_DETAIL_CHARS = 300;
 
-export interface AntigravityErrorFields {
+interface AntigravityErrorFields {
   kind: AntigravityErrorKind;
   status?: number | undefined;
   reason?: string | undefined;
@@ -61,7 +61,7 @@ export interface AntigravityErrorFields {
   detail?: string | undefined;
 }
 
-export interface AntigravityErrorInit extends AntigravityErrorFields {
+interface AntigravityErrorInit extends AntigravityErrorFields {
   rpcStatus?: string | undefined;
   validationUrl?: string | undefined;
   cause?: unknown;
@@ -161,7 +161,7 @@ function probeMessage(errorMessage: string): AssistantMessage {
   };
 }
 
-export function messageMatchesPiPolicy(kind: AntigravityErrorKind, message: string): boolean {
+function messageMatchesPiPolicy(kind: AntigravityErrorKind, message: string): boolean {
   const probe = probeMessage(message);
   return (
     isRetryableAssistantError(probe) === RETRYABLE_ANTIGRAVITY_ERROR_KINDS.has(kind) &&
@@ -260,13 +260,11 @@ export const RpcErrorSchema = obj(
   },
   { open: true },
 );
-export type AntigravityRpcError = Static<typeof RpcErrorSchema>;
+type AntigravityRpcError = Static<typeof RpcErrorSchema>;
 
 const ErrorEnvelopeSchema = obj({ error: RpcErrorSchema }, { open: true });
 const isErrorEnvelope = compile(ErrorEnvelopeSchema).check;
 const isErrorEnvelopeList = compile(arr(ErrorEnvelopeSchema, { minItems: 1 })).check;
-const isRpcError = compile(RpcErrorSchema).check;
-export const isAntigravityRpcError = isRpcError;
 const isEnvelopeOrList = compile(union([ErrorEnvelopeSchema, arr(ErrorEnvelopeSchema)])).check;
 
 export function parseRpcErrorBody(bodyText: string): AntigravityRpcError | undefined {
@@ -381,7 +379,7 @@ function isoOrUndefined(value: string): string | undefined {
     : undefined;
 }
 
-export interface RpcClassificationOptions {
+interface RpcClassificationOptions {
   httpStatus?: number | undefined;
   retryAfterHeader?: string | null | undefined;
   now?: number | undefined;

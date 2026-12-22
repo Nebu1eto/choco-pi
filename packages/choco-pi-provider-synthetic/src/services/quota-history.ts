@@ -59,7 +59,7 @@ const HistoryLineSchema = obj(
 );
 const isHistoryLine = compile(HistoryLineSchema).check;
 
-export interface QuotaHistoryOptions {
+interface QuotaHistoryOptions {
   directory?: string | null;
   now?: () => number;
   retentionMs?: number;
@@ -253,7 +253,7 @@ export class QuotaHistory {
   }
 }
 
-export function defaultQuotaHistoryDirectory(): string | undefined {
+function defaultQuotaHistoryDirectory(): string | undefined {
   const explicitStateHome = process.env.XDG_STATE_HOME?.trim();
   if (explicitStateHome) {
     return join(explicitStateHome, "pi-synthetic", "quota-history");

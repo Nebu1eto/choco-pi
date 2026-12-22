@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
-import { SessionManager } from "../src/acp/session.ts";
+import { SessionManager } from "../src/acp/session-manager.ts";
 import type { BoundaryValue } from "../src/boundary.ts";
 import type { PiRpcExit } from "../src/pi-rpc/process.ts";
 import { decodePiRpcEvent } from "../src/pi-rpc/protocol.ts";

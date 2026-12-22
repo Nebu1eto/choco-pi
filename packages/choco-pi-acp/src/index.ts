@@ -1,6 +1,6 @@
 import { ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import type { PiAcpAgent } from "./acp/agent.ts";
 import { createPiAcpAgentApp } from "./acp/agent-app.ts";
@@ -60,7 +60,7 @@ if (trustArgIndex >= 0) {
   }
   const cwd = resolve(requestedCwd);
   try {
-    if (!statSync(cwd).isDirectory()) throw new Error("not a directory");
+    if (!(await stat(cwd)).isDirectory()) throw new Error("not a directory");
   } catch {
     process.stderr.write(`choco-pi-acp: trust path is not a directory: ${cwd}\n`);
     process.exit(2);

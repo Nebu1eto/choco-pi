@@ -1,7 +1,6 @@
 import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
 
 export type FileSlashCommand = {
@@ -106,23 +105,6 @@ export async function loadSlashCommands(cwd: string): Promise<FileSlashCommand[]
     loadCommandsFromDir(projectDir, "project"),
   ]);
   return user.concat(project);
-}
-
-export function toAvailableCommands(fileCommands: FileSlashCommand[]): AvailableCommand[] {
-  const seen = new Set<string>();
-  const out: AvailableCommand[] = [];
-
-  for (const c of fileCommands) {
-    if (seen.has(c.name)) continue;
-    seen.add(c.name);
-
-    out.push({
-      name: c.name,
-      description: c.description,
-    });
-  }
-
-  return out;
 }
 
 export function parseCommandArgs(argsString: string): string[] {

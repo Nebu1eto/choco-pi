@@ -38,7 +38,7 @@
     "./schema-bridge": "./src/schema-bridge.ts"
   },
   "scripts": {
-    "test": "node --test tests/*.test.ts",
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-code-mode/tests/*.test.ts\"",
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {

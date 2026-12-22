@@ -2,10 +2,11 @@ import type { FigmaNodeSummary } from "./figma-summarizer.ts";
 import type { FigmaTokenMap } from "./figma-tokens.ts";
 import {
   asFigmaRecord,
+  compactObject,
   figmaString,
-  isFigmaRecord,
-  isFiniteNumberValue,
   isStringValue,
+  numberValue,
+  stringValue,
   type FigmaRecord,
   type FigmaValue,
 } from "./figma-values.ts";
@@ -13,7 +14,7 @@ import {
 export type FigmaFramework = "react" | "html" | "vue" | "angular" | "react-native";
 export type FigmaStyling = "css" | "css-modules" | "styled-components" | "tailwind" | "inline";
 
-export interface FigmaImplementationOptions {
+interface FigmaImplementationOptions {
   framework?: FigmaFramework;
   styling?: FigmaStyling;
   resolveTokens?: boolean;
@@ -375,25 +376,6 @@ function alignmentValue(mappings: Record<string, string>, key: string): string |
 
 function asRecord(value: FigmaValue): FigmaRecord {
   return asFigmaRecord(value);
-}
-
-function numberValue(value: FigmaValue): number | undefined {
-  return isFiniteNumberValue(value) ? value : undefined;
-}
-
-function stringValue(value: FigmaValue): string | undefined {
-  return isStringValue(value) ? value : undefined;
-}
-
-function compactObject(value: FigmaRecord): FigmaRecord | undefined {
-  const out: FigmaRecord = {};
-  for (const [key, raw] of Object.entries(value)) {
-    if (raw === undefined || raw === null) continue;
-    if (Array.isArray(raw) && raw.length === 0) continue;
-    if (isFigmaRecord(raw) && Object.keys(raw).length === 0) continue;
-    out[key] = raw;
-  }
-  return Object.keys(out).length ? out : undefined;
 }
 
 function px(value: number | undefined): string {

@@ -9,7 +9,7 @@ type TerminalAuthLaunchSpec = {
   args: string[];
 };
 
-export type AuthMethodOptions = {
+type AuthMethodOptions = {
   supportsTerminalAuthMeta?: boolean;
   env?: NodeJS.ProcessEnv;
 };

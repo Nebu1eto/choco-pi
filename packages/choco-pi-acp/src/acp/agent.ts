@@ -22,13 +22,8 @@ import {
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
 } from "@agentclientprotocol/sdk/unstable";
-import {
-  SessionManager,
-  type AcpConnection,
-  type PiAcpSession,
-  PI_ACP_MAX_LIVE_SESSIONS,
-  type StopReason as SessionStopReason,
-} from "./session.ts";
+import type { AcpConnection, PiAcpSession, StopReason as SessionStopReason } from "./session.ts";
+import { PI_ACP_MAX_LIVE_SESSIONS, SessionManager } from "./session-manager.ts";
 import { SessionStore } from "./session-store.ts";
 import {
   recordField,
@@ -89,7 +84,6 @@ export type SessionManagerLike = Pick<
   SessionManager,
   "create" | "maybeGet" | "getOrCreate" | "close" | "disposeAll" | "shutdownAll"
 > & {
-  get?: SessionManager["get"];
   retainRecent?: SessionManager["retainRecent"];
 };
 
@@ -233,10 +227,6 @@ export class PiAcpAgent {
     this.assertCurrent(generation);
     await this.publishCommandCatalog(session);
     this.assertCurrent(generation);
-  }
-
-  createCommandRefreshHook(sessionId: string): () => Promise<void> {
-    return () => this.refreshAvailableCommands(sessionId);
   }
 
   private async cleanupFailedNewSession(sessionId: string, state?: PiState | null): Promise<void> {

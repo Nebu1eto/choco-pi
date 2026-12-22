@@ -9,7 +9,7 @@ import type { FigmaImplementationContext, FigmaNodeSummary } from "./figma-summa
 import type { CodeConnectScanResult } from "./code-connect.ts";
 import { asFigmaRecord, isStringValue, type FigmaRecord, type FigmaValue } from "./figma-values.ts";
 
-export interface FigmaComponentHintOptions {
+interface FigmaComponentHintOptions {
   framework?: FigmaFramework;
   styling?: FigmaStyling;
   includeSnippet?: boolean;

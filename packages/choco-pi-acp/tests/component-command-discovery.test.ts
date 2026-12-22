@@ -146,7 +146,7 @@ test("command discovery classifies sources and canonically merges collisions", (
           sourceInfo: { location: "project", path: "/extension.ts" },
         },
         { name: "skill:check", description: "skill command", source: "skill" },
-        { name: "prompt", description: "prompt command", source: "prompt" },
+        { name: "prompt", source: "prompt", location: "project" },
         { name: "same", description: "extension same", source: "extension" },
         { name: "bad/name", description: "invalid", source: "extension" },
         { name: "ignored", description: "unknown source", source: "other" },
@@ -165,6 +165,7 @@ test("command discovery classifies sources and canonically merges collisions", (
       { name: "local", source: "builtin" },
     ],
   );
+  assert.equal(snapshot.availableCommands[3]?.description, "(prompt:project)");
   const metadata = snapshot.availableCommands[1]?._meta;
   assert.ok(isBoundaryRecord(metadata));
   assert.ok(isBoundaryRecord(metadata.piAcp));

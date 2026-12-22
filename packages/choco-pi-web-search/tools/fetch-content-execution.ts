@@ -24,13 +24,13 @@ type FetchMode = NonNullable<FetchOptions["mode"]>;
 type PageAnswerContext = Parameters<typeof answerFromPage>[1];
 type StoredFetchData = StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
 
-export interface FetchToolEnvironment {
+interface FetchToolEnvironment {
   pi: ExtensionAPI;
   toolNames: ToolNames;
   getSearchContentEnabled: boolean;
 }
 
-export interface FetchRequest {
+interface FetchRequest {
   urlList: string[];
   options: FetchOptions;
   mode: FetchMode;
@@ -43,7 +43,7 @@ interface StoredFetch {
   storedContent: boolean;
 }
 
-export type PreparedFetch = { request: FetchRequest } | { result: ToolResult };
+type PreparedFetch = { request: FetchRequest } | { result: ToolResult };
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);

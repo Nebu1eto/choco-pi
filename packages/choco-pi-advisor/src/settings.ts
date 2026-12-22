@@ -29,7 +29,7 @@ export const DEFAULT_SETTINGS: AdvisorSettings = {
   model: "anthropic/claude-fable-5-2",
   effort: "low",
 };
-export const ADVISOR_SETTINGS_SECTION = "advisor";
+const ADVISOR_SETTINGS_SECTION = "advisor";
 const ADVISOR_SETTINGS_LABEL = "advisor";
 const isSettingsLayer = compile(
   obj(
@@ -43,11 +43,11 @@ const isSettingsLayer = compile(
   ),
 ).check;
 
-export interface SettingsLayer {
+interface SettingsLayer {
   settings: Partial<AdvisorSettings>;
   warnings: string[];
 }
-export interface LoadedSettings {
+interface LoadedSettings {
   settings: AdvisorSettings;
   warnings: string[];
 }
@@ -56,7 +56,7 @@ function sectionLocation(agentDir: string): string {
   return chocoPiSectionLocation(agentDir, ADVISOR_SETTINGS_SECTION);
 }
 
-export async function readSettingsLayer(agentDir: string): Promise<SettingsLayer> {
+async function readSettingsLayer(agentDir: string): Promise<SettingsLayer> {
   const read = await readChocoPiSectionResult(agentDir, ADVISOR_SETTINGS_SECTION);
   if (read.kind === "absent") return { settings: {}, warnings: [] };
   const section = read.kind === "ok" ? read.value : undefined;
@@ -116,11 +116,11 @@ export async function writeGlobalAdvisorSettings(
   }
 }
 
-export function legacyGlobalAdvisorSettingsPath(agentDir: string): string {
+function legacyGlobalAdvisorSettingsPath(agentDir: string): string {
   return join(agentDir, "advisor.json");
 }
 
-export function legacyProjectAdvisorSettingsPath(cwd: string): string {
+function legacyProjectAdvisorSettingsPath(cwd: string): string {
   return join(cwd, ".pi", "advisor.json");
 }
 

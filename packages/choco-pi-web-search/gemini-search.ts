@@ -41,10 +41,10 @@ import { getWebSearchConfigLocation } from "./utils.ts";
 export const RESOLVED_SEARCH_PROVIDERS = searchProviderFamilies;
 export const SEARCH_PROVIDERS = searchProviderSelections;
 
-export type ResolvedSearchProvider = SearchProviderFamily;
+type ResolvedSearchProvider = SearchProviderFamily;
 export type SearchProvider = SearchProviderName;
 export type { SearchProviderSelection };
-export type SearchProviderErrorKind =
+type SearchProviderErrorKind =
   | "transient"
   | "quota"
   | "network"
@@ -56,7 +56,7 @@ export type SearchProviderErrorKind =
   | "aborted"
   | "unknown";
 
-export interface SearchRoutingConfig {
+interface SearchRoutingConfig {
   providers: ResolvedSearchProvider[];
   targets?: SearchRouteTarget[];
   fallbackOn?: Array<
@@ -65,7 +65,7 @@ export interface SearchRoutingConfig {
   configuredPriority?: boolean;
 }
 
-export class SearchProviderError extends Error {
+class SearchProviderError extends Error {
   readonly provider: ResolvedSearchProvider;
   readonly kind: SearchProviderErrorKind;
   readonly status?: number;
@@ -87,7 +87,7 @@ export class SearchProviderError extends Error {
   }
 }
 
-export interface ProviderSearchResponse extends SearchResponse {
+interface ProviderSearchResponse extends SearchResponse {
   provider: SearchProviderFamily;
   adapterId?: string;
   transport?: string;
@@ -96,7 +96,7 @@ export interface ProviderSearchResponse extends SearchResponse {
   attempts?: readonly SearchAttemptDiagnostic[];
 }
 
-export interface ProviderSearchFailure {
+interface ProviderSearchFailure {
   provider: SearchProviderFamily;
   error: string;
   kind?: SearchErrorKind;
@@ -323,7 +323,7 @@ export function getConfiguredSearchRouting(): SearchRouting | undefined {
   return routing;
 }
 
-export interface SearchDeadlines {
+interface SearchDeadlines {
   attemptDeadlineMs: number;
   totalDeadlineMs: number;
 }

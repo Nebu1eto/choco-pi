@@ -18,7 +18,7 @@ export interface QuotaWindow {
   nextLabel?: string;
 }
 
-export interface WindowProjection {
+interface WindowProjection {
   pacePercent: number | null;
   progress: number | null;
   projectedPercent: number;

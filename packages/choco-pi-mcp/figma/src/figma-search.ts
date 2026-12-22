@@ -1,7 +1,10 @@
 import {
   asFigmaRecord,
+  clampInteger,
   figmaString,
-  isStringValue,
+  getChildren,
+  normalizeText,
+  stringValue,
   type FigmaRecord,
   type FigmaValue,
 } from "./figma-values.ts";
@@ -17,7 +20,7 @@ export interface FigmaFindNodesOptions {
   maxResults?: number;
 }
 
-export interface FigmaNodeSearchMatch extends FigmaRecord {
+interface FigmaNodeSearchMatch extends FigmaRecord {
   id?: string;
   name: string;
   type: string;
@@ -255,24 +258,6 @@ function roleHint(name: string, text: string, type: string): string | undefined 
   if (haystack.includes("icon") || VECTOR_TYPES.has(type)) return "icon";
   if (/title|heading|header/.test(haystack)) return "heading";
   return undefined;
-}
-
-function getChildren(record: FigmaRecord): FigmaValue[] {
-  return Array.isArray(record.children) ? record.children : [];
-}
-
-function normalizeText(value: FigmaValue): string | undefined {
-  if (!isStringValue(value)) return undefined;
-  const text = value.replace(/\s+/g, " ").trim();
-  return text || undefined;
-}
-
-function stringValue(value: FigmaValue): string | undefined {
-  return isStringValue(value) ? value : undefined;
-}
-
-function clampInteger(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
 function uniqueStrings(values: string[]): string[] {

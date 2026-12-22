@@ -49,7 +49,7 @@ const OPAQUE_CHILD_KEYS: ReadonlySet<string> = new Set([
   "images",
 ]);
 
-export function toSnakeCaseKey(key: string): string {
+function toSnakeCaseKey(key: string): string {
   return key.replace(/([A-Z])/g, (letter) => `_${letter.toLowerCase()}`);
 }
 

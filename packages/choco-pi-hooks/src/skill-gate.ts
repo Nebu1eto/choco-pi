@@ -3,12 +3,12 @@ import path from "node:path";
 import { scratchDestinations } from "@choco-pi/shared/scratch-path";
 import { isString, type RuntimeRecord } from "@choco-pi/shared/runtime-values";
 
-export interface LoadedSkill {
+interface LoadedSkill {
   readonly name: string;
   readonly filePath: string;
 }
 
-export interface SkillGateCall {
+interface SkillGateCall {
   readonly toolName: string;
   readonly input: RuntimeRecord;
   readonly cwd: string;

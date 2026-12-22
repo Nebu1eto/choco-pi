@@ -28,10 +28,6 @@ export function setAuthTokenOverride(options: ReadAuthTokenOptions, token: strin
   authTokenOverrides.set(authTokenKey(options), token);
 }
 
-export function clearAuthTokenOverride(options: ReadAuthTokenOptions): void {
-  authTokenOverrides.delete(authTokenKey(options));
-}
-
 export class MissingAuthTokenError extends Error {
   public readonly envName: string;
   public readonly authPath: readonly string[];

@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isStringValue } from "../boundary.ts";
 import { runningExecSessionIds } from "./trace-sessions.ts";
@@ -52,11 +51,6 @@ interface TruncatedTextResult {
   readonly fullOutputPath?: string | undefined;
 }
 
-interface CodeModeToolResult {
-  content: CodeModeContentBlock[];
-  details: CodeModeToolDetails;
-  usage?: Usage;
-}
 const MAX_OUTPUT_IMAGE_CHARS = 16 * 1024 * 1024;
 const CHARS_PER_TOKEN = 4;
 
@@ -133,40 +127,6 @@ function buildToolDetails(
   if (response.notebookMemory) details.notebookMemory = response.notebookMemory;
   if (scriptError) details.scriptError = scriptError;
   return details;
-}
-
-export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: number) {
-  const scriptError = response.kind === "result" ? response.errorText : undefined;
-  const status = formatStatusHeader(response, scriptError);
-  const budget = new ImageBudget();
-  const output = response.contentItems
-    .map((item) => {
-      const content = toPiContent(item);
-      if (content?.type !== "image") return content;
-      return budget.admit(content) ? content : undefined;
-    })
-    .filter((item): item is NonNullable<typeof item> => Boolean(item));
-  output.unshift(
-    ...runningExecSessionGuidance(response).map((text) => ({
-      type: "text" as const,
-      text,
-    })),
-  );
-  if (response.notebookMemory) {
-    output.unshift({ type: "text", text: formatNotebookMemory(response.notebookMemory) });
-  }
-  const notice = omittedImagesNotice(budget.omitted);
-  if (notice) output.push(notice);
-  const outputTokens = resolveOutputTokens(maxTokens ?? response.maxOutputTokens);
-  const result: CodeModeToolResult = {
-    content: [
-      { type: "text" as const, text: status },
-      ...truncateTextContent(output, outputTokens * 4),
-    ],
-    details: buildToolDetails(response, scriptError),
-  };
-  if (response.usage) result.usage = response.usage;
-  return result;
 }
 
 function nonEmptyText(value: string | undefined): string | undefined {
@@ -385,34 +345,4 @@ function toPiContent(
     if (match) return { type: "image", mimeType: match[1]!, data: match[2]! };
   }
   return undefined;
-}
-
-function truncateTextContent<T extends { type: string; text?: string }>(
-  content: T[],
-  maxChars: number,
-): T[] {
-  let remaining = maxChars;
-  let truncated = false;
-  const output: T[] = [];
-  for (const item of content) {
-    if (item.type !== "text" || !isStringValue(item.text)) {
-      output.push(item);
-      continue;
-    }
-    if (remaining <= 0) {
-      if (!truncated) output.push({ ...item, text: "[Output truncated]" });
-      truncated = true;
-      continue;
-    }
-    if (item.text.length <= remaining) {
-      remaining -= item.text.length;
-      output.push(item);
-      continue;
-    }
-    const text = `${item.text.slice(0, remaining)}\n[Output truncated]`;
-    remaining = 0;
-    truncated = true;
-    output.push({ ...item, text });
-  }
-  return output;
 }

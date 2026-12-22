@@ -55,7 +55,7 @@ const CAPABILITY_TRIGGERS: ReadonlyArray<
   ["searchContextSize", (request) => Boolean(request.searchContextSize)],
 ];
 
-export function requiredCapabilities(request: SearchRequest): SearchCapability[] {
+function requiredCapabilities(request: SearchRequest): SearchCapability[] {
   const required = new Set(request.requiredCapabilities ?? []);
   for (const [capability, isRequested] of CAPABILITY_TRIGGERS) {
     if (isRequested(request)) required.add(capability);
@@ -63,7 +63,7 @@ export function requiredCapabilities(request: SearchRequest): SearchCapability[]
   return [...required];
 }
 
-export function toolParamName(name: string): string {
+function toolParamName(name: string): string {
   return name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 

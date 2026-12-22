@@ -17,7 +17,7 @@ function isPrefixLock(value: RuntimeValue): value is PrefixLock {
   return hasPrefixLock(value) && value.isLocked instanceof Function;
 }
 
-export interface WebSearchActivationHost {
+interface WebSearchActivationHost {
   getAllTools: () => Array<{ name: string }>;
   getActiveTools: () => string[];
   setActiveTools: (names: string[]) => void;

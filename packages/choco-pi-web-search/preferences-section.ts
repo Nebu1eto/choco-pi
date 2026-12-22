@@ -27,31 +27,31 @@ import {
   type WebSearchConfig,
 } from "./extension-config.ts";
 
-export const WEB_SEARCH_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
+const WEB_SEARCH_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
   "choco-pi.web-search-preferences-provider",
 );
 
-export type WebSearchSettingsChange = { kind: "update" } | { kind: "rebuild" };
+type WebSearchSettingsChange = { kind: "update" } | { kind: "rebuild" };
 
-export interface WebSearchPreferencesSection {
+interface WebSearchPreferencesSection {
   id: "webSearch";
   label: "Web Search";
   buildItems: () => SettingItem[];
   handleChange: (id: string, newValue: string) => WebSearchSettingsChange;
 }
 
-export interface WebSearchPreferencesProvider {
+interface WebSearchPreferencesProvider {
   buildSections: (ctx: ExtensionContext) => WebSearchPreferencesSection[];
 }
 
-export interface WebSearchModelChoice {
+interface WebSearchModelChoice {
   provider: string;
   id: string;
   label?: string;
   rank?: number;
 }
 
-export interface WebSearchPreferencesState {
+interface WebSearchPreferencesState {
   priority: string[];
   summaryEnabled: boolean;
   summaryModel: string;
@@ -59,7 +59,7 @@ export interface WebSearchPreferencesState {
   allowBilledApiFallback: boolean;
 }
 
-export interface WebSearchPreferencesOptions {
+interface WebSearchPreferencesOptions {
   state: WebSearchPreferencesState;
   priorityChoices: readonly string[];
   summaryModelChoices: readonly WebSearchModelChoice[];
@@ -78,7 +78,7 @@ const MAX_ATTEMPT_TIMEOUT_SECONDS = 120;
 let writeQueue: Promise<void> = Promise.resolve();
 let writeError: string | undefined;
 
-export function surfaceWebSearchWriteError(
+function surfaceWebSearchWriteError(
   ctx: Pick<ExtensionContext, "hasUI"> & { ui: Pick<ExtensionContext["ui"], "notify"> },
 ): void {
   if (!writeError || !ctx.hasUI) return;

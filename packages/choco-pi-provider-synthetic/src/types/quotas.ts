@@ -2,7 +2,7 @@ import { bool, compile, nullable, obj, oneOf, opt, str, unknown } from "@earendi
 import type { Static } from "@earendil-works/pi-schema";
 import { type BoundaryValue, finiteNum } from "../schema.ts";
 
-export const QuotaSourceSchema = oneOf(["header", "api"]);
+const QuotaSourceSchema = oneOf(["header", "api"]);
 
 export type QuotaSource = Static<typeof QuotaSourceSchema>;
 
@@ -11,7 +11,7 @@ const RequestQuotaSchema = obj(
   { open: true },
 );
 
-export const QuotasResponseSchema = obj(
+const QuotasResponseSchema = obj(
   {
     subscription: opt(nullable(RequestQuotaSchema)),
     search: opt(nullable(obj({ hourly: opt(nullable(RequestQuotaSchema)) }, { open: true }))),
@@ -78,9 +78,7 @@ export const SyntheticQuotasSnapshotPayloadSchema = obj(
 
 export type SyntheticQuotasSnapshotPayload = Static<typeof SyntheticQuotasSnapshotPayloadSchema>;
 
-export const SyntheticQuotasUpdatedPayloadSchema = SyntheticQuotasSnapshotPayloadSchema;
-
-export type SyntheticQuotasUpdatedPayload = Static<typeof SyntheticQuotasUpdatedPayloadSchema>;
+const SyntheticQuotasUpdatedPayloadSchema = SyntheticQuotasSnapshotPayloadSchema;
 
 export const isSyntheticQuotasUpdatedPayload = compile(SyntheticQuotasUpdatedPayloadSchema).check;
 
@@ -111,7 +109,7 @@ function isSyntheticQuotasRequestPayload(
   return respond === undefined || respond === null || respond instanceof Function;
 }
 
-export type SyntheticQuotasRequestEventPayload = SyntheticQuotasRequestPayload | undefined;
+type SyntheticQuotasRequestEventPayload = SyntheticQuotasRequestPayload | undefined;
 
 export function isSyntheticQuotasRequestEventPayload(
   value: BoundaryValue,
@@ -119,7 +117,7 @@ export function isSyntheticQuotasRequestEventPayload(
   return value === undefined || isSyntheticQuotasRequestPayload(value);
 }
 
-export type QuotasErrorKind = "cancelled" | "timeout" | "config" | "http" | "network";
+type QuotasErrorKind = "cancelled" | "timeout" | "config" | "http" | "network";
 
 export type QuotasResult =
   | { success: true; data: { quotas: QuotasResponse } }

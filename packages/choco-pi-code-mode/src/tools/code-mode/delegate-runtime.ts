@@ -1,5 +1,5 @@
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
-import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
+import { CATALOG_TOOL_NAME } from "./catalog-tool-name.ts";
 import { runCustomTool } from "./custom-tool-runner.ts";
 import { isCustomToolDefinition, type DelegateRequestMessage } from "./host-protocol.ts";
 import { CodeModeModelCalls, MODELS_TOOL_NAME } from "./model-globals.ts";

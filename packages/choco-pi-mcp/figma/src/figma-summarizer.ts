@@ -11,10 +11,15 @@ import {
 import type { FigmaTokenMap } from "./figma-tokens.ts";
 import {
   asFigmaRecord,
+  clampInteger,
+  compactObject,
   figmaString,
+  getChildren,
   isFigmaRecord,
-  isFiniteNumberValue,
   isStringValue,
+  normalizeText,
+  numberValue,
+  stringValue,
   type FigmaRecord,
   type FigmaValue,
 } from "./figma-values.ts";
@@ -34,7 +39,7 @@ export interface FigmaRenderedAsset extends FigmaRecord {
   path?: string;
 }
 
-export interface FigmaSummaryMetadata extends FigmaRecord {
+interface FigmaSummaryMetadata extends FigmaRecord {
   truncated: boolean;
   truncatedReasons: string[];
   nextSteps: string[];
@@ -127,9 +132,7 @@ const VECTOR_TYPES = new Set([
   "REGULAR_POLYGON",
 ]);
 
-export function normalizeSummarizerOptions(
-  options: FigmaSummarizerOptions = {},
-): SummaryState["options"] {
+function normalizeSummarizerOptions(options: FigmaSummarizerOptions = {}): SummaryState["options"] {
   return {
     depth: clampInteger(options.depth ?? DEFAULT_DEPTH, 1, MAX_DEPTH),
     includeHidden: options.includeHidden ?? false,
@@ -779,45 +782,12 @@ function pruneEmpty<T extends FigmaRecord>(value: T): T {
   return value;
 }
 
-function compactObject(value: FigmaRecord): FigmaRecord | undefined {
-  const out: FigmaRecord = {};
-  for (const [key, raw] of Object.entries(value)) {
-    if (raw === undefined || raw === null) continue;
-    if (Array.isArray(raw) && raw.length === 0) continue;
-    if (isPlainObject(raw) && Object.keys(raw).length === 0) continue;
-    out[key] = raw;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
-function getChildren(record: FigmaRecord): FigmaValue[] {
-  return Array.isArray(record.children) ? record.children : [];
-}
-
 function asRecord(value: FigmaValue): FigmaRecord {
   return asFigmaRecord(value);
 }
 
 function isPlainObject(value: FigmaValue): value is FigmaRecord {
   return isFigmaRecord(value);
-}
-
-function normalizeText(value: FigmaValue): string | undefined {
-  if (!isStringValue(value)) return undefined;
-  const text = value.replace(/\s+/g, " ").trim();
-  return text || undefined;
-}
-
-function numberValue(value: FigmaValue): number | undefined {
-  return isFiniteNumberValue(value) ? value : undefined;
-}
-
-function stringValue(value: FigmaValue): string | undefined {
-  return isStringValue(value) ? value : undefined;
-}
-
-function clampInteger(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
 function colorToRgba(color: FigmaRecord, opacity: number): string | undefined {

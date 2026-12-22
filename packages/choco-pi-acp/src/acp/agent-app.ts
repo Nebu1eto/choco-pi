@@ -20,7 +20,7 @@ type ElicitationSupport = {
 
 type CreateElicitation = (request: CreateElicitationRequest) => Promise<CreateElicitationResponse>;
 
-export type PiAcpAgentAppOptions = {
+type PiAcpAgentAppOptions = {
   config?: PiAcpAgentConfig;
   onAgent?: (agent: PiAcpAgent) => void;
 };

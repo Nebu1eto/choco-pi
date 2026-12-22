@@ -17,7 +17,7 @@ const NO_MATCHER = new Set<HookEventName>([
   "MessageDisplay",
 ]);
 
-export function canonicalModelName(model: string): string {
+function canonicalModelName(model: string): string {
   return model
     .trim()
     .toLowerCase()

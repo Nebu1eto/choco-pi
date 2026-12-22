@@ -5,7 +5,6 @@ import {
   type FileSlashCommand,
   parseCommandArgs,
   substituteArgs,
-  toAvailableCommands,
 } from "../src/acp/slash-commands.ts";
 
 test("parseCommandArgs: handles quotes", () => {
@@ -30,13 +29,4 @@ test("expandSlashCommand: expands known command", () => {
   assert.equal(expandSlashCommand("/hello world", cmds), "Say hi to world");
   assert.equal(expandSlashCommand("/unknown world", cmds), "/unknown world");
   assert.equal(expandSlashCommand("not a command", cmds), "not a command");
-});
-
-test("toAvailableCommands: de-dupes by name (first wins)", () => {
-  const cmds: FileSlashCommand[] = [
-    { name: "x", description: "first", content: "1", source: "(user)" },
-    { name: "x", description: "second", content: "2", source: "(project)" },
-  ];
-
-  assert.deepEqual(toAvailableCommands(cmds), [{ name: "x", description: "first" }]);
 });

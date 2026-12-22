@@ -1,17 +1,17 @@
 import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
-export const MaxResponseCharsSchema = opt(
+const MaxResponseCharsSchema = opt(
   num({
     description: "Maximum characters returned to the model before truncation",
     minimum: 1,
   }),
 );
 
-export const FileKeySchema = str({ description: "Figma file key from a Figma URL" });
-export const NodeIdSchema = str({
+const FileKeySchema = str({ description: "Figma file key from a Figma URL" });
+const NodeIdSchema = str({
   description: "Figma node ID, either 1:2 API format or 1-2 URL format",
 });
-export const NodeIdsSchema = arr(NodeIdSchema, {
+const NodeIdsSchema = arr(NodeIdSchema, {
   description: "One or more Figma node IDs. Batch related nodes in one call.",
   minItems: 1,
 });

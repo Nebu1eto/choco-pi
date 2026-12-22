@@ -4,7 +4,7 @@ import {
   registeredToolRunner,
   type ToolCatalogEntry,
 } from "./registered-tool-bridge.ts";
-import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
+import { CATALOG_TOOL_NAME } from "./catalog-tool-name.ts";
 import { unavailableToolsGuardPreamble } from "./tools-namespace.ts";
 import type { CodeModeToolDefinition } from "./types.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";

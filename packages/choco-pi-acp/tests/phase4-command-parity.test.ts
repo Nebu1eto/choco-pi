@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PiAcpAgent, type SessionManagerLike } from "../src/acp/agent.ts";
-import { SessionManager } from "../src/acp/session.ts";
+import { SessionManager } from "../src/acp/session-manager.ts";
 import { errorMessage, type BoundaryValue } from "../src/boundary.ts";
 import type {
   PiCommandInfo,

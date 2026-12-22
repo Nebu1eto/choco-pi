@@ -8,8 +8,8 @@ import { isJsonObject, type BoundaryValue } from "../src/adapter/runtime-values.
 import { isBoundaryArray } from "../src/tools/boundary.ts";
 import { hostParams } from "../src/schema-bridge.ts";
 import { isString } from "../src/value-guards.ts";
+import { CATALOG_TOOL_NAME } from "../src/tools/code-mode/catalog-tool-name.ts";
 import {
-  CATALOG_TOOL_NAME,
   catalogBridgeToolDefinition,
   catalogGlobalPreamble,
   computeHiddenDeclarations,
@@ -373,19 +373,22 @@ test("buildCodeModeToolsPrompt emits guidelines for codemode tools in on mode an
   assert.match(budgetedPrompt, /^- beta$/m);
 });
 
-test("EXEC_DESCRIPTION stays short and points to api() before first use", () => {
+test("EXEC_DESCRIPTION fits its budget and sends the model to a working api()", async () => {
   assert.ok(EXEC_DESCRIPTION.length < 1300, `description is ${EXEC_DESCRIPTION.length} chars`);
-  assert.match(EXEC_DESCRIPTION, /Before first use, return await api\(/);
-  assert.match(EXEC_DESCRIPTION, /Restricted cells/);
-  assert.match(EXEC_DESCRIPTION, /Notebook cells/);
-  assert.match(EXEC_DESCRIPTION, /<code_mode_tools>/);
-  assert.match(
-    EXEC_DESCRIPTION,
-    /text\(value\) and notify\(value\) EMIT output and return nothing/,
-  );
-  assert.match(EXEC_DESCRIPTION, /store\(key, value\)\/load\(key\)/);
-  assert.match(EXEC_DESCRIPTION, /resume it with wait/);
-  assert.match(EXEC_DESCRIPTION, /models\.classify\(\)\/models\.generateImages\(\)/);
+  const lookup = /return await (\w+)\(/.exec(EXEC_DESCRIPTION)?.[1];
+  assert.ok(lookup, "the description names the lookup to call before first use");
+
+  const catalog = catalogBridgeToolDefinition(() => [makeTool("read")]);
+  const signal = new AbortController().signal;
+  const sandbox = {
+    tools: {
+      [CATALOG_TOOL_NAME]: (request: BoundaryValue) =>
+        catalog.invoke(structuredClone(request), { cwd: "/tmp" }, signal),
+    },
+  };
+  runInNewContext(catalogGlobalPreamble(), sandbox);
+  const answer: unknown = await runInNewContext(`${lookup}("read")`, sandbox);
+  assert.match(JSON.stringify(answer), /read\(/);
 });
 
 test("buildCodeModeToolsPrompt at budget 0 names tools, lists namespaces, and declares only-mode hidden tools", () => {

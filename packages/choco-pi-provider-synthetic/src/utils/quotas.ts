@@ -3,7 +3,7 @@ import type { RuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { finiteNum } from "../schema.ts";
 import type { QuotasResponse } from "../types/quotas.ts";
 
-export type BillingMode = "subscription" | "pay-as-you-go";
+type BillingMode = "subscription" | "pay-as-you-go";
 
 const SubscriptionQuotaSchema = obj(
   { limit: finiteNum(), requests: finiteNum(), renewsAt: str() },

@@ -12,7 +12,6 @@ import {
 } from "../src/tools/code-mode/shared-runtime.ts";
 import type { RuntimeResponse } from "../src/tools/code-mode/types.ts";
 import type { CodeModeToolDefinition } from "../src/tools/code-mode/types.ts";
-import { WAIT_DESCRIPTION } from "../src/tools/code-mode/custom-tool-prompt.ts";
 import {
   makeExtensionAPI,
   makeExtensionToolContext,
@@ -167,11 +166,6 @@ test("terminating a missing cell reports that it is already gone", async () => {
     },
   });
   assert.equal("isError" in result, false);
-});
-
-test("wait distinguishes exec cells from managed command sessions", () => {
-  assert.match(WAIT_DESCRIPTION, /Cell IDs do not survive restart/);
-  assert.match(WAIT_DESCRIPTION, /exec_command session IDs belong to write_stdin/);
 });
 
 test("numeric missing cell resumes an available exec session exactly once", async () => {

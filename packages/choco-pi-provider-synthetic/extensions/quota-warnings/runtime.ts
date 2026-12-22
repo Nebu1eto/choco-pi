@@ -16,7 +16,7 @@ import {
 import { buildProjectionHints } from "../../src/utils/quotas-projection.ts";
 import { readQuotas, requestQuotas } from "../_shared/quota-events.ts";
 
-export interface QuotaWarningsDependencies {
+interface QuotaWarningsDependencies {
   ensureConfig: typeof ensureSyntheticConfig;
   publishConfig: typeof publishSyntheticConfig;
   createHistory: () => Pick<QuotaHistory, "initialize" | "record" | "getSnapshots" | "flush">;

@@ -34,33 +34,12 @@ function expandHint(): string {
 }
 
 export function formatApplyPatchSummary(patchText: string, cwd = process.cwd()): string {
-  let actions: ParsedPatchAction[];
-  try {
-    actions = parsePatchActions({ text: patchText });
-  } catch {
-    return "";
-  }
+  const files = previewPatchFiles(patchText, cwd);
+  if (files.length === 0) return "";
 
-  const files = buildFilePreviews(actions, cwd);
-  if (files.length === 0) {
-    return "";
-  }
+  const lines = [previewHeader(files, cwd)];
+  if (files.length === 1) return lines.join("\n");
 
-  const totalAdded = files.reduce((sum, file) => sum + file.added, 0);
-  const totalRemoved = files.reduce((sum, file) => sum + file.removed, 0);
-  const lines: string[] = [];
-
-  if (files.length === 1) {
-    const file = files[0]!;
-    lines.push(
-      `${bulletHeader(file.verb, formatPatchTarget(file.path, file.movePath, cwd))} ${renderCounts(file.added, file.removed)}`,
-    );
-    return lines.join("\n");
-  }
-
-  lines.push(
-    `${bulletHeader("Edited", `${files.length} files`)} ${renderCounts(totalAdded, totalRemoved)}`,
-  );
   for (const [index, file] of files.entries()) {
     const prefix = index === 0 ? "  └ " : "    ";
     lines.push(
@@ -89,34 +68,15 @@ export function formatApplyPatchCollapsedDiff(
 }
 
 export function renderApplyPatchCall(patchText: string, cwd = process.cwd()): string {
-  let actions: ParsedPatchAction[];
-  try {
-    actions = parsePatchActions({ text: patchText });
-  } catch {
-    return "";
-  }
+  const files = previewPatchFiles(patchText, cwd);
+  if (files.length === 0) return "";
 
-  const files = buildFilePreviews(actions, cwd);
-  if (files.length === 0) {
-    return "";
-  }
-
-  const totalAdded = files.reduce((sum, file) => sum + file.added, 0);
-  const totalRemoved = files.reduce((sum, file) => sum + file.removed, 0);
-  const lines: string[] = [];
-
+  const lines = [previewHeader(files, cwd)];
   if (files.length === 1) {
-    const file = files[0]!;
-    lines.push(
-      `${bulletHeader(file.verb, formatPatchTarget(file.path, file.movePath, cwd))} ${renderCounts(file.added, file.removed)}`,
-    );
-    lines.push(...renderPreviewLines(file.lines));
+    lines.push(...renderPreviewLines(files[0]!.lines));
     return lines.join("\n");
   }
 
-  lines.push(
-    `${bulletHeader("Edited", `${files.length} files`)} ${renderCounts(totalAdded, totalRemoved)}`,
-  );
   for (const [index, file] of files.entries()) {
     if (index > 0) {
       lines.push("");
@@ -128,6 +88,26 @@ export function renderApplyPatchCall(patchText: string, cwd = process.cwd()): st
   }
 
   return lines.join("\n");
+}
+
+function previewPatchFiles(patchText: string, cwd: string): FilePreview[] {
+  let actions: ParsedPatchAction[];
+  try {
+    actions = parsePatchActions({ text: patchText });
+  } catch {
+    return [];
+  }
+  return buildFilePreviews(actions, cwd);
+}
+
+function previewHeader(files: readonly FilePreview[], cwd: string): string {
+  const [file] = files;
+  if (file && files.length === 1) {
+    return `${bulletHeader(file.verb, formatPatchTarget(file.path, file.movePath, cwd))} ${renderCounts(file.added, file.removed)}`;
+  }
+  const added = files.reduce((sum, entry) => sum + entry.added, 0);
+  const removed = files.reduce((sum, entry) => sum + entry.removed, 0);
+  return `${bulletHeader("Edited", `${files.length} files`)} ${renderCounts(added, removed)}`;
 }
 
 function buildFilePreviews(actions: ParsedPatchAction[], cwd: string): FilePreview[] {

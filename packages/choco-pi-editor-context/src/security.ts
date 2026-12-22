@@ -21,9 +21,9 @@ import {
 
 export const DEFAULT_SELECTION_TEXT_BYTES = 16 * 1024;
 export const DEFAULT_CONTEXT_PAYLOAD_BYTES = 64 * 1024;
-export const DEFAULT_PATH_LENGTH = 4096;
-export const DEFAULT_CLOCK_SKEW_MS = 30_000;
-export const MAX_EDITOR_CONTEXT_DIAGNOSTICS = 16;
+const DEFAULT_PATH_LENGTH = 4096;
+const DEFAULT_CLOCK_SKEW_MS = 30_000;
+const MAX_EDITOR_CONTEXT_DIAGNOSTICS = 16;
 
 export interface EditorContextValidationLimits {
   selectionTextBytes: number;
@@ -39,15 +39,15 @@ export const DEFAULT_EDITOR_CONTEXT_VALIDATION_LIMITS: Readonly<EditorContextVal
   clockSkewMs: DEFAULT_CLOCK_SKEW_MS,
 };
 
-export interface EditorContextFileStat {
+interface EditorContextFileStat {
   isSymbolicLink(): boolean;
   uid?: number;
 }
 
-export type EditorContextFileStatCheck = (path: string) => EditorContextFileStat | undefined;
+type EditorContextFileStatCheck = (path: string) => EditorContextFileStat | undefined;
 
-export type EditorContextPathPlatform = "posix" | "win32";
-export type EditorContextRealpathResolver = (path: string) => string | undefined;
+type EditorContextPathPlatform = "posix" | "win32";
+type EditorContextRealpathResolver = (path: string) => string | undefined;
 
 export interface EditorContextFileSecurityOptions {
   path: string;
@@ -73,7 +73,7 @@ export type EditorContextFileSecurityStatus =
   | "verified"
   | "ownership-unavailable";
 
-export type EditorContextDiagnosticField =
+type EditorContextDiagnosticField =
   | "workspace.root"
   | "buffer.path"
   | "cursor.line"

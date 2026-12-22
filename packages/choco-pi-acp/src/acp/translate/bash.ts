@@ -25,9 +25,9 @@ export type BashTerminalExit = {
   signal: null;
 };
 
-export type BashTerminalInfoMeta = { terminal_info: BashTerminalInfo };
-export type BashTerminalOutputMeta = { terminal_output: BashTerminalOutput };
-export type BashTerminalExitMeta = { terminal_exit: BashTerminalExit };
+type BashTerminalInfoMeta = { terminal_info: BashTerminalInfo };
+type BashTerminalOutputMeta = { terminal_output: BashTerminalOutput };
+type BashTerminalExitMeta = { terminal_exit: BashTerminalExit };
 
 export function isBashTool(toolName: string): boolean {
   return toolName.toLowerCase() === "bash";

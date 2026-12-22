@@ -2,6 +2,7 @@ import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-sc
 import type { Static } from "@earendil-works/pi-schema";
 import { isJsonObject, type BoundaryValue } from "../../adapter/runtime-values.ts";
 import { stringifyJson } from "../boundary.ts";
+import { levenshtein } from "./edit-distance.ts";
 
 const MAX_SIGNATURE_LITERALS = 4;
 const MAX_SIGNATURE_LITERAL_LENGTH = 20;
@@ -90,22 +91,6 @@ export function toolCallSignature(
 
 function nameKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function levenshtein(left: string, right: string): number {
-  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
-    const current = [leftIndex];
-    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
-      current[rightIndex] = Math.min(
-        (current[rightIndex - 1] ?? 0) + 1,
-        (previous[rightIndex] ?? 0) + 1,
-        (previous[rightIndex - 1] ?? 0) + (left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1),
-      );
-    }
-    previous.splice(0, previous.length, ...current);
-  }
-  return previous[right.length] ?? 0;
 }
 
 function nameRank(given: string, candidate: string): number {

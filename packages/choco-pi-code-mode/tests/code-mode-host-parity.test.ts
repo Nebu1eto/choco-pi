@@ -19,7 +19,7 @@ import { readCodemodeStore } from "../node_modules/@earendil-works/pi-coding-age
 import { isObjectValue, isStringValue, type BoundaryValue } from "../src/tools/boundary.ts";
 import { hostParams } from "../src/schema-bridge.ts";
 import { codeModeHostBinaryPath } from "../src/tools/code-mode/binary.ts";
-import { CATALOG_TOOL_NAME } from "../src/tools/code-mode/codemode-catalog.ts";
+import { CATALOG_TOOL_NAME } from "../src/tools/code-mode/catalog-tool-name.ts";
 import { CodeModeHostClient } from "../src/tools/code-mode/host-client.ts";
 import {
   CODEMODE_STORE_ENTRY_TYPE,

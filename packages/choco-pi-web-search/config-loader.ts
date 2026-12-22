@@ -14,7 +14,7 @@ import {
   getWebSearchConfigLocation,
 } from "./utils.ts";
 
-export const WEB_SEARCH_SETTINGS_SECTION = "webSearch";
+const WEB_SEARCH_SETTINGS_SECTION = "webSearch";
 
 export type ConfigValue = null | boolean | number | string | ConfigValue[] | ConfigObject;
 export interface ConfigObject {
@@ -25,7 +25,7 @@ export function isConfigObject(value: ConfigValue | undefined): value is ConfigO
   return isRuntimeRecord(value);
 }
 
-export interface ConfigReadResult {
+interface ConfigReadResult {
   config: ConfigObject;
   error?: Error;
 }

@@ -1,40 +1,21 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { bool, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
+import {
+  ResolvedSyntheticConfigSchema,
+  SYNTHETIC_CONFIG_UPDATED_EVENT,
+  type SyntheticConfigUpdatedPayloadSchema,
+  SyntheticFeatureIdSchema,
+} from "./config-events.ts";
 import pkg from "../package.json" with { type: "json" };
-
-export const SyntheticFeatureIdSchema = oneOf([
-  "webSearch",
-  "quotasCommand",
-  "subBarIntegration",
-  "usageStatus",
-  "quotaWarnings",
-]);
 
 export type SyntheticFeatureId = Static<typeof SyntheticFeatureIdSchema>;
 
 export const isSyntheticFeatureId = compile(SyntheticFeatureIdSchema).check;
 
-export const SYNTHETIC_EXTENSIONS_REQUEST_EVENT = "synthetic:extensions:request" as const;
-
-export const SYNTHETIC_EXTENSIONS_REGISTER_EVENT = "synthetic:extensions:register" as const;
-
-export const SyntheticExtensionsRegisterPayloadSchema = obj(
-  { feature: SyntheticFeatureIdSchema },
-  { open: true },
-);
-
-export const isSyntheticExtensionsRegisterPayload = compile(
-  SyntheticExtensionsRegisterPayloadSchema,
-).check;
-
-export type SyntheticExtensionsRegisterPayload = Static<
-  typeof SyntheticExtensionsRegisterPayloadSchema
->;
-
 export const SYNTHETIC_CONFIG_VERSION: string = pkg.version;
 
-export const SyntheticSettingsSchema = obj(
+const SyntheticSettingsSchema = obj(
   {
     webSearch: opt(bool()),
     quotasCommand: opt(bool()),
@@ -50,20 +31,6 @@ export const SyntheticSettingsSchema = obj(
 export type SyntheticSettings = Static<typeof SyntheticSettingsSchema>;
 
 export const isSyntheticSettings = compile(SyntheticSettingsSchema).check;
-
-export const ResolvedSyntheticConfigSchema = obj(
-  {
-    configVersion: str(),
-    webSearch: bool(),
-    quotasCommand: bool(),
-    usageStatus: bool(),
-    quotaWarnings: bool(),
-    subBarIntegration: bool(),
-    proxyUrl: str(),
-    proxyRequiresAuth: bool(),
-  },
-  { open: true },
-);
 
 export type ResolvedSyntheticConfig = Static<typeof ResolvedSyntheticConfigSchema>;
 
@@ -87,7 +54,7 @@ export const SYNTHETIC_SETTING_KEYS = [
   "proxyRequiresAuth",
 ] as const satisfies readonly (keyof SyntheticSettingValues)[];
 
-export const DEFAULT_SYNTHETIC_SETTINGS: SyntheticSettingValues = {
+const DEFAULT_SYNTHETIC_SETTINGS: SyntheticSettingValues = {
   webSearch: true,
   quotasCommand: true,
   usageStatus: false,
@@ -110,16 +77,7 @@ export function resolveSyntheticConfig(settings: SyntheticSettings): ResolvedSyn
   };
 }
 
-export const SYNTHETIC_CONFIG_UPDATED_EVENT = "synthetic:config:updated" as const;
-
-export const SyntheticConfigUpdatedPayloadSchema = obj(
-  { config: ResolvedSyntheticConfigSchema },
-  { open: true },
-);
-
-export const isSyntheticConfigUpdatedPayload = compile(SyntheticConfigUpdatedPayloadSchema).check;
-
-export type SyntheticConfigUpdatedPayload = Static<typeof SyntheticConfigUpdatedPayloadSchema>;
+type SyntheticConfigUpdatedPayload = Static<typeof SyntheticConfigUpdatedPayloadSchema>;
 
 export function emitSyntheticConfigUpdated(
   pi: ExtensionAPI,

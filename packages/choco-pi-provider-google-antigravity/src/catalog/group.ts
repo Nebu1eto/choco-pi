@@ -7,8 +7,8 @@ import type { AntigravityModelDetails, FetchAvailableModelsResponse } from "./fe
 import { costForAntigravityModel } from "./pricing.ts";
 
 export const CATALOG_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-export type CatalogLevel = (typeof CATALOG_LEVELS)[number];
-export const ANTIGRAVITY_FAMILIES = ["gemini", "claude", "gpt-oss"] as const;
+type CatalogLevel = (typeof CATALOG_LEVELS)[number];
+const ANTIGRAVITY_FAMILIES = ["gemini", "claude", "gpt-oss"] as const;
 export type AntigravityFamily = (typeof ANTIGRAVITY_FAMILIES)[number];
 export const ANTIGRAVITY_IMAGES_API = "google-antigravity-images";
 type ProviderImageModelConfig = Extract<ProviderModelConfig, { type: "image" }>;
@@ -44,11 +44,11 @@ export const AntigravityCatalogSchema = obj({
   webSearchModelIds: arr(str()),
   defaultModelId: opt(str()),
 });
-export const isAntigravityCatalog = compile(AntigravityCatalogSchema).check;
+const isAntigravityCatalog = compile(AntigravityCatalogSchema).check;
 
-export type CatalogVariant = Static<typeof CatalogVariantSchema>;
+type CatalogVariant = Static<typeof CatalogVariantSchema>;
 export type CatalogModel = Static<typeof CatalogModelSchema>;
-export type CatalogImageModel = Static<typeof CatalogImageModelSchema>;
+type CatalogImageModel = Static<typeof CatalogImageModelSchema>;
 export type AntigravityCatalog = Static<typeof AntigravityCatalogSchema>;
 
 const isCatalogLevel = compile(oneOf(CATALOG_LEVELS)).check;
@@ -60,7 +60,7 @@ const DEFAULT_CONTEXT_WINDOW = 131_072;
 const DEFAULT_MAX_OUTPUT = 8192;
 const XHIGH_WIRE_LEVEL = 100;
 
-export function isHiddenModelId(id: string): boolean {
+function isHiddenModelId(id: string): boolean {
   return id.startsWith("gemini-pro-orchestrator");
 }
 
@@ -398,7 +398,7 @@ function fallbackModel(
   };
 }
 
-export const FALLBACK_IMAGE_MODELS: readonly CatalogImageModel[] = [
+const FALLBACK_IMAGE_MODELS: readonly CatalogImageModel[] = [
   { id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" },
 ];
 
@@ -496,7 +496,7 @@ function thinkingConfigFor(
   return config;
 }
 
-export function resolveRuntimeModelIn(
+function resolveRuntimeModelIn(
   catalog: AntigravityCatalog,
   modelId: string,
   level: RequestedThinkingLevel | undefined,

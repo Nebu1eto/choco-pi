@@ -16,7 +16,7 @@ import {
 } from "./group.ts";
 
 export const CATALOG_TTL_MS = 4 * 60 * 60 * 1000;
-export const STORE_KEY = "google_antigravity";
+const STORE_KEY = "google_antigravity";
 
 let fetchModule: Promise<typeof import("./fetch.ts")> | undefined;
 
@@ -68,13 +68,13 @@ const isOAuthCredential = compile(
   ),
 ).check;
 
-export type FetchCatalog = (
+type FetchCatalog = (
   token: string,
   projectId: string,
   signal: AbortSignal,
 ) => Promise<FetchAvailableModelsResponse>;
 
-export interface AntigravityRefreshDeps {
+interface AntigravityRefreshDeps {
   fetchCatalog?: FetchCatalog | undefined;
   fetch?: FetchLike | undefined;
   now?: (() => number) | undefined;

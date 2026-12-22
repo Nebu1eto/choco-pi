@@ -35,7 +35,7 @@ export const OAUTH_SCOPES: readonly string[] = [
 export const ENV_CLIENT_ID = "CHOCO_PI_ANTIGRAVITY_CLIENT_ID";
 export const ENV_CLIENT_SECRET = "CHOCO_PI_ANTIGRAVITY_CLIENT_SECRET";
 export const ENV_AGY_PATH = "CHOCO_PI_ANTIGRAVITY_AGY_PATH";
-export const CONFIG_FILE_NAME = "google-antigravity.json";
+const CONFIG_FILE_NAME = "google-antigravity.json";
 
 function osType(platform: string): string {
   return platform === "win32" ? "windows" : platform;
@@ -70,11 +70,11 @@ export class AntigravityConfigError extends Error {
 
 export type ReadTextFile = (file: string) => Promise<string>;
 
-export function errorCode(cause: unknown): string | undefined {
+function errorCode(cause: unknown): string | undefined {
   return isErrnoLike(cause) ? cause.code : undefined;
 }
 
-export function antigravityConfigPath(agentDir: string): string {
+function antigravityConfigPath(agentDir: string): string {
   return path.join(agentDir, CONFIG_FILE_NAME);
 }
 

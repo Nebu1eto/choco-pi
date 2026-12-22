@@ -18,7 +18,7 @@
   },
   "scripts": {
     "typecheck": "tsrs --noEmit",
-    "test": "node --test tests/*.test.ts"
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-hooks/tests/*.test.ts\""
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*"

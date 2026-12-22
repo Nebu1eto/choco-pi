@@ -2,10 +2,10 @@ import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import { type BoundaryRecord, type BoundaryValue, isString } from "../boundary.ts";
 import { decodePiCommands, type PiCommandInfo } from "../pi-rpc/protocol.ts";
 
-export type PiCommandSource = "extension" | "prompt" | "skill";
-export type CommandSource = PiCommandSource | "builtin";
+type PiCommandSource = "extension" | "prompt" | "skill";
+type CommandSource = PiCommandSource | "builtin";
 
-export type PiRpcCommandInfo = PiCommandInfo;
+type PiRpcCommandInfo = PiCommandInfo;
 
 export type CommandCatalogEntry = {
   name: string;
@@ -15,7 +15,7 @@ export type CommandCatalogEntry = {
   path?: string;
 };
 
-export type CommandCatalogSnapshot = {
+type CommandCatalogSnapshot = {
   entries: readonly CommandCatalogEntry[];
   availableCommands: readonly AvailableCommand[];
 };
@@ -25,21 +25,11 @@ type CommandSourceDetails = {
   path?: string;
 };
 
-export type CommandCatalogOptions = {
+type CommandCatalogOptions = {
   enableSkillCommands?: boolean;
 };
 
-export type LegacyCommandMappingOptions = {
-  enableSkillCommands?: boolean;
-  includeExtensionCommands?: boolean;
-};
-
-export type LegacyCommandMapping = {
-  commands: AvailableCommand[];
-  raw: PiRpcCommandInfo[];
-};
-
-export type CommandCatalogView = {
+type CommandCatalogView = {
   revision: number;
   availableCommands: readonly AvailableCommand[];
 };
@@ -57,7 +47,7 @@ function stringValue(value: BoundaryValue): string | undefined {
   return trimmed || undefined;
 }
 
-export function canonicalCommandName(value: string): string | null {
+function canonicalCommandName(value: string): string | null {
   const trimmed = value.trim();
   const withoutSlash = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
   if (!withoutSlash || withoutSlash.includes("/") || /\s/.test(withoutSlash)) return null;
@@ -208,31 +198,4 @@ export class SessionCommandCatalog {
   snapshot(): CommandCatalogView {
     return { revision: this.revision, availableCommands: [...this.commands] };
   }
-}
-
-export function toAvailableCommandsFromPiGetCommands(
-  data: BoundaryValue,
-  opts?: LegacyCommandMappingOptions,
-): LegacyCommandMapping {
-  const enableSkillCommands = opts?.enableSkillCommands ?? true;
-  const includeExtensionCommands = opts?.includeExtensionCommands ?? false;
-  const commandsRaw = rawPiCommands(data);
-  const out: AvailableCommand[] = [];
-
-  for (const command of commandsRaw) {
-    const name = command.name === undefined ? null : canonicalCommandName(command.name);
-    if (!name) continue;
-
-    const source = commandSource(command);
-    if (!source) continue;
-    if (!includeExtensionCommands && source === "extension") continue;
-    if (!enableSkillCommands && source === "skill") continue;
-
-    out.push({
-      name,
-      description: stringValue(command.description) ?? describeFallback(command),
-    });
-  }
-
-  return { commands: out, raw: commandsRaw };
 }

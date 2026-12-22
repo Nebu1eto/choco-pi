@@ -109,92 +109,46 @@ function agentMessageText(notification: SessionNotification | undefined): string
   return content.text;
 }
 
-test("PiAcpAgent: /steering reports current steeringMode", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ steeringMode: "all" });
-  const agent = agentWithSession(conn, proc);
+const MODE_COMMANDS = [
+  {
+    command: "/steering",
+    state: { steeringMode: "all" },
+    next: "one-at-a-time",
+    current: /Steering mode: all/,
+    changed: /Steering mode set to: one-at-a-time/,
+    usage: /Usage: \/steering/,
+    applied: (proc: TurnModeProcess) => proc.steeringMode,
+    calls: (proc: TurnModeProcess) => proc.setSteeringModeCalls,
+  },
+  {
+    command: "/follow-up",
+    state: { followUpMode: "one-at-a-time" },
+    next: "all",
+    current: /Follow-up mode: one-at-a-time/,
+    changed: /Follow-up mode set to: all/,
+    usage: /Usage: \/follow-up/,
+    applied: (proc: TurnModeProcess) => proc.followUpMode,
+    calls: (proc: TurnModeProcess) => proc.setFollowUpModeCalls,
+  },
+] as const;
 
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/steering" }],
-  });
+for (const { command, state, next, current, changed, usage, applied, calls } of MODE_COMMANDS) {
+  for (const { behavior, text, reply, mode } of [
+    { behavior: "reports the current mode", text: command, reply: current, mode: null },
+    { behavior: "sets the mode", text: `${command} ${next}`, reply: changed, mode: next },
+    { behavior: "rejects an invalid value", text: `${command} nope`, reply: usage, mode: null },
+  ]) {
+    test(`PiAcpAgent: ${command} ${behavior}`, async () => {
+      const conn = new FakeAgentSideConnection();
+      const proc = new TurnModeProcess(state);
+      const agent = agentWithSession(conn, proc);
 
-  assert.equal(res.stopReason, "end_turn");
-  const last = conn.updates.at(-1);
-  assert.equal(last?.update.sessionUpdate, "agent_message_chunk");
-  assert.match(agentMessageText(last), /Steering mode: all/);
-});
+      const res = await agent.prompt({ sessionId: "s1", prompt: [{ type: "text", text }] });
 
-test("PiAcpAgent: /steering sets steering mode", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ steeringMode: "all" });
-  const agent = agentWithSession(conn, proc);
-
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/steering one-at-a-time" }],
-  });
-
-  assert.equal(res.stopReason, "end_turn");
-  assert.equal(proc.steeringMode, "one-at-a-time");
-  assert.match(agentMessageText(conn.updates.at(-1)), /Steering mode set to: one-at-a-time/);
-});
-
-test("PiAcpAgent: /steering rejects invalid value", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ steeringMode: "all" });
-  const agent = agentWithSession(conn, proc);
-
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/steering nope" }],
-  });
-
-  assert.equal(res.stopReason, "end_turn");
-  assert.equal(proc.setSteeringModeCalls, 0);
-  assert.match(agentMessageText(conn.updates.at(-1)), /Usage: \/steering/);
-});
-
-test("PiAcpAgent: /follow-up reports current followUpMode", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ followUpMode: "one-at-a-time" });
-  const agent = agentWithSession(conn, proc);
-
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/follow-up" }],
-  });
-
-  assert.equal(res.stopReason, "end_turn");
-  assert.match(agentMessageText(conn.updates.at(-1)), /Follow-up mode: one-at-a-time/);
-});
-
-test("PiAcpAgent: /follow-up sets follow-up mode", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ followUpMode: "one-at-a-time" });
-  const agent = agentWithSession(conn, proc);
-
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/follow-up all" }],
-  });
-
-  assert.equal(res.stopReason, "end_turn");
-  assert.equal(proc.followUpMode, "all");
-  assert.match(agentMessageText(conn.updates.at(-1)), /Follow-up mode set to: all/);
-});
-
-test("PiAcpAgent: /follow-up rejects invalid value", async () => {
-  const conn = new FakeAgentSideConnection();
-  const proc = new TurnModeProcess({ followUpMode: "one-at-a-time" });
-  const agent = agentWithSession(conn, proc);
-
-  const res = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/follow-up ???" }],
-  });
-
-  assert.equal(res.stopReason, "end_turn");
-  assert.equal(proc.setFollowUpModeCalls, 0);
-  assert.match(agentMessageText(conn.updates.at(-1)), /Usage: \/follow-up/);
-});
+      assert.equal(res.stopReason, "end_turn");
+      assert.match(agentMessageText(conn.updates.at(-1)), reply);
+      assert.equal(applied(proc), mode);
+      assert.equal(calls(proc), mode === null ? 0 : 1);
+    });
+  }
+}

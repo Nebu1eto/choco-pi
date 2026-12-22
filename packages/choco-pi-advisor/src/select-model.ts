@@ -6,12 +6,12 @@ import {
   sameModelDisabledMessage,
 } from "./model-gate.ts";
 
-export interface AdvisorModelRegistry<M extends ModelIdentity> {
+interface AdvisorModelRegistry<M extends ModelIdentity> {
   find(provider: string, id: string): M | undefined;
   getAvailable(): readonly ModelIdentity[];
 }
 
-export type AdvisorModelSelection<M extends ModelIdentity> =
+type AdvisorModelSelection<M extends ModelIdentity> =
   | { tag: "selected"; model: M; notice?: string }
   | { tag: "disabled"; message: string };
 

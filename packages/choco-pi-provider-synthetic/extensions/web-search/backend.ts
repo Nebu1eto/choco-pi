@@ -6,14 +6,14 @@ import { detectBillingMode } from "../../src/utils/quotas.ts";
 export const SYNTHETIC_SEARCH_ADAPTER_ID = "synthetic.search" as const;
 export const SYNTHETIC_SEARCH_PROVIDER_FAMILY = "synthetic" as const;
 
-export interface SyntheticSearchBackendConfig extends SyntheticUtilityApiConfig {
+interface SyntheticSearchBackendConfig extends SyntheticUtilityApiConfig {
   eligibilityRevision?: number;
   webSearch: boolean;
 }
 
-export type SyntheticSearchEntitlement = "subscription" | "pay-as-you-go";
+type SyntheticSearchEntitlement = "subscription" | "pay-as-you-go";
 
-export type SyntheticSearchFailureKind =
+type SyntheticSearchFailureKind =
   | "aborted"
   | "stale"
   | "disabled"
@@ -37,7 +37,7 @@ export type SyntheticSearchAvailability =
   | { status: "error"; error: SyntheticSearchFailure }
   | { status: "available" };
 
-export interface SyntheticNormalizedSearchResult {
+interface SyntheticNormalizedSearchResult {
   title: string;
   url: string;
   text: string;
@@ -61,7 +61,7 @@ interface SyntheticSearchClient {
   search(query: string, options: { signal?: AbortSignal }): ReturnType<SyntheticClient["search"]>;
 }
 
-export interface SyntheticSearchBackendDependencies {
+interface SyntheticSearchBackendDependencies {
   loadConfig: () => Promise<SyntheticSearchBackendConfig>;
   getApiKey: () => Promise<string | undefined>;
   createClient?: (options: {
@@ -71,7 +71,7 @@ export interface SyntheticSearchBackendDependencies {
   }) => SyntheticSearchClient;
 }
 
-export interface SyntheticSearchBackend {
+interface SyntheticSearchBackend {
   readonly adapterId: typeof SYNTHETIC_SEARCH_ADAPTER_ID;
   readonly providerFamily: typeof SYNTHETIC_SEARCH_PROVIDER_FAMILY;
   resolveAvailability(signal?: AbortSignal): Promise<SyntheticSearchAvailability>;

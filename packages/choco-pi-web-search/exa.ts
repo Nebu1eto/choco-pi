@@ -71,7 +71,7 @@ type ExaSearchResponse = Static<typeof exaSearchResponseSchema>;
 type ExaMcpRpcResponse = Static<typeof exaMcpRpcResponseSchema>;
 type ExaMcpContent = Static<typeof exaMcpContentSchema>;
 
-export type ExaSearchResult = SearchResponse | null;
+type ExaSearchResult = SearchResponse | null;
 
 export interface ExaSearchOptions extends SearchOptions {
   includeContent?: boolean;
@@ -375,7 +375,7 @@ function extractExaMcpText(parsed: ExaMcpRpcResponse): string {
   return text;
 }
 
-export async function callExaMcp(
+async function callExaMcp(
   toolName: string,
   args: ExaMcpArguments,
   signal?: AbortSignal,

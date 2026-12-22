@@ -3,11 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  defaultPiCommand,
-  resolvePiLaunch,
-  shouldUseShellForPiCommand,
-} from "../src/pi-rpc/command.ts";
+import { defaultPiCommand, resolvePiLaunch } from "../src/pi-rpc/command.ts";
 
 test("defaultPiCommand: uses the shell-independent pi name", () => {
   const originalPlatform = process.platform;
@@ -18,21 +14,6 @@ test("defaultPiCommand: uses the shell-independent pi name", () => {
 
     Object.defineProperty(process, "platform", { value: "darwin" });
     assert.equal(defaultPiCommand({}), "pi");
-  } finally {
-    Object.defineProperty(process, "platform", { value: originalPlatform });
-  }
-});
-
-test("shouldUseShellForPiCommand: never enables shell interpolation", () => {
-  const originalPlatform = process.platform;
-  Object.defineProperty(process, "platform", { value: "win32" });
-
-  try {
-    assert.equal(shouldUseShellForPiCommand("pi.cmd"), false);
-    assert.equal(shouldUseShellForPiCommand("C:\\Users\\me\\AppData\\Roaming\\npm\\pi.CMD"), false);
-    assert.equal(shouldUseShellForPiCommand("pi.bat"), false);
-    assert.equal(shouldUseShellForPiCommand("pi"), false);
-    assert.equal(shouldUseShellForPiCommand("C:\\tools\\pi.exe"), false);
   } finally {
     Object.defineProperty(process, "platform", { value: originalPlatform });
   }
@@ -50,16 +31,4 @@ test("resolvePiLaunch: resolves an exact executable from PATH without a shell", 
     command: executable,
     argsPrefix: [],
   });
-});
-
-test("shouldUseShellForPiCommand: keeps shell disabled on non-Windows", () => {
-  const originalPlatform = process.platform;
-  Object.defineProperty(process, "platform", { value: "darwin" });
-
-  try {
-    assert.equal(shouldUseShellForPiCommand("pi.cmd"), false);
-    assert.equal(shouldUseShellForPiCommand("pi"), false);
-  } finally {
-    Object.defineProperty(process, "platform", { value: originalPlatform });
-  }
 });

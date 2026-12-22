@@ -17,7 +17,7 @@ import {
   type GoogleSearchRegistry,
   type GoogleSearchRequest,
   type GoogleSearchRuntime,
-} from "./adapter.ts";
+} from "./runtime.ts";
 import {
   buildGoogleSearchTool,
   buildGroundingRequest,

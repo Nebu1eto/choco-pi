@@ -1,14 +1,14 @@
-export interface CacheEntry<T> {
+interface CacheEntry<T> {
   value: T;
   expiresAt: number;
 }
 
-export interface TtlCacheOptions {
+interface TtlCacheOptions {
   defaultTtlMs: number;
   maxEntries?: number;
 }
 
-export class TtlCache<T> {
+class TtlCache<T> {
   private readonly entries = new Map<string, CacheEntry<T>>();
   private readonly options: TtlCacheOptions;
 

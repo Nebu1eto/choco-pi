@@ -4,7 +4,7 @@ export const SYNTHETIC_EXTENSIONS_REQUEST_EVENT = "synthetic:extensions:request"
 export const SYNTHETIC_EXTENSIONS_REGISTER_EVENT = "synthetic:extensions:register" as const;
 export const SYNTHETIC_CONFIG_UPDATED_EVENT = "synthetic:config:updated" as const;
 
-const SyntheticFeatureIdSchema = oneOf([
+export const SyntheticFeatureIdSchema = oneOf([
   "webSearch",
   "quotasCommand",
   "subBarIntegration",
@@ -12,7 +12,7 @@ const SyntheticFeatureIdSchema = oneOf([
   "quotaWarnings",
 ]);
 
-const ResolvedSyntheticConfigSchema = obj(
+export const ResolvedSyntheticConfigSchema = obj(
   {
     configVersion: str(),
     webSearch: bool(),
@@ -31,7 +31,7 @@ export const SyntheticConfigUpdatedPayloadSchema = obj(
   { open: true },
 );
 
-export const SyntheticExtensionsRegisterPayloadSchema = obj(
+const SyntheticExtensionsRegisterPayloadSchema = obj(
   { feature: SyntheticFeatureIdSchema },
   { open: true },
 );

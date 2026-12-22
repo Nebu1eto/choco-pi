@@ -43,8 +43,11 @@ export function arrayField(value: BoundaryValue, key: string): BoundaryValue[] |
 }
 
 export function toolResultText(result: PiToolResult): string {
-  const content = arrayField(result, "content");
-  if (!content) return "";
+  return textBlocks(arrayField(result, "content"));
+}
+
+export function textBlocks(content: BoundaryValue): string {
+  if (!isBoundaryArray(content)) return "";
   let text = "";
   for (const block of content) {
     if (stringField(block, "type") !== "text") continue;
@@ -52,10 +55,6 @@ export function toolResultText(result: PiToolResult): string {
     if (blockText) text += blockText;
   }
   return text;
-}
-
-export function toolResultDetails(result: PiToolResult): BoundaryRecord | undefined {
-  return recordField(result, "details");
 }
 
 export type PiRpcResponse = {
@@ -81,7 +80,7 @@ export function decodePiRpcResponse(value: BoundaryValue): PiRpcResponse | undef
 
 export type PiPromptDisposition = "started" | "queued" | "handled";
 
-export function isPiPromptDisposition(value: BoundaryValue): value is PiPromptDisposition {
+function isPiPromptDisposition(value: BoundaryValue): value is PiPromptDisposition {
   return value === "started" || value === "queued" || value === "handled";
 }
 
@@ -91,7 +90,7 @@ export function decodePiPromptDisposition(value: BoundaryValue): PiPromptDisposi
   return isPiPromptDisposition(disposition) ? disposition : undefined;
 }
 
-export type PiModelSelection = {
+type PiModelSelection = {
   provider?: string;
   id?: string;
 };
@@ -127,7 +126,7 @@ export function decodePiState(value: BoundaryValue): PiState {
   };
 }
 
-export type PiModel = {
+type PiModel = {
   provider: string;
   id: string;
   name?: string;
@@ -151,7 +150,7 @@ export function decodePiAvailableModels(value: BoundaryValue): PiAvailableModels
   return { models };
 }
 
-export type PiCommandOrigin = {
+type PiCommandOrigin = {
   location?: string;
   path?: string;
 };
@@ -194,19 +193,19 @@ export function decodePiCommands(value: BoundaryValue): PiCommands {
   return { commands };
 }
 
-export type PiUserMessage = {
+type PiUserMessage = {
   role: "user";
   content?: BoundaryValue;
   raw?: BoundaryValue;
 };
 
-export type PiAssistantMessage = {
+type PiAssistantMessage = {
   role: "assistant";
   content?: BoundaryValue[];
   raw?: BoundaryValue;
 };
 
-export type PiToolResultMessage = {
+type PiToolResultMessage = {
   role: "toolResult";
   toolCallId?: string;
   toolName?: string;
@@ -217,16 +216,12 @@ export type PiToolResultMessage = {
   raw?: BoundaryValue;
 };
 
-export type PiUnrecognizedMessage = {
+type PiUnrecognizedMessage = {
   role: "other";
   raw?: BoundaryValue;
 };
 
-export type PiMessage =
-  | PiUserMessage
-  | PiAssistantMessage
-  | PiToolResultMessage
-  | PiUnrecognizedMessage;
+type PiMessage = PiUserMessage | PiAssistantMessage | PiToolResultMessage | PiUnrecognizedMessage;
 
 export type PiMessages = {
   messages: PiMessage[];
@@ -262,7 +257,7 @@ export function decodePiMessages(value: BoundaryValue): PiMessages {
   return { messages: rawMessages.map(decodePiMessage) };
 }
 
-export type PiSessionTokens = {
+type PiSessionTokens = {
   input?: number;
   output?: number;
   cacheRead?: number;
@@ -343,24 +338,24 @@ export type PiAssistantToolCall = {
   partialArgs?: string;
 };
 
-export type PiTextDeltaEvent = {
+type PiTextDeltaEvent = {
   type: "text_delta";
   delta: string;
 };
 
-export type PiThinkingDeltaEvent = {
+type PiThinkingDeltaEvent = {
   type: "thinking_delta";
   delta: string;
 };
 
-export type PiToolCallStreamEvent = {
+type PiToolCallStreamEvent = {
   type: "toolcall_start" | "toolcall_delta" | "toolcall_end";
   toolCall?: PiAssistantToolCall;
   partialContent?: BoundaryValue[];
   contentIndex?: number;
 };
 
-export type PiUnrecognizedAssistantEvent = {
+type PiUnrecognizedAssistantEvent = {
   type: "other";
   eventType?: string;
   raw?: BoundaryValue;
@@ -407,7 +402,7 @@ function decodeAssistantMessageEvent(value: BoundaryValue): PiAssistantMessageEv
   return { type: "other", eventType, raw: value };
 }
 
-export type PiMessageUpdateEvent = {
+type PiMessageUpdateEvent = {
   type: "message_update";
   assistantMessageEvent?: PiAssistantMessageEvent;
 };
@@ -456,12 +451,12 @@ export type PiAutoRetryStartEvent = {
   errorMessage?: string;
 };
 
-export type PiAgentEndEvent = {
+type PiAgentEndEvent = {
   type: "agent_end";
   willRetry?: boolean;
 };
 
-export type PiResponseEvent = {
+type PiResponseEvent = {
   type: "response";
   id?: string;
   command?: string;
@@ -480,7 +475,7 @@ export type PiLifecycleEvent = {
     | "agent_settled";
 };
 
-export type PiUnknownEvent = {
+type PiUnknownEvent = {
   type: "unknown_event";
   eventType?: string;
   raw?: BoundaryValue;

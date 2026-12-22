@@ -1,6 +1,7 @@
 import { compile } from "@earendil-works/pi-schema";
 import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
-import { type ResolvedSyntheticConfig, ResolvedSyntheticConfigSchema } from "./config.ts";
+import type { ResolvedSyntheticConfig } from "./config.ts";
+import { ResolvedSyntheticConfigSchema } from "./config-events.ts";
 
 const SYNTHETIC_CONFIG_STATE_KEY = Symbol.for("choco-pi.provider-synthetic.config-state");
 

@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
-  syncToolActivation,
-  type WebSearchActivationHost,
-} from "../extensions/web-search/activation.ts";
+  createEventBus,
+  createExtensionRuntime,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { loadExtensionFromFactory } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js";
+import { syncToolActivation } from "../extensions/web-search/activation.ts";
+import webSearchRuntime from "../extensions/web-search/runtime.ts";
+import { publishSyntheticConfig } from "../src/config-state.ts";
+import { resolveSyntheticConfig } from "../src/config.ts";
 
 const PREFIX_LOCK_SYMBOL = Symbol.for("choco-pi.prefix.locked");
 
-function createHost(commits: string[][]): WebSearchActivationHost {
+type ActivationHost = Pick<ExtensionAPI, "getAllTools" | "getActiveTools" | "setActiveTools">;
+
+function createHost(commits: string[][]): ActivationHost {
   let activeTools = ["read"];
   return {
     getAllTools: () =>
@@ -16,6 +23,7 @@ function createHost(commits: string[][]): WebSearchActivationHost {
         name,
         description: name,
         parameters: {},
+        exposure: "direct" as const,
         sourceInfo: {
           source: "extension",
           path: name,
@@ -61,12 +69,49 @@ test("defers late entitlement until the next session", () => {
   assert.deepEqual(commits, [["read", "synthetic_web_search"]]);
 });
 
-test("session start resets carried entitlement before activation", async () => {
-  const source = await readFile(
-    new URL("../extensions/web-search/runtime.ts", import.meta.url),
-    "utf8",
+test("session start drops the previous session's entitlement until quotas resolve again", async (t) => {
+  Reflect.deleteProperty(globalThis, PREFIX_LOCK_SYMBOL);
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  publishSyntheticConfig({
+    ...resolveSyntheticConfig({}),
+    proxyUrl: "https://proxy.example.test",
+    proxyRequiresAuth: false,
+  });
+  const commits: string[][] = [];
+  const entitled = Promise.withResolvers<void>();
+  const host = createHost(commits);
+  const runtime = createExtensionRuntime();
+  runtime.getAllTools = host.getAllTools;
+  runtime.getActiveTools = host.getActiveTools;
+  runtime.setActiveTools = (names) => {
+    host.setActiveTools(names);
+    if (names.includes("synthetic_web_search")) entitled.resolve();
+  };
+  const extension = await loadExtensionFromFactory(
+    webSearchRuntime,
+    process.cwd(),
+    createEventBus(),
+    runtime,
+    "<synthetic-search-runtime>",
   );
-  const start = source.indexOf("onSessionStart(");
-  const sessionStart = source.slice(start, source.indexOf("onConfigUpdated(", start));
-  assert.match(sessionStart, /this\.entitlement = "unknown";[^]*this\.syncActivation\(\)/);
+  const sessionStart = extension.handlers.get("session_start")?.[0];
+  assert.ok(sessionStart);
+  const ctx = { modelRegistry: { getApiKeyForProvider: () => Promise.resolve("key") } };
+
+  globalThis.fetch = () =>
+    Promise.resolve(
+      Response.json({
+        subscription: { limit: 100, requests: 1, renewsAt: "2027-01-01T00:00:00Z" },
+      }),
+    );
+  await sessionStart({ type: "session_start" }, ctx);
+  await entitled.promise;
+  assert.deepEqual(commits.at(-1), ["read", "synthetic_web_search"]);
+
+  globalThis.fetch = () => new Promise(() => {});
+  await sessionStart({ type: "session_start" }, ctx);
+  assert.deepEqual(commits.at(-1), ["read"]);
 });

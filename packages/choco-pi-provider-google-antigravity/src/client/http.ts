@@ -19,13 +19,13 @@ export type JsonValue =
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
-export const DEFAULT_V1INTERNAL_TIMEOUT_MS = 15_000;
+const DEFAULT_V1INTERNAL_TIMEOUT_MS = 15_000;
 
 const FALLBACK_STATUSES: ReadonlySet<number> = new Set([404, 500, 502, 503, 504]);
 
-export type ResponseObserver = (response: Response) => void | Promise<void>;
+type ResponseObserver = (response: Response) => void | Promise<void>;
 
-export interface PostV1InternalOptions<T> {
+interface PostV1InternalOptions<T> {
   token: string;
   validator: Validator<T>;
   signal?: AbortSignal | undefined;
@@ -42,7 +42,7 @@ export function v1InternalUrl(endpoint: string, method: string, query?: string):
   return query ? `${base}?${query}` : base;
 }
 
-export type AntigravityRequestHeaders = {
+type AntigravityRequestHeaders = {
   Authorization: string;
   "Content-Type": "application/json";
   "User-Agent": string;

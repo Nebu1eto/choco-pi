@@ -28,13 +28,13 @@ import {
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { MAX_EXTENSION_UI_TEXT_LENGTH } from "./session-extension-ui.ts";
 
-export type RawInputTruncation = {
+type RawInputTruncation = {
   truncated: true;
   originalCharacters?: number;
   limitCharacters: number;
 };
 
-export type BoundedToolRawInput = {
+type BoundedToolRawInput = {
   rawInput: PiToolArguments;
   truncation?: RawInputTruncation;
 };
@@ -44,23 +44,23 @@ export type ToolCallUpdateNotification = Extract<
   { sessionUpdate: "tool_call_update" }
 >;
 
-export type ToolCallMeta = {
+type ToolCallMeta = {
   editorToolPresentation: EditorToolPresentation;
   piAcp?: { rawInputTruncation: RawInputTruncation };
 };
 
-export type BashToolCallMeta = {
+type BashToolCallMeta = {
   terminal_info: BashTerminalInfo;
   editorToolPresentation: EditorToolPresentation | undefined;
 };
 
-export type BashOutputMeta = {
+type BashOutputMeta = {
   terminal_output?: BashTerminalOutput;
   terminal_exit?: BashTerminalExit;
   editorToolPresentation: EditorToolPresentation | undefined;
 };
 
-export type ParsedEdit = {
+type ParsedEdit = {
   oldText: string;
   newText: string;
 };
@@ -85,14 +85,14 @@ export function getToolPath(args: PiToolArguments): string | undefined {
   return stringField(args, "path") ?? stringField(args, "file_path");
 }
 
-export function editEntries(args: PiToolArguments): BoundaryValue[] {
+function editEntries(args: PiToolArguments): BoundaryValue[] {
   if (!isBoundaryRecord(args)) return [];
   const edits = args.edits;
   const decoded = isString(edits) ? parseJsonLine(edits) : edits;
   return isBoundaryArray(decoded) ? decoded : [];
 }
 
-export function getParsedEdits(args: PiToolArguments): ParsedEdit[] {
+function getParsedEdits(args: PiToolArguments): ParsedEdit[] {
   const parsed: ParsedEdit[] = [];
 
   const rootOldText = stringField(args, "oldText");

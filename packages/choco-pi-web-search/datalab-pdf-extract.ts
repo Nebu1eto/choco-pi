@@ -13,12 +13,10 @@ const MAX_ERROR_BODY_BYTES = 300;
 const CLEANUP_TIMEOUT_MS = 5_000;
 
 export type DatalabMode = "fast" | "balanced" | "accurate";
-export type DatalabProcessingLocation = "eu" | "us";
+type DatalabProcessingLocation = "eu" | "us";
 
-export const DATALAB_MODE_VALUES = new Set<DatalabMode>(["fast", "balanced", "accurate"]);
-export const DATALAB_LOCATION_VALUES = new Set<DatalabProcessingLocation>(["eu", "us"]);
-export const DEFAULT_DATALAB_MODE: DatalabMode = "balanced";
-export const DEFAULT_PROCESSING_LOCATION: DatalabProcessingLocation = "us";
+const DEFAULT_DATALAB_MODE: DatalabMode = "balanced";
+const DEFAULT_PROCESSING_LOCATION: DatalabProcessingLocation = "us";
 export const DEFAULT_DATALAB_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 
 type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
@@ -58,7 +56,7 @@ export function isDatalabApiAvailable(): boolean {
   });
 }
 
-export async function getDatalabApiKey(signal?: AbortSignal): Promise<string | null> {
+async function getDatalabApiKey(signal?: AbortSignal): Promise<string | null> {
   const config = await loadWebSearchConfig();
   return resolveCredential({
     provider: "Datalab",
@@ -74,7 +72,7 @@ export function getDatalabApiBase(): string {
   return `${DEFAULT_API_HOST}${API_PREFIX}`;
 }
 
-export function getDatalabProcessingLocation(): DatalabProcessingLocation {
+function getDatalabProcessingLocation(): DatalabProcessingLocation {
   const value =
     normalizeString(process.env.DATALAB_PROCESSING_LOCATION) ?? DEFAULT_PROCESSING_LOCATION;
   const normalized = value.toLowerCase();
@@ -98,7 +96,7 @@ export function normalizeDatalabMode(value: RuntimeValue): DatalabMode {
   );
 }
 
-export interface DatalabPDFExtractOptions {
+interface DatalabPDFExtractOptions {
   maxPages: number;
   title: string;
   signal?: AbortSignal;
@@ -107,7 +105,7 @@ export interface DatalabPDFExtractOptions {
   processingLocation?: DatalabProcessingLocation;
 }
 
-export interface DatalabPDFExtractResult {
+interface DatalabPDFExtractResult {
   markdown: string;
   pages: number;
   parseQualityScore?: number;

@@ -23,8 +23,8 @@ type GeminiContent = ReturnType<typeof convertMessages>[number];
 type GeminiTools = NonNullable<ReturnType<typeof convertTools>>;
 type FunctionCallingMode = NonNullable<ReturnType<typeof resolveGoogleFunctionCallingMode>>;
 
-export const SYSTEM_PROMPT_PLACEMENTS = ["system_instruction", "first_user_turn"] as const;
-export type SystemPromptPlacement = (typeof SYSTEM_PROMPT_PLACEMENTS)[number];
+const SYSTEM_PROMPT_PLACEMENTS = ["system_instruction", "first_user_turn"] as const;
+type SystemPromptPlacement = (typeof SYSTEM_PROMPT_PLACEMENTS)[number];
 export const ENV_SYSTEM_PROMPT_PLACEMENT = "CHOCO_PI_ANTIGRAVITY_SYSTEM_PROMPT_PLACEMENT";
 const isPlacement = compile(oneOf(SYSTEM_PROMPT_PLACEMENTS)).check;
 
@@ -33,7 +33,7 @@ export function systemPromptPlacement(value: string | undefined): SystemPromptPl
   return isPlacement(normalized) ? normalized : "system_instruction";
 }
 
-export interface AntigravityLabels {
+interface AntigravityLabels {
   cascade_id: string;
   last_step_index: string;
   model_enum?: string;
@@ -45,7 +45,7 @@ export interface AntigravityLabels {
   used_non_gemini_model: "true" | "false";
 }
 
-export interface AntigravityGenerateRequest {
+interface AntigravityGenerateRequest {
   contents: GeminiContent[];
   systemInstruction?: { role: "user"; parts: { text: string }[] };
   tools?: GeminiTools;
@@ -58,7 +58,7 @@ export interface AntigravityGenerateRequest {
   sessionId: string;
 }
 
-export interface AntigravityStreamEnvelope {
+interface AntigravityStreamEnvelope {
   project: string;
   requestId: string;
   request: AntigravityGenerateRequest;
@@ -80,7 +80,7 @@ const isGoogleStreamOptions = compile(GoogleStreamOptionsSchema).check;
 const isCatalogLevel = compile(oneOf(CATALOG_LEVELS)).check;
 const isToolChoice = compile(oneOf(["auto", "none", "any"])).check;
 
-export function requestedThinkingLevel(
+function requestedThinkingLevel(
   model: GoogleModel,
   options: SimpleStreamOptions | undefined,
 ): RequestedThinkingLevel | undefined {
@@ -116,7 +116,7 @@ function placeInFirstUserTurn(contents: GeminiContent[], prompt: string): Gemini
   return [{ role: "user", parts: [{ text: prompt }] }, ...contents];
 }
 
-export interface BuildRequestInput {
+interface BuildRequestInput {
   model: GoogleModel;
   context: TranscriptContext;
   options: SimpleStreamOptions | undefined;
@@ -125,7 +125,7 @@ export interface BuildRequestInput {
   placement: SystemPromptPlacement;
 }
 
-export interface BuiltRequest {
+interface BuiltRequest {
   envelope: AntigravityStreamEnvelope;
   resolution: RuntimeModelResolution;
   identity: ConversationIdentity;

@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsrs --noEmit",
-    "test": "node --test tests/*.test.ts"
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-web-search/tests/*.test.ts\""
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*",

@@ -8,7 +8,7 @@ import {
   toWindows,
 } from "../utils/quotas-severity";
 
-export interface WindowAlertState {
+interface WindowAlertState {
   lastSeverity: RiskSeverity;
 }
 

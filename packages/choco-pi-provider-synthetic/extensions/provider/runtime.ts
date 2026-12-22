@@ -3,15 +3,14 @@ import {
   type ExtensionContext,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
+import { emitSyntheticConfigUpdated, type SyntheticFeatureId } from "../../src/config.ts";
 import {
-  emitSyntheticConfigUpdated,
   SYNTHETIC_CONFIG_UPDATED_EVENT,
   SYNTHETIC_EXTENSIONS_REGISTER_EVENT,
   SYNTHETIC_EXTENSIONS_REQUEST_EVENT,
   isSyntheticConfigUpdatedPayload,
   isSyntheticExtensionsRegisterPayload,
-  type SyntheticFeatureId,
-} from "../../src/config.ts";
+} from "../../src/config-events.ts";
 import { publishSyntheticConfig } from "../../src/config-state.ts";
 import {
   registerSyntheticPreferencesProvider,

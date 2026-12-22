@@ -190,8 +190,3 @@ test("awaited supplemental handlers propagate unrelated dispatch errors", async 
     (error) => error === failure,
   );
 });
-
-test("retired adapter elicitation event has no consumer", async () => {
-  const { eventHandlers } = await loadSupplemental(() => Promise.resolve(emptyResult()));
-  assert.equal(eventHandlers.has("choco-pi-hooks:elicitation"), false);
-});

@@ -6,20 +6,18 @@ import { modelPickerSubmenu } from "../../choco-pi-ui/extensions/zentui/model-pi
 import type { ModelChoice } from "../../choco-pi-ui/extensions/zentui/model-search.ts";
 import { EFFORTS, type AdvisorSettings, writeGlobalAdvisorSettings } from "./settings.ts";
 
-export const ADVISOR_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
-  "choco-pi.advisor-preferences-provider",
-);
-export type AdvisorSettingsChange = { kind: "update" } | { kind: "rebuild" };
-export interface AdvisorPreferencesSection {
+const ADVISOR_PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.advisor-preferences-provider");
+type AdvisorSettingsChange = { kind: "update" } | { kind: "rebuild" };
+interface AdvisorPreferencesSection {
   id: "advisor";
   label: "Advisor Agent";
   buildItems: () => SettingItem[];
   handleChange: (id: string, newValue: string) => AdvisorSettingsChange;
 }
-export interface AdvisorPreferencesProvider {
+interface AdvisorPreferencesProvider {
   buildSections: (ctx: ExtensionContext) => AdvisorPreferencesSection[];
 }
-export interface AdvisorPreferencesOptions {
+interface AdvisorPreferencesOptions {
   agentDir: string;
   settings: AdvisorSettings;
   models: string[];
@@ -121,8 +119,6 @@ export function surfaceAdvisorWriteError(
 export async function waitForAdvisorWrites(): Promise<void> {
   await writeQueue;
 }
-
-export { waitForAdvisorWrites as drainWriteQueueForTests };
 
 function pickerChoice(
   value: string,

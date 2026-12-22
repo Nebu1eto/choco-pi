@@ -24,15 +24,15 @@ import {
   type SyntheticSettings,
 } from "./config.ts";
 
-export const SYNTHETIC_SETTINGS_SECTION = "synthetic";
+const SYNTHETIC_SETTINGS_SECTION = "synthetic";
 const SYNTHETIC_SETTINGS_LABEL = "Synthetic";
 
-export interface LoadedSyntheticConfig {
+interface LoadedSyntheticConfig {
   config: ResolvedSyntheticConfig;
   warnings: string[];
 }
 
-export function syntheticSettingsLocation(agentDir: string): string {
+function syntheticSettingsLocation(agentDir: string): string {
   return chocoPiSectionLocation(agentDir, SYNTHETIC_SETTINGS_SECTION);
 }
 
@@ -126,7 +126,7 @@ async function isFile(path: string): Promise<boolean> {
   }
 }
 
-export async function findLegacyProjectSyntheticSettingsPath(
+async function findLegacyProjectSyntheticSettingsPath(
   cwd: string,
   home: string = homedir(),
 ): Promise<string | undefined> {

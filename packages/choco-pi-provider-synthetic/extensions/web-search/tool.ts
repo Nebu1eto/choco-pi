@@ -25,7 +25,7 @@ function loadClientModules() {
   return Promise.all([utilityApiModule, clientModule]);
 }
 
-export interface WebSearchResultDetails {
+interface WebSearchResultDetails {
   title: string;
   url: string;
   published: string;
@@ -249,7 +249,7 @@ export async function formatWebSearchResults(
   return { content, resultDetails, maxBytesPerResult };
 }
 
-export const syntheticWebSearchTool = defineTool({
+const syntheticWebSearchTool = defineTool({
   name: SYNTHETIC_WEB_SEARCH_TOOL,
   label: "Synthetic: Web Search",
   defaultActive: false,

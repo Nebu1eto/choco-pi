@@ -8,7 +8,6 @@ import {
   canonicalSearchParams,
   DEFAULT_ATTEMPT_DEADLINE_MS,
   formatSearchRouteTarget,
-  resolveSearchScope,
   searchProviderSchema as canonicalSearchProviderSchema,
 } from "./index.ts";
 import {
@@ -25,29 +24,23 @@ import { isBooleanValue, isNumberValue, isStringValue } from "./value-guards.ts"
 import type { ExtractedContent } from "./extract.ts";
 import type { FindMode } from "./content-find.ts";
 import {
-  getConfiguredSearchRouting,
   normalizePriorityTargets,
   normalizeSearchProviderSelection,
   type SearchProvider,
   type SearchProviderSelection,
-  type ResolvedSearchProvider,
 } from "./gemini-search.ts";
 import { getWebSearchConfigLocation } from "./utils.ts";
 import { isKeyId } from "./key-id.ts";
 import { storeFetchedContentResult, type ResultStore, type StoredSearchData } from "./storage.ts";
 import type { AuthFetchProfile } from "./auth-fetch.ts";
-import { isExaAvailable } from "./exa.ts";
-import { isKagiAvailable } from "./kagi.ts";
-import { isOpenAISearchAvailable } from "./openai-search.ts";
 import { SUMMARY_GENERATION_DEADLINE_MS } from "./summary-review.ts";
 import type { RecencyFilter } from "./source-check.ts";
 
 export type ExtensionTheme = ExtensionContext["ui"]["theme"];
-export const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
-export { isConfigObject, type ConfigObject, type ConfigValue };
+const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 
-export type DetailScalar = boolean | number | string | null | undefined;
-export type DetailValue = DetailScalar | DetailObject | DetailValue[];
+type DetailScalar = boolean | number | string | null | undefined;
+type DetailValue = DetailScalar | DetailObject | DetailValue[];
 export interface DetailObject {
   [key: string]: DetailValue;
 }
@@ -92,7 +85,7 @@ export function isDetailObject<Value>(value: Value): value is Value & DetailObje
   return value !== null && Object(value) === value && !Array.isArray(value);
 }
 
-export function loadConfig(): WebSearchConfig {
+function loadConfig(): WebSearchConfig {
   return getCachedWebSearchConfig();
 }
 
@@ -267,7 +260,7 @@ async function migrateLegacyConfigForExtensionInit(): Promise<void> {
   if (diagnostic !== undefined) console.error(`[pi-web-access] ${diagnostic}`);
 }
 
-export function normalizeProviderInput(
+function normalizeProviderInput(
   value: RuntimeValue,
   label = "provider",
 ): SearchProviderSelection | undefined {
@@ -381,48 +374,6 @@ export function getSummaryGenerationDeadlineMs(): number {
     return SUMMARY_GENERATION_DEADLINE_MS;
   }
   return Math.min(value, MAX_SUMMARY_GENERATION_DEADLINE_MS);
-}
-
-export async function getProviderAvailability(
-  ctx: ExtensionContext,
-): Promise<ProviderAvailability> {
-  const scope = resolveSearchScope(ctx);
-  const providers = {
-    openai: await isOpenAISearchAvailable(ctx),
-    exa: isExaAvailable(),
-    kagi: isKagiAvailable(),
-    synthetic: [...(scope?.adapters.values() ?? [])].some(
-      (adapter) => adapter.family === "synthetic",
-    ),
-    brave: [...(scope?.adapters.values() ?? [])].some((adapter) => adapter.family === "brave"),
-    google: [...(scope?.adapters.values() ?? [])].some((adapter) => adapter.family === "google"),
-    xai: [...(scope?.adapters.values() ?? [])].some((adapter) => adapter.family === "xai"),
-  };
-  const { google: _explicitOnlyGoogle, xai: _explicitOnlyXai, ...fanoutProviders } = providers;
-  return { all: Object.values(fanoutProviders).some(Boolean), ...providers };
-}
-
-export function firstAvailableProvider(
-  available: ProviderAvailability,
-  fallback: ResolvedSearchProvider,
-): ResolvedSearchProvider {
-  if (available.openai) return "openai";
-  if (available.exa) return "exa";
-  if (available.kagi) return "kagi";
-  if (available.synthetic) return "synthetic";
-  if (available.brave) return "brave";
-  return fallback;
-}
-
-export function resolveProvider(
-  provider: SearchProviderSelection,
-  available: ProviderAvailability,
-): Exclude<SearchProvider, "auto"> {
-  if (Array.isArray(provider)) return "all";
-  if (provider !== "auto") return provider;
-  const routing = getConfiguredSearchRouting();
-  if (!routing) return firstAvailableProvider(available, "openai");
-  return routing.providers.find((candidate) => available[candidate]) ?? routing.providers[0];
 }
 
 const DEFAULT_MAX_INLINE_CONTENT_CHARS = 30_000;

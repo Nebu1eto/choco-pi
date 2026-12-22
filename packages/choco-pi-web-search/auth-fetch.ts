@@ -5,8 +5,8 @@ import { getWebSearchConfigLocation } from "./utils.ts";
 const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 const AUTH_PROFILE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
-export type AuthFetchRequest = true | string;
-export type AuthFetchCache = "session" | "off";
+type AuthFetchRequest = true | string;
+type AuthFetchCache = "session" | "off";
 
 export interface AuthFetchProfile {
   name: string;

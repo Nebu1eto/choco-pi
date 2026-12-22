@@ -3,10 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import {
-  formatRuntimeResponseWithArtifacts,
-  toCodeModeToolResult,
-} from "../src/tools/code-mode/tool-result.ts";
+import { formatRuntimeResponseWithArtifacts } from "../src/tools/code-mode/tool-result.ts";
 import type { RuntimeContentItem, RuntimeResponse } from "../src/tools/code-mode/types.ts";
 
 const PNG_BYTES = Buffer.from([
@@ -132,18 +129,6 @@ test("formatRuntimeResponseWithArtifacts preserves head + tail and spills full o
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test("sync toCodeModeToolResult remains compatible", () => {
-  const result = toCodeModeToolResult({
-    kind: "result",
-    cellId: "cell-sync",
-    contentItems: [{ type: "input_text", text: "ok" }],
-  });
-  assert.deepEqual(result.content, [
-    { type: "text", text: "Script completed" },
-    { type: "text", text: "ok" },
-  ]);
 });
 
 test("formatRuntimeResponseWithArtifacts preserves alternating text and image order", async () => {

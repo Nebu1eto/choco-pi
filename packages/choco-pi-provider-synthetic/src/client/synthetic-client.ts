@@ -14,7 +14,7 @@ import {
 } from "./utility-api.ts";
 import { authHeaders, combineWithTimeout, isTimeoutReason, parseErrorMessage } from "./utils.ts";
 
-export type SyntheticSearchClientErrorKind = "auth" | "quota" | "network" | "request";
+type SyntheticSearchClientErrorKind = "auth" | "quota" | "network" | "request";
 
 export class SyntheticSearchClientError extends Error {
   readonly kind: SyntheticSearchClientErrorKind;

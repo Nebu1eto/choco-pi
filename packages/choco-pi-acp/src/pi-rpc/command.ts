@@ -4,7 +4,7 @@ import { delimiter, dirname, extname, isAbsolute, join, resolve, win32 } from "n
 import { standaloneHome } from "@choco-pi/shared/pi-paths";
 import { type BoundaryValue, isBoundaryRecord, isString, parseJsonLine } from "../boundary.ts";
 
-export type PiLaunchSpec = {
+type PiLaunchSpec = {
   command: string;
   argsPrefix: string[];
 };
@@ -26,7 +26,7 @@ export function defaultPiCommand(env: NodeJS.ProcessEnv = process.env): string {
   return "pi";
 }
 
-export function getPiCommand(override?: string, env: NodeJS.ProcessEnv = process.env): string {
+function getPiCommand(override?: string, env: NodeJS.ProcessEnv = process.env): string {
   return override ?? defaultPiCommand(env);
 }
 
@@ -110,8 +110,4 @@ export async function resolvePiLaunch(
   throw new PiCommandResolutionError(
     `Could not resolve the pi executable: executable not found (${requested}). Install @earendil-works/pi-coding-agent or set PI_ACP_PI_COMMAND to an executable path.`,
   );
-}
-
-export function shouldUseShellForPiCommand(_cmd: string): boolean {
-  return false;
 }

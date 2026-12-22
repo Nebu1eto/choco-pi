@@ -18,7 +18,7 @@ import { recordField, type PiExtensionUiRequestEvent } from "../pi-rpc/protocol.
 import { decodeNativeDiff, NATIVE_DIFF_NOTIFY_PREFIX, nativeDiffContent } from "./native-diff.ts";
 import type { AcpConnection } from "./session.ts";
 
-export type PermissionResponse = RequestPermissionResponse;
+type PermissionResponse = RequestPermissionResponse;
 
 export type PendingExtensionUi = {
   generation: number;
@@ -27,12 +27,9 @@ export type PendingExtensionUi = {
   release: () => void;
 };
 
-export type SessionInfoNotification = Extract<
-  SessionUpdate,
-  { sessionUpdate: "session_info_update" }
->;
+type SessionInfoNotification = Extract<SessionUpdate, { sessionUpdate: "session_info_update" }>;
 
-export type ExtensionUiRawInput = {
+type ExtensionUiRawInput = {
   method: string;
   title?: string;
   message?: string;
@@ -41,7 +38,7 @@ export type ExtensionUiRawInput = {
   prefill?: string;
 };
 
-export type ExtensionUiToolCall = {
+type ExtensionUiToolCall = {
   toolCallId: string;
   title: string;
   kind: "other";
@@ -49,37 +46,37 @@ export type ExtensionUiToolCall = {
   rawInput: ExtensionUiRawInput;
 };
 
-export type ExtensionUiResponse =
+type ExtensionUiResponse =
   | { id: string; value: string }
   | { id: string; confirmed: boolean }
   | { id: string; cancelled: true };
 
-export const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
+const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: "yes", name: "Yes", kind: "allow_once" },
   { optionId: "no", name: "No", kind: "reject_once" },
 ];
 
-export const CHOICE_OPTION_PREFIX = "choice-";
+const CHOICE_OPTION_PREFIX = "choice-";
 
-export const EXTENSION_UI_TIMEOUT_MS = 60_000;
+const EXTENSION_UI_TIMEOUT_MS = 60_000;
 
-export const MAX_EXTENSION_UI_FALLBACK_LENGTH = 2_000;
+const MAX_EXTENSION_UI_FALLBACK_LENGTH = 2_000;
 
 export const MAX_EXTENSION_UI_TEXT_LENGTH = 10_000;
 
-export const EXTENSION_UI_TOMBSTONE_CAPACITY = 8_192;
+const EXTENSION_UI_TOMBSTONE_CAPACITY = 8_192;
 
-export const SENSITIVE_UI_REQUEST =
+const SENSITIVE_UI_REQUEST =
   /\b(?:auth(?:entication|orization)?|credential|login|pass(?:code|phrase|word)?|secret|token|api[ _-]?key|private[ _-]?key)\b/i;
 
-export const DISPLAY_ONLY_UI_METHODS: ReadonlySet<string> = new Set([
+const DISPLAY_ONLY_UI_METHODS: ReadonlySet<string> = new Set([
   "notify",
   "setStatus",
   "setWidget",
   "setTitle",
 ]);
 
-export const SENSITIVE_UI_REQUEST_WARNING =
+const SENSITIVE_UI_REQUEST_WARNING =
   "Pi requested sensitive authentication or credential input. Open a Terminal Thread and complete the authentication flow in the terminal; sensitive content was not sent through ACP.";
 
 export function sanitizeExtensionUiText(input: string): string {
@@ -183,7 +180,7 @@ export class BoundedRequestIdTombstones {
   }
 }
 
-export function acceptedElicitationValues(
+function acceptedElicitationValues(
   response: CreateElicitationResponse | null,
   field: string,
   aliases: readonly string[] = [],
@@ -206,25 +203,25 @@ export function acceptedElicitationValues(
   return values;
 }
 
-export function extensionUiTimeoutMs(ev: PiExtensionUiRequestEvent): number {
+function extensionUiTimeoutMs(ev: PiExtensionUiRequestEvent): number {
   const value = ev.timeoutMs;
   return value !== undefined && value > 0
     ? Math.min(value, EXTENSION_UI_TIMEOUT_MS)
     : EXTENSION_UI_TIMEOUT_MS;
 }
 
-export function extensionUiMessage(ev: PiExtensionUiRequestEvent): string {
+function extensionUiMessage(ev: PiExtensionUiRequestEvent): string {
   const title = sanitizeExtensionUiText(ev.title ?? "").trim();
   const message = sanitizeExtensionUiText(ev.message ?? "").trim();
   if (title && message && title !== message) return `${title}\n\n${message}`;
   return title || message || "Pi requests input";
 }
 
-export function extensionUiFieldTitle(label: string, message: string): { title?: string } {
+function extensionUiFieldTitle(label: string, message: string): { title?: string } {
   return label === message ? {} : { title: label };
 }
 
-export function extensionUiTitle(ev: PiExtensionUiRequestEvent): string | undefined {
+function extensionUiTitle(ev: PiExtensionUiRequestEvent): string | undefined {
   for (const candidate of [ev.title, ev.value, ev.text]) {
     const value = sanitizeExtensionUiText(candidate ?? "").trim();
     if (value) return value.slice(0, MAX_EXTENSION_UI_FALLBACK_LENGTH);
@@ -232,7 +229,7 @@ export function extensionUiTitle(ev: PiExtensionUiRequestEvent): string | undefi
   return undefined;
 }
 
-export function isSensitiveUiRequest(ev: PiExtensionUiRequestEvent): boolean {
+function isSensitiveUiRequest(ev: PiExtensionUiRequestEvent): boolean {
   if (ev.method !== undefined && DISPLAY_ONLY_UI_METHODS.has(ev.method)) return false;
   const parts: string[] = [ev.method ?? ""];
   for (const value of [ev.title, ev.message, ev.placeholder]) {
@@ -241,13 +238,13 @@ export function isSensitiveUiRequest(ev: PiExtensionUiRequestEvent): boolean {
   return SENSITIVE_UI_REQUEST.test(parts.join(" "));
 }
 
-export function boundedExtensionUiOptions(options: BoundaryValue[], maxLength: number): string[] {
+function boundedExtensionUiOptions(options: BoundaryValue[], maxLength: number): string[] {
   return options
     .slice(0, 100)
     .map((item) => sanitizeExtensionUiText(boundaryText(item).slice(0, maxLength)));
 }
 
-export function extensionUiRawInput(
+function extensionUiRawInput(
   ev: PiExtensionUiRequestEvent,
   maxLength: number,
 ): ExtensionUiRawInput {
@@ -272,20 +269,17 @@ export function extensionUiRawInput(
   return rawInput;
 }
 
-export function boundedExtensionUiRawInput(ev: PiExtensionUiRequestEvent): ExtensionUiRawInput {
+function boundedExtensionUiRawInput(ev: PiExtensionUiRequestEvent): ExtensionUiRawInput {
   return extensionUiRawInput(ev, MAX_EXTENSION_UI_FALLBACK_LENGTH);
 }
 
-export function extensionUiFallbackMessage(ev: PiExtensionUiRequestEvent): string {
+function extensionUiFallbackMessage(ev: PiExtensionUiRequestEvent): string {
   const method = sanitizeExtensionUiText(ev.method ?? "unknown");
   const detail = extensionUiMessage(ev).slice(0, MAX_EXTENSION_UI_FALLBACK_LENGTH);
   return `Pi ${method} UI request is not supported; cancelling it. Open a Terminal Thread to use the interactive Pi UI. ${detail}`;
 }
 
-export function extensionUiToolCall(
-  id: string,
-  ev: PiExtensionUiRequestEvent,
-): ExtensionUiToolCall {
+function extensionUiToolCall(id: string, ev: PiExtensionUiRequestEvent): ExtensionUiToolCall {
   const method = sanitizeExtensionUiText(ev.method ?? "ui");
   const title = sanitizeExtensionUiText(ev.title ?? `Pi ${method}`);
   const rawInput = extensionUiRawInput(ev, MAX_EXTENSION_UI_TEXT_LENGTH);
@@ -300,14 +294,14 @@ export function extensionUiToolCall(
   };
 }
 
-export function boundedExtensionUiString(
+function boundedExtensionUiString(
   value: string | undefined,
   maxLength: number,
 ): string | undefined {
   return value === undefined ? undefined : sanitizeExtensionUiText(value.slice(0, maxLength));
 }
 
-export function optionIndex(optionId: string): number | null {
+function optionIndex(optionId: string): number | null {
   if (!optionId.startsWith(CHOICE_OPTION_PREFIX)) {
     return null;
   }
@@ -384,7 +378,7 @@ function selectionResponse(id: string, value: string | null): ExtensionUiRespons
   return value === null ? { id, cancelled: true } : { id, value };
 }
 
-export type ExtensionUiHost = {
+type ExtensionUiHost = {
   readonly sessionId: string;
   readonly conn: AcpConnection;
   readonly proc: PiRpcProcessLike;

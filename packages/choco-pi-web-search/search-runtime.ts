@@ -113,7 +113,7 @@ export function shutdownSessionState(ctx: ExtensionContext): Promise<void> {
   return clearCloneCache(scope.clones);
 }
 
-export interface SearchReturnOptions {
+interface SearchReturnOptions {
   queryList: string[];
   results: QueryResultData[];
   urls: string[];
@@ -125,7 +125,7 @@ export interface SearchReturnOptions {
   getSearchContentEnabled?: boolean;
 }
 
-export interface SummaryModelChoices {
+interface SummaryModelChoices {
   summaryModels: Array<{ value: string; label: string }>;
   defaultSummaryModel: string | null;
 }

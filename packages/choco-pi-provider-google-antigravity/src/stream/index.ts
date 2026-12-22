@@ -31,11 +31,11 @@ import type { GoogleModel } from "./request.ts";
 import { SseParser } from "./sse.ts";
 import type { SseEvent } from "./sse.ts";
 
-export const DEFAULT_HEADER_TIMEOUT_MS = 90_000;
-export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
-export const DEFAULT_TRANSPORT_RETRIES = 1;
+const DEFAULT_HEADER_TIMEOUT_MS = 90_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_TRANSPORT_RETRIES = 1;
 export const MAX_TRANSPORT_RETRIES = 2;
-export const MAX_TRANSPORT_RETRY_DELAY_MS = 5_000;
+const MAX_TRANSPORT_RETRY_DELAY_MS = 5_000;
 const BASE_RETRY_DELAY_MS = 1_000;
 const RESERVED_HEADERS = new Set(["authorization", "content-type", "user-agent", "host"]);
 
@@ -354,7 +354,7 @@ interface TransportRetryOptions {
   maxRetryDelayMs?: number | undefined;
 }
 
-export interface TransportRetryLimits {
+interface TransportRetryLimits {
   maxRetries: number;
   maxDelayMs: number;
 }

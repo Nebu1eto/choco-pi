@@ -30,7 +30,7 @@ const NO_SELECTION_ENV = "CHOCO_PI_EDITOR_CONTEXT_NO_SELECTION";
 
 type Output = (line: string) => void;
 
-export interface EditorContextCliDependencies {
+interface EditorContextCliDependencies {
   liveClient?: LiveSessionClient;
   store?: EditorContextStore;
   now?: () => number;

@@ -18,7 +18,7 @@ import {
 const MAX_TOTAL_SNIPPET_BYTES = 20_000;
 const MAX_RESULT_SNIPPET_BYTES = 4_000;
 
-export interface SyntheticSearchAdapterDependencies {
+interface SyntheticSearchAdapterDependencies {
   getConfig: () => ResolvedSyntheticConfig;
   getConfigRevision: () => number;
 }

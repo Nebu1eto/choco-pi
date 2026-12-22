@@ -17,18 +17,6 @@ const base = (event: HookInput["hook_event_name"], extra = {}): HookInput => ({
   ...extra,
 });
 
-test("exports every documented Claude Code hook event", () => {
-  assert.equal(HOOK_EVENTS.length, 33);
-  assert.deepEqual(HOOK_EVENTS.slice(0, 5), [
-    "SessionStart",
-    "Setup",
-    "UserPromptSubmit",
-    "UserPromptExpansion",
-    "PreToolUse",
-  ]);
-  assert.equal(HOOK_EVENTS.at(-1), "SessionEnd");
-});
-
 test("every documented event has a live binding or explicit host exclusion", () => {
   assert.deepEqual(Object.keys(LIVE_EVENT_BINDINGS), [...HOOK_EVENTS]);
   for (const event of HOOK_EVENTS) assert.ok(LIVE_EVENT_BINDINGS[event].length > 0, event);

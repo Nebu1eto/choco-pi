@@ -12,7 +12,7 @@ import {
 } from "../config.ts";
 import { nonEmptyText } from "../text.ts";
 
-export type ClientCredentialSource = "env" | "config" | "agy";
+type ClientCredentialSource = "env" | "config" | "agy";
 
 export interface AntigravityClientCredentials {
   clientId: string;
@@ -27,7 +27,7 @@ export interface AgyScanResult {
   clientSecrets: string[];
 }
 
-export interface ClientFingerprint {
+interface ClientFingerprint {
   clientIdSha256: string;
   clientSecretSha256: string;
 }

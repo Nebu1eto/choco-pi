@@ -6,7 +6,7 @@ import { finiteNum } from "../../src/schema.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
 
-export type SyntheticModel = Omit<ProviderChatModelConfig, "api" | "compat"> & {
+type SyntheticModel = Omit<ProviderChatModelConfig, "api" | "compat"> & {
   api?: "openai-completions";
   compat?: OpenAICompletionsCompat;
 };

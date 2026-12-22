@@ -37,7 +37,7 @@ const CandidateSchema = obj(
   },
   { open: true },
 );
-export const GroundingResponseSchema = obj(
+const GroundingResponseSchema = obj(
   {
     response: obj(
       {
@@ -54,7 +54,7 @@ export const GroundingResponseSchema = obj(
 export type GroundingResponse = Static<typeof GroundingResponseSchema>;
 export const groundingResponseValidator = compile(GroundingResponseSchema);
 
-export interface GroundingCitation {
+interface GroundingCitation {
   text: string;
   sources: number[];
 }

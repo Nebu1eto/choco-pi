@@ -21,7 +21,6 @@ import {
   isSyntheticConfigUpdatedPayload,
   isSyntheticExtensionsRegisterPayload,
 } from "./config-events.ts";
-import * as config from "./config.ts";
 import { QuotaHistory } from "./services/quota-history.ts";
 import {
   isQuotasResponse,
@@ -80,7 +79,6 @@ describe("config event payloads (open objects)", () => {
     expect(isSyntheticConfigUpdatedPayload({ config: { ...resolvedConfig, extra: 1 }, x: 2 })).toBe(
       true,
     );
-    expect(config.isSyntheticConfigUpdatedPayload({ config: resolvedConfig })).toBe(true);
   });
 
   it("rejects wrong types, missing keys, arrays and non-objects", () => {
@@ -100,8 +98,6 @@ describe("config event payloads (open objects)", () => {
     expect(isSyntheticExtensionsRegisterPayload({ feature: "usageStatus", more: true })).toBe(true);
     expect(isSyntheticExtensionsRegisterPayload({ feature: "other" })).toBe(false);
     expect(isSyntheticExtensionsRegisterPayload({ feature: 1 })).toBe(false);
-    expect(config.isSyntheticExtensionsRegisterPayload({ feature: "quotaWarnings" })).toBe(true);
-    expect(config.isSyntheticExtensionsRegisterPayload({ feature: "nope" })).toBe(false);
   });
 });
 

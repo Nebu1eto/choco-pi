@@ -26,7 +26,7 @@ const COMMAND_ENVIRONMENT_NAMES = [
   "WSL_INTEROP",
 ] as const;
 
-export type CredentialFailureCategory =
+type CredentialFailureCategory =
   | "invalid-source"
   | "command-failed"
   | "command-timeout"
@@ -49,11 +49,11 @@ export class CredentialResolutionError extends Error {
   }
 }
 
-export interface CredentialCommandResult {
+interface CredentialCommandResult {
   stdout: string | Buffer;
 }
 
-export interface CredentialCommandOptions {
+interface CredentialCommandOptions {
   signal?: AbortSignal;
   timeoutMs: number;
   maxOutputBytes: number;

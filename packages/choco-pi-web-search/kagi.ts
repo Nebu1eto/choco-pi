@@ -39,7 +39,7 @@ export const KAGI_SEARCH_CAPABILITIES = {
   recencyFilter: "unsupported",
 } as const;
 
-export interface KagiExtractOptions extends Pick<ExtractOptions, "timeoutMs" | "lookup"> {
+interface KagiExtractOptions extends Pick<ExtractOptions, "timeoutMs" | "lookup"> {
   ssrf?: SsrfConfig;
 }
 

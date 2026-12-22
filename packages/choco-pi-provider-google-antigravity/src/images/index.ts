@@ -28,7 +28,7 @@ import {
   transportRetryLimits,
 } from "../stream/index.ts";
 
-export const DEFAULT_IMAGE_TIMEOUT_MS = 300_000;
+const DEFAULT_IMAGE_TIMEOUT_MS = 300_000;
 
 const InlineDataSchema = obj({ data: str(), mimeType: str() }, { open: true });
 
@@ -85,7 +85,7 @@ interface ImageGenerationConfig {
 }
 
 /** Injectable retry sleep and request id for {@link generateAntigravityImagesWith}. */
-export interface AntigravityImagesDeps {
+interface AntigravityImagesDeps {
   sleep?: ((ms: number, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   requestId?: (() => string) | undefined;
 }

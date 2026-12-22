@@ -11,7 +11,7 @@ const stringCheck = compile(str()).check;
 
 export type RuntimeValue = string | number | boolean | bigint | symbol | object | null | undefined;
 
-export interface RuntimeRecord {
+interface RuntimeRecord {
   id?: RuntimeValue;
   type?: RuntimeValue;
   delta?: RuntimeValue;

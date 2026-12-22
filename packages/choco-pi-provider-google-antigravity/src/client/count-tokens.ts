@@ -2,13 +2,13 @@ import { compile, int, obj } from "@earendil-works/pi-schema";
 import { AntigravityError } from "../errors.ts";
 import { postV1Internal, type FetchLike } from "./http.ts";
 
-export const DEFAULT_COUNT_TOKENS_TIMEOUT_MS = 3000;
+const DEFAULT_COUNT_TOKENS_TIMEOUT_MS = 3000;
 
 const countTokensValidator = compile(
   obj({ totalTokens: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }) }, { open: true }),
 );
 
-export type CountTokensErrorCode =
+type CountTokensErrorCode =
   | "auth"
   | "quota"
   | "rate-limit"
@@ -22,7 +22,7 @@ export type CountTokensResult =
   | { ok: true; inputTokens: number }
   | { ok: false; code: CountTokensErrorCode; status?: number; message: string };
 
-export interface CountAntigravityTokensOptions {
+interface CountAntigravityTokensOptions {
   token: string;
   model: string;
   system: string;

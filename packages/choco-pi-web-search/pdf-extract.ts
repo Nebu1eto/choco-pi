@@ -18,7 +18,7 @@ import {
   type DatalabMode,
 } from "./datalab-pdf-extract.ts";
 
-export interface PDFExtractResult {
+interface PDFExtractResult {
   title: string;
   pages: number;
   chars: number;
@@ -32,11 +32,9 @@ export interface PDFExtractOptions {
   signal?: AbortSignal;
 }
 
-export type PDFProvider = "auto" | "datalab" | "unpdf";
+type PDFProvider = "auto" | "datalab" | "unpdf";
 
-export const PDF_PROVIDER_VALUES = new Set<PDFProvider>(["auto", "datalab", "unpdf"]);
-
-export interface PDFConfig {
+interface PDFConfig {
   enabled: boolean;
   maxSizeMB: number;
   maxPages: number;
@@ -45,9 +43,9 @@ export interface PDFConfig {
   datalabTimeoutMs: number;
 }
 
-export const DEFAULT_PDF_MAX_SIZE_MB = 20;
-export const MAX_PDF_MAX_SIZE_MB = 50;
-export const MAX_DATALAB_TIMEOUT_MS = 300_000;
+const DEFAULT_PDF_MAX_SIZE_MB = 20;
+const MAX_PDF_MAX_SIZE_MB = 50;
+const MAX_DATALAB_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_PAGES = 100;
 const DEFAULT_OUTPUT_DIR = join(tmpdir(), "pi-web-pdf");
 

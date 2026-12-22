@@ -9,12 +9,12 @@ import {
   type SessionUpdate,
   type StringPropertySchema,
 } from "@agentclientprotocol/sdk/unstable";
+import { PiAcpSession } from "../src/acp/session.ts";
 import {
   DEFAULT_PI_ACP_SESSION_IDLE_MS,
-  PiAcpSession,
   SessionManager,
   boundedSessionIdleMs,
-} from "../src/acp/session.ts";
+} from "../src/acp/session-manager.ts";
 import type {
   PiPromptDisposition,
   PiRpcEvent,

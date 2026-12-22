@@ -108,7 +108,7 @@ export type ResultsResetReason =
   | "shutdown"
   | "delete"
   | "unknown";
-export type DiskLookupStatus = "hit" | "miss" | "expired";
+type DiskLookupStatus = "hit" | "miss" | "expired";
 
 export interface ResultStore {
   readonly entries: Map<string, StoredSearchData>;

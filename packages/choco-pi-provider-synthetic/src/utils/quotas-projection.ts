@@ -128,20 +128,7 @@ function projectionForSample(current: Sample, samples: readonly Sample[]): Proje
   if (previousSamples.length === 0) return null;
 
   const previous = previousSamples[previousSamples.length - 1];
-  const netDrainRate = netDrainRateBetween(previous, current);
-  if (netDrainRate <= 0) return { kind: "stable" };
-
-  const projectedRemaining = clamp(
-    current.remaining - netDrainRate * current.projectionHorizonMs,
-    0,
-    current.capacity,
-  );
-  return {
-    kind: "projected",
-    usedPercent: Math.round((1 - projectedRemaining / current.capacity) * 100),
-    horizonMs: current.projectionHorizonMs,
-    timeToEmptyMs: current.remaining / netDrainRate,
-  };
+  return projectionForDrain(current, netDrainRateBetween(previous, current));
 }
 
 function weeklyProjectionForSample(
@@ -199,7 +186,10 @@ function weeklyProjectionForSample(
 
   const grossBurnRate = weightedBurnRate / totalWeight;
   const currentRefillRate = current.refillAmount / current.refillIntervalMs;
-  const netDrainRate = grossBurnRate - currentRefillRate;
+  return projectionForDrain(current, grossBurnRate - currentRefillRate);
+}
+
+function projectionForDrain(current: Sample, netDrainRate: number): ProjectionHint {
   if (netDrainRate <= 0) return { kind: "stable" };
 
   const projectedRemaining = clamp(

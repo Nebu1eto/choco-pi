@@ -17,7 +17,7 @@ import type {
 import { isStringValue } from "./validation.ts";
 import { DETACHED, superviseProcessGroup } from "./process-group.ts";
 
-export interface ParsedHookOutput {
+interface ParsedHookOutput {
   output?: HookOutput;
   plainText?: string;
   validationError?: string;
@@ -87,7 +87,7 @@ export function sessionEndTimeouts(handlers: HookHandler[]): Map<HookHandler, nu
   );
 }
 
-export function hookPayload(input: HookInput): string {
+function hookPayload(input: HookInput): string {
   const { [PROJECT_DIR_FIELD]: _projectDir, ...payload } = input;
   return JSON.stringify(payload);
 }
