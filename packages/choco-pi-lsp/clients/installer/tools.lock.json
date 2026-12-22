@@ -86,13 +86,11 @@
     "hadolint": {
       "version": "v2.17.0",
       "assets": {
+        "hadolint-linux-arm64": "sha256:10253e832d05a2a0abeae267260d2b046517b7e6249340f55672b6eb300f6ecf",
+        "hadolint-linux-x86_64": "sha256:f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3",
         "hadolint-macos-arm64": "sha256:bb33421eb8104943f62039656aeb8396a2fbc129a3f83f658217c54ca10c04f2",
         "hadolint-macos-x86_64": "sha256:e72f0589bdc81a19cc83e4f5ca2f8c74be812fc6c158aacc04a3b56cfe944dc4",
         "hadolint-windows-x86_64.exe": "sha256:c091485e4f0aff4756fb55162f47de3188e052f80dcc2faf01b456ab3bd0795a"
-      },
-      "unpublished": {
-        "linux-arm64": "linux.aarch64",
-        "linux-x64": "linux.x86_64"
       }
     },
     "helm": {
@@ -142,14 +140,11 @@
     "opengrep": {
       "version": "v2.2.0",
       "assets": {
+        "opengrep_linux_aarch64": "sha256:135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca",
+        "opengrep_linux_x86": "sha256:c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74",
         "opengrep_osx_arm64": "sha256:d7883ca87e3f6370cf3c86719ac478c688bbc91a6a959b52ed513b4e55f26618",
-        "opengrep_osx_x86": "sha256:764387bef0eab6ce0ce211c4e7c515530a772c1bd08c28e6863963bbe77035fc"
-      },
-      "unpublished": {
-        "linux-arm64": "opengrep_manylinux_aarch64",
-        "linux-x64": "opengrep_manylinux_x86",
-        "win32-arm64": "opengrep_windows_x86.exe",
-        "win32-x64": "opengrep_windows_x86.exe"
+        "opengrep_osx_x86": "sha256:764387bef0eab6ce0ce211c4e7c515530a772c1bd08c28e6863963bbe77035fc",
+        "opengrep_windows_x86.zip": "sha256:2e48572b683226f2ee4aa76dfc00e58118499e133a595c8bd2dd86c7aeac940c"
       }
     },
     "powershell-editor-services": {

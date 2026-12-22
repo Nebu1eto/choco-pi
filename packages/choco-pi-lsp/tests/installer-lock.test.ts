@@ -134,6 +134,31 @@ test("the shipped lock covers every asset the selection table can choose", async
   }
 });
 
+test("hadolint and opengrep select the assets their pinned releases publish", async () => {
+  const lock = parseToolsLock(await readFile(TOOLS_LOCK_PATH, "utf8"));
+  const selected = (toolId: string) =>
+    LOCK_TARGETS.map(({ platform, arch, label }) => [
+      label,
+      lockedInstallFrom(lock, toolById(toolId), platform, arch)?.main.name,
+    ]);
+  assert.deepEqual(selected("hadolint"), [
+    ["darwin-arm64", "hadolint-macos-arm64"],
+    ["darwin-x64", "hadolint-macos-x86_64"],
+    ["linux-arm64", "hadolint-linux-arm64"],
+    ["linux-x64", "hadolint-linux-x86_64"],
+    ["win32-arm64", "hadolint-windows-x86_64.exe"],
+    ["win32-x64", "hadolint-windows-x86_64.exe"],
+  ]);
+  assert.deepEqual(selected("opengrep"), [
+    ["darwin-arm64", "opengrep_osx_arm64"],
+    ["darwin-x64", "opengrep_osx_x86"],
+    ["linux-arm64", "opengrep_linux_aarch64"],
+    ["linux-x64", "opengrep_linux_x86"],
+    ["win32-arm64", "opengrep_windows_x86.zip"],
+    ["win32-x64", "opengrep_windows_x86.zip"],
+  ]);
+});
+
 test("a tool without a lock entry is refused before any download", async () => {
   _setToolsLockForTests({ schema_version: 1, tools: {} });
   for (const toolId of ["actionlint", "spotbugs", "ktfmt"]) {
@@ -152,6 +177,7 @@ interface PublishedRelease {
   output: string;
   exitCode?: number;
   tampered?: boolean;
+  companions?: readonly string[];
 }
 
 async function publish(toolId: string, release: PublishedRelease): Promise<void> {
@@ -159,7 +185,12 @@ async function publish(toolId: string, release: PublishedRelease): Promise<void>
   const script = shellTool(release.output, release.exitCode);
   const body = await tarGz(
     scratch,
-    tool.archive ? { [`bin/${toolId}`]: script } : { [toolId]: script },
+    tool.archive
+      ? { [`bin/${toolId}`]: script }
+      : {
+          [toolId]: script,
+          ...Object.fromEntries((release.companions ?? []).map((name) => [name, name])),
+        },
   );
   const query = assetQueries(tool, process.platform, process.arch)?.[0];
   assert.ok(query);
@@ -189,6 +220,32 @@ test("a matching asset is installed and its version recorded", async () => {
   assert.deepEqual(await installedFiles(), ["bin/actionlint", "tools/.releases/actionlint.json"]);
   assert.equal((await readInstalledRelease("actionlint"))?.version, "v1");
   assert.deepEqual(await refreshInNewSession(), { skipped: "no-candidates", refreshed: [] });
+});
+
+test("the libraries an archive ships beside its binary are installed with it", async () => {
+  const spec = toolById("actionlint").github;
+  assert.ok(spec);
+  spec.archiveCompanions = () => ["libone.dll", "libtwo.dll"];
+  try {
+    await publish("actionlint", { version: "v1", output: "one", companions: ["libone.dll"] });
+    assert.equal(await ensureTool("actionlint"), undefined);
+    assert.deepEqual(await installedFiles(), []);
+    resetProbeCacheStateForTesting();
+    await publish("actionlint", {
+      version: "v1",
+      output: "one",
+      companions: ["libone.dll", "libtwo.dll"],
+    });
+    assert.equal(await outputOf(await ensureTool("actionlint")), "one");
+    assert.deepEqual(await installedFiles(), [
+      "bin/actionlint",
+      "bin/libone.dll",
+      "bin/libtwo.dll",
+      "tools/.releases/actionlint.json",
+    ]);
+  } finally {
+    delete spec.archiveCompanions;
+  }
 });
 
 test("a refresh reinstalls when the lock moves and stops once it matches", async () => {

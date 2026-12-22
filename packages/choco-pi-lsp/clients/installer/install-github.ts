@@ -51,12 +51,16 @@ export async function installGitHubTool(tool: ToolDefinition): Promise<string | 
     for (const { name, data } of extras) {
       await fs.writeFile(path.join(stagingDir, name), data, { mode: 0o750 });
     }
-    const support = extras.map(({ name }) => name);
+    const support = [...extras.map(({ name }) => name), ...archiveCompanions(tool)];
     const destPath = await commitStagedFiles(tool, locked, stagingDir, { main, support });
     debugLog(`[github] installed ${tool.name} → ${destPath}`);
     logSessionStart(`github-install ${tool.id}: installed ${locked.version} → ${destPath}`);
     return destPath;
   });
+}
+
+function archiveCompanions(tool: ToolDefinition): readonly string[] {
+  return tool.github?.archiveCompanions?.(process.platform) ?? [];
 }
 
 async function stageAssetBinary(target: StagedAsset): Promise<boolean> {
@@ -131,6 +135,16 @@ async function stageArchiveBinary(
       )} not found in ${archiveLabel} ${assetName}`,
     );
     return false;
+  }
+  for (const name of archiveCompanions(tool)) {
+    const companion = await findFirstFileRecursive(extractDir, [name]);
+    if (!companion) {
+      logSessionStart(
+        `github-install ${tool.id}: ${name} not found in ${archiveLabel} ${assetName}`,
+      );
+      return false;
+    }
+    await fs.rename(companion, path.join(stagingDir, name));
   }
   await fs.rename(srcBinary, stagedPath);
   if (process.platform !== "win32") await fs.chmod(stagedPath, 0o750);

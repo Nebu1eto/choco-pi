@@ -5,6 +5,7 @@ interface GitHubAssetSpec {
   binaryInArchive?: string;
   hashiCorpReleaseProduct?: string;
   extraAssets?: (platform: string, arch: string) => string[];
+  archiveCompanions?: (platform: string) => readonly string[];
 }
 
 export interface MavenJarSpec {
@@ -253,7 +254,7 @@ export const TOOLS: ToolDefinition[] = [
     github: {
       repo: "hadolint/hadolint",
       assetMatch: (platform, arch) => {
-        if (platform === "linux") return arch === "arm64" ? "linux.aarch64" : "linux.x86_64";
+        if (platform === "linux") return arch === "arm64" ? "linux-arm64" : "linux-x86_64";
         if (platform === "darwin") return arch === "arm64" ? "macos-arm64" : "macos-x86_64";
         if (platform === "win32") return "windows-x86_64.exe";
         return undefined;
@@ -290,12 +291,24 @@ export const TOOLS: ToolDefinition[] = [
       repo: "opengrep/opengrep",
       assetMatch: (platform, arch) => {
         if (platform === "linux")
-          return arch === "arm64" ? "opengrep_manylinux_aarch64" : "opengrep_manylinux_x86";
+          return arch === "arm64" ? "opengrep_linux_aarch64" : "opengrep_linux_x86";
         if (platform === "darwin")
           return arch === "arm64" ? "opengrep_osx_arm64" : "opengrep_osx_x86";
-        if (platform === "win32") return "opengrep_windows_x86.exe";
+        if (platform === "win32") return "opengrep_windows_x86.zip";
         return undefined;
       },
+      binaryInArchive: "opengrep",
+      archiveCompanions: (platform) =>
+        platform === "win32"
+          ? [
+              "libgcc_s_seh-1.dll",
+              "libgmp-10.dll",
+              "libpcre2-8-0.dll",
+              "libstdc++-6.dll",
+              "libwinpthread-1.dll",
+              "libzstd-1.dll",
+            ]
+          : [],
     },
   },
   {
