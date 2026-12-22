@@ -52,19 +52,7 @@ import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { syncGitGuardRecordAsync } from "./git-guard.ts";
 import { scheduleWordIndexPersist } from "./word-index.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
-
-function shellCommandFromInput(input: LspBoundaryValue): string | undefined {
-  if (
-    input === null ||
-    Object(input) !== input ||
-    Array.isArray(input) ||
-    input instanceof Function
-  ) {
-    return undefined;
-  }
-  const command = readObjectProperty(input, "command");
-  return isString(command) ? command : undefined;
-}
+import { finishedShellCall, type ShellCall } from "./shell-call.ts";
 
 const isSearchReadLocation: RuntimeGuard<SearchReadLocation> = compile(
   obj({ file: str(), startLine: num(), endLine: opt(num()) }, { open: true }),
@@ -571,14 +559,9 @@ function degradeOversizedAttachment(writtenPath: string, bytes: number): ToolRes
   };
 }
 
-async function shellWrittenPaths(
-  deps: ToolResultDeps,
-  command: string,
-  workspaceRoot: string,
-): Promise<string[]> {
-  if (deps.event.isError === true) return [];
+async function shellWrittenPaths(shell: ShellCall, workspaceRoot: string): Promise<string[]> {
   const projectPaths: string[] = [];
-  for (const writtenPath of extractWrittenPathsFromCommand(command, workspaceRoot)) {
+  for (const writtenPath of extractWrittenPathsFromCommand(shell.command, shell.cwd)) {
     if (await isProjectPath(writtenPath, workspaceRoot)) projectPaths.push(writtenPath);
   }
   return projectPaths;
@@ -618,13 +601,13 @@ async function analyzeShellWrites(
 
 async function recordShellReads(
   deps: ToolResultDeps,
-  command: string,
+  shell: ShellCall,
   workspaceRoot: string,
 ): Promise<void> {
   const { runtime } = deps;
-  if (deps.event.isError === true || deps.getFlag("no-read-guard")) return;
+  if (deps.getFlag("no-read-guard")) return;
   const generation = runtime.sessionGeneration;
-  const spans = await extractReadPathsFromCommand(command, workspaceRoot);
+  const spans = await extractReadPathsFromCommand(shell.command, shell.cwd);
   for (const span of spans) {
     if (!(await isProjectPath(span.filePath, workspaceRoot))) continue;
     if (!runtime.isCurrentSession(generation)) return;
@@ -645,13 +628,13 @@ async function recordShellReads(
 
 async function forgetShellDeletedPaths(
   deps: ToolResultDeps,
-  command: string,
+  shell: ShellCall,
   workspaceRoot: string,
 ): Promise<void> {
-  const { event, getFlag, readGuard, runtime } = deps;
-  if (event.isError === true || getFlag("no-lsp") || getFlag("no-read-guard")) return;
+  const { getFlag, readGuard, runtime } = deps;
+  if (getFlag("no-lsp") || getFlag("no-read-guard")) return;
   const generation = runtime.sessionGeneration;
-  for (const deletedPath of extractDeletedPathsFromCommand(command, workspaceRoot)) {
+  for (const deletedPath of extractDeletedPathsFromCommand(shell.command, shell.cwd)) {
     if (!(await isProjectPath(deletedPath, workspaceRoot))) continue;
     if (!runtime.isCurrentSession(generation)) return;
     if (!readGuard || !readGuard.hasKnownPath(deletedPath)) continue;
@@ -666,11 +649,11 @@ async function forgetShellDeletedPaths(
 
 async function recordShellAccess(
   deps: ToolResultDeps,
-  command: string,
+  shell: ShellCall,
   workspaceRoot: string,
 ): Promise<void> {
-  await recordShellReads(deps, command, workspaceRoot);
-  await forgetShellDeletedPaths(deps, command, workspaceRoot);
+  await recordShellReads(deps, shell, workspaceRoot);
+  await forgetShellDeletedPaths(deps, shell, workspaceRoot);
 }
 
 function textOutput(event: ToolResultEvent): string {
@@ -689,11 +672,11 @@ async function collectSearchReads(
     const detailEntries: LspBoundaryValue[] = detailSearchReads;
     searchReads.push(...detailEntries.filter((entry) => isSearchReadLocation(entry)));
   }
-  const command = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
-  if (command !== undefined) {
+  const shell = finishedShellCall(event, workspaceRoot);
+  if (shell !== undefined) {
     const grepReads = await extractGrepSearchReadsFromOutput(
-      command,
-      workspaceRoot,
+      shell.command,
+      shell.cwd,
       textOutput(event),
     );
     for (const grepRead of grepReads) searchReads.push(grepRead);
@@ -1592,14 +1575,13 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
   if (!target) return;
   const { filePath, workspaceRoot } = target;
   const behaviorWarnings = deps.agentBehaviorRecord(event.toolName, filePath);
-  const shellCommand = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
-  const writtenPaths =
-    shellCommand === undefined ? [] : await shellWrittenPaths(deps, shellCommand, workspaceRoot);
+  const shell = finishedShellCall(event, workspaceRoot);
+  const writtenPaths = shell === undefined ? [] : await shellWrittenPaths(shell, workspaceRoot);
   if (!runtime.isCurrentSession(generation)) return undefined;
   const syntheticWriteContent =
     writtenPaths.length > 0 ? await analyzeShellWrites(deps, writtenPaths, generation) : [];
   if (!runtime.isCurrentSession(generation)) return undefined;
-  if (shellCommand !== undefined) await recordShellAccess(deps, shellCommand, workspaceRoot);
+  if (shell !== undefined) await recordShellAccess(deps, shell, workspaceRoot);
   if (!runtime.isCurrentSession(generation)) return undefined;
   await registerResultSearchReads(deps, workspaceRoot);
   if (!runtime.isCurrentSession(generation)) return undefined;

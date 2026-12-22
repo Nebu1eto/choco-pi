@@ -234,6 +234,28 @@ test("tool_result routes a shell redirect through a synthetic write", async () =
   });
 });
 
+test("tool_result tracks files a finished exec_command read or wrote", async () => {
+  await withToolResultHarness(async (harness) => {
+    const readFile = await harness.file("nested-read.txt", "hello\n");
+    const finished = { exit_code: 0 };
+    const input = { cmd: "cat nested-read.txt", workdir: harness.cwd };
+    const known = () => harness.runtime.readGuard.hasKnownPath(readFile);
+    await harness.run({ toolName: "exec_command", input, details: { session_id: 4 } });
+    assert.equal(known(), false, "the command is still running");
+    await harness.run({ toolName: "exec_command", input, details: { exit_code: 1 } });
+    assert.equal(known(), false, "the command failed");
+    await harness.run({ toolName: "exec_command", input, details: finished });
+    assert.equal(known(), true);
+    await harness.file("d.txt", "hi\n");
+    harness.ownDbg();
+    const write = { cmd: "echo hi > d.txt" };
+    await harness.run({ toolName: "exec_command", input: write, details: finished });
+    assert.ok(
+      harness.ownDbg().includes("tool_result: tracking turn state for write on <cwd>/d.txt"),
+    );
+  });
+});
+
 test("tool_result turns a pipeline crash into an error notice", async () => {
   await withToolResultHarness(async (harness) => {
     await harness.file("e.txt", "e\n");

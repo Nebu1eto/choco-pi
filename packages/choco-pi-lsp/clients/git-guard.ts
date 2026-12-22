@@ -438,7 +438,7 @@ function containsCommitOrPush(tokens: string[], depth: number): boolean {
 }
 
 export function isGitCommitOrPushAttempt(toolName: string, input: LspBoundaryValue): boolean {
-  if (toolName !== "bash") return false;
+  if (toolName !== "bash" && toolName !== "exec_command") return false;
   const command = getShellCommand(input);
   if (!command) return false;
   const canonical = canonicalizeGuardCommand(command);

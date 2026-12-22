@@ -22,6 +22,11 @@ test("direct and prefixed git commit or push attempts are guarded", () => {
   }
 });
 
+test("a commit through exec_command is guarded like one through bash", () => {
+  assert.equal(isGitCommitOrPushAttempt("exec_command", { cmd: "git commit -m x" }), true);
+  assert.equal(isGitCommitOrPushAttempt("exec_command", { cmd: "git status" }), false);
+});
+
 test("read-only git usage and text mentions are allowed", () => {
   for (const command of [
     "git status",

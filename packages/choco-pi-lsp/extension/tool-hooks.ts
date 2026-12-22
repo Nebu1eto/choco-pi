@@ -10,7 +10,11 @@ import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { resetLSPService } from "../clients/lsp/index.ts";
 import { codeModeMutationToolResults } from "../clients/code-mode-tool-results.ts";
 import type { CodeModeSessionRunner } from "../clients/code-mode-broker.ts";
-import { registerCodeModeReadGuard } from "../clients/code-mode-read-guard.ts";
+import {
+  type CodeModeReadGuardDeps,
+  guardDirectPatch,
+  registerCodeModeReadGuard,
+} from "../clients/code-mode-read-guard.ts";
 import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "../clients/runtime-tool-result.ts";
 import { isString } from "../clients/runtime-guards.ts";
@@ -128,12 +132,28 @@ async function dispatchToolResults(
   return mergeToolResults(event, results);
 }
 
+function patchGuardDeps(activation: ExtensionActivation): CodeModeReadGuardDeps {
+  const { runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } = activation;
+  return {
+    isLensEnabled: () => activationState.lensEnabled,
+    getFlag: (name: string) => getLensFlag(name),
+    dbg,
+    runtime,
+    cacheManager,
+    ensureLSPConfigInitialized,
+    updateLspStatus: activation.updateLspStatus,
+    resetLSPService,
+    noteEditBlocked: (toolName, input, cwd) => {
+      codeExplorationGate.recordEditBlocked(toolName, input, cwd);
+    },
+  };
+}
+
 function registerNestedToolGuards(
   activation: ExtensionActivation,
   runInOwnSession: CodeModeSessionRunner,
 ): () => void {
-  const { pi, runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } =
-    activation;
+  const { pi, codeExplorationGate } = activation;
   const disposeExplorationGate = registerCodeExplorationPreflight(
     pi.events,
     codeExplorationGate,
@@ -141,19 +161,7 @@ function registerNestedToolGuards(
   );
   const disposeReadGuard = registerCodeModeReadGuard(
     pi.events,
-    {
-      isLensEnabled: () => activationState.lensEnabled,
-      getFlag: (name: string) => getLensFlag(name),
-      dbg,
-      runtime,
-      cacheManager,
-      ensureLSPConfigInitialized,
-      updateLspStatus: activation.updateLspStatus,
-      resetLSPService,
-      noteEditBlocked: (toolName, input, cwd) => {
-        codeExplorationGate.recordEditBlocked(toolName, input, cwd);
-      },
-    },
+    patchGuardDeps(activation),
     runInOwnSession,
   );
   return () => {
@@ -185,6 +193,8 @@ async function handleToolCallEvent(
     if (gateWarnings.size >= 256) gateWarnings.clear();
     gateWarnings.set(event.toolCallId, verdict.reason);
   }
+  if (toolName === "apply_patch")
+    return guardDirectPatch(patchGuardDeps(activation), toolInput, callCwd);
   const result = await handleToolCall({
     event,
     ctx: { cwd: callCwd, ui },

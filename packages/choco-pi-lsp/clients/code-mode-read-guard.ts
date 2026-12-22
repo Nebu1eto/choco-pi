@@ -128,6 +128,15 @@ async function guardNestedCall(
   return undefined;
 }
 
+export function guardDirectPatch(
+  deps: CodeModeReadGuardDeps,
+  input: LspBoundaryValue,
+  cwd: string,
+): Promise<CodeModePreflightResult> {
+  const patchText = readObjectProperty(input, "input");
+  return guardNestedCall(deps, { toolName: "apply_patch", input: patchText, cwd });
+}
+
 async function recordNestedWrites(
   deps: CodeModeReadGuardDeps,
   completion: CodeModeNestedCompletion,

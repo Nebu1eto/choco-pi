@@ -19,7 +19,7 @@ interface ToolCallRecord {
 }
 
 const WRITE_OPS = new Set(["edit", "write", "multiedit"]);
-const READ_OPS = new Set(["read", "bash", "grep", "glob", "find", "rg"]);
+const READ_OPS = new Set(["read", "bash", "exec_command", "grep", "glob", "find", "rg"]);
 
 const BLIND_WRITE_WINDOW = 5;
 const THRASH_THRESHOLD = 3;
