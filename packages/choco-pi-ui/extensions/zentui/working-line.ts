@@ -1108,6 +1108,7 @@ export class WorkingLineController {
   private installedPhase: InstalledAnimationPhase | undefined;
   private installedIndicatorOptions: WorkingIndicatorOptions | undefined;
   private tokens: WorkingLineRuntimeSegments["tokens"];
+  private displayedTokens: WorkingLineRuntimeSegments["tokens"];
   private thought: WorkingLineRuntimeSegments["thought"];
   private readonly activeTools = new Map<string, string>();
   private elapsedUpdatesActive = false;
@@ -1160,6 +1161,19 @@ export class WorkingLineController {
     this.tokens = tokens;
     this.thought = thought;
     this.updateIndicator(ctx);
+    this.reconcileElapsedUpdates(ctx);
+  }
+
+  updateStreamedMetrics(
+    tokens: WorkingLineRuntimeSegments["tokens"],
+    thought: WorkingLineRuntimeSegments["thought"],
+    ctx: WorkingLineContext,
+  ): void {
+    this.tokens = tokens;
+    this.thought = thought;
+    const nextTickShowsTokens = this.elapsedUpdatesActive && this.durationClock.isActive();
+    if (nextTickShowsTokens && this.displayedTokens) this.reconcileIndicator(ctx);
+    else this.updateIndicator(ctx);
     this.reconcileElapsedUpdates(ctx);
   }
 
@@ -1243,6 +1257,7 @@ export class WorkingLineController {
     const nextMessage =
       selectedMessage ?? this.selectedMessage ?? effectiveWorkingLineMessages(config)[0];
     const snapshot = this.installationSnapshot();
+    this.displayedTokens = this.tokens;
     try {
       if (!this.ownsMessage) {
         this.ownsMessage = true;
@@ -1290,7 +1305,7 @@ export class WorkingLineController {
       tool: [...this.activeTools.values()].at(-1),
       elapsedMs: this.agentActive ? this.durationClock.elapsedMs() : undefined,
       thought,
-      tokens: this.tokens,
+      tokens: this.displayedTokens,
     };
   }
 
@@ -1365,6 +1380,11 @@ export class WorkingLineController {
   }
 
   private updateIndicator(ctx: WorkingLineContext): void {
+    this.displayedTokens = this.tokens;
+    this.reconcileIndicator(ctx);
+  }
+
+  private reconcileIndicator(ctx: WorkingLineContext): void {
     const rootConfig = this.getConfig();
     if (!rootConfig.components.workingLine.enabled || !this.installed) return;
     const ui = workingLineUi(ctx);
@@ -1385,7 +1405,9 @@ export class WorkingLineController {
       this.installed &&
       this.agentActive &&
       config.enabled &&
-      (config.segments.elapsed || (config.segments.thought && thoughtActive));
+      (config.segments.elapsed ||
+        config.segments.tokens ||
+        (config.segments.thought && thoughtActive));
     if (!needed) {
       this.deactivateElapsedUpdates();
       return;
@@ -1495,6 +1517,7 @@ export class WorkingLineController {
     this.agentActive = false;
     this.activeTools.clear();
     this.tokens = undefined;
+    this.displayedTokens = undefined;
     this.thought = undefined;
   }
 }

@@ -107,7 +107,11 @@ function registerMessageEvents(pi: ExtensionAPI, runtime: ZentuiRuntime): void {
       "assistantMessageEvent" in event ? event.assistantMessageEvent : undefined,
     );
     if (metrics.usageChanged || metrics.thoughtChanged) {
-      workingLine.updateMetrics(metrics.displayTokens, interactionMetrics.currentThought(), ctx);
+      workingLine.updateStreamedMetrics(
+        metrics.displayTokens,
+        interactionMetrics.currentThought(),
+        ctx,
+      );
     }
   });
   pi.on("message_end", (event, ctx) => {

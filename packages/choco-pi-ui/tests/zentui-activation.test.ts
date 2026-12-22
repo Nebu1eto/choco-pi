@@ -38,7 +38,7 @@ type HostTheme = typeof theme;
 type HostContext = ReturnType<typeof createHost>["ctx"];
 type Emit = (name: string, event: RuntimeValue, ctx: HostContext) => Promise<void>;
 type FakePi = ReturnType<typeof createPi>["pi"];
-type Step = { name: string; run: () => Promise<void> | void };
+type Step = { name: string; run: () => Promise<void> | void; notification?: string };
 
 const GOLDEN_URL = new URL("./fixtures/zentui-activation.golden.json", import.meta.url);
 const goldenValidator = compile(map(arr(str())));
@@ -161,6 +161,20 @@ async function settle(): Promise<void> {
   }
 }
 
+const NOTIFICATION_TIMEOUT_MS = 20_000;
+
+async function waitForNotification(log: readonly string[], prefix: string): Promise<void> {
+  const entry = `notify(${JSON.stringify([prefix]).slice(0, -2)}`;
+  const deadline = performance.now() + NOTIFICATION_TIMEOUT_MS;
+  while (!log.some((line) => line.startsWith(entry))) {
+    assert.ok(
+      performance.now() < deadline,
+      `no "${prefix}" notification in ${JSON.stringify(log)}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 function assistantMessage(stopReason: string) {
   return {
     role: "assistant",
@@ -185,8 +199,8 @@ function providerRegistry(): ProviderRegistry {
   return globalThis;
 }
 
-function changeSetting(host: Host, keys: string[]): Step["run"] {
-  return () => {
+function changeSetting(host: Host, name: string, keys: string[], notification: string): Step {
+  const run = () => {
     const provider = providerRegistry()[PROVIDER_SYMBOL];
     assert.ok(provider, "the activation registers a preferences provider");
     const panel = provider.createPanel({
@@ -201,6 +215,7 @@ function changeSetting(host: Host, keys: string[]): Step["run"] {
       panel.dispose();
     }
   };
+  return { name, run, notification };
 }
 
 function hostEventSteps(host: Host, emit: Emit): Step[] {
@@ -227,22 +242,23 @@ function hostEventSteps(host: Host, emit: Emit): Step[] {
 
 function settingSteps(host: Host, emit: Emit): Step[] {
   const fire = (name: string) => () => emit(name, {}, host.ctx);
-  const footerStyle = changeSetting(host, [RIGHT, RIGHT, RIGHT, RIGHT, " "]);
+  const footerStyle = (name: string) =>
+    changeSetting(host, name, [RIGHT, RIGHT, RIGHT, RIGHT, " "], "Footer style:");
   return [
-    { name: "selector-borders-off", run: changeSetting(host, [" "]) },
-    { name: "editor-off", run: changeSetting(host, [RIGHT, " "]) },
-    { name: "editor-on", run: changeSetting(host, [RIGHT, " "]) },
-    { name: "editor-minimalist", run: changeSetting(host, [RIGHT, DOWN, " ", " "]) },
+    changeSetting(host, "selector-borders-off", [" "], "Selector borders:"),
+    changeSetting(host, "editor-off", [RIGHT, " "], "Editor:"),
+    changeSetting(host, "editor-on", [RIGHT, " "], "Editor:"),
+    changeSetting(host, "editor-minimalist", [RIGHT, DOWN, " ", " "], "Editor style: Minimalist"),
     { name: "agent_start-minimalist", run: fire("agent_start") },
     { name: "agent_end-minimalist", run: fire("agent_end") },
-    { name: "editor-opencode", run: changeSetting(host, [RIGHT, DOWN, " "]) },
-    { name: "user-messages-toggle", run: changeSetting(host, [RIGHT, RIGHT, " "]) },
-    { name: "working-line-on", run: changeSetting(host, [RIGHT, RIGHT, RIGHT, " "]) },
+    changeSetting(host, "editor-opencode", [RIGHT, DOWN, " "], "Editor style:"),
+    changeSetting(host, "user-messages-toggle", [RIGHT, RIGHT, " "], "User messages:"),
+    changeSetting(host, "working-line-on", [RIGHT, RIGHT, RIGHT, " "], "Working line:"),
     { name: "agent_start-working", run: fire("agent_start") },
     { name: "agent_settled-working", run: fire("agent_settled") },
-    { name: "footer-style-next", run: footerStyle },
-    { name: "footer-style-next-2", run: footerStyle },
-    { name: "footer-style-next-3", run: footerStyle },
+    footerStyle("footer-style-next"),
+    footerStyle("footer-style-next-2"),
+    footerStyle("footer-style-next-3"),
     { name: "session_shutdown", run: fire("session_shutdown") },
   ];
 }
@@ -255,6 +271,7 @@ async function recordSession(
   const transcript: Record<string, string[]> = {};
   for (const step of [...hostEventSteps(host, emit), ...settingSteps(host, emit)]) {
     await step.run();
+    if (step.notification !== undefined) await waitForNotification(host.log, step.notification);
     await settle();
     transcript[`${label}/${step.name}`] = [...host.log.splice(0), "--- footer", ...host.footer()];
   }
@@ -288,6 +305,8 @@ test("the zentui activation replays its recorded host transcript", async (t) => 
     return;
   }
   const root = await mkdtemp(path.join(tmpdir(), "zentui-activation-"));
+  t.mock.method(Math, "random", () => 0.5);
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
   t.after(async () => {
