@@ -1,5 +1,7 @@
-import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
-
+import type {
+  CompactionTokenCounter,
+  CompactionTokenCountOutcome,
+} from "@choco-pi/shared/compaction-token-counter-slot";
 import {
   finiteInt,
   isBoolean,
@@ -15,37 +17,6 @@ import { compile } from "@earendil-works/pi-schema";
 
 /** Global symbol key for the shared compaction token-counter table across jiti `moduleCache: false` modules. */
 export const COMPACTION_TOKEN_COUNTERS_SYMBOL = Symbol.for("choco-pi:compaction-token-counters/v1");
-
-/** Provider-neutral request payload passed to a registered compaction token counter. */
-export interface CompactionTokenCountRequest {
-  readonly model: Model<Api>;
-  readonly system: string;
-  readonly promptText: string;
-  readonly signal: AbortSignal;
-  readonly apiKey: string;
-  readonly headers: ProviderHeaders | undefined;
-  readonly baseUrl: string;
-  readonly fetch: typeof globalThis.fetch;
-  readonly timeoutMs: number;
-}
-
-/** Discriminated result of a compaction token-count call: token total, structured failure, or opt-in skip. */
-export type CompactionTokenCountOutcome =
-  | { readonly ok: true; readonly inputTokens: number }
-  | {
-      readonly ok: false;
-      readonly code: string;
-      readonly status?: number;
-      readonly cache?: boolean;
-    }
-  | { readonly skipped: true };
-
-/** Provider-supplied token counter registered in the compaction host's `globalThis` table. */
-export interface CompactionTokenCounter {
-  /** Optional environment variable that must be set to enable this counter. */
-  readonly optInEnv?: string;
-  countTokens(request: CompactionTokenCountRequest): Promise<CompactionTokenCountOutcome>;
-}
 
 type CounterTable = Map<string, CompactionTokenCounter[]>;
 

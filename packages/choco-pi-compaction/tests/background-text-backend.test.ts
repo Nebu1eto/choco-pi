@@ -20,14 +20,16 @@ import {
 import {
   assertPrefixOnlyInput,
   classifySummarizerError,
-  createTextBackend,
   PostCutInputError,
-  type PromptInput,
-  type TextBackendOptions,
-  type TextSummarizer,
-  type TextSummaryRequest,
-  type TextSummaryResponse,
 } from "../src/background/text-backend.ts";
+import type {
+  PromptInput,
+  TextBackendOptions,
+  TextSummarizer,
+  TextSummaryRequest,
+  TextSummaryResponse,
+} from "../src/background/text-backend-contract.ts";
+import { createTextBackend } from "../src/background/text-backend-factory.ts";
 import {
   parseLocalCompactionDetails,
   parseTextCheckpointDetails,

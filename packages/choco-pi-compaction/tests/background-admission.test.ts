@@ -27,12 +27,12 @@ import {
   type PrefixSnapshot,
   renderFrozenPrefixPrompt,
 } from "../src/background/snapshot.ts";
-import {
-  classifySummarizerError,
-  createTextBackend,
-  type TextSummarizer,
-  type TextSummaryRequest,
-} from "../src/background/text-backend.ts";
+import { classifySummarizerError } from "../src/background/text-backend.ts";
+import type {
+  TextSummarizer,
+  TextSummaryRequest,
+} from "../src/background/text-backend-contract.ts";
+import { createTextBackend } from "../src/background/text-backend-factory.ts";
 import {
   estimatePromptTokens,
   MAX_TOKENS_PER_CHAR,

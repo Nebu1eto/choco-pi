@@ -19,7 +19,7 @@ import {
 } from "../src/background/contract.ts";
 import { getRegistry, registerBackendFactory } from "../src/background/registry.ts";
 import { CODEX_BACKEND_SETTING_ID } from "../src/background/settings.ts";
-import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import { childOwnerSpec, type ChildSpecRuntime } from "../src/background-host/child-provider.ts";
 import { nativeLaneSwitches } from "../src/background-host/native-lanes.ts";
 import {

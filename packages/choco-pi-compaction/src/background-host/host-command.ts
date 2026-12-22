@@ -7,7 +7,7 @@ export interface CompactCommandHost {
   readonly session: { readonly sessionId: string };
 }
 
-export type CompactCommandDefer = (
+type CompactCommandDefer = (
   host: CompactCommandHost,
   customInstructions?: string,
 ) => Promise<boolean>;
@@ -90,10 +90,6 @@ export function installCompactCommandBridge(defer: CompactCommandDefer): void {
 
 export function releaseCompactCommandBridge(defer: CompactCommandDefer): void {
   readBridge()?.defers.delete(defer);
-}
-
-export function compactCommandBridgeInstalled(): boolean {
-  return readBridge() !== undefined;
 }
 
 export function liveCompactCommandDefers(): number {

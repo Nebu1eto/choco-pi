@@ -42,7 +42,7 @@ import {
   writeGlobalBackgroundSettings,
   withDerivedDefaultLanes,
 } from "../src/background/settings.ts";
-import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import { resolveProviderScope } from "../src/extension.ts";
 import { readCodexCompactionSnapshot } from "../src/session-state.ts";
 

@@ -1,18 +1,13 @@
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
 import { CODEX_BACKEND_SETTING_ID } from "../background/settings.ts";
 import {
-  CODEX_ELIGIBILITY_SLOT,
   type CodexEligibility,
   type CodexEligibilityModel,
-  publishedCodexResponsesCompaction,
   readCodexEligibility,
 } from "../ownership.ts";
 import { startMainSession } from "./main-session.ts";
 import { errorText } from "./notices.ts";
 import type { HostRuntime } from "./runtime.ts";
-
-export { CODEX_ELIGIBILITY_SLOT, publishedCodexResponsesCompaction, readCodexEligibility };
-export type { CodexEligibility, CodexEligibilityModel };
 
 interface OwnerDecision {
   readonly modelKey: string;

@@ -1,71 +1,21 @@
-import type { Api, Model, RetryPolicy, StopReason, Usage } from "@earendil-works/pi-ai";
+import type { Api, Model, RetryPolicy } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { ModelBudget } from "../budget.ts";
 import type { TextCheckpointDetails } from "../details.ts";
 import { lazyModule } from "../lazy-module.ts";
 import type { SessionThinkingLevel } from "../summarize.ts";
 import type { Backend, CapabilityVerdict, LegalityVerdict, ProviderScope } from "./contract.ts";
 import { checkSnapshotLegality } from "./snapshot.ts";
+import {
+  summarizerScopeCompatible,
+  type TextBackendOptions,
+  type TextSummarizer,
+} from "./text-backend-contract.ts";
 
 export const TEXT_BACKEND_ID = "text";
 
 const loadTextBackend = lazyModule(() => import("./text-backend.ts"));
 const loadSummarize = lazyModule(() => import("../summarize.ts"));
-
-export interface TextSummaryRequest {
-  readonly pass: 1 | 2;
-  readonly label: string;
-  readonly systemPrompt: string;
-  readonly promptText: string;
-  readonly maxTokens: number;
-  readonly signal: AbortSignal;
-}
-
-export interface TextSummaryResponse {
-  readonly text: string;
-  readonly usage: Usage;
-  readonly stopReason: StopReason;
-  readonly toolCallCount: number;
-}
-
-export interface TextSummarizer {
-  readonly scope: ProviderScope;
-  summarize(request: TextSummaryRequest): Promise<TextSummaryResponse>;
-}
-
-export interface PromptInput {
-  readonly pass: 1 | 2;
-  readonly entryIds: readonly string[];
-  readonly systemPrompt: string;
-  readonly promptText: string;
-}
-
-export type PromptInputHook = (input: PromptInput) => void;
-
-export interface TextBackendOptions {
-  readonly summarize: TextSummarizer | undefined;
-  readonly budget: ModelBudget;
-  readonly id?: string;
-  readonly now?: () => number;
-  readonly onPromptInput?: PromptInputHook;
-}
-
-function conflicting(left: string | undefined, right: string | undefined): boolean {
-  return left !== undefined && right !== undefined && left !== right;
-}
-
-export function summarizerScopeCompatible(
-  summarizer: ProviderScope,
-  session: ProviderScope,
-): boolean {
-  return (
-    summarizer.provider === session.provider &&
-    !conflicting(summarizer.baseUrl, session.baseUrl) &&
-    !conflicting(summarizer.authMode, session.authMode) &&
-    !conflicting(summarizer.accountScope, session.accountScope)
-  );
-}
 
 function textCapability(
   summarizer: TextSummarizer | undefined,

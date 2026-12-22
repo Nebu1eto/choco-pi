@@ -24,12 +24,8 @@ import {
   type RecoveryAttention,
 } from "./recovery.ts";
 
-export type { GoalStartTurnStrategy, RecoveryPhase } from "./recovery-phase.ts";
-export {
-  goalStartTurnStrategy,
-  recoveryPhaseBlocksContinuation,
-  recoveryPhaseNeedsUserStartTurn,
-} from "./recovery-phase.ts";
+export type { GoalStartTurnStrategy } from "./recovery-phase.ts";
+export { goalStartTurnStrategy, recoveryPhaseBlocksContinuation } from "./recovery-phase.ts";
 
 export type RecoveryAction =
   | { type: "noop" }
@@ -42,7 +38,7 @@ export interface GoalRecoveryMachineState {
   phase: RecoveryPhase;
 }
 
-export interface HostOverflowRecoveryStart {
+interface HostOverflowRecoveryStart {
   attention: RecoveryAttention;
   persistHostOverflowCapReset: boolean;
 }
@@ -61,7 +57,7 @@ export function resetRecoveryMachine(state: GoalRecoveryMachineState): void {
   clearActiveHostOverflowRecovery(state);
 }
 
-export function resetRecoveryCounters(state: GoalRecoveryMachineState): void {
+function resetRecoveryCounters(state: GoalRecoveryMachineState): void {
   state.counters = createErrorRecoveryCounters();
   state.attention = null;
 }
@@ -198,8 +194,4 @@ export function planRecoveryForSilentContextOverflow(
   state: GoalRecoveryMachineState,
 ): RecoveryAction {
   return incrementOverflowCompactionAttempts(state);
-}
-
-export function isRepeatOverflowCompactionDue(state: GoalRecoveryMachineState): boolean {
-  return state.counters.compactionAttempts >= MAX_CONTEXT_COMPACTION_RETRIES;
 }

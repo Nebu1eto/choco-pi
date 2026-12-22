@@ -1,18 +1,17 @@
-import fs from "node:fs";
 import path from "node:path";
-import { isInsideRoot } from "./paths.ts";
+import { isInsideRoot, pathExists } from "./paths.ts";
 
-export function findAgentsFiles(
+export async function findAgentsFiles(
   filePath: string,
   rootDir: string,
   cwdAgentsPath: string,
-): string[] {
+): Promise<string[]> {
   if (!rootDir) return [];
   const agentsFiles: string[] = [];
   let dir = path.dirname(filePath);
   while (isInsideRoot(rootDir, dir)) {
     const candidate = path.join(dir, "AGENTS.md");
-    if (candidate !== cwdAgentsPath && fs.existsSync(candidate)) agentsFiles.push(candidate);
+    if (candidate !== cwdAgentsPath && (await pathExists(candidate))) agentsFiles.push(candidate);
     if (dir === rootDir) break;
     const parent = path.dirname(dir);
     if (parent === dir) break;

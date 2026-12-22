@@ -13,11 +13,8 @@ import {
   registerBackendFactory,
   registryAvailability,
 } from "../src/background/registry.ts";
-import {
-  createTextBackend,
-  TEXT_BACKEND_ID,
-  type TextSummarizer,
-} from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
+import { createTextBackend, TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import registerCompaction, { mainOwnerKey } from "../src/index.ts";
 import { compactionEntries, createHost, fakeModel, reply } from "./host-boundary-fixture.ts";
 

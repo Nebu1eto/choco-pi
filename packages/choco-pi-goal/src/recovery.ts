@@ -72,7 +72,7 @@ export function isContextOverflowError(errorMessage: string | undefined): boolea
   );
 }
 
-export interface ProviderLimitClassifierContext {
+interface ProviderLimitClassifierContext {
   ownerSessionId: string | undefined;
   provider: string | undefined;
   modelId: string | undefined;
@@ -168,11 +168,11 @@ export function createRecoveryPausedAttention(reason: string): RecoveryAttention
   return { kind: "paused", reason };
 }
 
-export function recoveryPendingAttentionMessage(reason: string): string {
+function recoveryPendingAttentionMessage(reason: string): string {
   return `Goal recovery pending (${reason}); ${RECOVERY_PENDING_ATTENTION_SUFFIX}`;
 }
 
-export function recoveryPausedAttentionMessage(reason: string): string {
+function recoveryPausedAttentionMessage(reason: string): string {
   return `Goal needs attention (${reason}). Use /goal resume to continue.`;
 }
 
@@ -195,8 +195,4 @@ export function reasonFromRecoveryPendingAttention(
   attention: RecoveryAttention | null,
 ): string | null {
   return attention?.kind === "pending" ? attention.reason : null;
-}
-
-export function recoveryAttentionMessage(reason: string): string {
-  return recoveryPausedAttentionMessage(reason);
 }

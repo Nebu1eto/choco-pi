@@ -28,7 +28,7 @@ import type { CoordinatorStatus } from "../src/background/contract.ts";
 import { type LaneRecord, laneRecordsOf } from "../src/background/lane-journal.ts";
 import { getCoordinator } from "../src/background/registry.ts";
 import { parseBackgroundSettings } from "../src/background/settings.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import { type BackendOwnerSpec, resolveBackends } from "../src/background-host/backends.ts";
 import registerCompaction from "../src/index.ts";
 import { mainOwnerKey } from "../src/ownership.ts";

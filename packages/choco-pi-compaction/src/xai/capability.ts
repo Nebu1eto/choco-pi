@@ -10,9 +10,8 @@ import { type BearerAuth, bearerCredentialOf } from "../auth.ts";
 import type { ProviderScope } from "../background/contract.ts";
 import type { XaiAuthMode } from "./details.ts";
 
-export const XAI_PROVIDER = "xai";
-export const XAI_API = "openai-responses";
-export const XAI_FIRST_PARTY_HOST = "api.x.ai";
+const XAI_PROVIDER = "xai";
+const XAI_FIRST_PARTY_HOST = "api.x.ai";
 const MODEL_PREFIX = "grok-";
 const API_KEY_PREFIX = "xai-";
 
@@ -47,11 +46,7 @@ export function xaiSupportPolicy(scope: ProviderScope): AnthropicSupportEntry | 
   };
 }
 
-export function isXaiResponsesModel(model: Pick<Model<Api>, "api" | "provider">): boolean {
-  return model.api === XAI_API && model.provider === XAI_PROVIDER;
-}
-
-export interface XaiGateOptions {
+interface XaiGateOptions {
   readonly cooldownMs: number;
   readonly allowList?: readonly AnthropicSupportEntry[];
   readonly now?: () => number;

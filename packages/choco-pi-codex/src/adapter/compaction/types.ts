@@ -43,7 +43,6 @@ export type NativeCompactionDisplayEntry = {
   kind?: "usage" | undefined;
 };
 
-export type NativeCompactionStrategy = typeof NATIVE_COMPACTION_STRATEGY;
 const OPEN = { open: true } as const;
 
 type OptionalKeys<Value> = {
@@ -56,7 +55,7 @@ type WithUndefinedOptionals<Value> = Omit<Value, OptionalKeys<Value>> & {
 const nonEmptyText = str({ minLength: 1, pattern: "\\S" });
 const nonNegativeCount = num({ minimum: 0 });
 
-export const NativeCompactionRequestMetaSchema = obj(
+const NativeCompactionRequestMetaSchema = obj(
   {
     tokensBefore: opt(nonNegativeCount),
     previousSummaryPresent: opt(bool()),
@@ -64,11 +63,11 @@ export const NativeCompactionRequestMetaSchema = obj(
   },
   OPEN,
 );
-export type NativeCompactionRequestMeta = WithUndefinedOptionals<
+type NativeCompactionRequestMeta = WithUndefinedOptionals<
   Static<typeof NativeCompactionRequestMetaSchema>
 >;
 
-export const NativeCompactionUsageSchema = obj(
+const NativeCompactionUsageSchema = obj(
   {
     inputTokens: nonNegativeCount,
     cachedInputTokens: nonNegativeCount,
@@ -90,7 +89,7 @@ const nativeCompactionIdentitySchema = obj({
 });
 export type NativeCompactionIdentity = Static<typeof nativeCompactionIdentitySchema>;
 
-export const BackgroundNativeMetadataSchema = obj({
+const BackgroundNativeMetadataSchema = obj({
   sessionId: str({ minLength: 1 }),
   ownerKey: str({ minLength: 1 }),
   ownerGeneration: int({ minimum: 0 }),
@@ -144,7 +143,7 @@ export type BackgroundNativeCompactionDetails = NativeCompactionDetails & {
 
 export type NativeCompactionEntry = CompactionEntry<NativeCompactionDetails>;
 
-export type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
+type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
   compactedWindow: BoundaryValue[];
   compactResponseId?: string | undefined;
   createdAt?: string | undefined;
@@ -152,7 +151,7 @@ export type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
   usage?: NativeCompactionUsage | undefined;
 };
 
-export type CreateNativeCompactionShimResultInput = {
+type CreateNativeCompactionShimResultInput = {
   summary: string;
   firstKeptEntryId: string;
   tokensBefore: number;
@@ -161,9 +160,6 @@ export type CreateNativeCompactionShimResultInput = {
 
 const NonEmptyText = compile(nonEmptyText);
 const NativeCompactionDetailsValidator = compile(nativeCompactionDetailsSchema);
-
-export const isNativeCompactionRequestMeta = compile(NativeCompactionRequestMetaSchema).check;
-export const isNativeCompactionUsage = compile(NativeCompactionUsageSchema).check;
 
 export function isNativeCompactionDetails(value: BoundaryValue): value is NativeCompactionDetails {
   return (

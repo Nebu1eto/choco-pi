@@ -22,6 +22,7 @@ import {
 import {
   contentRootForTarget,
   findSessionRoot,
+  isDirectory,
   isInsideRoot,
   pathExists,
   realpathOrSelf,
@@ -65,7 +66,7 @@ interface TargetAgents {
   foreign: string[];
 }
 
-export interface AgentsMdSessionStats {
+interface AgentsMdSessionStats {
   cwd: string;
   injectedFiles: number;
   injectedChars: number;
@@ -94,13 +95,6 @@ async function loadSessionScope(
   return { sessionRoot, trustedRoots, cwdAgentsRealPath };
 }
 
-async function isDirectory(targetPath: string): Promise<boolean> {
-  try {
-    return (await stat(targetPath)).isDirectory();
-  } catch {
-    return false;
-  }
-}
 type ReadAgentsFile = (filePath: string) => Promise<string>;
 type LoadSettings = () => Promise<AgentsMdSettings>;
 type AppendedContent = ReturnType<typeof appendAgentsContext>;
@@ -299,13 +293,13 @@ class AgentsMdAutoload {
     const foreign = new Set<string>();
     for (const target of targets) {
       if (isAgentsFile(target)) continue;
-      const searchRoot = contentRootForTarget(target);
+      const searchRoot = await contentRootForTarget(target);
       if (!searchRoot) continue;
       const targetIsDirectory = await isDirectory(target);
       if (this.isStale(generation)) return undefined;
       const probe = targetIsDirectory ? path.join(target, "__probe__") : target;
       const targetAllowed = sourceFor(scope, target) !== undefined;
-      for (const file of findAgentsFiles(probe, searchRoot, rootAgentsPath)) {
+      for (const file of await findAgentsFiles(probe, searchRoot, rootAgentsPath)) {
         const realFile = await realpathOrSelf(file);
         if (this.isStale(generation)) return undefined;
         if (realFile === scope.cwdAgentsRealPath) continue;

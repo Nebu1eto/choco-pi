@@ -17,7 +17,7 @@ import type { LaneRecordInput } from "../src/background/lane-journal.ts";
 import { getRegistry, registerBackendFactory } from "../src/background/registry.ts";
 import type { SchedulerClock } from "../src/background/scheduler.ts";
 import { CODEX_BACKEND_SETTING_ID } from "../src/background/settings.ts";
-import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import { childOwnerSpec, type ChildSpecRuntime } from "../src/background-host/child-provider.ts";
 import { createOwnerCore, type OwnerCore } from "../src/background-host/owner-core.ts";
 import type { CompactionSessionState } from "../src/session-state.ts";

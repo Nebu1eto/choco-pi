@@ -5,16 +5,18 @@ import { compile, obj } from "@earendil-works/pi-schema";
 import { finiteInt } from "../guards.ts";
 import { authModeOf, normalizeBaseUrl } from "../anthropic/capability.ts";
 import type { TokenCounter } from "../background/contract.ts";
+import type {
+  CompactionTokenCounter,
+  CompactionTokenCountOutcome,
+  CompactionTokenCountRequest,
+} from "@choco-pi/shared/compaction-token-counter-slot";
 import {
-  type CompactionTokenCounter,
-  type CompactionTokenCountOutcome,
-  type CompactionTokenCountRequest,
   isTokenCountOutcome,
   registeredOptInEnvs,
   registeredTokenCounter,
 } from "./token-counter-registry.ts";
 
-export const COUNT_TOKENS_TIMEOUT_MS = 10_000;
+const COUNT_TOKENS_TIMEOUT_MS = 10_000;
 export const COUNT_TOKENS_NEGATIVE_TTL_MS = 600_000;
 
 const ANTHROPIC_PROVIDER = "anthropic";
@@ -31,7 +33,7 @@ export type CountTokensNegativeCache = Map<
   { readonly expiresAt: number; readonly detail: string }
 >;
 
-export interface ProviderTokenCounterOptions {
+interface ProviderTokenCounterOptions {
   readonly registry: CountRegistry;
   readonly fetch?: typeof globalThis.fetch;
   readonly now?: () => number;

@@ -25,11 +25,7 @@ import { overlayNativeProvider } from "./shared/native-overlay.ts";
 export {
   clearOpaqueBlock,
   clearOpaqueBlockOf,
-  OPAQUE_BLOCK_SYMBOL,
-  type OpaqueBlock,
-  type PendingOpaqueBlock,
   pendingOpaqueBlock,
-  pendingOpaqueBlocks,
   setOpaqueBlock,
 } from "./opaque-block.ts";
 
@@ -38,7 +34,7 @@ const LOSS_REASON = "loss";
 
 export type OpaqueGuardRecord = Omit<LaneRecordInput, "noticeAttempted">;
 
-export type OpaqueGuardContext = Pick<ExtensionContext, "sessionManager">;
+type OpaqueGuardContext = Pick<ExtensionContext, "sessionManager">;
 
 export type OpaqueGuardAnnounce<C extends OpaqueGuardContext = ExtensionContext> = (
   ctx: C,
@@ -46,7 +42,7 @@ export type OpaqueGuardAnnounce<C extends OpaqueGuardContext = ExtensionContext>
   text: string,
 ) => void;
 
-export interface OpaqueGuardInput<C extends OpaqueGuardContext = ExtensionContext> {
+interface OpaqueGuardInput<C extends OpaqueGuardContext = ExtensionContext> {
   readonly modes: CompactionModes;
   readonly owner: CompactionOwner;
   readonly lossAuthorized?: (sessionId: string, entryId: string) => boolean;
@@ -56,7 +52,7 @@ export interface OpaqueGuardInput<C extends OpaqueGuardContext = ExtensionContex
 
 const CANCEL: SessionBeforeCompactResult = { cancel: true };
 
-export function answeringLaneOf(owner: CompactionOwner): LaneId {
+function answeringLaneOf(owner: CompactionOwner): LaneId {
   return owner === "codex-native" ? "codex-foreground" : "local";
 }
 
@@ -114,13 +110,13 @@ export function guardBeforeLocalSummary<C extends OpaqueGuardContext>(
 
 export const OPAQUE_BLOCK_REFUSAL_PREFIX = "choco-pi compaction: request not sent";
 
-export interface OpaqueBlockProviderHost<C extends OverlayContext = ExtensionContext> {
+interface OpaqueBlockProviderHost<C extends OverlayContext = ExtensionContext> {
   modes(): Pick<CompactionModes, "opaqueHistory">;
   readonly announce: (ctx: C, record: OpaqueGuardRecord, text: string) => void;
   readonly now?: () => number;
 }
 
-export interface OpaqueBlockProvider<C extends OverlayContext = ExtensionContext> {
+interface OpaqueBlockProvider<C extends OverlayContext = ExtensionContext> {
   sync(ctx: C): void;
   release(): void;
 }

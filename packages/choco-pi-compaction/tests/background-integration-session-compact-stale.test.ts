@@ -12,7 +12,7 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import {
   installSessionCompactBridge,
   liveSessionCompactDefers,

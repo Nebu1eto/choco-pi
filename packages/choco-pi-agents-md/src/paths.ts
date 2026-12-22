@@ -27,23 +27,26 @@ export function isInsideRoot(rootDir: string, targetPath: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-export function contentRootForTarget(resolvedTargetPath: string): string {
+export async function contentRootForTarget(resolvedTargetPath: string): Promise<string> {
+  const startDir = (await isDirectory(resolvedTargetPath))
+    ? resolvedTargetPath
+    : path.dirname(resolvedTargetPath);
+  let dir = startDir;
+  let best = "";
+  for (;;) {
+    if (await pathExists(path.join(dir, "AGENTS.md"))) best = dir;
+    if (await pathExists(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return best || startDir;
+    dir = parent;
+  }
+}
+
+export async function isDirectory(targetPath: string): Promise<boolean> {
   try {
-    const startDir =
-      fs.existsSync(resolvedTargetPath) && fs.statSync(resolvedTargetPath).isDirectory()
-        ? resolvedTargetPath
-        : path.dirname(resolvedTargetPath);
-    let dir = startDir;
-    let best = "";
-    for (;;) {
-      if (fs.existsSync(path.join(dir, "AGENTS.md"))) best = dir;
-      if (fs.existsSync(path.join(dir, ".git"))) return dir;
-      const parent = path.dirname(dir);
-      if (parent === dir) return best || startDir;
-      dir = parent;
-    }
+    return (await stat(targetPath)).isDirectory();
   } catch {
-    return "";
+    return false;
   }
 }
 

@@ -23,7 +23,8 @@ import { isFunction } from "@choco-pi/shared/runtime-values";
 
 import { getCoordinator } from "../src/background/registry.ts";
 import type { CompactCommandHost } from "../src/background-host/host-command.ts";
-import { TEXT_BACKEND_ID, type TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import type { AnthropicSupportEntry } from "../src/anthropic/capability.ts";
 import { laneRecordsOf } from "../src/background/lane-journal.ts";
 import { OPAQUE_GUARD_NOTICE, opaqueCheckpointOf } from "../src/opaque-checkpoint.ts";

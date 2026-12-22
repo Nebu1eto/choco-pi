@@ -16,6 +16,7 @@ import {
   surfacedFailureMessage,
   surfacesForegroundFailure,
 } from "../foreground-failure.ts";
+import { preferredCut } from "../mapped-cut.ts";
 import { type CodexCompactionSnapshot, resolveOwner } from "../ownership.ts";
 import { capturedSince, latestCompactionId, retainableEntryIds } from "../retained-entries.ts";
 import { chooseLegalXaiCutEntry, runXaiCompaction, xaiCaptureMatchesScope } from "./backend.ts";
@@ -40,7 +41,7 @@ export type XaiAnnounce = (
   policy: NoticePolicy,
 ) => void;
 
-export interface XaiForegroundDeps {
+interface XaiForegroundDeps {
   readonly gate: AnthropicCapabilityGate;
   readonly session: AnthropicServerSideSession;
   readonly mode: () => XaiCompactionMode;
@@ -282,23 +283,6 @@ function isCurrent(deps: XaiForegroundDeps, run: ForegroundRun): boolean {
   );
 }
 
-function preferredCut(
-  capture: XaiWireCapture,
-  firstKeptEntryId: string,
-  branchEntryIds: readonly string[],
-): string | undefined {
-  const projection = capture.mapping?.projection ?? [];
-  const kept = projection.findIndex((ref) => ref.entryId === firstKeptEntryId);
-  if (kept >= 1) return projection[kept - 1]?.entryId;
-  if (kept === 0) return undefined;
-  const last = projection.at(-1)?.entryId;
-  if (last === undefined) return undefined;
-  const lastPosition = branchEntryIds.indexOf(last);
-  return lastPosition >= 0 && branchEntryIds.indexOf(firstKeptEntryId) > lastPosition
-    ? last
-    : undefined;
-}
-
 type CaptureChoice =
   | { readonly ok: true; readonly capture: XaiWireCapture; readonly cutEntryId: string }
   | { readonly ok: false; readonly reason: "no-capture" | "no-legal-cut" };
@@ -315,7 +299,11 @@ function chooseCapture(
     if (!xaiCaptureMatchesScope(capture, scope)) continue;
     if (!capturedSince(capture.mapping, run.latestCompactionId)) continue;
     matched = true;
-    const preferred = preferredCut(capture, run.preparation.firstKeptEntryId, run.branchEntryIds);
+    const preferred = preferredCut(
+      capture.mapping,
+      run.preparation.firstKeptEntryId,
+      run.branchEntryIds,
+    );
     if (preferred === undefined) continue;
     const cut = chooseLegalXaiCutEntry(capture, preferred, { branchExtendsCapture: true });
     if (cut !== "defer") return { ok: true, capture, cutEntryId: cut };

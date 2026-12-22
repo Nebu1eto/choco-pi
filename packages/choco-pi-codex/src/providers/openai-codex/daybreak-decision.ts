@@ -12,10 +12,10 @@ import {
   type DaybreakOutcome,
   type DaybreakState,
 } from "./daybreak-types.ts";
+import type { DaybreakAccount, DaybreakLookupCredentials } from "./daybreak-account.ts";
 import {
   copyDaybreakHeaders,
   daybreakAccount,
-  type DaybreakLookupCredentials,
   invalidateCodexDaybreakAccount,
   lookupCodexDaybreakEntitlement,
 } from "./daybreak-entitlement.ts";
@@ -38,7 +38,7 @@ export type CodexAccessPrograms = { cyber: "daybreak_blue" | "daybreak_red" };
 
 export type CodexDaybreakTicket = Readonly<{ sessionId: string }>;
 
-export type CodexDaybreakCredentials = Readonly<{
+type CodexDaybreakCredentials = Readonly<{
   apiKey: string | undefined;
   headers?: Readonly<Record<string, string | null>> | undefined;
   modelHeaders?: Readonly<Record<string, string>> | undefined;
@@ -165,7 +165,7 @@ function decisionFrom(
   });
 }
 
-export function isDaybreakEligibleModel(model: DaybreakModel | null | undefined): boolean {
+function isDaybreakEligibleModel(model: DaybreakModel | null | undefined): boolean {
   return isCanonicalCodexSubscriptionModel(model);
 }
 
@@ -265,7 +265,6 @@ function publish(owner: DecisionOwner, decision: CodexDaybreakDecision): CodexDa
 }
 
 type TicketCredentials = NonNullable<TicketRecord["credentials"]>;
-type DaybreakAccount = NonNullable<ReturnType<typeof daybreakAccount>>;
 type ModelSupport = Awaited<ReturnType<typeof lookupCodexDaybreakModelSupport>>;
 type DaybreakEntitlement = Awaited<
   ReturnType<typeof lookupCodexDaybreakEntitlement>
@@ -294,7 +293,13 @@ async function firstSupportedProgram(
   candidates: readonly DaybreakTargetProgram[],
 ): Promise<DaybreakTargetProgram | undefined> {
   for (const candidate of candidates) {
-    const support = await lookupCodexDaybreakModelSupport(account, credentials, modelId, candidate);
+    const support = await lookupCodexDaybreakModelSupport(
+      account,
+      credentials,
+      modelId,
+      candidate,
+      invalidateCodexDaybreakAccount,
+    );
     if (support === "supported") return candidate;
   }
   return undefined;
@@ -319,7 +324,13 @@ async function resolveTicket(record: TicketRecord): Promise<CodexDaybreakDecisio
     return publish(owner, decisionFrom(sessionId, state, "auth-not-eligible"));
   const modelId = record.model.id ?? "";
   if (record.turnedOn) invalidateCodexDaybreakAccount(account);
-  const availability = await lookupCodexDaybreakModelSupport(account, credentials, modelId, "any");
+  const availability = await lookupCodexDaybreakModelSupport(
+    account,
+    credentials,
+    modelId,
+    "any",
+    invalidateCodexDaybreakAccount,
+  );
   if (availability !== "supported")
     return publish(
       owner,

@@ -28,7 +28,7 @@ import {
   loadBackgroundSettings,
   projectBackgroundSettingsPath,
 } from "../src/background/settings.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import registerCompaction, {
   mainOwnerKey,
   waitForBackgroundCompactionPreferenceChanges,

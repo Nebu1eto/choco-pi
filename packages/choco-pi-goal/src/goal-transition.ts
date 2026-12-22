@@ -8,7 +8,6 @@ import type { GoalEntrySource, GoalPause, GoalStatus, ThreadGoal } from "./types
 
 export {
   applyGoalTransitionEffects,
-  type GoalTransitionEffect,
   type GoalTransitionEffectHandlers,
 } from "./goal-transition-effects.ts";
 
@@ -43,7 +42,7 @@ type GoalTransitionPlanBase = {
   afterPersist: GoalTransitionEffect[];
 };
 
-export type GoalTransitionPlan =
+type GoalTransitionPlan =
   | (GoalTransitionPlanBase & {
       persist: "skip" | "defer" | "set";
       nextGoal: ThreadGoal;

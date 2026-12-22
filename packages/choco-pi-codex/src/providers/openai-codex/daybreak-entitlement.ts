@@ -1,32 +1,28 @@
 import type { ProviderHeaders } from "@earendil-works/pi-ai";
 import { arr, bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { isCanonicalCodexBaseUrl } from "../../adapter/prompt/codex-model.ts";
+import {
+  DAYBREAK_CACHE_MAX_ENTRIES,
+  DAYBREAK_ENTITLEMENT_TTL_MS,
+  DAYBREAK_FAILURE_TTL_MS,
+  type DaybreakAccount,
+  type DaybreakLookupCredentials,
+} from "./daybreak-account.ts";
 import { buildVerifiedAccessHeaders, extractAccountId } from "./headers.ts";
 import { invalidateCodexDaybreakModelSupport } from "./daybreak-model-support.ts";
 
-export const DAYBREAK_LOOKUP_TIMEOUT_MS = 5_000;
-export const DAYBREAK_ENTITLEMENT_TTL_MS = 10 * 60_000;
-export const DAYBREAK_FAILURE_TTL_MS = 60_000;
-export const DAYBREAK_CACHE_MAX_ENTRIES = 64;
+const DAYBREAK_LOOKUP_TIMEOUT_MS = 5_000;
 
-export type DaybreakEntitlement =
+type DaybreakEntitlement =
   | "blue"
   | "red"
   | "not-granted"
   | "security-key-required"
   | "lookup-failed";
-export type DaybreakLookupResult = Readonly<{
+type DaybreakLookupResult = Readonly<{
   entitlement: DaybreakEntitlement;
   status?: number | undefined;
 }>;
-
-export type DaybreakLookupCredentials = Readonly<{
-  apiKey: string;
-  headers: Readonly<Record<string, string | null>> | undefined;
-  modelHeaders: Readonly<Record<string, string>> | undefined;
-}>;
-
-export type DaybreakAccount = Readonly<{ key: string; accountId: string; url: string }>;
 
 const grantSchema = obj({ level: str() }, { open: true });
 const programSchema = obj(

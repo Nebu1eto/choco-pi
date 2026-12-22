@@ -16,7 +16,7 @@ export type CandidateState =
   | "canceled"
   | "failed"
   | "discarded-stale";
-export interface CandidateTransitionTable {
+interface CandidateTransitionTable {
   readonly idle: readonly CandidateState[];
   readonly queued: readonly CandidateState[];
   readonly preparing: readonly CandidateState[];
@@ -53,7 +53,7 @@ export const ProviderScopeSchema = obj({
 });
 export type ProviderScope = Static<typeof ProviderScopeSchema>;
 export const isProviderScope = compile(ProviderScopeSchema).check;
-export const SnapshotIdentitySchema = obj({
+const SnapshotIdentitySchema = obj({
   cutEntryId: NonEmptyString,
   prefixFingerprint: NonEmptyString,
   priorCheckpointId: nullable(NonEmptyString),
@@ -120,12 +120,6 @@ export const BackgroundUsageSchema = obj({
 });
 export type BackgroundUsage = Static<typeof BackgroundUsageSchema>;
 export const isBackgroundUsage = compile(BackgroundUsageSchema).check;
-export type CheckpointStrategy =
-  | "local-reconciled"
-  | "openai-native-compact-v1"
-  | "openai-responses-compaction-v2"
-  | "anthropic-compaction-on-demand-v1"
-  | "xai-responses-compaction-v1";
 export interface PreparedCheckpoint<Details = unknown> {
   readonly candidateId: string;
   readonly backendId: string;
@@ -259,7 +253,7 @@ const settingsFields = {
   timeoutMs: PositiveInteger,
   countTokens: bool(),
 };
-export const BackgroundCompactionSettingsSchema = obj(settingsFields);
+const BackgroundCompactionSettingsSchema = obj(settingsFields);
 export type BackgroundCompactionSettings = Static<typeof BackgroundCompactionSettingsSchema>;
 export const isBackgroundCompactionSettings = compile(BackgroundCompactionSettingsSchema).check;
 export const BackgroundCompactionSidecarSchema = obj({
@@ -326,9 +320,9 @@ const JSON_VALUE_DEFS = {
   },
 };
 export const jsonValueRef: Schema<JsonValue> = { $ref: "#/$defs/JsonValue" };
-export const JsonValueSchema: Schema<JsonValue> = withJsonValueDefs(jsonValueRef);
+const JsonValueSchema: Schema<JsonValue> = withJsonValueDefs(jsonValueRef);
 export const isJsonValue = compile(JsonValueSchema).check;
-export type JsonRecord = { [key: string]: JsonValue };
+type JsonRecord = { [key: string]: JsonValue };
 export const jsonRecordMember: Schema<JsonRecord> = {
   type: "object",
   additionalProperties: { $ref: "#/$defs/JsonValue" },
@@ -351,8 +345,7 @@ export function jsonRest<const P extends Properties>(
   };
 }
 const checkpointDetails = jsonRest({ strategy: oneOf(CHECKPOINT_STRATEGIES) });
-export type CheckpointDetails = Static<typeof checkpointDetails>;
-export const CheckpointDetailsSchema = withJsonValueDefs(checkpointDetails);
+const CheckpointDetailsSchema = withJsonValueDefs(checkpointDetails);
 export const isCheckpointDetails = compile(CheckpointDetailsSchema).check;
 const DraftUsageSchema = obj({
   input: NonNegative,
@@ -391,7 +384,7 @@ const ReasonCodeSchema = oneOf([
   "prepared",
   "recovered",
 ]);
-export const CandidateRecordSchema = withJsonValueDefs(
+const CandidateRecordSchema = withJsonValueDefs(
   obj({
     customType: lit("choco-compaction-candidate"),
     schemaVersion: lit(1),

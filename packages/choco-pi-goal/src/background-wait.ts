@@ -6,10 +6,10 @@ import {
 
 import { formatDuration } from "./format.ts";
 
-export const WAITING_FIRST_NOTICE_MS = 10 * 60_000;
-export const WAITING_REPEAT_NOTICE_MS = 30 * 60_000;
+const WAITING_FIRST_NOTICE_MS = 10 * 60_000;
+const WAITING_REPEAT_NOTICE_MS = 30 * 60_000;
 
-export interface BackgroundWaitObservation {
+interface BackgroundWaitObservation {
   snapshot: BackgroundWorkSnapshot;
   settled: boolean;
   noticeDue: boolean;
@@ -20,8 +20,6 @@ interface BackgroundWaitDeps {
   isGoalActive: () => boolean;
   now: () => number;
 }
-
-export type BackgroundWait = ReturnType<typeof createBackgroundWait>;
 
 function emptySnapshot(): BackgroundWorkSnapshot {
   return {
@@ -95,7 +93,7 @@ const KIND_LABELS = {
 
 const KIND_ORDER: readonly BackgroundWorkKind[] = ["subagent", "workflow", "shell", "notification"];
 
-export function describeBackgroundWorkCounts(counts: Record<BackgroundWorkKind, number>): string {
+function describeBackgroundWorkCounts(counts: Record<BackgroundWorkKind, number>): string {
   const parts: string[] = [];
   for (const kind of KIND_ORDER) {
     const count = counts[kind];

@@ -109,7 +109,6 @@ const codexStreamEventSchema = obj(
 );
 const codexStreamEventValidator = compile(codexStreamEventSchema);
 
-export type ProtocolPrimitive = boolean | number | string | null;
 export const protocolValueSchema: Schema<object | string | number | boolean | null> = {
   anyOf: [
     { type: "object" },
@@ -287,13 +286,13 @@ export interface CachedWebSocketRequestBodyResult {
 
 export type ServiceTier = ResponseCreateParamsStreaming["service_tier"];
 export type ProviderEnv = Record<string, string>;
-export type CodexProviderStreamOptions = SimpleStreamOptions & {
+type CodexProviderStreamOptions = SimpleStreamOptions & {
   serviceTier?: ServiceTier | undefined;
   textVerbosity?: string | undefined;
   reasoningSummary?: string | undefined;
   toolChoice?: "auto" | "none" | "required" | undefined;
 };
-export type CodexReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type CodexReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type OpenAICodexStreamOptions = CodexProviderStreamOptions & {
   fastModeDecision?: CodexFastModeDecision | undefined;
   daybreakTicket?: CodexDaybreakTicket | undefined;

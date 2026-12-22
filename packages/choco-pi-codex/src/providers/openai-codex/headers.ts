@@ -7,7 +7,6 @@ import {
   type CodexTurnMetadata,
 } from "./client-identity.ts";
 import { RESPONSES_LITE_HEADER } from "./responses-lite.ts";
-export type { CodexTurnMetadata } from "./client-identity.ts";
 export { extractCodexAccountId as extractAccountId } from "@choco-pi/shared/codex-model";
 
 export function headersToRecord(headers: Headers): Record<string, string> {
@@ -17,11 +16,11 @@ export function headersToRecord(headers: Headers): Record<string, string> {
 type ProviderHeaders = Record<string, string | null>;
 
 export const CODEX_CLI_ORIGINATOR = "codex_cli_rs";
-export const X_CODEX_ROUTING_HINT_HEADER = "x-codex-routing-hint";
-export const X_CODEX_WINDOW_ID_HEADER = "x-codex-window-id";
-export const X_CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata";
+const X_CODEX_ROUTING_HINT_HEADER = "x-codex-routing-hint";
+const X_CODEX_WINDOW_ID_HEADER = "x-codex-window-id";
+const X_CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata";
 
-export interface CodexRequestRouting {
+interface CodexRequestRouting {
   originator: string;
   routingHint?: string | undefined;
 }

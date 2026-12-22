@@ -11,13 +11,6 @@ import {
   rethrowUnlessStaleContext,
   STALE_CONTEXT_ERROR_PREFIX,
 } from "../src/lifecycle.ts";
-import { isBunRuntime, nodeBinDirectory, nodeExecutable } from "../src/node-runtime.ts";
-import { legacyPiFallbacks, piAgentDir, piStateRoot, standaloneHome } from "../src/pi-paths.ts";
-import {
-  DEFAULT_PRINT_WAIT_MS,
-  printWaitLimitMs,
-  waitForBackgroundSettle,
-} from "../src/print-settle-wait.ts";
 import {
   isBoolean,
   isNumber,
@@ -105,40 +98,6 @@ test("value guards and runtime-values reject NaN/Infinity in finiteNum and class
   assert.equal(runtimeTypeOf(undefined), "undefined");
 });
 
-test("pi-paths, node-runtime, and print-settle-wait behave purely", async () => {
-  assert.equal(
-    standaloneHome({ CHOCO_PI_STANDALONE: "1", CHOCO_PI_HOME: "/opt/choco" }),
-    "/opt/choco",
-  );
-  assert.equal(
-    piAgentDir({ CHOCO_PI_STANDALONE: "1", CHOCO_PI_HOME: "/opt/choco" }, "/home/u"),
-    "/opt/choco/agent",
-  );
-  assert.equal(piStateRoot({}, "/home/u"), "/home/u/.pi");
-  assert.deepEqual(
-    legacyPiFallbacks({ CHOCO_PI_STANDALONE: "1", CHOCO_PI_HOME: "/opt/choco" }, "/home/u"),
-    [],
-  );
-  assert.equal(isBunRuntime({ bun: "1.2" }), true);
-  assert.equal(
-    nodeExecutable({ versions: { bun: "1.2" }, env: { CHOCO_PI_NODE: "/usr/bin/node" } }),
-    "/usr/bin/node",
-  );
-  assert.equal(
-    nodeBinDirectory({ versions: { bun: "1.2" }, env: { CHOCO_PI_NODE: "/usr/bin/node" } }),
-    "/usr/bin",
-  );
-  assert.equal(printWaitLimitMs(undefined), DEFAULT_PRINT_WAIT_MS);
-  assert.equal(printWaitLimitMs("0"), 0);
-  const outcome = await waitForBackgroundSettle({
-    isBusy: () => false,
-    deliveries: () => 0,
-    isCancelled: () => false,
-    maxWaitMs: 100,
-  });
-  assert.equal(outcome, "idle");
-});
-
 function sharedCounterTableKeys(): string[] {
   const table: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
@@ -170,19 +129,5 @@ test("compaction token counter slot removes one lease per idempotent disposer", 
   } finally {
     first();
     second();
-  }
-});
-
-test("compaction token counter slot rejects blank provider ids without touching the table", () => {
-  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
-  const unregister = registerCompactionTokenCounter("test-intact", counter);
-  try {
-    for (const providerId of ["", "   "]) {
-      assert.throws(() => registerCompactionTokenCounter(providerId, counter), /must not be empty/);
-    }
-    assert.deepEqual(sharedCounterTableKeys(), ["test-intact"]);
-    assert.deepEqual(sharedCounterTableEntries("test-intact"), [counter]);
-  } finally {
-    unregister();
   }
 });

@@ -6,8 +6,6 @@ import { jsonEqual } from "../background/json-equal.ts";
 import { finiteInt, finiteNum, nonEmptyStr } from "../guards.ts";
 import { opaqueFingerprint } from "../shared/details.ts";
 
-export { sha256 } from "../shared/details.ts";
-
 export const ANTHROPIC_STRATEGY = "anthropic-compaction-on-demand-v1";
 const ANTHROPIC_DETAILS_SCHEMA_VERSION = 1;
 export const COMPACT_BETA = "compact-2026-09-04";

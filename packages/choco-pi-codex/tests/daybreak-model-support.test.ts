@@ -2,10 +2,13 @@ import { requestUrl } from "./request-url.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  daybreakAccount,
-  invalidateCodexDaybreakEntitlement,
   DAYBREAK_ENTITLEMENT_TTL_MS,
   DAYBREAK_FAILURE_TTL_MS,
+} from "../src/providers/openai-codex/daybreak-account.ts";
+import {
+  daybreakAccount,
+  invalidateCodexDaybreakAccount,
+  invalidateCodexDaybreakEntitlement,
   configureCodexDaybreakEntitlementForTest,
   lookupCodexDaybreakEntitlement,
   hasCodexDaybreakEntitlementEntry,
@@ -73,7 +76,13 @@ test("catalog schema tolerates extra fields, skips malformed entries, and checks
   });
   const account = accountFor();
   const lookup = (id: string, program: "daybreak_blue" | "daybreak_red" = "daybreak_blue") =>
-    lookupCodexDaybreakModelSupport(account, credentials(), id, program);
+    lookupCodexDaybreakModelSupport(
+      account,
+      credentials(),
+      id,
+      program,
+      invalidateCodexDaybreakAccount,
+    );
   assert.equal(await lookup("blue"), "supported");
   assert.equal(await lookup("blue", "daybreak_red"), "unsupported");
   assert.equal(await lookup("red", "daybreak_red"), "supported");
@@ -101,7 +110,13 @@ test("whole-catalog single flight, success/failure TTL, token change, account is
   const auth = credentials();
   const account = accountFor(auth);
   const lookup = (id = "blue", next = auth) =>
-    lookupCodexDaybreakModelSupport(account, next, id, "daybreak_blue");
+    lookupCodexDaybreakModelSupport(
+      account,
+      next,
+      id,
+      "daybreak_blue",
+      invalidateCodexDaybreakAccount,
+    );
   const a = lookup();
   const b = lookup("absent");
   assert.equal(calls, 1);
@@ -115,7 +130,13 @@ test("whole-catalog single flight, success/failure TTL, token change, account is
   await lookup("blue", credentials("rotated"));
   assert.equal(calls, 3);
   const other = credentials("a", "other-account");
-  await lookupCodexDaybreakModelSupport(accountFor(other), other, "blue", "daybreak_blue");
+  await lookupCodexDaybreakModelSupport(
+    accountFor(other),
+    other,
+    "blue",
+    "daybreak_blue",
+    invalidateCodexDaybreakAccount,
+  );
   assert.equal(calls, 4);
 
   invalidateCodexDaybreakEntitlement(auth.apiKey, backend);
@@ -154,7 +175,13 @@ test("catalog auth rejection invalidates the granted entitlement too", async (t)
   assert.equal((await lookupCodexDaybreakEntitlement(account, auth, false)).entitlement, "blue");
   assert.equal(hasCodexDaybreakEntitlementEntry(account), true);
   assert.equal(
-    await lookupCodexDaybreakModelSupport(account, auth, "blue", "daybreak_blue"),
+    await lookupCodexDaybreakModelSupport(
+      account,
+      auth,
+      "blue",
+      "daybreak_blue",
+      invalidateCodexDaybreakAccount,
+    ),
     "lookup-failed",
   );
   assert.equal(hasCodexDaybreakEntitlementEntry(account), false);
@@ -164,7 +191,14 @@ test("malformed catalog and timeout fail closed; invalidated pending flights can
   t.after(cleanup);
   const auth = credentials();
   const account = accountFor(auth);
-  const lookup = () => lookupCodexDaybreakModelSupport(account, auth, "blue", "daybreak_blue");
+  const lookup = () =>
+    lookupCodexDaybreakModelSupport(
+      account,
+      auth,
+      "blue",
+      "daybreak_blue",
+      invalidateCodexDaybreakAccount,
+    );
   for (const payload of [{}, { models: "wrong" }, null]) {
     configureCodexDaybreakModelSupportForTest({
       fetch: () => Promise.resolve(Response.json(payload)),

@@ -10,7 +10,7 @@ import {
   isString,
   isSymbol,
   runtimeTypeOf,
-} from "../profile/extensions/lib/runtime-values.ts";
+} from "../src/runtime-values.ts";
 
 class Sample {}
 

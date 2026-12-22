@@ -12,11 +12,13 @@ import {
   createProviderTokenCounter,
 } from "../src/background-host/token-counters.ts";
 import {
-  type CompactionTokenCounter,
   registerCompactionTokenCounter,
   registeredTokenCounter,
 } from "../src/background-host/token-counter-registry.ts";
-import { registerCompactionTokenCounter as registerSharedCompactionTokenCounter } from "../../choco-pi-shared/src/compaction-token-counter-slot.ts";
+import {
+  type CompactionTokenCounter,
+  registerCompactionTokenCounter as registerSharedCompactionTokenCounter,
+} from "../../choco-pi-shared/src/compaction-token-counter-slot.ts";
 import {
   ANTIGRAVITY_COUNT_TOKENS_ENV,
   registerAntigravityCompactionTokenCounter,
@@ -572,22 +574,6 @@ test("the same counter registered twice keeps one lease after an idempotent firs
   const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const first = registerCompactionTokenCounter("test-provider", counter);
   const second = registerCompactionTokenCounter("test-provider", counter);
-  try {
-    first();
-    first();
-    assert.equal(registeredTokenCounter("test-provider"), counter);
-    second();
-    assert.equal(registeredTokenCounter("test-provider"), undefined);
-  } finally {
-    first();
-    second();
-  }
-});
-
-test("shared slot: the same counter registered twice keeps one lease after an idempotent first unregister", () => {
-  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
-  const first = registerSharedCompactionTokenCounter("test-provider", counter);
-  const second = registerSharedCompactionTokenCounter("test-provider", counter);
   try {
     first();
     first();

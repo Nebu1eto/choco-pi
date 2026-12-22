@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { getCoordinator } from "../src/background/registry.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import { liveSessionCompactDefers } from "../src/background-host/session-compact.ts";
 import registerCompaction, { mainOwnerKey } from "../src/index.ts";
 import {

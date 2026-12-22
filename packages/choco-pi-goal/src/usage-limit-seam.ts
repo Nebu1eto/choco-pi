@@ -6,7 +6,6 @@ import { isRuntimeMap } from "@choco-pi/shared/runtime-values";
 export const USAGE_LIMIT_POLICY_SYMBOL = Symbol.for("choco-pi.usage-limit-policy");
 
 export type UsageLimitKind = "quota" | "billing" | "transient";
-export type UsageLimitConfidence = "structured" | "parsed" | "inferred";
 
 export interface UsageLimitClassifyInput {
   provider: string;

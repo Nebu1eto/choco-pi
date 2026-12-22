@@ -29,7 +29,7 @@
     "./value-guards": "./src/value-guards.ts"
   },
   "scripts": {
-    "test": "node --test tests/*.test.ts",
+    "test": "node ../../scripts/test.ts \"packages/choco-pi-shared/tests/*.test.ts\"",
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {

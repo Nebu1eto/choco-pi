@@ -1,9 +1,9 @@
 import type { WireMapping } from "./anthropic/capture.ts";
 import type { FailureReason } from "./background/contract.ts";
 
-export type MappedCutRefusalReason = Extract<FailureReason, "no-legal-cut" | "incompatible">;
+type MappedCutRefusalReason = Extract<FailureReason, "no-legal-cut" | "incompatible">;
 
-export type MappedCut =
+type MappedCut =
   | {
       readonly ok: true;
       readonly mapping: WireMapping;
@@ -82,4 +82,21 @@ export function unmappedPrefixKeyCount(mapping: WireMapping, prefixLength: numbe
   return mapping.messages
     .slice(0, prefixLength)
     .reduce((total, message) => total + message.unmapped.length, 0);
+}
+
+export function preferredCut(
+  mapping: WireMapping | undefined,
+  firstKeptEntryId: string,
+  branchEntryIds: readonly string[],
+): string | undefined {
+  const projection = mapping?.projection ?? [];
+  const kept = projection.findIndex((ref) => ref.entryId === firstKeptEntryId);
+  if (kept >= 1) return projection[kept - 1]?.entryId;
+  if (kept === 0) return undefined;
+  const last = projection.at(-1)?.entryId;
+  if (last === undefined) return undefined;
+  const lastPosition = branchEntryIds.indexOf(last);
+  return lastPosition >= 0 && branchEntryIds.indexOf(firstKeptEntryId) > lastPosition
+    ? last
+    : undefined;
 }

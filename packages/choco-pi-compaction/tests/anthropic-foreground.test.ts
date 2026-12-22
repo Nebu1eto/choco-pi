@@ -28,7 +28,7 @@ import { COMPACT_BETA, isAnthropicDetails } from "../src/anthropic/details.ts";
 import type { AnthropicCompactionMode } from "../src/anthropic/mode.ts";
 import { laneRecordsOf } from "../src/background/lane-journal.ts";
 import { getCoordinator } from "../src/background/registry.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import registerCompaction from "../src/index.ts";
 import { ANTHROPIC_BACKEND_ID } from "../src/anthropic/backend.ts";
 import { mainOwnerKey } from "../src/ownership.ts";

@@ -44,9 +44,8 @@ const wireBody = jsonRest({
   model: nonEmptyStr(),
   messages: arr(wireMessage),
 });
-export const WireBlockSchema = withJsonValueDefs(wireBlock);
 export const wireBlockMember = wireBlock;
-export const WireBodySchema = withJsonValueDefs(wireBody);
+const WireBodySchema = withJsonValueDefs(wireBody);
 export type WireBlock = Static<typeof wireBlock>;
 export type WireMessage = Static<typeof wireMessage>;
 export type WireBody = Static<typeof wireBody>;
@@ -119,7 +118,7 @@ export function countCompactionBlocks(messages: readonly WireMessage[]): number 
   );
 }
 
-export type WireKeyKind = "text" | "tool_use" | "tool_result" | "image" | "compaction";
+type WireKeyKind = "text" | "tool_use" | "tool_result" | "image" | "compaction";
 interface WireKeyRef {
   readonly kind: WireKeyKind;
   readonly digest: string;
@@ -223,13 +222,13 @@ export interface WireMapping {
   readonly messages: readonly WireMessageMapping[];
 }
 
-export interface KeyedWireMessage {
+interface KeyedWireMessage {
   readonly role: string;
   readonly keys: readonly WireKey[];
   readonly continuesPrevious?: boolean;
 }
 
-export interface KeyedProjection {
+interface KeyedProjection {
   readonly entryId: string;
   readonly visible: boolean;
   readonly keys: readonly WireKey[];
@@ -510,7 +509,7 @@ export function releaseSessionCaptures(sessionId: string): void {
   responseRing().delete(sessionId);
 }
 
-export interface RecordedResponse {
+interface RecordedResponse {
   readonly sequence: number;
   readonly status: number;
   readonly capturedAt: number;
@@ -542,10 +541,10 @@ export function transportRefusals(sessionId?: string): readonly TransportRefusal
 }
 
 export const TRANSPORT_REFUSAL_PREFIX = "choco-pi anthropic native transport refused";
-export const OPAQUE_REFUSAL_PREFIX = "choco-pi compaction";
+const OPAQUE_REFUSAL_PREFIX = "choco-pi compaction";
 const TRANSPORT_REFUSAL_HEADER = "x-choco-pi-transport-refusal";
 
-export type ProviderStream = (
+type ProviderStream = (
   model: Model<Api>,
   context: TranscriptContext,
   options?: SimpleStreamOptions,

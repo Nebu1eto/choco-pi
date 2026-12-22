@@ -35,11 +35,13 @@ export {
   type ForegroundCompactHandler,
   registerCompactionBackendProvider,
 } from "./background-host/backend-registry.ts";
+export type {
+  CompactionTokenCounter,
+  CompactionTokenCountOutcome,
+  CompactionTokenCountRequest,
+} from "@choco-pi/shared/compaction-token-counter-slot";
 export {
   COMPACTION_TOKEN_COUNTERS_SYMBOL,
-  type CompactionTokenCounter,
-  type CompactionTokenCountOutcome,
-  type CompactionTokenCountRequest,
   registerCompactionTokenCounter,
 } from "./background-host/token-counter-registry.ts";
 export {

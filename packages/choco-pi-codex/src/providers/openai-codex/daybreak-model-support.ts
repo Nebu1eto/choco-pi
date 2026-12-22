@@ -5,13 +5,12 @@ import {
   DAYBREAK_FAILURE_TTL_MS,
   type DaybreakAccount,
   type DaybreakLookupCredentials,
-  invalidateCodexDaybreakAccount,
-} from "./daybreak-entitlement.ts";
+} from "./daybreak-account.ts";
 import { buildVerifiedAccessHeaders } from "./headers.ts";
 
-export type DaybreakModelSupport = "supported" | "unsupported" | "lookup-failed";
+type DaybreakModelSupport = "supported" | "unsupported" | "lookup-failed";
 export type DaybreakTargetProgram = "daybreak_blue" | "daybreak_red";
-export type DaybreakSupportQuery = DaybreakTargetProgram | "any";
+type DaybreakSupportQuery = DaybreakTargetProgram | "any";
 const modelSchema = obj(
   {
     slug: str(),
@@ -91,6 +90,7 @@ export async function lookupCodexDaybreakModelSupport(
   credentials: DaybreakLookupCredentials,
   modelId: string,
   targetProgram: DaybreakSupportQuery,
+  invalidateAccount: (account: DaybreakAccount) => void,
 ): Promise<DaybreakModelSupport> {
   const io = dependencies;
   let entry = cache.get(account.key);
@@ -118,7 +118,7 @@ export async function lookupCodexDaybreakModelSupport(
       if (cache.get(account.key) !== created) return result;
       created.pending = undefined;
       if (result.status === 401 || result.status === 403) {
-        invalidateCodexDaybreakAccount(account);
+        invalidateAccount(account);
         return result;
       }
       created.settled = {

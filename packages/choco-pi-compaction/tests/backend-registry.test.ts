@@ -19,7 +19,7 @@ import {
 } from "../src/background-host/backends.ts";
 import type { Backend } from "../src/background/contract.ts";
 import { parseBackgroundSettings } from "../src/background/settings.ts";
-import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 
 const MODEL: Model<Api> = {
   id: "acme-model",

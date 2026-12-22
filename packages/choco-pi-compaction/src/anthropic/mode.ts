@@ -21,9 +21,7 @@ export type OpaqueHistoryMode = Static<typeof OpaqueHistoryModeSchema>;
 const isOpaqueHistoryMode = compile(OpaqueHistoryModeSchema).check;
 export const DEFAULT_OPAQUE_HISTORY_MODE: OpaqueHistoryMode = "preserve";
 
-export function parseAnthropicCompactionMode(
-  value: JsonValue | undefined,
-): AnthropicCompactionMode {
+function parseAnthropicCompactionMode(value: JsonValue | undefined): AnthropicCompactionMode {
   return isAnthropicCompactionMode(value) ? value : DEFAULT_ANTHROPIC_COMPACTION_MODE;
 }
 
@@ -42,22 +40,12 @@ export async function readAnthropicCompactionMode(
   );
 }
 
-export function parseOpaqueHistoryMode(value: JsonValue | undefined): OpaqueHistoryMode {
+function parseOpaqueHistoryMode(value: JsonValue | undefined): OpaqueHistoryMode {
   return isOpaqueHistoryMode(value) ? value : DEFAULT_OPAQUE_HISTORY_MODE;
 }
 
 export async function readOpaqueHistoryMode(agentDir: string): Promise<OpaqueHistoryMode> {
   return parseOpaqueHistoryMode(await readTopLevelSetting(agentDir, OPAQUE_HISTORY_KEY));
-}
-
-export async function writeOpaqueHistoryMode(
-  agentDir: string,
-  mode: OpaqueHistoryMode,
-): Promise<void> {
-  if (!isOpaqueHistoryMode(mode)) {
-    throw new Error(`invalid ${OPAQUE_HISTORY_KEY} value`);
-  }
-  await writeTopLevelSetting(agentDir, OPAQUE_HISTORY_KEY, mode);
 }
 
 export async function writeAnthropicCompactionMode(
@@ -91,10 +79,6 @@ export class AnthropicServerSideSession {
 
   release(sessionId: string): void {
     this.sessions.delete(sessionId);
-  }
-
-  isBound(sessionId: string): boolean {
-    return this.sessions.has(sessionId);
   }
 
   isDisabled(sessionId: string): boolean {

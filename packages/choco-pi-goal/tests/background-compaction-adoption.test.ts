@@ -8,7 +8,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { getCoordinator } from "../../choco-pi-compaction/src/background/registry.ts";
-import type { TextSummarizer } from "../../choco-pi-compaction/src/background/text-backend.ts";
+import type { TextSummarizer } from "../../choco-pi-compaction/src/background/text-backend-contract.ts";
 import { getBackgroundAdoptionSignal } from "../../choco-pi-compaction/src/background-host/adoption-signal.ts";
 import registerCompaction, { mainOwnerKey } from "../../choco-pi-compaction/src/index.ts";
 import {

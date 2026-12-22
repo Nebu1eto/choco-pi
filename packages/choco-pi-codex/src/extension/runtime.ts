@@ -32,12 +32,7 @@ import {
   type CodexPrewarmResult,
 } from "./runtime-prewarm.ts";
 
-export {
-  captureSessionOwnedKeepaliveRequest,
-  normalizePrewarmContext,
-  type CodexContext,
-  type CodexPrewarmResult,
-} from "./runtime-prewarm.ts";
+export { captureSessionOwnedKeepaliveRequest, normalizePrewarmContext } from "./runtime-prewarm.ts";
 
 export interface CodexExtensionRuntime {
   state: AdapterState;
@@ -71,7 +66,7 @@ export interface CodexExtensionRuntime {
   shutdownDiagnostics(): Promise<void>;
 }
 
-export interface CodexExtensionRuntimeOptions {
+interface CodexExtensionRuntimeOptions {
   cacheKeepaliveIntervalMs?: number | undefined;
 }
 

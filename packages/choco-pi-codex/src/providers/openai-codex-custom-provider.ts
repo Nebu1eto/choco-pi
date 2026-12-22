@@ -1,4 +1,3 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   getDeclaredTools,
   type Api,
@@ -13,14 +12,7 @@ import {
   resolveCodexWebSocketUrl,
 } from "./openai-codex/headers.ts";
 import { noThrowCodexDiagnosticsSink } from "./openai-codex/diagnostic-failure.ts";
-import { DEFAULT_CODEX_BASE_URL } from "./openai-codex/constants.ts";
 import { buildRequestBody } from "./openai-codex/request-body.ts";
-import { openAICodexModelsWithDaybreak } from "./openai-codex/model-catalog.ts";
-import {
-  lazyOpenAICodexImages,
-  OPENAI_CODEX_IMAGES_API,
-  openAICodexImageModelConfigs,
-} from "../images/openai-image-models.ts";
 import {
   applyResponsesLiteRequest,
   applyResponsesLiteWebSocketMetadata,
@@ -43,7 +35,6 @@ import {
   isWebSocketUpgradeRequiredError,
 } from "./openai-codex/websocket-connection.ts";
 import { prewarmWebSocket } from "./openai-codex/websocket-stream.ts";
-import { openaiCodexNativeOAuthProvider } from "./openai-codex/oauth.ts";
 import { type CodexTurnState, withCodexTurnState } from "./openai-codex/turn-state.ts";
 import {
   codexDecisionOmitsServiceTier,
@@ -74,7 +65,6 @@ export { buildRequestBody } from "./openai-codex/request-body.ts";
 export { parseSSE } from "./openai-codex/sse.ts";
 export { buildCachedWebSocketRequestBody } from "./openai-codex/websocket-continuation.ts";
 export { closeOpenAICodexWebSocketSessions } from "./openai-codex/websocket.ts";
-export type { ResponsesBody } from "./openai-codex/types.ts";
 
 export async function prepareCodexRequestBody<TApi extends Api>(
   model: Model<TApi>,
@@ -347,19 +337,4 @@ export function createOpenAICodexProviderStream<TApi extends Api>(
     effectiveStreamOptions,
     createTransportDependencies(options),
   );
-}
-
-export function registerOpenAICodexCustomProvider(
-  pi: ExtensionAPI,
-  options: OpenAICodexProviderOptions,
-): void {
-  pi.registerProvider("openai-codex", {
-    api: "openai-codex-responses",
-    baseUrl: DEFAULT_CODEX_BASE_URL,
-    models: [...openAICodexModelsWithDaybreak(), ...openAICodexImageModelConfigs()],
-    images: { [OPENAI_CODEX_IMAGES_API]: lazyOpenAICodexImages },
-    oauth: openaiCodexNativeOAuthProvider,
-    streamSimple: (model, context, streamOptions) =>
-      createOpenAICodexProviderStream(model, context, streamOptions, options),
-  });
 }

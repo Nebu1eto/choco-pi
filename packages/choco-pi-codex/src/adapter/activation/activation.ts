@@ -10,8 +10,6 @@ import { DEFAULT_TOOL_NAMES, STATUS_KEY, buildExtraToolsOnlyStatusText } from ".
 import { renderCodexStatus } from "../../ui/status.ts";
 import { mergeAdapterTools, restoreTools, stripAdapterTools } from "./tool-list.ts";
 
-export { mergeAdapterTools, restoreTools, stripAdapterTools } from "./tool-list.ts";
-
 export function syncAdapter(
   pi: ExtensionAPI,
   ctx: ExtensionContext,

@@ -16,6 +16,7 @@ import {
   splitDeferredTools,
 } from "../openai-responses/shared.ts";
 import { OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH } from "./constants.ts";
+import { clampCodexReasoningEffort } from "./reasoning-effort.ts";
 import type { OpenAICodexStreamOptions, ResponsesBody } from "./types.ts";
 
 interface ModelCompat {
@@ -43,15 +44,7 @@ function clampOpenAIPromptCacheKey(key: string | undefined): string | undefined 
 }
 
 function clampReasoningEffort(modelId: string, effort: string): string {
-  if (effort === "none") return effort;
-  const id = modelId.includes("/") ? (modelId.split("/").pop() ?? modelId) : modelId;
-  const gpt5MinorMatch = /^gpt-5\.(\d+)/.exec(id);
-  const gpt5Minor = gpt5MinorMatch ? Number.parseInt(gpt5MinorMatch[1]!, 10) : undefined;
-  if (gpt5Minor !== undefined && gpt5Minor >= 2 && effort === "minimal") return "low";
-  if (id === "gpt-5.1" && effort === "xhigh") return "high";
-  if (id === "gpt-5.1-codex-mini")
-    return effort === "high" || effort === "xhigh" ? "high" : "medium";
-  return effort;
+  return effort === "none" ? effort : clampCodexReasoningEffort(modelId, effort);
 }
 
 type DeferredToolsMode = "additional-tools" | "tool-search" | undefined;

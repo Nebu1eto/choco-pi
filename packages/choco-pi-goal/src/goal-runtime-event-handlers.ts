@@ -8,12 +8,7 @@ import type {
   GoalRuntimeEventHandlers,
 } from "./goal-runtime-event-handler-types.ts";
 
-export type {
-  ContextEventResult,
-  GoalRuntimeEventHandlers,
-  MessageStartEvent,
-  ToolExecutionEndEvent,
-} from "./goal-runtime-event-handler-types.ts";
+export type { GoalRuntimeEventHandlers } from "./goal-runtime-event-handler-types.ts";
 
 export function createGoalRuntimeEventHandlers(
   context: GoalRuntimeEventContext,

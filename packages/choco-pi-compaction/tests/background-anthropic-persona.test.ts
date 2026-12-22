@@ -24,7 +24,7 @@ import { type AnthropicDetails, isAnthropicDetails } from "../src/anthropic/deta
 import type { CoordinatorStatus } from "../src/background/contract.ts";
 import { getCoordinator } from "../src/background/registry.ts";
 import { freezeSnapshot, isSnapshotRefusal } from "../src/background/snapshot.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import registerCompaction from "../src/index.ts";
 import { mainOwnerKey } from "../src/ownership.ts";
 import { requestBodyText } from "./request-body.ts";

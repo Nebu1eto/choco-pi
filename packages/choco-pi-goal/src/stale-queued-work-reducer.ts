@@ -38,7 +38,6 @@ export type {
   StaleQueuedWorkLifecycleKind,
   StaleQueuedWorkPlan,
   StaleQueuedWorkState,
-  StaleQueuedWorkTransitionResult,
 } from "./stale-queued-work-types.ts";
 
 function emptyPlan(): StaleQueuedWorkPlan {

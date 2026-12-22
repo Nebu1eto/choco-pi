@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -46,9 +46,9 @@ function parseSemverLike(value: string): number[] {
     .filter(Number.isFinite);
 }
 
-function readPackageJson(packageRoot: string): PackageJsonLike | undefined {
+async function readPackageJson(packageRoot: string): Promise<PackageJsonLike | undefined> {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(`${packageRoot}/package.json`, "utf8"));
+    const parsed: unknown = JSON.parse(await readFile(`${packageRoot}/package.json`, "utf8"));
     return packageJsonValidator.check(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -69,7 +69,7 @@ export async function maybeWarnLocalCheckoutVersion(
 ): Promise<void> {
   const packageRoot = options.packageRoot ?? PACKAGE_ROOT;
   if (!isLocalCheckoutPath(packageRoot)) return;
-  const packageJson = readPackageJson(packageRoot);
+  const packageJson = await readPackageJson(packageRoot);
   if (packageJson?.name !== PACKAGE_NAME || !packageJson.version) return;
   try {
     const latestVersion = await fetchLatestNpmVersion(options.fetchImpl);

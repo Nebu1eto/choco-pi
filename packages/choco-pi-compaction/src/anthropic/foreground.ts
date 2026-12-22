@@ -14,6 +14,7 @@ import {
   surfacedFailureMessage,
   surfacesForegroundFailure,
 } from "../foreground-failure.ts";
+import { preferredCut } from "../mapped-cut.ts";
 import { type CodexCompactionSnapshot, resolveOwner } from "../ownership.ts";
 import { capturedSince, latestCompactionId, retainableEntryIds } from "../retained-entries.ts";
 import {
@@ -34,7 +35,7 @@ const FOREGROUND_TIMEOUT_MS = 300_000;
 const FOREGROUND_MAX_RESULT_BYTES = 1_048_576;
 const NOTICE_PREFIX = "Anthropic server-side compaction";
 
-export interface ForegroundCompactionDeps {
+interface ForegroundCompactionDeps {
   readonly gate: AnthropicCapabilityGate;
   readonly session: AnthropicServerSideSession;
   readonly mode: () => AnthropicCompactionMode;
@@ -188,23 +189,6 @@ function interrupted(deps: ForegroundCompactionDeps, run: ForegroundRun): Attemp
   return state === "disabled" ? ABSTAIN : undefined;
 }
 
-function preferredCut(
-  capture: WireCapture,
-  firstKeptEntryId: string,
-  branchEntryIds: readonly string[],
-): string | undefined {
-  const projection = capture.mapping?.projection ?? [];
-  const kept = projection.findIndex((ref) => ref.entryId === firstKeptEntryId);
-  if (kept >= 1) return projection[kept - 1]?.entryId;
-  if (kept === 0) return undefined;
-  const last = projection.at(-1)?.entryId;
-  if (last === undefined) return undefined;
-  const lastPosition = branchEntryIds.indexOf(last);
-  return lastPosition >= 0 && branchEntryIds.indexOf(firstKeptEntryId) > lastPosition
-    ? last
-    : undefined;
-}
-
 type CaptureChoice =
   | { readonly ok: true; readonly capture: WireCapture; readonly cutEntryId: string }
   | { readonly ok: false; readonly reason: "no-capture" | "no-legal-cut" };
@@ -221,7 +205,11 @@ function chooseCapture(
     if (!captureMatchesWireScope(capture, scope)) continue;
     if (!capturedSince(capture.mapping, run.latestCompactionId)) continue;
     matched = true;
-    const preferred = preferredCut(capture, run.preparation.firstKeptEntryId, run.branchEntryIds);
+    const preferred = preferredCut(
+      capture.mapping,
+      run.preparation.firstKeptEntryId,
+      run.branchEntryIds,
+    );
     if (preferred === undefined) continue;
     const cut = chooseLegalCutEntry(capture, preferred, { branchExtendsCapture: true });
     if (cut !== "defer") return { ok: true, capture, cutEntryId: cut };

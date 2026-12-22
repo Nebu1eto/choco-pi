@@ -24,7 +24,6 @@ const COMPACTION_REPLAY_DECISIONS = [
   "response_prefix_mismatch",
 ] as const;
 
-export type CodexCompactionInputSource = (typeof COMPACTION_INPUT_SOURCES)[number];
 export type CodexCompactionContinuation = (typeof COMPACTION_CONTINUATIONS)[number];
 export type CodexCompactionReplayDecision = (typeof COMPACTION_REPLAY_DECISIONS)[number];
 
@@ -49,9 +48,9 @@ export const CodexCompactionDiagnosticSchema = obj(
 
 export type CodexCompactionDiagnostic = Static<typeof CodexCompactionDiagnosticSchema>;
 
-export const isCodexCompactionDiagnostic = compile(CodexCompactionDiagnosticSchema).check;
+const isCodexCompactionDiagnostic = compile(CodexCompactionDiagnosticSchema).check;
 
-export const COMPACTION_CACHE_DIAGNOSTIC_THRESHOLD = 0.8;
+const COMPACTION_CACHE_DIAGNOSTIC_THRESHOLD = 0.8;
 
 function readable(value: string): string {
   return value.replaceAll("_", " ");

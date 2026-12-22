@@ -44,20 +44,9 @@ import {
   type TextBackendOptions,
   type TextSummarizer,
   type TextSummaryResponse,
-} from "./text-backend-factory.ts";
+} from "./text-backend-contract.ts";
 
-export {
-  createModelSummarizer,
-  createTextBackend,
-  type PromptInput,
-  TEXT_BACKEND_ID,
-  type TextBackendOptions,
-  type TextSummarizer,
-  type TextSummaryRequest,
-  type TextSummaryResponse,
-} from "./text-backend-factory.ts";
-
-export type OversizedDetail =
+type OversizedDetail =
   | "prefix-over-budget"
   | "no-pass-plan"
   | "second-pass-over-budget"

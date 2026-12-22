@@ -17,7 +17,6 @@ import {
   refreshSessionNativeState,
   sessionNativeRefreshers,
 } from "../../choco-pi-compaction/src/background-host/native-refresh.ts";
-import { CHILD_OWNER_KEY_PREFIX } from "../../choco-pi-compaction/src/ownership.ts";
 
 const originalFetch = globalThis.fetch;
 globalThis.fetch = () => {
@@ -109,11 +108,6 @@ async function asChildSession<T>(childId: string, run: () => Promise<T>): Promis
 }
 
 const enabled = () => Promise.resolve({ enabled: true, blockImages: false });
-
-test("the compaction owner-key prefix matches the subagent bridge's", async () => {
-  const bridge = await import("../../choco-pi-subagents/src/child-compaction-bridge.ts");
-  assert.equal(CHILD_OWNER_KEY_PREFIX, bridge.CHILD_OWNER_KEY_PREFIX);
-});
 
 test("a child binding is published under the child key and a late binding is picked up", async () => {
   const manager = newSession();

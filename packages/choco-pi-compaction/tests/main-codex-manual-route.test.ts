@@ -17,7 +17,7 @@ import type { Backend } from "../src/background/contract.ts";
 import { laneRecordsOf } from "../src/background/lane-journal.ts";
 import { getCoordinator, registerBackendFactory } from "../src/background/registry.ts";
 import { CODEX_BACKEND_SETTING_ID } from "../src/background/settings.ts";
-import type { TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
 import registerCompaction from "../src/index.ts";
 import {
   CODEX_ELIGIBILITY_SLOT,

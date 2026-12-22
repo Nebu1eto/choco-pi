@@ -16,7 +16,8 @@ import { ANTHROPIC_BACKEND_ID } from "../src/anthropic/backend.ts";
 import { releaseSessionCaptures } from "../src/anthropic/capture.ts";
 import { laneRecordsOf } from "../src/background/lane-journal.ts";
 import { getCoordinator } from "../src/background/registry.ts";
-import { TEXT_BACKEND_ID, type TextSummarizer } from "../src/background/text-backend.ts";
+import type { TextSummarizer } from "../src/background/text-backend-contract.ts";
+import { TEXT_BACKEND_ID } from "../src/background/text-backend-factory.ts";
 import registerCompaction from "../src/index.ts";
 import { mainOwnerKey } from "../src/ownership.ts";
 import {
