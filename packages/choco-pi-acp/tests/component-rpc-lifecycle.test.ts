@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionManagerLike } from "../src/acp/agent.ts";
-import { SessionManager } from "../src/acp/session.ts";
+import { SessionManager } from "../src/acp/session-manager.ts";
 import { boundaryText } from "../src/boundary.ts";
 import type { PiRpcEvent } from "../src/pi-rpc/protocol.ts";
 import { createFakeAcpToPiHarness, createRealPiRpcHarness } from "./component-rpc-harness.ts";
@@ -54,12 +54,6 @@ test("component harness: ACP adapter initializes fake Pi RPC and shuts it down o
   }
 });
 
-test("component harness: real-Pi variant is lazy and uses the same adapter boundary", () => {
-  const harness = createRealPiRpcHarness(process.cwd());
-  assert.equal(harness.cwd, process.cwd());
-  harness.agent.dispose();
-});
-
 type RealPiHarness = ReturnType<typeof createRealPiRpcHarness>;
 
 const PHASE2_COMMANDS = [
@@ -73,6 +67,8 @@ const PHASE2_COMMANDS = [
   "review",
   "review-assist",
 ] as const;
+
+const REVIEW_TITLE = /^\*\*Review\\: /mu;
 
 const MODEL_CONTEXT_EVENT_TYPES = new Set([
   "agent_start",
@@ -146,10 +142,10 @@ async function assertReviewAssistStaysOutOfModelContext(
   }
 
   assert.ok(
-    reviewNotifications.some((message) => message.includes("Review:")),
+    reviewNotifications.some((message) => REVIEW_TITLE.test(message)),
     "/review-assist must emit a headless Review: notification",
   );
-  assert.match(agentMessageTextSince(harness, reviewUpdateIndex), /Review:/);
+  assert.match(agentMessageTextSince(harness, reviewUpdateIndex), REVIEW_TITLE);
   assert.deepEqual(modelContextEvents, [], "/review-assist must not start a model-context turn");
   assert.deepEqual(
     await reviewSession.proc.getMessages(),

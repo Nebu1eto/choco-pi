@@ -78,11 +78,11 @@ test(
           AUTH_WARNING,
           "/review-assist must not be replaced by an auth warning",
         );
-        assert.match(reviewText, /Review:/u);
+        assert.match(reviewText, /^\*\*Review\\: main…HEAD\*\*$/mu);
         assert.match(reviewText, /login\(password: string, token: string\)/u, "the diff is shown");
 
         const diffFrom = harness.client.updates.length;
-        assert.deepEqual(await prompt("/diff"), { stopReason: "end_turn" });
+        assert.deepEqual(await prompt("/diff source uncommitted"), { stopReason: "end_turn" });
         await new Promise<void>((resolve) => setImmediate(resolve));
         const diffUpdates = JSON.stringify(harness.client.updates.slice(diffFrom));
         assert.doesNotMatch(
@@ -92,7 +92,7 @@ test(
         );
         assert.match(diffUpdates, /token-store\.ts/u, "/diff lists the changed files");
 
-        const everything = JSON.stringify(harness.client.updates);
+        const everything = JSON.stringify(harness.client.updates).replaceAll("\\", "");
         assert.ok(
           !everything.includes(ENV_MARKER_COMMITTED),
           "committed .env contents never reach ACP",
