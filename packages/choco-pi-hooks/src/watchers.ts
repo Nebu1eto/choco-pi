@@ -6,6 +6,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isStaleContextError, rethrowUnlessStaleContext } from "@choco-pi/shared/lifecycle";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { HookSource } from "./types.ts";
+import { fileNames, namesFile } from "./matcher.ts";
 import type { HookDispatch } from "./supplemental-events.ts";
 
 interface HookWatchers {
@@ -27,10 +28,11 @@ const CONFIG_DIRECTORIES = [".claude", ".agents", ".pi"];
 const CONFIG_FILES = ["settings.json", "settings.local.json"];
 
 function watchedNames(sources: HookSource[]): Set<string> {
-  const names = sources.flatMap((source) =>
-    (source.hooks.FileChanged ?? []).flatMap((group) => group.matcher?.split("|") ?? []),
+  return new Set(
+    sources.flatMap((source) =>
+      (source.hooks.FileChanged ?? []).flatMap((group) => fileNames(group.matcher)),
+    ),
   );
-  return new Set(names.filter(Boolean));
 }
 
 function configSource(cwd: string, file: string): string | undefined {
@@ -227,7 +229,7 @@ function handleWatchedChange(
   const source = configSource(options.cwd, absolute);
   if (source) dispatchConfigChange(options, state, source, absolute);
   const named = state.recursive
-    ? state.names.has(path.basename(absolute))
+    ? [...state.names].some((name) => namesFile(name, absolute, options.cwd))
     : staticFiles(options.cwd, state).has(absolute);
   if (!named && !state.dynamicPaths.has(absolute)) return;
   dispatchFileChanged(options, state, absolute, eventType);

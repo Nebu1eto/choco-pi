@@ -235,23 +235,28 @@ function sourceHookRows(source: HookSource): string[] {
 export function warnBlockedReason(ctx: ExtensionContext, reason: string | undefined): void {
   if (reason && ctx.hasUI) ctx.ui.notify(reason, "warning");
 }
+export type HookWorktree =
+  | { kind: "none" }
+  | { kind: "created"; path: string }
+  | { kind: "blocked"; reason: string };
+
 export async function createHookWorktree(
   dispatch: HookDispatch,
   ctx: ExtensionContext,
   call: Pick<CustomToolCallEvent, "input" | "toolCallId">,
-): Promise<{ block: true; reason: string } | undefined> {
+): Promise<HookWorktree> {
   const { input, toolCallId } = call;
+  if (input.isolation !== "worktree") return { kind: "none" };
   const created = await dispatch("WorktreeCreate", ctx, {
     name:
       Object.prototype.toString.call(input.name) === "[object String]"
         ? String(input.name)
         : `agent-${toolCallId.slice(0, 8)}`,
   });
-  if (created.invocations.length === 0) return undefined;
+  if (created.invocations.length === 0) return { kind: "none" };
   if (created.blocked || !created.worktreePath)
-    return { block: true, reason: created.reason ?? "WorktreeCreate hook returned no path" };
-  input.__choco_hook_worktree_path = created.worktreePath;
-  return undefined;
+    return { kind: "blocked", reason: created.reason ?? "WorktreeCreate hook returned no path" };
+  return { kind: "created", path: created.worktreePath };
 }
 
 export function hookEffort(

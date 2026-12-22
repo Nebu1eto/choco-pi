@@ -16,7 +16,7 @@ import { thinkingLevelSchema } from "../workflow.ts";
 import { isWorktreeIsolationEnabled } from "../worktree.ts";
 import { delegationRenderers } from "../delegation-render.ts";
 import { textResult } from "./helpers.ts";
-import { hookWorktreePathOf } from "../hook-worktree-path.ts";
+import { takeHookWorktree } from "../hook-worktree-path.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isNonEmptyString } from "../value-guards.ts";
@@ -219,7 +219,7 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
 
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
       rt.views.fleet.setUICtx(ctx.ui);
-      const hookWorktreePath = hookWorktreePathOf(params);
+      const hookWorktreePath = takeHookWorktree(ctx, toolCallId);
       return executeAgentTool({
         pi,
         rt,

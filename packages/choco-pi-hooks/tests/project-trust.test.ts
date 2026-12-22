@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { JsonObject } from "../src/types.ts";
 import {
+  childFires,
   registerChildren,
   type SessionOptions,
   type TrustSandbox,
@@ -80,12 +81,6 @@ for (const [name, arrange] of APPROVALS)
     for (const mode of MODES)
       assert.deepEqual(await firedAtStart(sandbox, { mode }), ["project", "user"], mode);
   });
-
-test("a decision Pi made at startup for the project's own Pi resources approves its hooks", async (t) => {
-  const sandbox = await cloneWithHook(t);
-  await sandbox.writeProject(".pi/settings.json", {});
-  assert.deepEqual(await firedAtStart(sandbox, { hostTrusted: true }), ["project", "user"]);
-});
 
 const DENIALS: Array<[string, Arrange, Partial<SessionOptions>?]> = [
   ["--no-approve", argv("--no-approve")],
@@ -274,22 +269,6 @@ for (const linked of [false, true])
     assert.deepEqual([session.prompts, session.notices], [[], []]);
     await session.shutdown();
   });
-
-async function childFires(sandbox: TrustSandbox, cwd: string): Promise<string[]> {
-  await sandbox.ran();
-  const child = await trustSession({
-    cwd,
-    mode: "print",
-    sessionId: "child",
-    parentSessionId: "root",
-    hostTrusted: true,
-  });
-  await child.start();
-  await child.toolCall();
-  await child.shutdown();
-  assert.deepEqual([child.prompts, child.notices], [[], []]);
-  return sandbox.ran();
-}
 
 test("a subagent inherits the root session's decision and never decides itself", async (t) => {
   registerChildren(t, "child");

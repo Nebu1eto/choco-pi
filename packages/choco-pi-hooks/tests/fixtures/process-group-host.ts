@@ -1,0 +1,57 @@
+import { access } from "node:fs/promises";
+import { setProjectTrustState } from "../../../choco-pi-lsp/clients/project-trust.ts";
+import { safeSpawnAsync } from "../../../choco-pi-lsp/clients/safe-spawn.ts";
+import { executeHandler } from "../../src/index.ts";
+
+const [directory = "", hook = "", companion = "", ending = ""] = process.argv.slice(2);
+const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const;
+
+async function created(file: string): Promise<void> {
+  while (
+    await access(file).then(
+      () => false,
+      () => true,
+    )
+  )
+    await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+const sleeper = "(trap '' TERM HUP INT; sleep 30)";
+const recordPid = (name: string) => " & echo $! > '" + directory + "/" + name + "'";
+
+async function startHook(): Promise<void> {
+  const command =
+    hook === "held"
+      ? sleeper + recordPid("hook") + "; wait"
+      : sleeper + " </dev/null >/dev/null 2>&1" + recordPid("hook");
+  const running = executeHandler(
+    hook === "cancelled"
+      ? { type: "command", command: command + "; wait", timeout: 0.5 }
+      : { type: "command", command },
+    {
+      session_id: "parent",
+      transcript_path: "/t",
+      cwd: process.cwd(),
+      hook_event_name: "PreToolUse",
+    },
+  );
+  await created(directory + "/hook");
+  if (hook !== "held") await running;
+}
+
+async function startLanguageServer(): Promise<void> {
+  setProjectTrustState("trusted");
+  void safeSpawnAsync("/bin/sh", ["-c", sleeper + recordPid("lsp") + "; wait"], {
+    timeout: 60_000,
+  });
+  await created(directory + "/lsp");
+}
+
+if (companion === "lsp-before") await startLanguageServer();
+await startHook();
+if (companion === "lsp-after") await startLanguageServer();
+if (companion === "host")
+  for (const signal of SIGNALS) process.on(signal, () => setTimeout(() => process.exit(7), 300));
+if (ending === "exit") process.exit(0);
+if (ending !== "idle") setInterval(() => undefined, 1_000);
+process.stdout.write("ready\n");

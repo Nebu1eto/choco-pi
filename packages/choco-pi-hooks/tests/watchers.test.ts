@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { isString } from "@choco-pi/shared/runtime-values";
-import { createHookWatchers } from "../src/index.ts";
+import { createHookWatchers, HookEngine } from "../src/index.ts";
 import type { HookSource, MergedHookResult } from "../src/index.ts";
 import type { RuntimeValue } from "../src/validation.ts";
 import { createHostFixtures } from "./host-fixtures.ts";
@@ -411,6 +411,52 @@ async function touchUntil(
     await new Promise((resolve) => setTimeout(resolve, 30));
   }
 }
+
+const MATCHED_FILES = [
+  ["sub/config.json", "sub/config.json"],
+  ["./notes.txt", "notes.txt"],
+  ["a+b.json|other", "a+b.json"],
+  ["config.json", "config.json"],
+] as const;
+
+for (const platform of ["linux", "darwin", "win32"] as const)
+  for (const [matcher, file] of MATCHED_FILES)
+    test(`${platform}: a change to ${file} runs the hook matched by ${matcher}`, async (t) => {
+      const cwd = await watchFixture(t);
+      await fs.promises.mkdir(path.join(cwd, "sub"));
+      const ran: string[] = [];
+      const hooks: HookSource["hooks"] = {
+        FileChanged: [
+          { matcher, hooks: [{ type: "command", command: "matched" }] },
+          { matcher: "elsewhere/" + file, hooks: [{ type: "command", command: "unrelated" }] },
+        ],
+      };
+      const sources: HookSource[] = [{ id: "user", kind: "user", hooks }];
+      const engine = new HookEngine(sources, {
+        command: (hook) => {
+          ran.push(hook.command);
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        },
+      });
+      const { watcher } = collect(cwd, {
+        platform,
+        sources,
+        dispatch: (event, _ctx, extra) =>
+          engine.run({
+            session_id: "s",
+            transcript_path: "/t",
+            cwd,
+            hook_event_name: event,
+            ...extra,
+          }),
+      });
+      t.after(() => {
+        watcher.dispose();
+      });
+      const target = path.join(cwd, file);
+      await touchUntil(ran, "matched", () => fs.promises.writeFile(target, String(Date.now())));
+      assert.ok(!ran.includes("unrelated"));
+    });
 
 test("a watch path outside the project returned by a FileChanged hook fires", async (t) => {
   const cwd = await watchFixture(t);

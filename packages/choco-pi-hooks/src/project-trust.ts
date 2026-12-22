@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import {
   type ExtensionUIContext,
   getAgentDir,
-  hasTrustRequiringProjectResources,
+  getPackageDir,
+  parseArgs,
   ProjectTrustStore,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -16,12 +17,10 @@ import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import type { RootSession } from "./session-identity.ts";
 
 const TRUST_SLOT = Symbol.for("choco-pi-hooks:project-trust");
-const FRESH_HOST_DECISIONS = new Set(["new", "resume", "fork"]);
 const runFile = promisify(execFile);
 
 interface TrustMemory {
   readonly choices: Map<string, boolean>;
-  readonly hostDecisions: Map<string, boolean>;
 }
 
 export interface HookTrust {
@@ -32,21 +31,18 @@ export interface HookTrust {
 export interface TrustRequest {
   cwd: string;
   hostTrusted: boolean;
-  startReason: string | undefined;
 }
 
-const hasTrustMaps = compile(
-  obj({ choices: unknown(), hostDecisions: unknown() }, { open: true }),
-).check;
+const hasChoices = compile(obj({ choices: unknown() }, { open: true })).check;
 
 function isTrustMemory(value: RuntimeValue): value is TrustMemory {
-  return hasTrustMaps(value) && value.choices instanceof Map && value.hostDecisions instanceof Map;
+  return hasChoices(value) && value.choices instanceof Map;
 }
 
 function trustMemory(): TrustMemory {
   const existing = readGlobalSlot(TRUST_SLOT);
   if (isTrustMemory(existing)) return existing;
-  const created: TrustMemory = { choices: new Map(), hostDecisions: new Map() };
+  const created: TrustMemory = { choices: new Map() };
   writeGlobalSlot(TRUST_SLOT, created);
   return created;
 }
@@ -67,11 +63,22 @@ function untrusted(reason: string): HookTrust {
   return { state: "untrusted", reason };
 }
 
+function withoutAgentDir(args: string[]): string[] {
+  const index = args.indexOf("--agent-dir");
+  const end = args.indexOf("--");
+  if (index === -1 || (end !== -1 && end < index)) return args;
+  return [...args.slice(0, index), ...withoutAgentDir(args.slice(index + 2))];
+}
+
 function approvalFlag(): boolean | undefined {
-  const flag = process.argv
-    .slice(2)
-    .findLast((argument) => ["--approve", "-a", "--no-approve", "-na"].includes(argument));
-  return flag === undefined ? undefined : flag === "--approve" || flag === "-a";
+  return parseArgs(withoutAgentDir(process.argv.slice(2))).projectTrustOverride;
+}
+
+async function startedByPi(): Promise<boolean> {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  const [host, script] = await Promise.all([getPackageDir(), entry].map(canonicalPath));
+  return host !== undefined && script !== undefined && isInside(path.join(host, "dist"), script);
 }
 
 export function startedWithoutApproval(): boolean {
@@ -96,30 +103,20 @@ function defaultTrust(cwd: string): HookTrust | undefined {
   return undefined;
 }
 
-function recordHostDecision(key: string, request: TrustRequest, memory: TrustMemory): void {
-  const { startReason } = request;
-  const firstSession = memory.hostDecisions.size === 0 && startReason !== "reload";
-  if (!request.hostTrusted) memory.hostDecisions.set(key, false);
-  else if (startReason !== undefined && (firstSession || FRESH_HOST_DECISIONS.has(startReason)))
-    memory.hostDecisions.set(key, hasTrustRequiringProjectResources(request.cwd));
-}
-
 export async function resolveHookTrust(request: TrustRequest): Promise<HookTrust> {
   const { cwd } = request;
-  const key = await canonicalPath(cwd);
-  const memory = trustMemory();
+  const [key, genuineFlag] = await Promise.all([canonicalPath(cwd), startedByPi()]);
   const flag = approvalFlag();
-  const choice = memory.choices.get(key);
-  recordHostDecision(key, request, memory);
+  const choice = trustMemory().choices.get(key);
   if (flag === false) return untrusted("started with --no-approve");
   if (choice !== undefined)
     return choice ? trusted("approved in this process") : untrusted("declined in this process");
   if (!request.hostTrusted) return untrusted("Pi does not trust this project");
-  if (flag === true) return trusted("started with --approve");
-  const saved = savedTrust(cwd);
-  if (saved) return saved;
-  if (memory.hostDecisions.get(key) === true) return trusted("approved when Pi started");
-  return defaultTrust(cwd) ?? { state: "undecided", reason: "no trust decision" };
+  if (flag === true && genuineFlag) return trusted("started with --approve");
+  return (
+    savedTrust(cwd) ??
+    defaultTrust(cwd) ?? { state: "undecided", reason: "no decision about this project's hooks" }
+  );
 }
 
 export async function rememberSessionTrust(cwd: string, allow: boolean): Promise<void> {
@@ -160,18 +157,55 @@ async function gitWorktrees(directory: string): Promise<string[]> {
   }
 }
 
-async function belongsToProject(root: RootSession, cwd: string): Promise<boolean> {
-  const candidate = await canonicalPath(cwd);
-  const project = await canonicalPath(root.projectDir);
-  const provided = await Promise.all([...root.worktrees].map(canonicalPath));
-  if ([project, ...provided].some((directory) => isInside(directory, candidate))) return true;
-  const worktrees = await gitWorktrees(root.projectDir);
-  const checkout = worktrees
-    .filter((worktree) => isInside(worktree, project))
+function innermost(directories: string[], candidate: string): string | undefined {
+  return directories
+    .filter((directory) => isInside(directory, candidate))
     .sort((left, right) => right.length - left.length)[0];
-  if (checkout === undefined) return false;
-  const subdirectory = path.relative(checkout, project);
-  return worktrees.some((worktree) => isInside(path.join(worktree, subdirectory), candidate));
+}
+
+async function projectLocations(
+  root: RootSession,
+  project: string,
+  candidate: string,
+): Promise<string[]> {
+  const [provided, worktrees] = await Promise.all([
+    Promise.all([...root.worktrees].map(canonicalPath)),
+    gitWorktrees(root.projectDir),
+  ]);
+  const checkout = innermost(worktrees, project);
+  const worktree = innermost(worktrees, candidate);
+  const originals = provided
+    .filter((directory) => isInside(directory, candidate))
+    .flatMap((directory) =>
+      [project, checkout ?? project].map((base) =>
+        path.join(base, path.relative(directory, candidate)),
+      ),
+    );
+  if (checkout !== undefined && worktree !== undefined) {
+    const original = path.join(checkout, path.relative(worktree, candidate));
+    if (isInside(project, original)) originals.push(original);
+  }
+  if (!originals.length && !isInside(project, candidate)) return [];
+  return [candidate, ...(await Promise.all(originals.map(canonicalPath)))];
+}
+
+function refusedBelow(project: string, directory: string): boolean {
+  const { choices } = trustMemory();
+  try {
+    const saved = new ProjectTrustStore(getAgentDir()).getEntry(directory);
+    let current = directory;
+    while (!isInside(current, project)) {
+      const choice = choices.get(current);
+      if (choice !== undefined) return !choice;
+      if (saved && path.relative(saved.path, current) === "") return !saved.decision;
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 export async function resolveSubagentTrust(
@@ -180,7 +214,16 @@ export async function resolveSubagentTrust(
 ): Promise<HookTrust> {
   if (root?.projectTrust !== "trusted")
     return untrusted("the main session does not trust this project");
-  if (await belongsToProject(root, cwd)) return trusted("inherited from the main session");
+  const [project, candidate] = await Promise.all([
+    canonicalPath(root.projectDir),
+    canonicalPath(cwd),
+  ]);
+  const locations = await projectLocations(root, project, candidate);
+  if (root.projectTrust !== "trusted")
+    return untrusted("the main session does not trust this project");
+  if ([candidate, ...locations].some((directory) => refusedBelow(project, directory)))
+    return untrusted("this folder was declined");
+  if (locations.length) return trusted("inherited from the main session");
   const own = savedTrust(cwd) ?? defaultTrust(cwd);
   return own ?? untrusted("outside the main session's project");
 }

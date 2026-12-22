@@ -908,6 +908,7 @@ function mergeInvocation(
     applyPlainTextWorktree(progress, item, event);
     return;
   }
+  if (event === "WorktreeCreate" && item.exitCode !== 0) return;
   applySpecificOutput(progress, specific, event);
 }
 

@@ -31,7 +31,7 @@ import {
 } from "./invocation-config.ts";
 import { SUBAGENT_DEPTH_CEILING } from "./limits.ts";
 import { handleBase } from "./mention.ts";
-import { hookWorktreePathOf } from "./hook-worktree-path.ts";
+import { takeHookWorktree } from "./hook-worktree-path.ts";
 import { resolveModel } from "./model-resolver.ts";
 import { nonEmptyText } from "./non-empty-text.ts";
 import { promiseFrom } from "./promise-from.ts";
@@ -1003,9 +1003,9 @@ function nestedAgentTool(scope: NestedToolScope, initialRegistry: AgentRegistry)
       "Only use agent types allowed by this parent agent; nesting is depth-limited. Allowed types:\n" +
       scope.describeAllowedRoles(initialRegistry),
     parameters: nestedAgentParameters(scope, initialRegistry, nameDescription),
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+    execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+      const hookWorktreePath = takeHookWorktree(ctx, toolCallId);
       if (params.resume) return resumeNestedAgent(scope, params, params.resume, signal, ctx);
-      const hookWorktreePath = hookWorktreePathOf(params);
       return spawnNestedAgent(scope, params, { signal, ctx, hookWorktreePath });
     },
   });

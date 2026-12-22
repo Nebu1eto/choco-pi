@@ -5,12 +5,19 @@ import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 
 const PROCESS_GROUPS_KEY = Symbol.for("choco-pi-hooks:process-groups");
 const KILL_DELAY_MS = 2_000;
+const EMPTY_CHECK_MS = 250;
+const ENDING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export const DETACHED = process.platform !== "win32";
 
 interface ProcessGroups {
   track(child: ChildProcess): void;
   terminate(child: ChildProcess): void;
+}
+
+interface Group {
+  killTimer?: ReturnType<typeof setTimeout>;
+  emptyTimer?: ReturnType<typeof setTimeout>;
 }
 
 function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
@@ -36,56 +43,67 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 }
 
 function createProcessGroups(): ProcessGroups {
-  const live = new Map<number, ReturnType<typeof setTimeout> | undefined>();
+  const live = new Map<number, Group>();
 
   const killAll = () => {
     for (const pid of live.keys()) killGroup(pid, "SIGKILL");
   };
-  const armInterrupt = () => {
-    process.off("SIGINT", onInterrupt);
-    if (live.size) process.prependListener("SIGINT", onInterrupt);
-  };
-  const onInterrupt = () => {
-    process.off("SIGINT", onInterrupt);
-    killAll();
-    if (process.listenerCount("SIGINT") === 0) {
-      process.kill(process.pid, "SIGINT");
-      return;
-    }
-    setImmediate(armInterrupt);
-  };
+
+  const endingListeners = ENDING_SIGNALS.map((name) => {
+    const disarm = () => process.off(name, onSignal);
+    const arm = () => {
+      disarm();
+      if (live.size) process.prependListener(name, onSignal);
+    };
+    const onSignal = () => {
+      disarm();
+      killAll();
+      if (process.listenerCount(name) === 0) process.kill(process.pid, DETACHED ? name : "SIGTERM");
+      else setImmediate(arm);
+    };
+    return { arm, disarm };
+  });
+
   const forget = (pid: number) => {
-    clearTimeout(live.get(pid));
-    if (!live.delete(pid) || live.size) return;
+    const group = live.get(pid);
+    if (!group) return;
+    clearTimeout(group.killTimer);
+    clearTimeout(group.emptyTimer);
+    live.delete(pid);
+    if (live.size) return;
     process.off("exit", killAll);
-    process.off("SIGINT", onInterrupt);
+    for (const { disarm } of endingListeners) disarm();
   };
-  const terminatePid = (pid: number) => {
-    if (!live.has(pid) || live.get(pid)) return;
-    killGroup(pid, "SIGTERM");
-    live.set(
-      pid,
-      setTimeout(() => {
-        killGroup(pid, "SIGKILL");
-        forget(pid);
-      }, KILL_DELAY_MS).unref(),
-    );
+  const forgetOnceEmpty = (pid: number, group: Group) => {
+    if (!DETACHED || !signalGroup(pid, 0)) forget(pid);
+    else group.emptyTimer = setTimeout(forgetOnceEmpty, EMPTY_CHECK_MS, pid, group).unref();
   };
 
   return {
     track(child) {
       const pid = child.pid;
       if (pid === undefined) return;
+      forget(pid);
+      const group: Group = {};
       if (!live.size) process.on("exit", killAll);
-      live.set(pid, undefined);
-      armInterrupt();
+      live.set(pid, group);
+      for (const { arm } of endingListeners) arm();
+      child.once("exit", () => {
+        if (live.get(pid) === group) forgetOnceEmpty(pid, group);
+      });
       child.once("close", () => {
-        const terminating = live.get(pid) !== undefined;
-        if (!terminating || !DETACHED || !signalGroup(pid, 0)) forget(pid);
+        if (live.get(pid) === group && !group.killTimer) forget(pid);
       });
     },
     terminate(child) {
-      if (child.pid !== undefined) terminatePid(child.pid);
+      const pid = child.pid;
+      const group = pid === undefined ? undefined : live.get(pid);
+      if (pid === undefined || !group || group.killTimer) return;
+      killGroup(pid, "SIGTERM");
+      group.killTimer = setTimeout(() => {
+        killGroup(pid, "SIGKILL");
+        forget(pid);
+      }, KILL_DELAY_MS).unref();
     },
   };
 }
@@ -110,7 +128,8 @@ function processGroups(): ProcessGroups {
 
 /**
  * Ties a child spawned with `detached: DETACHED` to `signal`: an abort terminates its whole process group and
- * calls `onAbort`, and the group never outlives this process.
+ * calls `onAbort`, and this process does not end before a running or aborted group is killed. A group whose child
+ * closed its streams without an abort is left alone.
  */
 export function superviseProcessGroup(
   child: ChildProcess,

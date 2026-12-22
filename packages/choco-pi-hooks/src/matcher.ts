@@ -1,3 +1,5 @@
+import path from "node:path";
+import { PROJECT_DIR_FIELD } from "./executor.ts";
 import type { HookEventName, JsonObject } from "./types.ts";
 import { scalarText } from "./validation.ts";
 
@@ -38,8 +40,26 @@ const source = inputField("source");
 const agentType = inputField("agent_type");
 const mcpServerName = inputField("mcp_server_name");
 
+function baseName(file: string): string {
+  return file.replaceAll("\\", "/").split("/").at(-1) ?? "";
+}
+
 function changedFileName(input: JsonObject): string {
-  return scalarText(input.file_path).replaceAll("\\", "/").split("/").at(-1) ?? "";
+  return baseName(scalarText(input.file_path));
+}
+
+export function fileNames(matcher: string | undefined): string[] {
+  return matcher?.split("|").filter(Boolean) ?? [];
+}
+
+export function namesFile(name: string, file: string, projectDir: string): boolean {
+  return name === baseName(file) || path.resolve(projectDir, name) === path.resolve(file);
+}
+
+function namesChangedFile(matcher: string, input: JsonObject): boolean {
+  const projectDir = scalarText(input[PROJECT_DIR_FIELD]) || scalarText(input.cwd);
+  const file = scalarText(input.file_path);
+  return fileNames(matcher).some((name) => namesFile(name, file, projectDir));
 }
 
 function targetModel(input: JsonObject): string {
@@ -83,6 +103,7 @@ export function matches(
 ): boolean {
   if (NO_MATCHER.has(event)) return true;
   if (matcher === undefined || matcher === "" || matcher === "*") return true;
+  if (event === "FileChanged" && namesChangedFile(matcher, input)) return true;
   const value = matcherValue(event, input);
   const exactChars = NARROW_EXACT.has(event) ? /^[A-Za-z0-9_|]+$/ : /^[A-Za-z0-9_\- ,|]+$/;
   if (exactChars.test(matcher)) {

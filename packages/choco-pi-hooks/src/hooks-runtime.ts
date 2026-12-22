@@ -3,6 +3,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type {
   AgentEndEvent,
   BeforeAgentStartEvent,
+  CustomToolCallEvent,
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
@@ -12,6 +13,7 @@ import type {
   SessionShutdownEvent,
   SessionStartEvent,
   ToolCallEvent,
+  ToolExecutionEndEvent,
   ToolResultEvent,
   SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -66,6 +68,7 @@ import { type HookDispatch, registerSupplementalEvents } from "./supplemental-ev
 import { createHookWatchers, type HookWatchers } from "./watchers.ts";
 import { applyHookEnvironment, hookEnvironmentFile, removeHookEnvironment } from "./environment.ts";
 import { registerClaudeTaskTools } from "./tasks.ts";
+import { offerWorktree, withdrawSessionWorktrees, withdrawWorktree } from "./worktree-handover.ts";
 import { isStringValue } from "./validation.ts";
 import { toJsonObject } from "./json-boundary.ts";
 import {
@@ -121,7 +124,7 @@ type AssistantMessage = Extract<AgentEndEvent["messages"][number], { role: "assi
 type PromptExpansion = { handled: true } | { handled: false; context: string };
 
 type RefreshRequest = TrustRequest &
-  Pick<ExtensionContext, "mode" | "hasUI" | "ui"> & { isCurrent: () => boolean };
+  Pick<ExtensionContext, "hasUI" | "ui"> & { asks: boolean; isCurrent: () => boolean };
 
 interface StopCycle {
   generation: number;
@@ -199,6 +202,7 @@ export class HooksRuntime {
   private hookRefresh: Promise<void> = Promise.resolve();
   private lastTrustNotice: string | undefined;
   private readonly worktrees = new Set<string>();
+  private readonly ownedWorktrees = new Set<string>();
   private sessionId: string = crypto.randomUUID();
   private identity: SubagentIdentity | undefined;
   private unregisterRoot: (() => void) | undefined;
@@ -279,6 +283,9 @@ export class HooksRuntime {
     pi.on("input", (event, ctx) => this.onInput(event, ctx));
     pi.on("tool_call", (event: ToolCallEvent, ctx) => this.onToolCall(event, ctx));
     pi.on("tool_result", (event: ToolResultEvent, ctx) => this.onToolResult(event, ctx));
+    pi.on("tool_execution_end", (event) => {
+      this.onToolExecutionEnd(event);
+    });
     pi.on("session_before_compact", (event, ctx) => this.onSessionBeforeCompact(event, ctx));
     pi.on("session_compact", (event, ctx) => this.onSessionCompact(event, ctx));
     pi.on("before_agent_start", (event, ctx) => this.onBeforeAgentStart(event, ctx));
@@ -299,9 +306,8 @@ export class HooksRuntime {
 
   private dropRevokedProjectHooks(cwd: string): void {
     if (this.projectTrust.state !== "trusted") return;
-    const revoked = this.identity
-      ? rootSession(this.identity.rootSessionId)?.projectTrust === "untrusted"
-      : trustRevoked(this.trustKey);
+    const root = this.identity && rootSession(this.identity.rootSessionId);
+    const revoked = trustRevoked(this.trustKey) || root?.projectTrust === "untrusted";
     if (!revoked) return;
     this.projectTrust = { state: "untrusted", reason: "declined in this process" };
     this.applyHookSources(cwd);
@@ -320,11 +326,10 @@ export class HooksRuntime {
     const { cwd, mode, hasUI, ui } = ctx;
     const request: RefreshRequest = {
       cwd,
-      mode,
       hasUI,
       ui,
       hostTrusted: ctx.isProjectTrusted(),
-      startReason,
+      asks: mode === "tui" && startReason !== undefined,
       isCurrent: () => generation === this.lifecycleGeneration,
     };
     const refresh = this.hookRefresh.then(() => this.runHookRefresh(request));
@@ -333,15 +338,14 @@ export class HooksRuntime {
   }
 
   private async runHookRefresh(request: RefreshRequest): Promise<void> {
-    const { cwd, mode, hasUI, ui, startReason, isCurrent } = request;
+    const { cwd, hasUI, ui, asks, isCurrent } = request;
     if (!isCurrent()) return;
     const { disabled, projectFiles } = loadHookSources({ cwd, projectTrusted: false });
     const files = disabled ? [] : await foreignHookFiles(cwd, projectFiles);
     const trustKey = await canonicalPath(cwd);
     let trust = await this.resolveTrust(request);
     if (!isCurrent()) return;
-    const asks = trust.state === "undecided" && files.length > 0;
-    if (asks && mode === "tui" && startReason !== undefined) {
+    if (asks && trust.state === "undecided" && files.length > 0) {
       const answer = await this.askForTrust(ui, cwd, files, isCurrent);
       if (!answer) return;
       trust = answer;
@@ -448,10 +452,13 @@ export class HooksRuntime {
 
   private async changeProjectTrust(ctx: ExtensionCommandContext, allow: boolean): Promise<void> {
     const { cwd, ui } = ctx;
+    const generation = this.lifecycleGeneration;
     const failure = saveProjectTrust(cwd, allow);
     await rememberSessionTrust(cwd, allow);
+    if (generation !== this.lifecycleGeneration) return;
     this.lastTrustNotice = skippedHooksNotice(this.projectHookFiles, "declined in this process");
     await this.refreshHooks(ctx);
+    if (generation !== this.lifecycleGeneration) return;
     if (failure) {
       ui.notify(`Could not save the trust decision: ${failure}`, "warning");
       return;
@@ -502,6 +509,7 @@ export class HooksRuntime {
 
   private async onWorktreeRemove(payload: RuntimeValue): Promise<void> {
     if (!isWorktreeRemovalRequest(payload)) return;
+    this.forgetWorktree(payload.path);
     const ctx = this.supplemental.getContext();
     if (!ctx) return;
     payload.claim();
@@ -524,6 +532,7 @@ export class HooksRuntime {
     if (this.externalProducersDisposed) return;
     this.externalProducersDisposed = true;
     this.lifecycleGeneration += 1;
+    this.forgetOwnedWorktrees();
     const unregister = this.unregisterResourceCleanup;
     this.unregisterResourceCleanup = undefined;
     unregister?.();
@@ -616,6 +625,7 @@ export class HooksRuntime {
     const generation = this.lifecycleGeneration;
     this.watchers?.dispose();
     this.watchers = undefined;
+    this.forgetOwnedWorktrees();
     this.sessionId = ctx.sessionManager.getSessionId() || this.sessionId;
     this.envFile = hookEnvironmentFile(this.sessionId);
     this.transcriptPath = ctx.sessionManager.getSessionFile() ?? "";
@@ -775,11 +785,32 @@ export class HooksRuntime {
     this.stopHookBlocks = 0;
     this.toolStarts.set(event.toolCallId, Date.now());
     await this.ensureCwd(ctx);
-    if (event.toolName === "Agent" && event.input.isolation === "worktree") {
-      const blocked = await createHookWorktree(this.dispatch, ctx, event);
-      if (blocked) return blocked;
-      this.adoptHookWorktree(event.input.__choco_hook_worktree_path);
-    }
+    if (event.toolName === "Agent") return this.onAgentCall(event, ctx);
+    return this.runPreToolUse(event, ctx);
+  }
+
+  private async onAgentCall(event: CustomToolCallEvent, ctx: ExtensionContext) {
+    const generation = this.lifecycleGeneration;
+    const worktree = await createHookWorktree(this.dispatch, ctx, event);
+    if (worktree.kind === "blocked") return { block: true, reason: worktree.reason };
+    const ended = { block: true, reason: "The session ended before the agent started" };
+    if (generation !== this.lifecycleGeneration) return ended;
+    const outcome = await this.runPreToolUse(event, ctx);
+    if (outcome || worktree.kind === "none") return outcome;
+    const directory = await canonicalPath(worktree.path);
+    if (generation !== this.lifecycleGeneration) return ended;
+    this.ownedWorktrees.add(directory);
+    this.trustedWorktrees().add(directory);
+    offerWorktree(this.sessionId, event.toolCallId, directory);
+    return undefined;
+  }
+
+  private onToolExecutionEnd(event: ToolExecutionEndEvent): void {
+    const unused = withdrawWorktree(this.sessionId, event.toolCallId);
+    if (unused !== undefined) this.forgetWorktree(unused);
+  }
+
+  private async runPreToolUse(event: ToolCallEvent, ctx: ExtensionContext) {
     const result = await this.dispatch("PreToolUse", ctx, {
       tool_name: claudeToolName(event.toolName),
       tool_input: toJsonObject(event.input),
@@ -802,10 +833,19 @@ export class HooksRuntime {
     };
   }
 
-  private adoptHookWorktree(worktree: RuntimeValue): void {
-    if (!isStringValue(worktree)) return;
-    const root = this.identity ? rootSession(this.identity.rootSessionId) : undefined;
-    (root?.worktrees ?? this.worktrees).add(worktree);
+  private trustedWorktrees(): Set<string> {
+    const root = this.identity && rootSession(this.identity.rootSessionId);
+    return root?.worktrees ?? this.worktrees;
+  }
+
+  private forgetWorktree(directory: string): void {
+    this.ownedWorktrees.delete(directory);
+    this.trustedWorktrees().delete(directory);
+  }
+
+  private forgetOwnedWorktrees(): void {
+    withdrawSessionWorktrees(this.sessionId);
+    for (const directory of this.ownedWorktrees) this.forgetWorktree(directory);
   }
 
   private async onToolResult(event: ToolResultEvent, ctx: ExtensionContext) {

@@ -13,17 +13,21 @@ The engine exports all 33 documented hook event names and supports command, HTTP
 
 Settings files under `<project>/.claude`, `.agents` and `.pi` can run commands, so they count only after the project is trusted. Until then their hooks, `allowedHttpHookUrls`, `httpHookAllowedEnvVars` and `disableAllHooks` are all ignored, in every mode. User and managed hooks always run.
 
-A project is trusted when Pi was started with `--approve`, Pi's trust store has a saved decision for the folder or a parent, Pi asked about the project's own resources at startup and you agreed, or `defaultProjectTrust` is `"always"` in the agent `settings.json`. `--no-approve`, a saved refusal, `"never"` and an unreadable trust store keep project hooks off.
+A project is trusted when the Pi command was started with `--approve`, Pi's trust store has a saved decision for the folder or a parent, you allowed its hooks in this process, or `defaultProjectTrust` is `"always"` in the agent `settings.json`. `--no-approve`, a saved refusal, `"never"` and an unreadable trust store keep project hooks off. Pi reporting the project as trusted is not enough, because sessions created through Pi's SDK report that by default.
 
-Without a decision, the terminal UI asks once at session start. Other modes skip the project files and name them in one notice. `/hooks` shows the current state; `/hooks trust` and `/hooks untrust` save a decision in Pi's trust store, which also covers the project's other Pi resources, and apply it to hooks at once. A session started with `--no-approve` keeps project hooks off until it is restarted.
+Without a decision, the terminal UI asks once at session start. It also asks after "Trust (this session only)" in Pi's own prompt, because Pi does not save that answer. Other modes skip the project files and name them in one notice. `/hooks` shows the current state; `/hooks trust` and `/hooks untrust` save a decision in Pi's trust store, which also covers the project's other Pi resources, and apply it to hooks at once. A session started with `--no-approve` keeps project hooks off until it is restarted.
 
-A subagent follows the main session's decision inside the project and its Git worktrees. It never asks.
+A subagent follows the main session's decision inside the project, its Git worktrees and the worktrees made by its `WorktreeCreate` hooks. A more specific refusal wins: a folder you declined stays off, and so does its copy in a worktree. A subagent never asks.
 
 ## Cancellation and file watching
 
 Esc cancels the hooks of the running turn. A cancelled or timed-out command hook has its whole process group stopped with `SIGTERM`, then `SIGKILL` after two seconds. A tool call whose `PreToolUse` hooks were cancelled does not run. Tool-result hooks for an already interrupted call still run, for at most five seconds.
 
+When Pi ends, hooks that are still running or were just stopped are killed at once with everything in their process group. A process that a normally finished hook left in the background, with its output redirected, is left alone and can outlive Pi.
+
 On macOS and Windows the project is watched recursively. On Linux only the project folder itself, its settings folders and their `skills` trees, and the folders of paths returned in `watchPaths` are watched, so a `FileChanged` matcher there names files relative to the project folder.
+
+A `FileChanged` matcher names files separated by `|`. A name with a folder, such as `sub/config.json`, is relative to the project folder on every platform. A bare name matches that file in the project folder, and on macOS and Windows also in its subfolders.
 
 ## Pi integration
 
