@@ -1,6 +1,6 @@
 import { hasRuntimeType } from "./parsing.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { chmodSync, lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { chmod, lstat, readFile } from "node:fs/promises";
 
 import { extractUpstreamCommandTokens, parseCommandInfo } from "./argv-descriptor.ts";
 import {
@@ -28,7 +28,7 @@ import {
 } from "./managed-session-storage.ts";
 import { parseUserBatchStdin } from "./orchestration/batch-stdin.ts";
 import { getAgentBrowserProcessEnvironment } from "./process-environment.ts";
-import { writeSecureTempFile } from "./temp.ts";
+import { getSecureTempSessionId, writeSecureTempFile } from "./temp.ts";
 
 export {
   createManagedSessionRestoreKey,
@@ -49,8 +49,7 @@ const MANAGED_SESSION_RESTORE_SPAWN_PINNED_ENVS = new Set([
   AGENT_BROWSER_RESTORE_ENV,
   "AGENT_BROWSER_NAMESPACE",
 ]);
-let managedSessionRestoreEmptyConfigPath: string | undefined;
-let managedSessionRestoreEmptyConfigPromise: Promise<string> | undefined;
+const managedSessionRestoreEmptyConfigs = new Map<string | undefined, Promise<string>>();
 
 function isDisabledEnvFlag(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -449,37 +448,37 @@ export function canonicalizeOwnedManagedSessionCloseArgs(
   return ["--json", "--namespace", namespace, "--session", sessionName, "close"];
 }
 
-export function cleanupManagedSessionRestoreConfig(): void {
-  if (managedSessionRestoreEmptyConfigPath) {
-    try {
-      unlinkSync(managedSessionRestoreEmptyConfigPath);
-    } catch {}
-  }
-  managedSessionRestoreEmptyConfigPath = undefined;
-  managedSessionRestoreEmptyConfigPromise = undefined;
+export function forgetManagedSessionRestoreConfig(sessionId: string | undefined): void {
+  managedSessionRestoreEmptyConfigs.delete(sessionId);
+}
+
+async function writeManagedSessionRestoreEmptyConfig(platform: NodeJS.Platform): Promise<string> {
+  const path = await writeSecureTempFile({
+    content: MANAGED_SESSION_RESTORE_EMPTY_CONFIG_CONTENT,
+    prefix: MANAGED_SESSION_RESTORE_EMPTY_CONFIG_NAME.replace(/\.json$/, ""),
+    suffix: ".json",
+  });
+  if (platform !== "win32") await chmod(path, 0o400);
+  return path;
 }
 
 async function ensureManagedSessionRestoreEmptyConfig(
   platform: NodeJS.Platform,
 ): Promise<string | undefined> {
+  const sessionId = getSecureTempSessionId();
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const config =
+      managedSessionRestoreEmptyConfigs.get(sessionId) ??
+      writeManagedSessionRestoreEmptyConfig(platform);
+    managedSessionRestoreEmptyConfigs.set(sessionId, config);
     try {
-      managedSessionRestoreEmptyConfigPromise ??= writeSecureTempFile({
-        content: MANAGED_SESSION_RESTORE_EMPTY_CONFIG_CONTENT,
-        prefix: MANAGED_SESSION_RESTORE_EMPTY_CONFIG_NAME.replace(/\.json$/, ""),
-        suffix: ".json",
-      }).then((path) => {
-        if (platform !== "win32") chmodSync(path, 0o400);
-        managedSessionRestoreEmptyConfigPath = path;
-        return path;
-      });
-      const path = await managedSessionRestoreEmptyConfigPromise;
-      let entry = lstatSync(path);
+      const path = await config;
+      let entry = await lstat(path);
       if (entry.isSymbolicLink() || !entry.isFile())
         throw new Error("Managed restore config is not a regular file.");
       if (platform !== "win32" && (entry.mode & 0o777) !== 0o400) {
-        chmodSync(path, 0o400);
-        entry = lstatSync(path);
+        await chmod(path, 0o400);
+        entry = await lstat(path);
       }
       if (
         entry.isSymbolicLink() ||
@@ -487,11 +486,12 @@ async function ensureManagedSessionRestoreEmptyConfig(
         (platform !== "win32" && (entry.mode & 0o777) !== 0o400)
       )
         throw new Error("Managed restore config permissions are unsafe.");
-      if (readFileSync(path, "utf8") !== MANAGED_SESSION_RESTORE_EMPTY_CONFIG_CONTENT)
+      if ((await readFile(path, "utf8")) !== MANAGED_SESSION_RESTORE_EMPTY_CONFIG_CONTENT)
         throw new Error("Managed restore config content changed.");
       return path;
     } catch {
-      cleanupManagedSessionRestoreConfig();
+      if (managedSessionRestoreEmptyConfigs.get(sessionId) === config)
+        managedSessionRestoreEmptyConfigs.delete(sessionId);
     }
   }
   return undefined;

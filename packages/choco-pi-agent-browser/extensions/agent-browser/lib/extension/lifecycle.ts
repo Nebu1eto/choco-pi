@@ -14,7 +14,7 @@ import {
   looksLikeDirectAgentBrowserBash,
 } from "../bash-guard.ts";
 import { loadAgentBrowserConfig } from "../config.ts";
-import { cleanupManagedSessionRestoreConfig } from "../managed-session-restore.ts";
+import { forgetManagedSessionRestoreConfig } from "../managed-session-restore.ts";
 import type { AllowedDomainsPolicy } from "../navigation-policy.ts";
 import type { TraceOwner } from "../orchestration/browser-run/index.ts";
 import { getActiveElectronRecords } from "../orchestration/browser-run/session-state.ts";
@@ -39,7 +39,7 @@ import {
   type ActiveRecordingReservation,
 } from "../recording-reservations.ts";
 import type { NetworkRouteRecord } from "../results/contracts.ts";
-import { cleanupSecureTempArtifacts } from "../temp.ts";
+import { cleanupSecureTempArtifacts, runWithSecureTempSession } from "../temp.ts";
 import { runBranchRestoreForGeneration } from "./branch-restore.ts";
 import { isBashToolCallEvent, shouldIncludeProjectConfig } from "./compatibility.ts";
 import {
@@ -237,6 +237,7 @@ function resetSessionScopedState(state: ExtensionRuntimeState): void {
 async function handleSessionShutdown(
   pi: ExtensionAPI,
   state: ExtensionRuntimeState,
+  sessionId: string,
   ctxCwd: string | undefined,
   quitting: boolean,
 ): Promise<void> {
@@ -261,8 +262,8 @@ async function handleSessionShutdown(
     persistRecordingReservations(pi, state);
     resetSessionScopedState(state);
   }
-  cleanupManagedSessionRestoreConfig();
-  await cleanupSecureTempArtifacts({ preservePaths: preservedElectronProfileDirs });
+  forgetManagedSessionRestoreConfig(sessionId);
+  await cleanupSecureTempArtifacts(sessionId, { preservePaths: preservedElectronProfileDirs });
 }
 
 async function buildProjectConfigGuidance(ctx: ExtensionContext): Promise<string> {
@@ -325,11 +326,22 @@ export function registerExtensionLifecycleHandlers(
   pi: ExtensionAPI,
   state: ExtensionRuntimeState,
 ): void {
-  pi.on("session_start", (_event, ctx) => handleSessionStart(state, ctx));
-  pi.on("session_tree", (_event, ctx) => handleSessionTree(state, ctx));
-  pi.on("session_shutdown", (event, ctx) =>
-    handleSessionShutdown(pi, state, ctx?.cwd, event?.reason === "quit"),
+  pi.on("session_start", (_event, ctx) =>
+    runWithSecureTempSession(ctx.sessionManager.getSessionId(), () =>
+      handleSessionStart(state, ctx),
+    ),
   );
+  pi.on("session_tree", (_event, ctx) =>
+    runWithSecureTempSession(ctx.sessionManager.getSessionId(), () =>
+      handleSessionTree(state, ctx),
+    ),
+  );
+  pi.on("session_shutdown", (event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    return runWithSecureTempSession(sessionId, () =>
+      handleSessionShutdown(pi, state, sessionId, ctx.cwd, event.reason === "quit"),
+    );
+  });
   pi.on("before_agent_start", handleBeforeAgentStart);
   pi.on("tool_call", handleToolCall);
   pi.on("tool_result", (event) => buildAgentBrowserToolResultPatch(event));

@@ -17,6 +17,7 @@ import {
   registerWebSearchToolIfAvailable,
 } from "./extension/state.ts";
 import { executeAgentBrowserTool } from "./extension/tool-execution.ts";
+import { runWithSecureTempSession } from "./temp.ts";
 
 export {
   getRequestedAgentBrowserCapabilities,
@@ -86,14 +87,16 @@ export default async function agentBrowserExtension(pi: ExtensionAPI): Promise<v
       return component;
     },
     execute(toolCallId, params, signal, onUpdate, ctx): Promise<AgentBrowserToolResult> {
-      return executeAgentBrowserTool(
-        state,
-        agentBrowserTool.execute.bind(agentBrowserTool),
-        toolCallId,
-        params,
-        signal,
-        onUpdate,
-        ctx,
+      return runWithSecureTempSession(ctx.sessionManager.getSessionId(), () =>
+        executeAgentBrowserTool(
+          state,
+          agentBrowserTool.execute.bind(agentBrowserTool),
+          toolCallId,
+          params,
+          signal,
+          onUpdate,
+          ctx,
+        ),
       );
     },
   } satisfies ToolDefinition<typeof AGENT_BROWSER_HOST_PARAMS>;

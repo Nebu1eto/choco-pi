@@ -58,5 +58,14 @@ if (logPath)
 const rules = await readRules(process.env.FAKE_AGENT_BROWSER_SCENARIO);
 const rule = rules.find((candidate) => matches(candidate, argv));
 if (rule && rule.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, rule.delayMs));
-process.stdout.write(rule?.stdout ?? JSON.stringify({ success: true, data: {} }));
+const output = Buffer.from(rule?.stdout ?? JSON.stringify({ success: true, data: {} }));
+const pieceBytes = Number(process.env.FAKE_AGENT_BROWSER_PIECE_BYTES ?? output.length);
+for (let offset = 0; offset < output.length; offset += pieceBytes) {
+  const piece = output.subarray(offset, offset + pieceBytes);
+  await new Promise<void>((resolve) => {
+    process.stdout.write(piece, () => {
+      resolve();
+    });
+  });
+}
 process.exitCode = rule?.exitCode ?? 0;

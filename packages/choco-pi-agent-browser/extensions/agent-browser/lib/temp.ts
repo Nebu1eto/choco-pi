@@ -1,4 +1,5 @@
 import { parseJsonValue } from "@choco-pi/shared/json";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import {
@@ -79,6 +80,23 @@ let exitCleanupRegistered = false;
 let tempMutationQueue = Promise.resolve();
 const ownedTempRoots = new Set<string>();
 const protectedTempChildren = new Set<string>();
+const sessionTempPaths = new Map<string, Set<string>>();
+const secureTempSessionContext = new AsyncLocalStorage<string>();
+
+export function runWithSecureTempSession<Result>(sessionId: string, run: () => Result): Result {
+  return secureTempSessionContext.run(sessionId, run);
+}
+
+export function getSecureTempSessionId(): string | undefined {
+  return secureTempSessionContext.getStore();
+}
+
+function recordSessionTempPath(sessionId: string | undefined, path: string): void {
+  if (sessionId === undefined) return;
+  const paths = sessionTempPaths.get(sessionId) ?? new Set<string>();
+  paths.add(resolve(path));
+  sessionTempPaths.set(sessionId, paths);
+}
 
 function getCurrentProcessUid(): number | undefined {
   return hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
@@ -465,9 +483,12 @@ async function assertSecureTempRootBudget(
 }
 
 export async function cleanupSecureTempArtifacts(
+  sessionId: string,
   options: { preservePaths?: readonly string[] } = {},
 ): Promise<void> {
   await enqueueTempMutation(async () => {
+    const endingSessionPaths = sessionTempPaths.get(sessionId) ?? new Set<string>();
+    sessionTempPaths.delete(sessionId);
     const tempRoot = await sessionTempRootPromise?.catch(() => undefined);
     if (!tempRoot) return;
     const normalizedTempRoot = resolve(tempRoot);
@@ -482,6 +503,16 @@ export async function cleanupSecureTempArtifacts(
     for (const path of protectedTempChildren) {
       if (dirname(path) === normalizedTempRoot && !preservedChildren.has(path))
         protectedTempChildren.delete(path);
+    }
+    if (sessionTempPaths.size > 0) {
+      await persistProtectedTempChildren(tempRoot, preservedChildren);
+      await Promise.all(
+        [...endingSessionPaths]
+          .filter((path) => !preservedChildren.has(path))
+          .map((path) => rm(path, { force: true, recursive: true }).catch(() => undefined)),
+      );
+      await refreshSecureTempRootLease(tempRoot).catch(() => undefined);
+      return;
     }
     if (preservedChildren.size === 0) {
       sessionTempRootPromise = undefined;
@@ -560,10 +591,14 @@ export async function openSecureTempFile(
   prefix: string,
   suffix: string,
 ): Promise<{ fileHandle: Awaited<ReturnType<typeof open>>; path: string }> {
-  const tempRoot = await getSessionTempRoot();
-  const path = join(tempRoot, `${prefix}-${randomBytes(8).toString("hex")}${suffix}`);
-  const fileHandle = await open(path, "wx", 0o600);
-  return { fileHandle, path };
+  const sessionId = getSecureTempSessionId();
+  return enqueueTempMutation(async () => {
+    const tempRoot = await getSessionTempRoot();
+    const path = join(tempRoot, `${prefix}-${randomBytes(8).toString("hex")}${suffix}`);
+    const fileHandle = await open(path, "wx", 0o600);
+    recordSessionTempPath(sessionId, path);
+    return { fileHandle, path };
+  });
 }
 
 export async function writeSecureTempChunk(options: {
@@ -599,12 +634,16 @@ export async function writeSecureTempFile(options: {
 }
 
 export async function createSecureTempDirectory(prefix: string): Promise<string> {
-  const tempRoot = await getSessionTempRoot();
-  await assertSecureTempRootBudget(tempRoot, 0);
-  const directory = await mkdtemp(join(tempRoot, prefix));
-  await chmod(directory, 0o700).catch(() => undefined);
-  await refreshSecureTempRootLease(tempRoot).catch(() => undefined);
-  return directory;
+  const sessionId = getSecureTempSessionId();
+  return enqueueTempMutation(async () => {
+    const tempRoot = await getSessionTempRoot();
+    await assertSecureTempRootBudget(tempRoot, 0);
+    const directory = await mkdtemp(join(tempRoot, prefix));
+    recordSessionTempPath(sessionId, directory);
+    await chmod(directory, 0o700).catch(() => undefined);
+    await refreshSecureTempRootLease(tempRoot).catch(() => undefined);
+    return directory;
+  });
 }
 
 export async function getSecureTempChildDirectoryValidationError(

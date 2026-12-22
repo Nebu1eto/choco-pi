@@ -918,16 +918,18 @@ class StdoutCapture {
   spillPath: string | undefined;
   private buffers: Buffer[] = [];
   private bufferedBytes = 0;
+  private spilling = false;
   private tail = "";
 
   queue(buffer: Buffer): void {
     this.tail = appendTail(this.tail, buffer.toString("utf8"), MAX_BUFFERED_STDOUT_TAIL_CHARS);
     if (this.spillError) return;
-    if (!this.spillPath && this.bufferedBytes + buffer.length <= MAX_BUFFERED_STDOUT_BYTES) {
+    if (!this.spilling && this.bufferedBytes + buffer.length <= MAX_BUFFERED_STDOUT_BYTES) {
       this.buffers.push(buffer);
       this.bufferedBytes += buffer.length;
       return;
     }
+    this.spilling = true;
     this.pendingWrite = this.pendingWrite
       .then(() => this.spill(buffer))
       .catch((cause: unknown) => {
