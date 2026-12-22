@@ -245,6 +245,63 @@ for (const edited of [false, true]) {
   });
 }
 
+for (const replaced of [false, true]) {
+  test(`a flagged submodule ${replaced ? "replaced by a file is saved" : "that was never fetched is unchanged"}`, async (t) => {
+    const upstream = await createRepo(t);
+    const { repo, git } = await createRepo(t);
+    await git(
+      repo,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "-q",
+      upstream.repo,
+      "sub",
+    );
+    await git(repo, "commit", "-qm", "submodule");
+    const worktree = await createWorktree(repo, "link");
+    assert.ok(worktree, "worktree created");
+    t.after(() => rm(worktree.path, { recursive: true, force: true }));
+    await git(worktree.path, "update-index", "--skip-worktree", "sub");
+    if (!replaced) {
+      assert.deepEqual(await cleanupWorktree(repo, worktree, "task"), { hasChanges: false });
+      return;
+    }
+    await rm(join(worktree.path, "sub"), { recursive: true });
+    await writeFile(join(worktree.path, "sub"), "written by the agent\n");
+
+    const result = await cleanupWorktree(repo, worktree, "task");
+    assert.deepEqual(result, { hasChanges: true, branch: "pi-agent-link", path: worktree.path });
+    assert.equal(await git(repo, "show", "pi-agent-link:sub"), "written by the agent");
+  });
+}
+
+test("a worktree is kept when a flagged file name is not valid UTF-8", async (t) => {
+  const { repo, worktree, git } = await dirtyWorktree(t);
+  const blob = await git(worktree.path, "rev-parse", "HEAD:README.md");
+  const name = Buffer.from([0x62, 0xff, 0x64]);
+  const updateIndex = async (option: string, input: Buffer) => {
+    const running = run("git", ["update-index", "-z", option], { cwd: worktree.path });
+    running.child.stdin?.end(input);
+    await running;
+  };
+  await updateIndex(
+    "--index-info",
+    Buffer.concat([Buffer.from(`100644 ${blob}\t`), name, Buffer.from([0])]),
+  );
+  const flagging = run("git", ["update-index", "--skip-worktree", "-z", "--stdin"], {
+    cwd: worktree.path,
+  });
+  flagging.child.stdin?.end(Buffer.concat([name, Buffer.from([0])]));
+  await flagging;
+
+  const result = await cleanupWorktree(repo, worktree, "task");
+  assert.equal(result.retained, true);
+  assert.match(result.error ?? "", /not valid UTF-8/);
+  assert.equal(await exists(join(worktree.path, "partial.txt")), true);
+});
+
 test("an ignored file stays the user's own rule and does not keep the worktree", async (t) => {
   const { repo, git } = await createRepo(t);
   await writeFile(join(repo, ".git", "excludes"), "*.log\n");

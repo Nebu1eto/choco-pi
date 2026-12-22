@@ -1,7 +1,7 @@
 import { access, open, readFile, unlink } from "node:fs/promises";
 import { compile, lit, obj, oneOf } from "@earendil-works/pi-schema";
 
-const isMissingFileError = compile(
+export const isMissingFileError = compile(
   obj({ code: oneOf(["ENOENT", "ENOTDIR"]) }, { open: true }),
 ).check;
 const isAlreadyExistsError = compile(obj({ code: lit("EEXIST") }, { open: true })).check;

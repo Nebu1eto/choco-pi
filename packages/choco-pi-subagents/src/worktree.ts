@@ -6,7 +6,7 @@ import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { errorMessage, stringValue } from "@choco-pi/shared/value-guards";
-import { pathExists } from "./fs-async.ts";
+import { isMissingFileError, pathExists } from "./fs-async.ts";
 
 const execFileAsync = promisify(execFile);
 const SAVE_TIMEOUT_MS = 60_000;
@@ -14,7 +14,6 @@ const MAX_GIT_ERROR_CHARS = 500;
 const MAX_GIT_OUTPUT_BYTES = 128 * 1024 * 1024;
 const SEE_ALL_CHANGES = ["-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false"];
 const FULL_CHECKOUT = ["-c", "core.sparseCheckout=false"];
-const GITLINK_MODE = "160000";
 
 async function git(args: string[], cwd: string, timeout: number, input = ""): Promise<string> {
   const running = execFileAsync("git", args, {
@@ -141,19 +140,30 @@ async function clearIndexFlag(
   );
 }
 
-async function isCheckedOut(file: string, mode: string): Promise<boolean> {
-  const stats = await lstat(file).catch(() => undefined);
-  return stats?.isDirectory() === (mode === GITLINK_MODE);
+async function isOnDisk(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return true;
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
 }
 
 async function exposeHiddenChanges(worktreePath: string): Promise<void> {
-  const listing = await git([...FULL_CHECKOUT, "ls-files", "-v", "-s", "-z"], worktreePath, 10000);
+  const listing = await git([...FULL_CHECKOUT, "ls-files", "-v", "-z"], worktreePath, 10000);
   const assumedUnchanged: string[] = [];
   const skipped: string[] = [];
   for (const entry of listing.split("\0")) {
-    const [, tag = "", mode = "", file = ""] = /^(\S) (\d+) [^\t]*\t(.*)$/s.exec(entry) ?? [];
-    if (/[a-z]/.test(tag)) assumedUnchanged.push(file);
-    if (/s/i.test(tag) && (await isCheckedOut(join(worktreePath, file), mode))) skipped.push(file);
+    if (!/^[a-zS] /.test(entry)) continue;
+    const file = entry.slice(2);
+    if (file.includes("\uFFFD")) {
+      throw new Error(
+        `Git is told to ignore changes to ${file}, whose name is not valid UTF-8, so choco-pi cannot tell whether it was edited.`,
+      );
+    }
+    if (/^[a-z]/.test(entry)) assumedUnchanged.push(file);
+    if (/^s/i.test(entry) && (await isOnDisk(join(worktreePath, file)))) skipped.push(file);
   }
   await clearIndexFlag(worktreePath, "--no-assume-unchanged", assumedUnchanged);
   await clearIndexFlag(worktreePath, "--no-skip-worktree", skipped);
