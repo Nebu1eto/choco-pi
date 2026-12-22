@@ -6,7 +6,7 @@ import {
   type EventBus,
   type SpawnCapable,
 } from "../src/cross-extension-rpc.ts";
-import type { SpawnOptions } from "../src/manager/state.ts";
+import type { SpawnOptions } from "../src/manager/contracts.ts";
 import {
   defaultExtensionAPI,
   defaultExtensionContext,

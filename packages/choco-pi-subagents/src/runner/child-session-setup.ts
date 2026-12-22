@@ -26,12 +26,11 @@ import { createScopedSubagentTreeTool } from "../subagent-tree.ts";
 import type { AgentConfig, SubagentType, ThinkingLevel } from "../types.ts";
 import { isString } from "../value-guards.ts";
 import {
-  resolveDefaultModel,
   SUBAGENT_SCRATCH_ENTRY,
   SUBAGENT_SESSION_MARKER,
   type LoadedChildContext,
   type RunOptions,
-} from "./loader-setup.ts";
+} from "./contracts.ts";
 import {
   installExtensionToolScope,
   observedChildToolSurface,
@@ -51,6 +50,35 @@ export interface ChildToolGateNames {
   disallowedSet: Set<string> | undefined;
   nestedToolNames: Set<string>;
   alwaysToolNames: Set<string>;
+}
+
+function resolveDefaultModel(
+  parentModel: Model<Api> | undefined,
+  registry: {
+    find(provider: string, modelId: string): Model<Api> | undefined;
+    getAvailable?(): Model<Api>[];
+  },
+  configModel?: string,
+): Model<Api> | undefined {
+  if (configModel) {
+    const slashIdx = configModel.indexOf("/");
+    if (slashIdx !== -1) {
+      const provider = configModel.slice(0, slashIdx);
+      const modelId = configModel.slice(slashIdx + 1);
+
+      const available = registry.getAvailable?.();
+      const availableKeys = available
+        ? new Set(available.map((m) => `${m.provider}/${m.id}`))
+        : undefined;
+      const isAvailable = (p: string, id: string) =>
+        !availableKeys || availableKeys.has(`${p}/${id}`);
+
+      const found = registry.find(provider, modelId);
+      if (found && isAvailable(provider, modelId)) return found;
+    }
+  }
+
+  return parentModel;
 }
 
 export function resolveChildModel(

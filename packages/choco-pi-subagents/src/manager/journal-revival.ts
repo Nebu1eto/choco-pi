@@ -18,7 +18,7 @@ import {
   type RevivalReport,
   type RevivalReportKind,
   type RevivalSnapshot,
-} from "./state.ts";
+} from "./contracts.ts";
 import {
   isResumableAfterStop,
   journalRevivalFailure,

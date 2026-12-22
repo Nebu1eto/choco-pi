@@ -8,14 +8,8 @@ import {
   type ReplyWaitResult,
 } from "../messaging.ts";
 import type { AgentRecord } from "../types.ts";
-import {
-  occupiesPoolSlot,
-  transition,
-  type ManagerState,
-  type PendingReply,
-  type ReplyResumeEntry,
-  type RunSlot,
-} from "./state.ts";
+import type { ManagerState, PendingReply, ReplyResumeEntry, RunSlot } from "./contracts.ts";
+import { occupiesPoolSlot, transition } from "./state.ts";
 import { drainQueue } from "./admission-queue.ts";
 
 function labelOf(mgr: ManagerState, id: string): string {

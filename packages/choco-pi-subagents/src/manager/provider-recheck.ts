@@ -19,17 +19,19 @@ import {
   scopeKey,
   type UsageLimitPolicy,
 } from "../usage-limit-seam.ts";
+import type {
+  UsageModelRegistry,
+  UsageLimitScope,
+  SpawnOptions,
+  ManagerState,
+} from "./contracts.ts";
 import {
-  type UsageModelRegistry,
-  type UsageLimitScope,
   scopedModelKeys,
   accountKey,
   sessionRootOf,
   providerKeyFor,
   modelIdFor,
   closuresRewritten,
-  type SpawnOptions,
-  type ManagerState,
 } from "./state.ts";
 import { getDormant } from "./revival-journal.ts";
 

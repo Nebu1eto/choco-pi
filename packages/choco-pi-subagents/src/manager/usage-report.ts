@@ -2,7 +2,7 @@ import { rethrowUnlessStaleContext } from "@choco-pi/shared/lifecycle";
 import type { AssistantUsage } from "../runner/result-collection.ts";
 import type { AgentRecord } from "../types.ts";
 import { addModelUsage, type ModelUsage } from "../usage.ts";
-import type { ManagerState, SubagentUsageSink } from "./state.ts";
+import type { ManagerState, SubagentUsageSink } from "./contracts.ts";
 
 export const SUBAGENT_USAGE_KIND = "subagent";
 

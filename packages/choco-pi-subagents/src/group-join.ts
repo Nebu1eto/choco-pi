@@ -103,10 +103,6 @@ export class GroupJoinManager {
     this.groups.delete(groupId);
   }
 
-  isGrouped(agentId: string): boolean {
-    return this.agentToGroup.has(agentId);
-  }
-
   heldRecords(): AgentRecord[] {
     return [...this.groups.values()].flatMap((group) =>
       group.delivered ? [] : [...group.completedRecords.values()],

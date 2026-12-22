@@ -28,8 +28,6 @@ export const IsolationModeSchema = oneOf(isolationModes);
 
 export type SubagentType = string;
 
-export const DEFAULT_AGENT_NAMES = ["general-purpose", "Explore", "Plan"] as const;
-
 export type MemoryScope = "user" | "project" | "local";
 
 export type IsolationMode = "worktree" | "off";
@@ -246,14 +244,10 @@ export interface EnvInfo {
   platform: string;
 }
 
-export interface ScheduledSubagent {
-  id: string;
+export interface NewJobInput {
   name: string;
   description: string;
   schedule: string;
-  scheduleType: "cron" | "once" | "interval";
-  intervalMs?: number;
-
   subagent_type: SubagentType;
   prompt: string;
   model?: string;
@@ -267,7 +261,12 @@ export interface ScheduledSubagent {
   isolation?: IsolationMode;
   fast_mode?: boolean;
   daybreak?: boolean;
+}
 
+export interface ScheduledSubagent extends NewJobInput {
+  id: string;
+  scheduleType: "cron" | "once" | "interval";
+  intervalMs?: number;
   enabled: boolean;
   createdAt: string;
   lastRun?: string;

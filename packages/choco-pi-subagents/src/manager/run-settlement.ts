@@ -5,10 +5,12 @@ import {
   recordSuccess,
   retryAfterMsFromFailure,
 } from "../provider-health.ts";
-import type { RunResult } from "../runner/loader-setup.ts";
+import type { RunResult } from "../runner/contracts.ts";
 import { cleanupWorktree, type WorktreeCleanupResult } from "../worktree.ts";
 import { drainQueue } from "./admission-queue.ts";
 import { reopenAfterSuccess } from "./provider-recheck.ts";
+import type { UsageLimitDecision } from "./contracts.ts";
+import type { ModelRef } from "../model-tiers.ts";
 import {
   canParkForReset,
   cancellationForGeneration,
@@ -21,8 +23,6 @@ import {
   terminalStatusFor,
   transition,
   withUsageLimitNote,
-  type ModelRef,
-  type UsageLimitDecision,
 } from "./state.ts";
 import { abortOwnedChildren, removeRecord } from "./stop-cancellation.ts";
 import {

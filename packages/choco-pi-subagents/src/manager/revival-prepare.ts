@@ -8,7 +8,6 @@ import type { SubagentType } from "../types.ts";
 import { probeWorktree } from "../worktree-probe.ts";
 import { providerBlock } from "./provider-recheck.ts";
 import {
-  ownerToken,
   SESSION_FILE_RELEASE_TIMEOUT_MS,
   type AdoptedWorktree,
   type ManagerState,
@@ -17,7 +16,8 @@ import {
   type RevivalContext,
   type RevivalTypeResolution,
   type SessionClaim,
-} from "./state.ts";
+} from "./contracts.ts";
+import { ownerToken } from "./state.ts";
 import { directoryExists, fileExists } from "./suspend-revival.ts";
 
 type PrepareStop = Exclude<PrepareOutcome, { kind: "ok" }>;

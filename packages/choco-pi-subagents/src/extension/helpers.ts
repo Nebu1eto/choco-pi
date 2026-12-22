@@ -1,13 +1,8 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import type { FleetPanelUICtx } from "../ui/fleet-panel.ts";
 import { type AgentDetails, formatTokens, type AgentActivity } from "../ui/agent-widget.ts";
 import { type LifetimeUsage, getLifetimeTotal, addUsage } from "../usage.ts";
 import type { AgentConfig } from "../types.ts";
 import { BUILTIN_TOOL_NAMES } from "../agent-types.ts";
-
-export interface FleetPanelUIContext {
-  ui: FleetPanelUICtx;
-}
 
 export function textResult(msg: string, details?: AgentDetails) {
   return { content: [{ type: "text" as const, text: msg }], details };

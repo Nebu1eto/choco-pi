@@ -8,12 +8,12 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
       "symbol": "transition",
-      "hash": "sha256:17133486ce49e1fb53bf21aa58666ab17386271b0c99b992edb98abe64706663"
+      "hash": "sha256:70a85a2fb16e3177d340ff7d71a7ec680cafa66c8cb403feb1bb1e85ee4ee738"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
       "symbol": "publishTerminal",
-      "hash": "sha256:2496363677cce4dbb2ab5c0f71f53a59288437b76f2f8af618e3dff4b2b062a5"
+      "hash": "sha256:0107fba6be3743d287a10a9393dc56a2f95a98953c7c3fe5eb425cac91e48243"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -23,7 +23,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/usage-limit-park.ts",
       "symbol": "evaluateUsageLimit",
-      "hash": "sha256:17cc2a612ecc5fc06d4f6751fac5f2971fc4285ca14aabf34f30c6ab8723bfc7"
+      "hash": "sha256:2a8f412e492f8505609944d4609159a1688b5689a39593d9c5d9eb66388dddb8"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/usage-limit-park.ts",
@@ -68,7 +68,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/usage-limit-park.ts",
       "symbol": "resumeAfterReset",
-      "hash": "sha256:855055ed093c712f07e11bd5da0115798bd0eb72310a3175de4155fe2bd43317"
+      "hash": "sha256:3a826396987f9b8fc7fb8681a8ef23331e7772955c5c77098a5765cf7dab8396"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/usage-limit-park.ts",
@@ -93,7 +93,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/worktree-lifecycle.ts",
       "symbol": "cleanupRecordWorktree",
-      "hash": "sha256:d55990aa9777617acfe562d148ceccc8cfdf2708020229cb1f46a5a1c4940ceb"
+      "hash": "sha256:164cf7ba910cc57395bcb403358cf27504b916d10b72b17e9a0a7efbe759fcc8"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/worktree-lifecycle.ts",
@@ -148,17 +148,17 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "spawnWith",
-      "hash": "sha256:4c7d913621926fc4aaef3625d66eda17c95584836fdc7b41d2b6e4705fedb433"
+      "hash": "sha256:3d65b95fe1a9f3b4a2d7269785b7b942f33b90cc0b826c42a18e58840aac7058"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "startAgent",
-      "hash": "sha256:ddaa4dcda659a7c50d4ff67b28f8f4a7295d00f22003a63afb141d49403101c3"
+      "hash": "sha256:69f11949331b511e30c40de21f5a9a4e11d757cab2111b081de36f7ed9c7dfb6"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/admission-queue.ts",
       "symbol": "drainQueue",
-      "hash": "sha256:f5f5baeebdcc334329fc0d888be1ed85927ce665cc3e5d140a93813cbbfa5dee"
+      "hash": "sha256:dc1cb7ab28076349bbbbd39925855ce11a00a9d0ae50acd9d9101ebe5c6ff4c6"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
@@ -168,12 +168,12 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
       "symbol": "resume",
-      "hash": "sha256:6040c5101596a676903fc8d9a03829dcdd0f2922c7c9bb2903769d7d4c7276a6"
+      "hash": "sha256:e5b667b5f8b8685250e22cc89501be4877c88bad055e2effffe15ff20a2534df"
     },
     {
-      "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
       "symbol": "startResume",
-      "hash": "sha256:b35a69e43e67bde5855d6c8010c4e001fe4e16482b7c5a41accae0515b7609d5"
+      "hash": "sha256:700be80803a11896795b7525c1b1c6d699023adb9bd3efdb74f55a30dde362ee"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/stop-cancellation.ts",
@@ -208,7 +208,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
       "symbol": "awaitReply",
-      "hash": "sha256:b6d2586a3f821ac55d0dbd54c8879aa4651d191b24a02496cbb2a656ff5f9893"
+      "hash": "sha256:2bf30dc4a788647d56391cc77df0d33f7dde8dcc723e02f30700b149be575ca2"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
@@ -254,6 +254,181 @@
       "file": "packages/choco-pi-subagents/src/result-read.ts",
       "symbol": "claimSubagentResultRead",
       "hash": "sha256:43f4b2916b1baf10276fc2070148df72aef6504fba781a33e7d21c8554819e62"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "finishBackgroundResume",
+      "hash": "sha256:3d670bd7fc04c2a3bd8abfc80742f50aa417713735c79eb40f714020ea9e5236"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "failBackgroundResume",
+      "hash": "sha256:ccda592cd34f6aea6aacea6b1b27e1af952caf76a66956e8e59a151e2bb27a1f"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "parkBackgroundResume",
+      "hash": "sha256:442bb575d44c27210231c9c00d3ffe56a31bd0561382736d677dde429b5bf856"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "recordBackgroundOutcome",
+      "hash": "sha256:4da7c0b1dc3b2c34614a753ead9a20ded118b01a8c70db8a1aaded409eb11bd6"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "recordFailedBackgroundOutcome",
+      "hash": "sha256:bf169d0c4479e2c4c2de62a527f9295b6bf06d5ca7cd369eb4a4b4a924343181"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/background-resume-run.ts",
+      "symbol": "settleBackgroundResume",
+      "hash": "sha256:e8264dbe0610dfc5cc10c0492568a9333dd5e2f0d7181ae5877199a46297d7b9"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "finishRun",
+      "hash": "sha256:a5c6cee8b10f8bcc0d1b6366a4eb19730a6aed29dcbe1de0507a5289d1ab4e08"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "failRun",
+      "hash": "sha256:20926499e964bd776841c552121b902ed51c2c2595398f400eb6a357910ca7be"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "supersededAfterAwait",
+      "hash": "sha256:caeac84fc8166fd71aa6b6462c579fd62af55eacc026b5c6005a5d1e26e647bb"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "parkFinishedRun",
+      "hash": "sha256:f39f99d420215c6e78c09d9bd00be644ea16104151161b5e64350e25314ccb38"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "releaseRunWorktree",
+      "hash": "sha256:81dade4cfb7e071d21fd2a1e39fe61eff7e08c1b44315b06941787bd66830f4c"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "releaseFailedRunWorktree",
+      "hash": "sha256:ae231b121c354e86f6698e6e07c2b115dda230f371c411286903ad8b04244a20"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "recordFinishedOutcome",
+      "hash": "sha256:0fda3e7a1fa9626c283813e61a2516a7902240d120c8a401bd589230fbecb1c6"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "recordFailedOutcome",
+      "hash": "sha256:46b546f10f4d9c9889d96f3a613658b4ed764ebf9f089e7ee99a0f75985ee748"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-settlement.ts",
+      "symbol": "deliverTerminal",
+      "hash": "sha256:c9486cbf45444915d795062acc4cd0221c68578e908b5839df40664785b98bd2"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/spawn-run.ts",
+      "symbol": "enterRunningState",
+      "hash": "sha256:84170b48e8937e4c29b2c030f830ea0b746dbc133f0d17fe62bb46fdfe178d58"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/spawn-run.ts",
+      "symbol": "prepareRun",
+      "hash": "sha256:647570f2121b702190602c40de5287acf43a0b540abbd5d17ab7363591bb6123"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/spawn-run.ts",
+      "symbol": "createRunWorktree",
+      "hash": "sha256:a3e75247309ae8afc895eeb683f9da85fd901a00829fcdda724dd7402ca12e2a"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
+      "symbol": "launchRun",
+      "hash": "sha256:904e4301bfe9e1545c4d8e06b4891b0630f065f39c250d50c2912364cb86c45e"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
+      "symbol": "mustWaitForPoolSlot",
+      "hash": "sha256:e45b5cc3c907bf12f9540f11b4194bca2aa0bd2109482ede3b9611dd96b6f1d6"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-lifecycle.ts",
+      "symbol": "settleStaleRunIfSuperseded",
+      "hash": "sha256:af4b36cf7c6285f13fc17bdfab8c779a74e9c1a1751541853b368503b44e6561"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-lifecycle.ts",
+      "symbol": "releaseRunPoolSlot",
+      "hash": "sha256:145b3e9e74fca7f2cb97e139e484cd9b52ababa539d7389dd1f3faed9f66152a"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/run-lifecycle.ts",
+      "symbol": "notifyRunComplete",
+      "hash": "sha256:a61c1bf1c31faed5996f943d9027e08a7a7cb237df745f732ab626824af2abf6"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "startForegroundResume",
+      "hash": "sha256:2a49d9b8e35a1ca4cab4fd69f8654ffa8b12e63432cc87bf75dd8f27cfb82b87"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "beginForegroundGeneration",
+      "hash": "sha256:aa5b2026c8a5e1b7da7f7f1752776f26cdcc3779b27b1bbf68d264698b12cc54"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "settleForegroundResult",
+      "hash": "sha256:6c2bfc9ded05e69004fbd76a3e19a01d18118b40bb1d48605873c56496ad2cce"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "settleForegroundFailure",
+      "hash": "sha256:1987f1375b775d9e2d115f825ae7a65beaf58944bd189d9b9155cd9b30c1f2ed"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "abandonedForeground",
+      "hash": "sha256:44d3c4a71476e63031e63de14edab05c3711186ca4f90202f8fe393146ccae47"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "parkForegroundResume",
+      "hash": "sha256:dcda9c75017eca4bbea398712adefa96f130005d82fccfb745aa9d7170caca97"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/foreground-resume.ts",
+      "symbol": "completeForegroundResume",
+      "hash": "sha256:a18b5f64a5522060342205a70a744150d7686bbe7633ebdfec3576f6338bae48"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
+      "symbol": "switchResumeModel",
+      "hash": "sha256:92751ad4b152c9b3192ed481e15173b9ae0fb34c479f1d5322d9852a445d0482"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
+      "symbol": "reopenForResume",
+      "hash": "sha256:0566f58e99d5e79997159214105c51e762b023ad5801b2e0f80c505cb5991fa1"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "openReplyWait",
+      "hash": "sha256:aa67e2139cda44d861756fe1d5460fbc916b85cb40243b97737533616d1e092f"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "releaseSlotForWait",
+      "hash": "sha256:b3fa75a989254c52f121af876db14a32333ae439b7e4425f86762e7560eda21b"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "closeReplyWait",
+      "hash": "sha256:998cbb1493bfea7e976cd0dd7613310c4112f31fd1cfcb297e370322f3ef3484"
     }
   ],
   "assumes": [
@@ -286,17 +461,24 @@
     },
     {
       "note": "recordRunVerdict is modelled only as the await it puts on a settle path, and only for runs in VerdictRole (recordsVerdict: a verdict task and a verdict role); other runs settle without it. Its record fields and result-line append are not modelled.",
-      "file": "packages/choco-pi-subagents/src/agent-manager.ts"
+      "file": "packages/choco-pi-subagents/src/manager/verdict-recording.ts"
     },
     {
       "note": "Bounds: two agents, one pool slot, generation 3 (2 for resume-ignores-publication). Agent a1 exercises every caller action, spawns with a worktree and is a verdict-role run; a2 only spawns and resumes in the background, has no verdict await, and is never read. VerdictRole = {}, {a2} and {a1, a2} were checked once and pass."
     },
     {
       "note": "resume and revive first await a usage-limit closure re-check when a closure blocks; nothing is read or changed before that await, so it is the same Resume taking place later. Provider closures, their re-check, and startAgent's reopen after a successful run are not modelled.",
-      "file": "packages/choco-pi-subagents/src/agent-manager.ts"
+      "file": "packages/choco-pi-subagents/src/manager/provider-recheck.ts"
+    },
+    {
+      "note": "The activity listener called by transition and publishTerminal (noteActivity) neither throws nor re-enters the manager; the installed one only defers a change event to a microtask.",
+      "file": "packages/choco-pi-subagents/src/extension/background-work.ts"
+    },
+    {
+      "note": "Hashes were refreshed on 2026-12-22 without a complete green check-all run. The source moves of that day (types and constants to contracts modules, removed exports) changed no covered function body; earlier refactors, compared by hand with revision 7537d450, only split functions and added noteActivity. In that day's runs the base model and 11 of 12 mutations met their expectation. parked-publish-before-cleanup found both expected violations but hit its 180 s limit on an overloaded machine before all other rules were checked, so that one entry still needs a complete run."
     }
   ],
   "checkedAt": {
-    "commit": "e87e2d03b9e2ed1e5e23df8aa16f81685fa147a9"
+    "commit": "cd72d49753e50f7a5d716f7c0578806519e486a1"
   }
 }

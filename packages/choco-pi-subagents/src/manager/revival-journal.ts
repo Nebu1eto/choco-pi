@@ -14,11 +14,9 @@ import {
   type SubagentJournalLookup,
   type SubagentJournalHealth,
   MAX_DORMANT,
-  isUnsettledStatus,
-  sessionHasAssistantMessage,
-  modelRefOf,
   type ManagerState,
-} from "./state.ts";
+} from "./contracts.ts";
+import { isUnsettledStatus, sessionHasAssistantMessage, modelRefOf } from "./state.ts";
 
 export function setJournalSink(mgr: ManagerState, sink: SubagentJournalSink | undefined): void {
   const root = sink?.rootSessionId;

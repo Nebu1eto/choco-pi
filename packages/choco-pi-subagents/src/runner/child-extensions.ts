@@ -16,11 +16,8 @@ import {
   shouldKeepExtension,
   warmExtensionPackageNames,
 } from "./extension-selection.ts";
-import {
-  createSubagentRuntimeContextReanchorExtension,
-  type LoaderOptions,
-  type RunOptions,
-} from "./loader-setup.ts";
+import type { LoaderOptions, RunOptions } from "./contracts.ts";
+import { createSubagentRuntimeContextReanchorExtension } from "./runtime-context-reanchor.ts";
 import { createChildToolSearchExtension, type ChildToolScopeSlot } from "./tool-scoping.ts";
 
 type ChildExtensionFactory = NonNullable<LoaderOptions["extensionFactories"]>[number];

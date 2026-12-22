@@ -25,16 +25,18 @@ import { startForegroundResume } from "./foreground-resume.ts";
 import { resumeRecheck } from "./provider-recheck.ts";
 import { hasSession, type SessionRecord } from "./resume-runner-options.ts";
 import { getDormant } from "./revival-journal.ts";
+import type {
+  ManagerState,
+  PrepareOutcome,
+  PreparedRevival,
+  ResumeOptions,
+  RevivalContext,
+} from "./contracts.ts";
 import {
   ownsUnsettledGeneration,
   recordRoot,
   requireReviewAdmission,
   sessionRootOf,
-  type ManagerState,
-  type PrepareOutcome,
-  type PreparedRevival,
-  type ResumeOptions,
-  type RevivalContext,
 } from "./state.ts";
 import { prepareRevival } from "./revival-prepare.ts";
 import { startPreparedRevival } from "./suspend-revival.ts";

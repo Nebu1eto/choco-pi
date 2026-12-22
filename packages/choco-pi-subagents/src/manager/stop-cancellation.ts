@@ -9,10 +9,9 @@ import {
   type UserStopResult,
 } from "../types.ts";
 import { pruneWorktrees } from "../worktree.ts";
+import { MAX_TOMBSTONES, type ManagerState } from "./contracts.ts";
 import {
-  MAX_TOMBSTONES,
   ownsUnsettledGeneration,
-  type ManagerState,
   transition,
   publishTerminal,
   noteActivity,

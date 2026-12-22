@@ -11,6 +11,7 @@ import {
   settleStaleRunIfSuperseded,
   type SettleableRun,
 } from "./run-lifecycle.ts";
+import type { ManagerState, ResumeOptions, UsageLimitDecision } from "./contracts.ts";
 import {
   acquireRunSlot,
   armRunBudgets,
@@ -22,9 +23,6 @@ import {
   terminalStatusFor,
   transition,
   withUsageLimitNote,
-  type ManagerState,
-  type ResumeOptions,
-  type UsageLimitDecision,
 } from "./state.ts";
 import { abortOwnedChildren, removeRecord } from "./stop-cancellation.ts";
 import { settleSuspendedResume } from "./suspend-revival.ts";

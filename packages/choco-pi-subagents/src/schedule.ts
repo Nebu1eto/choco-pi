@@ -7,13 +7,7 @@ import type { AgentManager } from "./agent-manager.ts";
 import { resolveSpawnType } from "./agent-types.ts";
 import { resolveModel } from "./model-resolver.ts";
 import type { ScheduleStore } from "./schedule-store.ts";
-import type {
-  AgentRecord,
-  IsolationMode,
-  ScheduledSubagent,
-  SubagentType,
-  ThinkingLevel,
-} from "./types.ts";
+import type { AgentRecord, NewJobInput, ScheduledSubagent } from "./types.ts";
 
 export type ScheduleChangeEvent =
   | { type: "added"; job: ScheduledSubagent }
@@ -43,25 +37,6 @@ function durationUnitMs(unit: string | undefined): number {
 
 export function createCronJob(expression: string, onTick?: () => void): Cron {
   return onTick === undefined ? new Cron(expression) : new Cron(expression, onTick);
-}
-
-export interface NewJobInput {
-  name: string;
-  description: string;
-  schedule: string;
-  subagent_type: SubagentType;
-  prompt: string;
-  model?: string;
-  thinking?: ThinkingLevel;
-  max_turns?: number;
-  timeout_ms?: number;
-  max_tool_calls?: number;
-  max_tokens?: number;
-  idle_timeout_ms?: number;
-  isolated?: boolean;
-  isolation?: IsolationMode;
-  fast_mode?: boolean;
-  daybreak?: boolean;
 }
 
 const FAILED_JOB_STATUSES: ReadonlySet<AgentRecord["status"]> = new Set([
@@ -205,19 +180,6 @@ export class SubagentScheduler {
     const ok = await store.remove(id);
     if (ok && this.store === store) this.emit({ type: "removed", jobId: id });
     return ok;
-  }
-
-  async updateJob(
-    id: string,
-    patch: Partial<ScheduledSubagent>,
-  ): Promise<ScheduledSubagent | undefined> {
-    const store = this.requireStore();
-    const updated = await store.update(id, patch);
-    if (!updated || this.store !== store) return updated;
-    this.unscheduleJob(id);
-    if (updated.enabled) this.scheduleJob(updated);
-    this.emit({ type: "updated", job: updated });
-    return updated;
   }
 
   getNextRun(jobId: string): string | undefined {

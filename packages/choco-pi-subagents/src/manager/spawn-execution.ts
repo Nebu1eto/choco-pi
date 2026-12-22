@@ -19,6 +19,13 @@ import {
   snapshotRunToggles,
   type SpawnRun,
 } from "./spawn-run.ts";
+import type {
+  ManagerState,
+  RevivalIdentity,
+  SpawnArgs,
+  SpawnOptions,
+  UsageLimitScope,
+} from "./contracts.ts";
 import {
   acquireRunSlot,
   armRunBudgets,
@@ -30,11 +37,6 @@ import {
   occupiesPoolSlot,
   providerKeyFor,
   requireReviewAdmission,
-  type ManagerState,
-  type RevivalIdentity,
-  type SpawnArgs,
-  type SpawnOptions,
-  type UsageLimitScope,
 } from "./state.ts";
 import { armRevivedWait } from "./suspend-revival.ts";
 import { takenHandles, workflowStepAliasRoot } from "./tree-status.ts";

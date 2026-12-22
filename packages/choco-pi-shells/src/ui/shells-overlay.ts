@@ -7,13 +7,12 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
+import type { ShellState } from "../shell-manager.ts";
 import { sanitizeShellText, ShellOutputViewer, type ShellTheme } from "./shell-viewer.ts";
 
 export const SHELLS_OVERLAY_HEIGHT_PCT = 70;
 
 const ROW_PREFIX_WIDTH = 4;
-
-export type ShellState = "running" | "exited" | "stopped" | "failed";
 
 export interface ShellSummary {
   shellId: string;

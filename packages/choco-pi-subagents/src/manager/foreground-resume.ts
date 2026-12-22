@@ -2,6 +2,12 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { beginResultGeneration } from "../result-read.ts";
 import type { ResumeResult } from "../runner/session-execution.ts";
 import type { AgentRecord } from "../types.ts";
+import type {
+  ManagerState,
+  ResumeOptions,
+  RunBudgetState,
+  UsageLimitDecision,
+} from "./contracts.ts";
 import {
   armRunBudgets,
   canParkForReset,
@@ -13,10 +19,6 @@ import {
   terminalStatusFor,
   transition,
   withUsageLimitNote,
-  type ManagerState,
-  type ResumeOptions,
-  type RunBudgetState,
-  type UsageLimitDecision,
 } from "./state.ts";
 import { resumeRunnerOptions, type SessionRecord } from "./resume-runner-options.ts";
 import { abortOwnedChildren, removeRecord } from "./stop-cancellation.ts";

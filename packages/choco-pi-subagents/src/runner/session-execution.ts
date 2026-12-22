@@ -6,13 +6,8 @@ import type {
 import { getChildCompactionBridge } from "../child-compaction-bridge.ts";
 import { trackSessionCompaction } from "../compaction-activity.ts";
 import type { SubagentType } from "../types.ts";
-import {
-  buildEffectivePrompt,
-  type PreparedChildSession,
-  type RunOptions,
-  type RunResult,
-  type ToolActivity,
-} from "./loader-setup.ts";
+import type { PreparedChildSession, RunOptions, RunResult, ToolActivity } from "./contracts.ts";
+import { buildEffectivePrompt } from "./loader-setup.ts";
 import {
   assistantUsage,
   type AssistantUsage,
@@ -237,8 +232,4 @@ export async function resumeAgent(
   }
 
   return resumeResultOf(session, startLen, collector, turnLimit);
-}
-
-export async function steerAgent(session: AgentSession, message: string): Promise<void> {
-  await session.steer(message);
 }

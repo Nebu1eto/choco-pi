@@ -7,14 +7,8 @@ import {
   type WorktreeDisposition,
   type WorktreeInfo,
 } from "../worktree.ts";
-import {
-  retainedWorktreeNotice,
-  removeHookWorktree,
-  cancellationForGeneration,
-  type AdoptedWorktree,
-  type CancellationCause,
-  type ManagerState,
-} from "./state.ts";
+import type { AdoptedWorktree, CancellationCause, ManagerState } from "./contracts.ts";
+import { retainedWorktreeNotice, removeHookWorktree, cancellationForGeneration } from "./state.ts";
 import { recordsVerdict, recordRunVerdict } from "./verdict-recording.ts";
 
 export function applyAdoptedWorktree(

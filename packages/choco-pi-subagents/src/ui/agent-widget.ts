@@ -5,15 +5,6 @@ import { type LifetimeUsage, type SessionLike } from "../usage.ts";
 
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-export const ERROR_STATUSES = new Set([
-  "error",
-  "aborted",
-  "steered",
-  "stopped",
-  "budget_exceeded",
-  "watchdog_stopped",
-]);
-
 const TOOL_DISPLAY = new Map(
   Object.entries({
     read: "reading",
@@ -29,15 +20,6 @@ const TOOL_DISPLAY = new Map(
 export type Theme = {
   fg(color: string, text: string): string;
   bold(text: string): string;
-};
-
-export type UICtx = {
-  setStatus(key: string, text: string | undefined): void;
-  setWidget(
-    key: string,
-    content: undefined | ((tui: any, theme: Theme) => { render(): string[]; invalidate(): void }),
-    options?: { placement?: "aboveEditor" | "belowEditor" },
-  ): void;
 };
 
 export interface AgentTreeLabelStyle {

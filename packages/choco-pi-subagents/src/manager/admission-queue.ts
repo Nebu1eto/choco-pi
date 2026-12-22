@@ -9,14 +9,16 @@ import { beginResultGeneration } from "../result-read.ts";
 import type { JournalAgentSnapshot } from "../revival-journal.ts";
 import { ADMISSION_CLOSED_MESSAGE, isAdmissionOpen } from "@choco-pi/shared/stop-control";
 import type { AgentRecord } from "../types.ts";
+import type {
+  UsageModelRegistry,
+  UsageWait,
+  QueuedFinalizer,
+  CancellationCause,
+  ResumeOptions,
+  ManagerState,
+} from "./contracts.ts";
 import {
-  type UsageModelRegistry,
-  type UsageWait,
-  type QueuedFinalizer,
   occupiesPoolSlot,
-  type CancellationCause,
-  type ResumeOptions,
-  type ManagerState,
   transition,
   publishTerminal,
   recordRoot,

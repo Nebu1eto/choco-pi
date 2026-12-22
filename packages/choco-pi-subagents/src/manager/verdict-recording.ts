@@ -1,7 +1,8 @@
 import { failedVerdictLine, isVerdictRole, recordVerdict } from "../verdict-record.ts";
 import { scratchDirForSession } from "@choco-pi/shared/scratch-path";
 import type { AgentRecord } from "../types.ts";
-import { cancellationForGeneration, type ManagerState } from "./state.ts";
+import type { ManagerState } from "./contracts.ts";
+import { cancellationForGeneration } from "./state.ts";
 
 export function recordsVerdict(mgr: ManagerState, record: AgentRecord): boolean {
   return record.verdictTask !== undefined && isVerdictRole(record.type);

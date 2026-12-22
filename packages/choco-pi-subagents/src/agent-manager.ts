@@ -11,10 +11,7 @@ import type {
   UserStopResult,
 } from "./types.ts";
 import {
-  DEFAULT_AGENT_MANAGER_RUNNER,
   DEFAULT_MAX_CONCURRENT,
-  createManagerState,
-  recordRoot,
   type AgentManagerRunner,
   type ManagerActivityListener,
   type ManagerState,
@@ -33,7 +30,8 @@ import {
   type SubagentUsageSink,
   type SuspendSummary,
   type UsageLimitListener,
-} from "./manager/state.ts";
+} from "./manager/contracts.ts";
+import { DEFAULT_AGENT_MANAGER_RUNNER, createManagerState, recordRoot } from "./manager/state.ts";
 import {
   applyResumeModel,
   setMaxConcurrent,
@@ -102,27 +100,16 @@ export { ResumeModelError } from "./resume-model-error.ts";
 export {
   REARM_POLICY_RETRY_MS,
   REARM_RESET_GRACE_MS,
-  SESSION_FILE_RELEASE_TIMEOUT_MS,
   SUSPEND_SETTLE_TIMEOUT_MS,
   USAGE_LIMIT_RESUME_PROMPT,
-  validateSpawnCwd,
   type AgentManagerRunner,
-  type CompactionInfo,
-  type OnAgentCompact,
-  type OnAgentComplete,
-  type OnAgentStart,
   type RevivalContext,
   type RevivalReport,
-  type RevivalReportKind,
   type RevivalRunCallbacks,
   type RevivalSnapshot,
-  type SubagentJournalHealth,
-  type SubagentJournalLookup,
   type SubagentJournalSink,
-  type SubagentUsageSink,
-  type SuspendSummary,
-  type UsageLimitListener,
-} from "./manager/state.ts";
+} from "./manager/contracts.ts";
+export { validateSpawnCwd } from "./manager/state.ts";
 
 export class AgentManager {
   private readonly state: ManagerState;

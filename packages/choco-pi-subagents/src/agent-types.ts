@@ -78,12 +78,6 @@ function isCallerSpawnable(config: AgentConfig | undefined): boolean {
   return config !== undefined && config.enabled !== false && config.internal !== true;
 }
 
-export function isValidTypeIn(registry: Map<string, AgentConfig>, type: string): boolean {
-  const key = resolveKeyIn(registry, type);
-  if (!key) return false;
-  return isCallerSpawnable(registry.get(key));
-}
-
 export function getAvailableTypesIn(registry: Map<string, AgentConfig>): string[] {
   return [...registry.entries()]
     .filter(([, config]) => isCallerSpawnable(config))
@@ -189,22 +183,6 @@ export function getAvailableTypes(): string[] {
 
 export function getAllTypes(): string[] {
   return [...agents.keys()];
-}
-
-export function getDefaultAgentNames(): string[] {
-  return [...agents.entries()]
-    .filter(([, config]) => config.isDefault === true)
-    .map(([name]) => name);
-}
-
-export function getUserAgentNames(): string[] {
-  return [...agents.entries()]
-    .filter(([, config]) => config.isDefault !== true)
-    .map(([name]) => name);
-}
-
-export function isValidType(type: string): boolean {
-  return isValidTypeIn(agents, type);
 }
 
 const MEMORY_TOOL_NAMES = ["read", "write", "edit"];

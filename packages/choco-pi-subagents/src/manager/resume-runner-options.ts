@@ -4,12 +4,8 @@ import { resolveAgentMaxTurns } from "../runner/turn-limit.ts";
 import type { AgentRecord } from "../types.ts";
 import { addUsage } from "../usage.ts";
 import { dependencyCompletionGuard } from "./dependency-guard.ts";
-import {
-  isBudgetedToolActivity,
-  type ManagerState,
-  type ResumeOptions,
-  type RunBudgetState,
-} from "./state.ts";
+import type { ManagerState, ResumeOptions, RunBudgetState } from "./contracts.ts";
+import { isBudgetedToolActivity } from "./state.ts";
 import type { RunUsageReport } from "./usage-report.ts";
 
 export type SessionRecord = AgentRecord & { session: AgentSession };

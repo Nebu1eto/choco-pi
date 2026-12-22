@@ -26,7 +26,7 @@ import {
   variantNote,
 } from "../model-tiers.ts";
 import { nonEmptyText } from "../non-empty-text.ts";
-import type { SpawnOptions } from "../manager/state.ts";
+import type { SpawnOptions } from "../manager/contracts.ts";
 import {
   createOutputFilePath,
   getOutputTranscriptDefault,

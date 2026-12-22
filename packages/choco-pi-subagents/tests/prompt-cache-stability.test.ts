@@ -26,14 +26,16 @@ import {
   type CacheTtlRequestEvent,
 } from "../src/runner/cache-ttl-bridge.ts";
 import {
-  captureMainSessionFork,
   createAndBindChildSession,
   prepareAgentResourceLoader,
+} from "../src/runner/loader-setup.ts";
+import { captureMainSessionFork } from "../src/runner/main-session-fork.ts";
+import {
   registerSubagentRuntimeContextReanchorExtension,
   type RuntimeContextReanchorContext,
   type RuntimeContextReanchorEvent,
   type RuntimeContextReanchorExtensionRegistrar,
-} from "../src/runner/loader-setup.ts";
+} from "../src/runner/runtime-context-reanchor.ts";
 import { executeChildSession, resumeAgent } from "../src/runner/session-execution.ts";
 import type { AgentConfig } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";

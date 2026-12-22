@@ -108,7 +108,7 @@ interface NestedSpawnOptions {
   reviewTicket?: ReviewTicket;
   description: string;
   name?: string;
-  model?: Model<any>;
+  model?: Model<Api>;
   maxTurns?: number;
   budgets?: {
     timeoutMs?: number;

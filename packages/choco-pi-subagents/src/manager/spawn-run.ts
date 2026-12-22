@@ -3,7 +3,7 @@ import { requireAdmissionOpen } from "@choco-pi/shared/stop-control";
 import type { DaybreakSnapshot } from "../daybreak-bridge.ts";
 import type { FastModeSnapshot } from "../fast-mode-bridge.ts";
 import type { AgentIdentityAnchor } from "../prompts.ts";
-import type { RunOptions, ToolActivity } from "../runner/loader-setup.ts";
+import type { RunOptions, ToolActivity } from "../runner/contracts.ts";
 import type { AssistantUsage } from "../runner/result-collection.ts";
 import type { AgentRecord } from "../types.ts";
 import { addUsage, getSessionCostBaseline } from "../usage.ts";
@@ -17,6 +17,14 @@ import {
 import { dependencyCompletionGuard } from "./dependency-guard.ts";
 import { isProviderAvailable, unavailableError } from "./provider-recheck.ts";
 import { confirmSessionFile } from "./revival-journal.ts";
+import type {
+  AdoptedWorktree,
+  ManagerState,
+  ResumeOptions,
+  SpawnArgs,
+  SpawnOptions,
+} from "./contracts.ts";
+import type { ModelRef } from "../model-tiers.ts";
 import {
   assertAbsoluteSpawnCwd,
   assertSpawnCwdDirectory,
@@ -30,12 +38,6 @@ import {
   recordRoot,
   removeHookWorktree,
   transition,
-  type AdoptedWorktree,
-  type ManagerState,
-  type ModelRef,
-  type ResumeOptions,
-  type SpawnArgs,
-  type SpawnOptions,
 } from "./state.ts";
 import { detachRun, releaseRunPoolSlot, type SettleableRun } from "./run-lifecycle.ts";
 import { finishSuspendedRun } from "./suspend-revival.ts";

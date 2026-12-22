@@ -1,55 +1,33 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentType } from "./types.ts";
-import {
-  createAndBindChildSession,
-  prepareAgentResourceLoader,
-  type RunOptions,
-  type RunResult,
-} from "./runner/loader-setup.ts";
+import type { RunOptions, RunResult } from "./runner/contracts.ts";
+import { createAndBindChildSession, prepareAgentResourceLoader } from "./runner/loader-setup.ts";
 import { executeChildSession } from "./runner/session-execution.ts";
-
-export {
-  extensionCanonicalName,
-  extensionCanonicalNames,
-  parseExtSelectors,
-  parseExtensionsSpec,
-  shouldKeepExtension,
-  warmExtensionPackageNames,
-  type ExtensionSelection,
-  type ExtensionToolSelection,
-} from "./runner/extension-selection.ts";
 
 export {
   SUBAGENT_SCRATCH_ENTRY,
   SUBAGENT_SESSION_MARKER,
-  buildEffectivePrompt,
-  captureMainSessionFork,
-  resolveDefaultModel,
-  type MainSessionFork,
   type RunOptions,
-  type RunResult,
   type ToolActivity,
-} from "./runner/loader-setup.ts";
+} from "./runner/contracts.ts";
 
-export { getAgentConversation } from "./runner/result-collection.ts";
+export { buildEffectivePrompt } from "./runner/loader-setup.ts";
 
-export { resumeAgent, steerAgent } from "./runner/session-execution.ts";
+export { captureMainSessionFork, type MainSessionFork } from "./runner/main-session-fork.ts";
+
+export { resumeAgent } from "./runner/session-execution.ts";
 
 export {
-  READ_ONLY_DENIED_TOOL_NAMES,
   SUBAGENT_TOOL_NAMES,
   computeChildToolGate,
   createChildToolSearchExtension,
-  guardSessionReadOnlyToolCalls,
   installExtensionToolScope,
-  lacksFileMutationTools,
   observedChildToolSurface,
   predictChildToolSurface,
   readOnlyToolCallBlock,
   restrictSessionToolScope,
   sameToolGuidance,
   withLiveSystemPrompt,
-  type ToolCallBlock,
 } from "./runner/tool-scoping.ts";
 
 export {
@@ -57,7 +35,6 @@ export {
   getGraceTurns,
   getRememberAgents,
   installRunnerTurnLimit,
-  normalizeMaxTurns,
   resolveAgentMaxTurns,
   setDefaultMaxTurns,
   setGraceTurns,

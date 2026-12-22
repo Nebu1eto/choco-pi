@@ -1,5 +1,5 @@
 import type { AgentRecord } from "../types.ts";
-import type { ManagerState } from "./state.ts";
+import type { ManagerState } from "./contracts.ts";
 
 type PendingDependent = NonNullable<AgentRecord["pendingDependents"]>[number];
 

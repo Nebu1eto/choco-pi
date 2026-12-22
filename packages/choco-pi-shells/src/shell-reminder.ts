@@ -74,10 +74,6 @@ export class ShellReminderSchedule {
     this.armed.delete(shellId);
   }
 
-  isArmed(shellId: string): boolean {
-    return this.armed.has(shellId);
-  }
-
   clear(): void {
     for (const reminder of this.armed.values()) reminder.cancel();
     this.armed.clear();

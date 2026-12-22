@@ -382,25 +382,19 @@ export class ShellManager {
 
   private appendOutput(stream: StreamBuffer, chunk: Buffer): void {
     if (stream.decoderEnded) return;
-    const decoded = stream.decoder.write(chunk);
-    if (decoded.length === 0) return;
-    const added = Buffer.from(decoded, "utf8");
-    stream.bytes = stream.bytes.length === 0 ? added : Buffer.concat([stream.bytes, added]);
-    stream.endOffset += added.length;
-    if (stream.bytes.length <= this.bufferBytes) return;
-
-    let remove = stream.bytes.length - this.bufferBytes;
-    while (remove < stream.bytes.length && isUtf8Continuation(stream.bytes[remove])) remove += 1;
-    stream.bytes = stream.bytes.subarray(remove);
-    stream.startOffset += remove;
+    this.retainDecoded(stream, stream.decoder.write(chunk));
   }
 
   private flushDecoder(stream: StreamBuffer): void {
     if (stream.decoderEnded) return;
     const tail = stream.decoder.end();
     stream.decoderEnded = true;
-    if (tail.length === 0) return;
-    const added = Buffer.from(tail, "utf8");
+    this.retainDecoded(stream, tail);
+  }
+
+  private retainDecoded(stream: StreamBuffer, decoded: string): void {
+    if (decoded.length === 0) return;
+    const added = Buffer.from(decoded, "utf8");
     stream.bytes = stream.bytes.length === 0 ? added : Buffer.concat([stream.bytes, added]);
     stream.endOffset += added.length;
     if (stream.bytes.length <= this.bufferBytes) return;

@@ -35,7 +35,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
-import { isBoolean, isFiniteNumber, isString } from "../value-guards.ts";
+import { type HostValue, isBoolean, isFiniteNumber, isString } from "../value-guards.ts";
 import { renderAgentName } from "../agent-color.ts";
 import { extractText } from "../context.ts";
 import { nonEmptyText } from "../non-empty-text.ts";
@@ -80,14 +80,14 @@ type OverlayFrame = {
 };
 
 interface HostBashExecutionTrace {
-  role?: any;
-  command?: any;
-  output?: any;
-  exitCode?: any;
-  cancelled?: any;
-  truncated?: any;
-  fullOutputPath?: any;
-  excludeFromContext?: any;
+  role?: HostValue;
+  command?: HostValue;
+  output?: HostValue;
+  exitCode?: HostValue;
+  cancelled?: HostValue;
+  truncated?: HostValue;
+  fullOutputPath?: HostValue;
+  excludeFromContext?: HostValue;
 }
 
 const PartialToolResultSchema = obj(
@@ -110,7 +110,7 @@ const PartialToolResultSchema = obj(
 const isPartialToolResult = compile(PartialToolResultSchema).check;
 type PartialToolResult = Static<typeof PartialToolResultSchema>;
 
-function parseHostString(value: any): string | undefined {
+function parseHostString(value: HostValue): string | undefined {
   return isString(value) ? value : undefined;
 }
 

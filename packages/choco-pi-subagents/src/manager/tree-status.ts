@@ -8,12 +8,8 @@ import {
 } from "../openai-sign-in.ts";
 import type { AgentRecord, AgentTombstone, MentionResolution } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
-import {
-  occupiesPoolSlot,
-  ownsUnsettledGeneration,
-  recordRoot,
-  type ManagerState,
-} from "./state.ts";
+import type { ManagerState } from "./contracts.ts";
+import { occupiesPoolSlot, ownsUnsettledGeneration, recordRoot } from "./state.ts";
 import { scheduleJournal } from "./revival-journal.ts";
 import { removeRecord } from "./stop-cancellation.ts";
 

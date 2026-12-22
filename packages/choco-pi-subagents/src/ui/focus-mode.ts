@@ -339,10 +339,6 @@ export class FocusedAgentController {
       : { kind: "orchestrator" };
   }
 
-  isFocused(): boolean {
-    return this.active !== undefined;
-  }
-
   getFocusedAgentId(): string | undefined {
     return this.active?.record.id;
   }

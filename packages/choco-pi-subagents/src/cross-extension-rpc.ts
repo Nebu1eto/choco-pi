@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-schema";
 import { errorMessage } from "@choco-pi/shared/value-guards";
 import { validateSpawnCwd } from "./agent-manager.ts";
-import type { SpawnOptions } from "./manager/state.ts";
+import type { SpawnOptions } from "./manager/contracts.ts";
 import { resolveModel } from "./model-resolver.ts";
 import { isWithinModelScope } from "./model-scope.ts";
 import { chooseVariant, loadPreferredVariants } from "./model-tiers.ts";

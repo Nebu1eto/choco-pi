@@ -1,13 +1,7 @@
 import type { AgentRecord } from "../types.ts";
 import { drainQueue } from "./admission-queue.ts";
-import {
-  releaseRunSlot,
-  requestCancellation,
-  transition,
-  type ManagerState,
-  type RunBudgetState,
-  type RunSlot,
-} from "./state.ts";
+import type { ManagerState, RunBudgetState, RunSlot } from "./contracts.ts";
+import { releaseRunSlot, requestCancellation, transition } from "./state.ts";
 import { abortOwnedChildren } from "./stop-cancellation.ts";
 
 export interface SettleableRun {

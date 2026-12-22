@@ -1,12 +1,5 @@
-import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
-import type {
-  BeforeAgentStartEventResult,
-  ExtensionContext,
-  ExtensionFactory,
-  SessionEntry,
-} from "@earendil-works/pi-coding-agent";
 import {
-  type AgentSession,
+  type ExtensionContext,
   createAgentSession,
   DefaultResourceLoader,
   type ExtensionAPI,
@@ -24,28 +17,19 @@ import {
 import { createChildCompactionBridge } from "../child-compaction-bridge.ts";
 import { runInChildSessionContext } from "../child-context.ts";
 import { buildParentContext } from "../context.ts";
-import type { DaybreakSnapshot } from "../daybreak-bridge.ts";
 import { DEFAULT_AGENTS } from "../default-agents.ts";
 import { detectEnv } from "../env.ts";
-import type { FastModeSnapshot } from "../fast-mode-bridge.ts";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "../memory.ts";
-import type { AssistantUsage } from "./result-collection.ts";
-import {
-  createNestedSubagentTools,
-  getMaxSubagentDepth,
-  type NestedAgentManager,
-} from "../nested-tools.ts";
+import { createNestedSubagentTools, getMaxSubagentDepth } from "../nested-tools.ts";
 import {
   buildAgentPrompt,
   buildReadOnlySideConversationPrompt,
   buildSubagentRuntimeContext,
-  type AgentIdentityAnchor,
   type PromptExtras,
   type ToolSurface,
 } from "../prompts.ts";
 import { preloadSkills } from "../skill-loader.ts";
-import type { AgentConfig, SubagentType, ThinkingLevel } from "../types.ts";
-import { isString } from "../value-guards.ts";
+import type { AgentConfig, SubagentType } from "../types.ts";
 import {
   ChildExtensionFilter,
   childExtensionFactories,
@@ -79,68 +63,12 @@ import {
   predictChildToolSurface,
   READ_ONLY_TOOL_NAMES,
 } from "./tool-scoping.ts";
-import type { MainSessionFork } from "./main-session-fork.ts";
-
-export { captureMainSessionFork, type MainSessionFork } from "./main-session-fork.ts";
-
-export const SUBAGENT_SESSION_MARKER = "choco-pi:subagent";
-export const SUBAGENT_SCRATCH_ENTRY = "choco-pi:scratch";
-
-export interface ToolActivity {
-  type: "start" | "end";
-  toolName: string;
-}
-
-export interface RunOptions {
-  onFinishAttempt?: () => { steer?: string; failure?: string } | undefined;
-  pi: ExtensionAPI;
-  createResourceLoader?: (
-    loaderOptions: ConstructorParameters<typeof DefaultResourceLoader>[0],
-  ) => DefaultResourceLoader;
-  agentId?: string;
-  rootSessionId?: string;
-  model?: Model<Api>;
-  maxTurns?: number;
-  signal?: AbortSignal;
-  isolated?: boolean;
-  inheritContext?: boolean;
-  thinkingLevel?: ThinkingLevel;
-  mainSessionFork?: MainSessionFork;
-  readOnly?: boolean;
-  resumeSessionFile?: string;
-  nested?: boolean;
-  cwd?: string;
-  worktreeBase?: string;
-  configCwd?: string;
-  onToolActivity?: (activity: ToolActivity) => void;
-  onTextDelta?: (delta: string, fullText: string) => void;
-  onSessionCreated?: (session: AgentSession) => void;
-  onTurnEnd?: (turnCount: number) => void;
-  onAssistantUsage?: (usage: AssistantUsage) => void;
-  onCompaction?: (info: {
-    reason: "manual" | "threshold" | "overflow";
-    tokensBefore: number;
-  }) => void;
-  nestedRuntime?: {
-    manager: NestedAgentManager;
-    parentAgentId: string;
-    depth: number;
-    maxSubagentDepth?: number;
-  };
-  fastMode?: FastModeSnapshot;
-  fastModeGeneration?: number;
-  daybreak?: DaybreakSnapshot;
-  daybreakGeneration?: number;
-  identity?: AgentIdentityAnchor;
-}
-
-export interface RunResult {
-  responseText: string;
-  session: AgentSession;
-  aborted: boolean;
-  steered: boolean;
-  failure?: string;
-}
+import type {
+  RunOptions,
+  LoaderOptions,
+  PreparedChildSession,
+  LoadedChildContext,
+} from "./contracts.ts";
 
 function fallbackAgentConfig(type: string): AgentConfig {
   const fallback = DEFAULT_AGENTS.get("general-purpose");
@@ -156,35 +84,6 @@ function parentActiveToolNames(pi: Pick<ExtensionAPI, "getActiveTools">): string
   }
 }
 
-export function resolveDefaultModel(
-  parentModel: Model<Api> | undefined,
-  registry: {
-    find(provider: string, modelId: string): Model<Api> | undefined;
-    getAvailable?(): Model<Api>[];
-  },
-  configModel?: string,
-): Model<Api> | undefined {
-  if (configModel) {
-    const slashIdx = configModel.indexOf("/");
-    if (slashIdx !== -1) {
-      const provider = configModel.slice(0, slashIdx);
-      const modelId = configModel.slice(slashIdx + 1);
-
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
-      const found = registry.find(provider, modelId);
-      if (found && isAvailable(provider, modelId)) return found;
-    }
-  }
-
-  return parentModel;
-}
-
 export function buildEffectivePrompt(
   ctx: ExtensionContext,
   prompt: string,
@@ -194,38 +93,6 @@ export function buildEffectivePrompt(
   if (!options.inheritContext) return prompt;
   const parentContext = buildParentContext(ctx);
   return parentContext ? parentContext + prompt : prompt;
-}
-
-export type LoaderOptions = ConstructorParameters<typeof DefaultResourceLoader>[0];
-
-export interface PreparedChildSession {
-  session: AgentSession;
-  childCompaction: ReturnType<typeof createChildCompactionBridge>;
-  scratchNotice: string | undefined;
-  runtimeContext?: string;
-}
-
-export interface LoadedChildContext {
-  agentConfig: AgentConfig | undefined;
-  effectiveCwd: string;
-  configCwd: string;
-  effectiveMaxDepth: number;
-  toolNames: string[];
-  fileReadOnly: boolean;
-  parentSessionId: string | undefined;
-  scratchDir: string | undefined;
-  agentDir: string;
-  noExtensions: boolean;
-  extNames: Set<string>;
-  narrowing: Map<string, Set<string>>;
-  childToolScope: ChildToolScopeSlot;
-  childCompaction: ReturnType<typeof createChildCompactionBridge>;
-  loader: DefaultResourceLoader;
-  toolSurface: ToolSurface;
-  composePrompt: (surface: ToolSurface) => string;
-  getSystemPrompt: () => string;
-  setSystemPrompt: (value: string) => void;
-  runtimeContext: string | undefined;
 }
 
 type ResourceSelection = Pick<
@@ -589,91 +456,4 @@ export async function createAndBindChildSession(
   options.onSessionCreated?.(session);
 
   return { session, childCompaction, scratchNotice, runtimeContext };
-}
-
-const SUBAGENT_RUNTIME_CONTEXT_CUSTOM_TYPE = "subagent-runtime-context";
-const SUBAGENT_RUNTIME_CONTEXT_MARKER = "<subagent_runtime_context>";
-
-export interface RuntimeContextReanchorEvent {
-  readonly type?: string;
-}
-
-export interface RuntimeContextReanchorContext {
-  readonly sessionManager: {
-    getBranch(): readonly SessionEntry[];
-  };
-}
-
-export interface RuntimeContextReanchorExtensionRegistrar {
-  on(
-    event: "before_agent_start",
-    handler: (
-      event: RuntimeContextReanchorEvent,
-      ctx: RuntimeContextReanchorContext,
-    ) => BeforeAgentStartEventResult | undefined,
-  ): void;
-}
-
-type MessageContent = string | readonly (TextContent | ImageContent)[];
-
-function contentContainsMarker(content: MessageContent, marker: string): boolean {
-  if (isString(content)) return content.includes(marker);
-  for (const part of content) {
-    if (part.type === "text" && part.text.includes(marker)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function entryHasRuntimeContext(entry: SessionEntry): boolean {
-  if (entry.type === "custom_message") {
-    return (
-      entry.customType === SUBAGENT_RUNTIME_CONTEXT_CUSTOM_TYPE ||
-      contentContainsMarker(entry.content, SUBAGENT_RUNTIME_CONTEXT_MARKER)
-    );
-  }
-  if (entry.type === "message" && entry.message.role === "user") {
-    return contentContainsMarker(entry.message.content, SUBAGENT_RUNTIME_CONTEXT_MARKER);
-  }
-  return false;
-}
-
-export function registerSubagentRuntimeContextReanchorExtension(
-  pi: RuntimeContextReanchorExtensionRegistrar,
-  runtimeContext: string,
-): void {
-  pi.on("before_agent_start", (_event, ctx) => {
-    const branch = ctx.sessionManager.getBranch();
-    let latestCompactionIndex = -1;
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      const entry = branch[i];
-      if (entry?.type === "compaction" || entry?.type === "branch_summary") {
-        latestCompactionIndex = i;
-        break;
-      }
-    }
-    if (latestCompactionIndex === -1) return undefined;
-    for (let i = latestCompactionIndex + 1; i < branch.length; i += 1) {
-      const entry = branch[i];
-      if (entry !== undefined && entryHasRuntimeContext(entry)) {
-        return undefined;
-      }
-    }
-    return {
-      message: {
-        customType: SUBAGENT_RUNTIME_CONTEXT_CUSTOM_TYPE,
-        content: runtimeContext,
-        display: false,
-      },
-    };
-  });
-}
-
-export function createSubagentRuntimeContextReanchorExtension(
-  runtimeContext: string,
-): ExtensionFactory {
-  return (pi) => {
-    registerSubagentRuntimeContextReanchorExtension(pi, runtimeContext);
-  };
 }

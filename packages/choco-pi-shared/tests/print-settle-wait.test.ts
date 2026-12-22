@@ -5,36 +5,35 @@ import {
   printWaitLimitMs,
   waitForBackgroundSettle,
 } from "@choco-pi/shared/print-settle-wait";
-import { promiseFrom } from "../src/promise-from.ts";
 
 function clock() {
   let time = 0;
   return {
     now: () => time,
-    sleep: (ms: number) =>
-      promiseFrom(() => {
-        time += ms;
-      }),
+    sleep: (ms: number) => {
+      time += ms;
+      return Promise.resolve();
+    },
   };
 }
 
-test("subagents: returns at once when nothing is pending", async () => {
+test("returns at once when nothing is pending", async () => {
   let slept = false;
   const outcome = await waitForBackgroundSettle({
     isBusy: () => false,
     deliveries: () => 0,
     isCancelled: () => false,
     maxWaitMs: 1_000,
-    sleep: () =>
-      promiseFrom(() => {
-        slept = true;
-      }),
+    sleep: () => {
+      slept = true;
+      return Promise.resolve();
+    },
   });
   assert.equal(outcome, "idle");
   assert.equal(slept, false);
 });
 
-test("subagents: waits until a completion is delivered", async () => {
+test("waits until a completion is delivered", async () => {
   const c = clock();
   let delivered = 0;
   const outcome = await waitForBackgroundSettle({
@@ -52,7 +51,7 @@ test("subagents: waits until a completion is delivered", async () => {
   assert.equal(c.now(), 1_000);
 });
 
-test("subagents: needs two idle checks before giving up on a delivery", async () => {
+test("needs two idle checks before giving up on a delivery", async () => {
   const c = clock();
   const busy = [true, false, false];
   let index = 0;
@@ -69,7 +68,7 @@ test("subagents: needs two idle checks before giving up on a delivery", async ()
   assert.equal(c.now(), 100);
 });
 
-test("subagents: stops at the cap and on cancellation", async () => {
+test("stops at the cap and on cancellation", async () => {
   const c = clock();
   const capped = await waitForBackgroundSettle({
     isBusy: () => true,
@@ -88,15 +87,15 @@ test("subagents: stops at the cap and on cancellation", async () => {
     deliveries: () => 0,
     isCancelled: () => cancelled,
     maxWaitMs: 10_000,
-    sleep: () =>
-      promiseFrom(() => {
-        cancelled = true;
-      }),
+    sleep: () => {
+      cancelled = true;
+      return Promise.resolve();
+    },
   });
   assert.equal(stopped, "cancelled");
 });
 
-test("subagents: parses the wait cap", () => {
+test("parses the wait cap", () => {
   assert.equal(printWaitLimitMs(undefined), DEFAULT_PRINT_WAIT_MS);
   assert.equal(printWaitLimitMs(""), DEFAULT_PRINT_WAIT_MS);
   assert.equal(printWaitLimitMs("0"), 0);

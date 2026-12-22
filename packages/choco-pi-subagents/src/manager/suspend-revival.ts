@@ -23,9 +23,8 @@ import {
   type RevivalIdentity,
   type PreparedRevival,
   type ManagerState,
-  transition,
-  publishTerminal,
-} from "./state.ts";
+} from "./contracts.ts";
+import { transition, publishTerminal } from "./state.ts";
 import {
   applyAdoptedWorktree,
   finishDeferredWorktreeThen,

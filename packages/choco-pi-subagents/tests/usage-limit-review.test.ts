@@ -8,7 +8,6 @@ import { promisify } from "node:util";
 
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
-import { ResumeModelError } from "../src/agent-manager.ts";
 import { createNestedSubagentTools } from "../src/nested-tools.ts";
 import { ProviderUnavailableError } from "../src/provider-health.ts";
 import type { AgentRecord } from "../src/types.ts";
@@ -598,10 +597,6 @@ test("nested resume forwards and validates model through the manager", async (t)
     installed.remove();
     cleanupProviders();
   }
-});
-
-test("resume model errors stay ResumeModelError instances across modules", () => {
-  assert.equal(new ResumeModelError("x").name, "ResumeModelError");
 });
 
 type RecordWorktree = NonNullable<AgentRecord["worktree"]>;

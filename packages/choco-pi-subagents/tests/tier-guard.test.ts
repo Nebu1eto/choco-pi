@@ -153,10 +153,22 @@ function variantRegistry(available: readonly { provider: string; id: string }[])
   };
 }
 
-test("the repository table prefers Mythos over its Fable twin", async () => {
-  const variants = await loadPreferredVariants();
-  assert.equal(variants.get("anthropic/claude-fable-5-2"), "anthropic/claude-mythos-5-2");
-  assert.equal(variants.get("anthropic/claude-fable-5-1"), "anthropic/claude-mythos-5-1");
+test("a preferred-variant file redirects the model and an invalid one keeps it", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tier-variants-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const valid = join(dir, "valid.json");
+  await writeFile(
+    valid,
+    '{"preferWhenAvailable":{"anthropic/claude-fable-5-2":"anthropic/claude-mythos-5-2"}}',
+  );
+  const invalid = join(dir, "invalid.json");
+  await writeFile(invalid, '{"preferWhenAvailable":{"anthropic/claude-fable-5-2":1}}');
+  const registry = variantRegistry([FABLE_52, MYTHOS_52]);
+  const choose = async (path: string) =>
+    chooseVariant(FABLE_52, await loadPreferredVariants(path), registry, () => true).model;
+  assert.deepEqual(await choose(valid), MYTHOS_52);
+  assert.deepEqual(await choose(invalid), FABLE_52);
+  assert.deepEqual(await choose(join(dir, "missing.json")), FABLE_52);
 });
 
 test("chooseVariant uses the variant only when available, in scope, and same-provider", () => {

@@ -114,16 +114,6 @@ export function getSessionContextUsage(
   }
 }
 
-export function getSessionTokens(session: SessionLike | undefined): number {
-  if (!session) return 0;
-  try {
-    const t = session.getSessionStats().tokens;
-    return t.input + t.output + t.cacheWrite;
-  } catch {
-    return 0;
-  }
-}
-
 export function getSessionContextPercent(session: SessionLike | undefined): number | null {
   return getSessionContextUsage(session).percent;
 }
