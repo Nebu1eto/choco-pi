@@ -10,6 +10,7 @@ import {
   type JsonValue,
 } from "../../src/json.ts";
 import { assertNever } from "@choco-pi/shared/exhaustiveness";
+import { fixturePid } from "./fixture-pids.ts";
 
 export const FAKE_SCRIPTS = [
   "s1-ok",
@@ -69,6 +70,7 @@ export interface FakeHelperDaemon {
   readonly script: FakeScript;
   readonly requests: JsonObject[];
   readonly actSpans: JsonObject[];
+  heldActs(): number;
   offSpaceDiscoveries(): number;
   foregroundSectionHolder(): string | undefined;
   setProtocolVersion(version: number): void;
@@ -79,12 +81,12 @@ export const FAKE_PROTOCOL_VERSION = 8;
 export const FAKE_APP = {
   appName: "CU Fixture Target",
   bundleId: "com.choco-pi.FocusFixture",
-  pid: 4242,
+  pid: fixturePid(4242),
 };
 export const FAKE_APP_B = {
   appName: "Second Fixture",
   bundleId: "com.choco-pi.FocusFixture",
-  pid: 4343,
+  pid: fixturePid(4343),
 };
 export const FAKE_WINDOW_TITLE = "CU Fixture Target";
 export const FAKE_WINDOW_TITLE_B = "Second Fixture Window";
@@ -96,11 +98,15 @@ const CLIENT_COMMAND_TIMEOUT_MS = 15_000;
 export function defaultSlowHoldMs(text: string): number {
   return Math.max(CLIENT_COMMAND_TIMEOUT_MS, text.length * 25 + 6_000) + 10_000;
 }
-export const TERMINAL_USER_APP = { appName: "Terminal", bundleId: "com.apple.Terminal", pid: 4141 };
+export const TERMINAL_USER_APP = {
+  appName: "Terminal",
+  bundleId: "com.apple.Terminal",
+  pid: fixturePid(4141),
+};
 export const NEUTRAL_USER_APP = {
   appName: "Notes Fake",
   bundleId: "com.example.user-app",
-  pid: 4141,
+  pid: fixturePid(4141),
 };
 const USER_WINDOW_TITLES = { terminal: "Terminal", neutral: "Notes Fake Window" } as const;
 export type FakeUserApp = keyof typeof USER_WINDOW_TITLES;
@@ -436,6 +442,7 @@ class FakeHelperState {
   private readonly offSpace?: "resolved" | "never_shown";
   private offSpaceExposed = false;
   offSpaceDiscoveries = 0;
+  heldActs = 0;
   private owner?: Session & { lastSeen: number };
   private ownerActive = 0;
   private readonly multi: boolean;
@@ -2042,6 +2049,7 @@ class FakeHelperState {
     if (tracked.cancelled) return;
     const left =
       tracked.deadlineMs === undefined ? ms : Math.max(0, tracked.deadlineMs - Date.now());
+    this.heldActs += 1;
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, Math.min(ms, left));
       tracked.wake = () => {
@@ -2335,6 +2343,7 @@ export async function startFakeHelperDaemon(
     script: state.script,
     requests: runtime.requests,
     actSpans: state.actSpans,
+    heldActs: () => state.heldActs,
     offSpaceDiscoveries: () => state.offSpaceDiscoveries,
     foregroundSectionHolder: () => state.foregroundSectionHolder(),
     setProtocolVersion: (version) => {

@@ -17,6 +17,7 @@ import {
   type FakeHelperDaemonOptions,
 } from "./helpers/fake-helper-daemon.ts";
 import { actResult, objectResult } from "./helpers/helper-results.ts";
+import { waitUntil } from "./helpers/wait-until.ts";
 
 const scratch = await mkdtemp(path.join(os.tmpdir(), "cu-multi-"));
 const socketPath = path.join(scratch, "bridge.sock");
@@ -144,7 +145,7 @@ test("acts of two sessions on one app are serialized", async () => {
 });
 
 test("a session cannot act on another session's look or cancel its request", async () => {
-  await startDaemon({ script: "s4-slow-type", slowChunkMs: 400 });
+  const fake = await startDaemon({ script: "s4-slow-type", slowChunkMs: 400 });
   const a = await client("session-a");
   const b = await client("session-b");
   const lookA = await look(a.client);
@@ -159,7 +160,7 @@ test("a session cannot act on another session's look or cancel its request", asy
     params: { text: "abcdefgh" },
   });
   const typing = rejection(a.client.command("act", request, { timeoutMs: 30_000 }));
-  await pause(100);
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
   const cancel = await rejection(
     b.client.command("cancel", { target: request.requestId, session: b.session }),
   );
@@ -176,14 +177,14 @@ test("a session cannot act on another session's look or cancel its request", asy
 });
 
 test("a session's looks survive other sessions' observations and waiting for the helper", async () => {
-  await startDaemon({ actHoldMs: 150 });
+  const fake = await startDaemon({ actHoldMs: 150 });
   const a = await client("session-a");
   const b = await client("session-b");
   const lookA = await look(a.client);
   for (let index = 0; index < 12; index += 1) await look(b.client);
   const lookB = await look(b.client);
   const busy = b.client.command("act", act(b.session, lookB, FAKE_APP.pid));
-  await pause(20);
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
   const waited = actResult(await a.client.command("act", act(a.session, lookA, FAKE_APP.pid)));
   assert.equal(waited.outcome, "worked", "the first act after waiting still has its look");
   await busy;
@@ -232,7 +233,7 @@ test("a session's looks are reclaimed by its release and by a newer generation, 
 });
 
 test("release ends only the caller's session, and is refused while that session is busy", async () => {
-  await startDaemon({ script: "s4-slow-type", slowChunkMs: 300, slowHoldMs: 400 });
+  const fake = await startDaemon({ script: "s4-slow-type", slowChunkMs: 300, slowHoldMs: 400 });
   const a = await client("session-a");
   const b = await client("session-b");
   const lookA = await look(a.client);
@@ -248,7 +249,7 @@ test("release ends only the caller's session, and is refused while that session 
       { timeoutMs: 30_000 },
     )
     .then(actResult);
-  await pause(80);
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
   assert.equal(await b.client.release(), true, "another session releases while this one is busy");
   const busy = await rejection(a.client.command("release", { session: a.session }));
   assert.ok(busy instanceof helper.HelperCommandError);
@@ -257,12 +258,12 @@ test("release ends only the caller's session, and is refused while that session 
 });
 
 test("shutdown is refused while another session has a request in flight", async () => {
-  await startDaemon({ actHoldMs: 400 });
+  const fake = await startDaemon({ actHoldMs: 400 });
   const a = await client("session-a");
   const b = await client("session-b");
   const lookA = await look(a.client);
   const slow = a.client.command("act", act(a.session, lookA, FAKE_APP.pid));
-  await pause(80);
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
   const refused = await rejection(b.client.command("shutdown", {}));
   assert.ok(refused instanceof helper.HelperCommandError);
   assert.equal(refused.code, "helper_busy");
@@ -387,7 +388,7 @@ test("bridge: another session's work is no ownership refusal, and the bridge's l
 });
 
 test("bridge: a target held past the wait answers target_busy, nothing sent, retry later", async () => {
-  await startDaemon({ actHoldMs: 700, coordinationWaitMs: 150 });
+  const fake = await startDaemon({ actHoldMs: 700, coordinationWaitMs: 150 });
   const other = await client("other-process");
   const otherLook = await look(other.client);
   let slow: Promise<JsonField> | undefined;
@@ -396,7 +397,7 @@ test("bridge: a target held past the wait answers target_busy, nothing sent, ret
     {
       beforeAct: async () => {
         slow = other.client.command("act", act(other.session, otherLook, FAKE_APP.pid));
-        await pause(60);
+        await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
       },
     },
   );

@@ -39,6 +39,8 @@ import type {
 } from "../src/platform/types.ts";
 import { HelperInterruption, PlatformCommandError } from "../src/platform/types.ts";
 import { createTestExtensionContext, type TestUiOptions } from "./helpers/extension-context.ts";
+import { fixturePid } from "./helpers/fixture-pids.ts";
+import { waitUntil } from "./helpers/wait-until.ts";
 
 const BUNDLE_ID = "test.foreground-fixture";
 const USER_WINDOW_ID = 901;
@@ -48,7 +50,7 @@ const root: PlatformRoot = {
   rootRef: "native-root-fg",
   windowRef: "native-root-fg",
   windowId: 77,
-  pid: 7777,
+  pid: fixturePid(7777),
   appName: "Foreground Fixture",
   bundleId: BUNDLE_ID,
   title: "Fixture Window",
@@ -1227,7 +1229,7 @@ test("aggregated trace has no top-level delivery policy when steps differ", asyn
   );
 });
 
-const USER_PID = 4141;
+const USER_PID = fixturePid(4141);
 
 const refuseUntilGranted: Responder = (request) => {
   if (request.policy === "background")
@@ -1590,7 +1592,7 @@ test("after a granted batch that took focus, focus goes back to the user's app o
 for (const variant of [
   {
     name: "the user switched to a third app",
-    respond: grantedResponder(USER_PID, 5151),
+    respond: grantedResponder(USER_PID, fixturePid(5151)),
     scenario: { grant: BUNDLE_ID },
     reason: "user_switched",
   },
@@ -1625,7 +1627,7 @@ test("focus is not restored when the user switches apps after the last granted s
   await withFixture(
     { grant: BUNDLE_ID, frontmost },
     () => {
-      frontmost.pid = 5151;
+      frontmost.pid = fixturePid(5151);
       return { outcome: "worked", frontmostBefore: USER_PID, frontmostAfter: root.pid };
     },
     async (context) => {
@@ -2456,6 +2458,20 @@ test("when the target was frontmost on another of its windows, that window is ma
   );
 });
 
+const PROCESS_STATE_KEY = Symbol.for("choco-pi.computer-use.process-state.v1");
+
+function foregroundSectionWaiters(): number {
+  const state: unknown = Object.getOwnPropertyDescriptor(globalThis, PROCESS_STATE_KEY)?.value;
+  assert.ok(state instanceof Object && "foreground" in state);
+  const gate = state.foreground;
+  assert.ok(gate instanceof Object && "waiters" in gate && Array.isArray(gate.waiters));
+  return gate.waiters.length;
+}
+
+function callWaitsForForegroundSection(): Promise<void> {
+  return waitUntil("a call waits for the foreground section", () => foregroundSectionWaiters() > 0);
+}
+
 function stoppingInterruption(settle: () => Promise<HelperSettlement>): Error {
   return new InterruptionFixtureError(
     new HelperInterruption({
@@ -2484,7 +2500,8 @@ test("an unfinished delivery keeps the foreground section closed until the helpe
       const first = await actOnState(context, stateId, coordinateClicks);
       assert.equal(first.details.status, "cancelled");
       const next = actOnce(context, [{ action: "click", x: 100, y: 100 }]);
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await callWaitsForForegroundSection();
+      await new Promise((resolve) => setTimeout(resolve, 300));
       assert.equal(context.requests.length, 2, "no foreground act while delivery may continue");
       confirm({ settled: true, state: "stopped" });
       const details = await next;
@@ -2531,13 +2548,16 @@ test("waiting for the foreground section honors the abort signal", async () => {
       const stateId = await observeStateId(context);
       await actOnState(context, stateId, coordinateClicks);
       const controller = new AbortController();
-      const waiting = actOnce({ ctx: context.ctx, signal: controller.signal }, [
-        { action: "click", x: 100, y: 100 },
-      ]);
-      setTimeout(() => {
-        controller.abort();
-      }, 150);
-      await assert.rejects(waiting, /aborted/i);
+      const rejected = assert.rejects(
+        actOnce({ ctx: context.ctx, signal: controller.signal }, [
+          { action: "click", x: 100, y: 100 },
+        ]),
+        /aborted/i,
+      );
+      await callWaitsForForegroundSection();
+      controller.abort();
+      await rejected;
+      assert.equal(foregroundSectionWaiters(), 0);
       assert.equal(context.requests.length, 2);
       confirm({ settled: true, state: "stopped" });
       await actOnce(context, [{ action: "click", x: 100, y: 100 }]);

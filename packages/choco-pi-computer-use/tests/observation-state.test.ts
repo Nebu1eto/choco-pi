@@ -11,6 +11,7 @@ import {
 } from "../src/bridge.ts";
 import { restoreOutline, type LookResponse, type SerializedOutlineNode } from "../src/outline.ts";
 import { replacePlatformBackendForTest } from "../src/platform/index.ts";
+import { fixturePid } from "./helpers/fixture-pids.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import type {
   ComputerUsePlatformBackend,
@@ -23,7 +24,7 @@ const root: PlatformRoot = {
   rootRef: "native-root-1",
   windowRef: "native-root-1",
   windowId: 41,
-  pid: 4242,
+  pid: fixturePid(4242),
   appName: "Fixture App",
   bundleId: "test.fixture-app",
   title: "Fixture Window",

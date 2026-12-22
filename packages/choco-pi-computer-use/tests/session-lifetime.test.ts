@@ -26,16 +26,18 @@ import { ensurePermissions } from "../src/permissions.ts";
 import { replacePlatformBackendForTest } from "../src/platform/index.ts";
 import type { ComputerUsePlatformBackend, PlatformRoot } from "../src/platform/types.ts";
 import { runInSessionScope, sessionScopeFor } from "../src/runtime.ts";
+import { fixturePid } from "./helpers/fixture-pids.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 
 const BUNDLE_ID = "test.session-lifetime";
+const PID = fixturePid(5151);
 
 const root: PlatformRoot = {
   kind: "window",
   rootRef: "native-root-lifetime",
   windowRef: "native-root-lifetime",
   windowId: 51,
-  pid: 5151,
+  pid: PID,
   appName: "Lifetime Fixture",
   bundleId: BUNDLE_ID,
   title: "Lifetime Window",
@@ -98,7 +100,7 @@ function fakeBackend(record: BackendRecord): ComputerUsePlatformBackend {
       return Promise.resolve(state);
     },
     listApps() {
-      return Promise.resolve([{ appName: "Lifetime Fixture", bundleId: BUNDLE_ID, pid: 5151 }]);
+      return Promise.resolve([{ appName: "Lifetime Fixture", bundleId: BUNDLE_ID, pid: PID }]);
     },
     listRoots() {
       return Promise.resolve([root]);
@@ -107,7 +109,7 @@ function fakeBackend(record: BackendRecord): ComputerUsePlatformBackend {
       return Promise.resolve({
         appName: "Lifetime Fixture",
         bundleId: BUNDLE_ID,
-        pid: 5151,
+        pid: PID,
         windowTitle: root.title,
         windowId: root.windowId,
         rootRef: root.rootRef,

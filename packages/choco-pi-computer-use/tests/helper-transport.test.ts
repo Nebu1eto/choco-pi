@@ -36,6 +36,7 @@ import {
   type FakeHelperDaemonOptions,
 } from "./helpers/fake-helper-daemon.ts";
 import { actResult, objectResult } from "./helpers/helper-results.ts";
+import { waitUntil } from "./helpers/wait-until.ts";
 
 const scratch = await mkdtemp(path.join(os.tmpdir(), "cu-helper-"));
 const socketPath = path.join(scratch, "bridge.sock");
@@ -239,13 +240,13 @@ test("abort sends cancel for the semantic requestId and records the ack", async 
     params: { text: "abcdefgh" },
   });
   const controller = new AbortController();
-  const started = Date.now();
-  setTimeout(() => {
-    controller.abort();
-  }, 150);
-  const error = await rejection(
+  const pending = rejection(
     client.command("act", args, { signal: controller.signal, timeoutMs: 30_000 }),
   );
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
+  const abortedAt = Date.now();
+  controller.abort();
+  const error = await pending;
 
   assert.ok(error instanceof helper.HelperAbortedError, "abort surfaces HelperAbortedError");
   assert.equal(error.message, "Operation aborted.");
@@ -258,7 +259,7 @@ test("abort sends cancel for the semantic requestId and records the ack", async 
   assert.equal(error.effectPossible, true);
   assert.equal(error.interruption?.code, "cancelled");
   assert.equal(error.interruption?.clientTimeout, false);
-  assert.ok(Date.now() - started < 2_000, "abort does not wait for the slow chunk");
+  assert.ok(Date.now() - abortedAt < 2_000, "abort does not wait for the slow chunk");
 
   const cancels = fake.requests.filter((request) => request.cmd === "cancel");
   assert.equal(cancels.length, 1);
@@ -416,10 +417,6 @@ test("timeout cancels a partially delivered request and reports a possible effec
   assert.equal(error.interruption?.result?.outcome, "partial");
 });
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 test("a stopping cancel ack is non-terminal: effect stays possible and nothing reports a stop", async () => {
   const fake = await startDaemon({ script: "s4-slow-type", cancelBlockMs: 1_000 });
   const client = new helper.MacosHelperClient();
@@ -458,8 +455,9 @@ test("a stopping cancel ack is non-terminal: effect stays possible and nothing r
   assert.equal(answered.interruption?.state, "stopped");
   assert.equal(answered.interruption?.reason, undefined);
 
-  await delay(1_200);
-  const act = fake.requests.find((request) => request.cmd === "act");
+  const answeredAct = () => fake.requests.find((request) => request.cmd === "act");
+  await waitUntil("the helper answered the act", () => answeredAct() !== undefined);
+  const act = answeredAct();
   assert.equal(field(field(act!, "response"), "error").code, "cancelled");
 });
 
@@ -812,7 +810,11 @@ test("a granted pid click on a view without an AX action reports didnt", async (
   );
   assert.equal(result.outcome, "didnt");
   assert.deepEqual(result.evidence, { observableChange: false });
-  assert.equal(result.frontmostAfter, 4141, "pid delivery does not activate the target");
+  assert.equal(
+    result.frontmostAfter,
+    NEUTRAL_USER_APP.pid,
+    "pid delivery does not activate the target",
+  );
 });
 
 test("a window resized since the look refuses the act as stale_look before delivery", async () => {
@@ -906,7 +908,7 @@ test("S6 refuses the custom view in background and clicks it with a grant", asyn
     grounding: "coordinates",
     activated: true,
   });
-  assert.equal(granted.frontmostBefore, 4141);
+  assert.equal(granted.frontmostBefore, NEUTRAL_USER_APP.pid);
   assert.equal(granted.frontmostAfter, FAKE_APP.pid);
 });
 
@@ -931,7 +933,7 @@ test("bridge: an S6 custom-view ref click under the grant goes to foreground dir
   assert.notEqual(execution.escalatedToForeground, true);
   const restores = fake.requests.filter((request) => request.cmd === "restoreUserFocus");
   assert.equal(restores.length, 1, "focus goes back to the user's app once");
-  assert.equal(restores[0]?.pid, 4141);
+  assert.equal(restores[0]?.pid, NEUTRAL_USER_APP.pid);
   assert.equal(restores[0]?.windowId, USER_WINDOW_ID, "the restore names the captured window id");
   assert.equal(restores[0]?.expectedFrontmostPid, FAKE_APP.pid);
   assert.equal(restores[0]?.foregroundGrant, true);
@@ -970,13 +972,13 @@ test("a cancel during a background pid attempt's settle wait is cancelled with a
   const look = await lookId(client);
   const args = actArgs(session(), look, { action: "click", target: { ref: CUSTOM_VIEW_REF } });
   const controller = new AbortController();
-  const started = Date.now();
-  setTimeout(() => {
-    controller.abort();
-  }, 150);
-  const error = await rejection(
+  const pending = rejection(
     client.command("act", args, { signal: controller.signal, timeoutMs: 30_000 }),
   );
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
+  const abortedAt = Date.now();
+  controller.abort();
+  const error = await pending;
 
   assert.ok(error instanceof helper.HelperAbortedError, "abort surfaces HelperAbortedError");
   assert.equal(error.effectPossible, true, "the pid event was already posted");
@@ -984,7 +986,7 @@ test("a cancel during a background pid attempt's settle wait is cancelled with a
   assert.equal(error.cancel?.effectPossible, true);
   assert.equal(error.interruption?.code, "cancelled");
   assert.equal(error.interruption?.result?.outcome, "partial");
-  assert.ok(Date.now() - started < 2_000, "the cancel ends the settle wait at once");
+  assert.ok(Date.now() - abortedAt < 2_000, "the cancel ends the settle wait at once");
   const act = fake.requests.find((request) => request.cmd === "act");
   const response = field(act!, "response");
   assert.equal(response.ok, false);
@@ -998,17 +1000,18 @@ test("bridge: an aborted background pid attempt reports cancelled, not a no-chan
   const controller = new AbortController();
   let thrown: Error | undefined;
   let outcome: { details: JsonObject; text: string } | undefined;
+  const abortHeldAct = waitUntil("the helper holds the act", () => fake.heldActs() > 0).then(() => {
+    controller.abort();
+  });
   try {
-    outcome = await actThroughBridge(
-      wireBackend(),
-      () => {
-        setTimeout(() => {
-          controller.abort();
-        }, 150);
-        return Promise.resolve();
-      },
-      { ref: "@e5", findFixture: true, signal: controller.signal },
-    );
+    [outcome] = await Promise.all([
+      actThroughBridge(wireBackend(), undefined, {
+        ref: "@e5",
+        findFixture: true,
+        signal: controller.signal,
+      }),
+      abortHeldAct,
+    ]);
   } catch (error) {
     assert.ok(error instanceof Error);
     thrown = error;
@@ -1225,12 +1228,6 @@ async function idleClient(sock: string): Promise<{ socket: net.Socket; apps: Jso
   return { socket, apps: parsed.result.apps ?? null };
 }
 
-test("the fake reports the scenario fixture name, bundle id, and window title", () => {
-  assert.equal(FAKE_APP.appName, "CU Fixture Target");
-  assert.equal(FAKE_APP.bundleId, "com.choco-pi.FocusFixture");
-  assert.equal(FAKE_WINDOW_TITLE, "CU Fixture Target");
-});
-
 test("close() destroys idle client connections, unlinks the socket, and resolves within 500 ms", async () => {
   const sock = path.join(scratch, "close-idle.sock");
   const fake = await startFakeHelperDaemon({ socketPath: sock, script: "s1-ok" });
@@ -1412,8 +1409,8 @@ test("a foreground_not_acquired refusal reaches HelperCommandError with inputSen
     inputSent: false,
     activationAttempted: true,
     reason: "app_not_frontmost",
-    frontmostPid: 4141,
-    frontmostBefore: 4141,
+    frontmostPid: NEUTRAL_USER_APP.pid,
+    frontmostBefore: NEUTRAL_USER_APP.pid,
     frontmostAfter: FAKE_APP.pid,
   });
   assert.equal(refused.interruption, undefined, "a destination refusal is not an interruption");
@@ -1450,7 +1447,7 @@ for (const activates of [true, false]) {
     const restores = fake.requests.filter((request) => request.cmd === "restoreUserFocus");
     if (activates) {
       assert.equal(restores.length, 1, "the late activation is undone once");
-      assert.equal(restores[0]?.pid, 4141);
+      assert.equal(restores[0]?.pid, NEUTRAL_USER_APP.pid);
       assert.equal(
         restores[0]?.windowId,
         USER_WINDOW_ID,
@@ -1682,11 +1679,10 @@ test("bridge: an unfinished foreground delivery keeps the section closed until t
     const first = await prepareCustomView(ctx, FAKE_APP.appName, FAKE_WINDOW_TITLE);
     const second = await prepareCustomView(ctx, FAKE_APP_B.appName, FAKE_WINDOW_TITLE_B);
     const controller = new AbortController();
-    const aborted = actCustomView(ctx, first, controller.signal);
-    setTimeout(() => {
-      controller.abort();
-    }, 200);
-    await assert.rejects(aborted, /aborted/i);
+    const aborted = assert.rejects(actCustomView(ctx, first, controller.signal), /aborted/i);
+    await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
+    controller.abort();
+    await aborted;
     const firstAck = fake.requests.find((request) => request.cmd === "cancel");
     assert.equal(field(firstAck!, "ack").state, "stopping", "the helper had not stopped yet");
     const followedAt = fake.requests.length;
@@ -1712,7 +1708,7 @@ test("bridge: an unfinished foreground delivery keeps the section closed until t
 });
 
 test("cancel from another session is refused and does not stop the request", async () => {
-  await startDaemon({ script: "s4-slow-type", slowChunkMs: 5_000 });
+  const fake = await startDaemon({ script: "s4-slow-type", slowChunkMs: 5_000 });
   const client = new helper.MacosHelperClient();
   const look = await lookId(client);
   const owner = session();
@@ -1722,7 +1718,7 @@ test("cancel from another session is refused and does not stop the request", asy
     params: { text: "abcdefgh" },
   });
   const pending = rejection(client.command("act", args, { timeoutMs: 30_000 }));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitUntil("the helper holds the act", () => fake.heldActs() > 0);
   const refused = await rejection(
     client.command("cancel", { target: args.requestId, session: session() }),
   );
@@ -1879,13 +1875,16 @@ test("bridge: the helper's app_blocked on the element an act resolves sends noth
   assert.deepEqual(prompts, []);
 });
 
+function isForegroundAct(chunk: string): boolean {
+  return chunk.includes('"cmd":"act"') && chunk.includes('"policy":"foreground"');
+}
+
 type InjectedFault = "client_reset" | "malformed_reply" | { reply: string };
 
-function injectFaultAfterForegroundActWrite(
+function injectFaultAfterWrite(
   fault: InjectedFault,
-  matches: (chunk: string) => boolean = (chunk) =>
-    chunk.includes('"cmd":"act"') && chunk.includes('"policy":"foreground"'),
-  delayMs = 30,
+  matches: (chunk: string) => boolean,
+  ready?: () => boolean,
 ): () => void {
   const original = net.createConnection;
   let injected = false;
@@ -1906,8 +1905,8 @@ function injectFaultAfterForegroundActWrite(
               socket.emit("data", "<html>not a helper reply</html>\n");
             else socket.emit("data", fault.reply + "\n");
           };
-          if (delayMs === 0) inject();
-          else setTimeout(inject, delayMs);
+          if (ready) void waitUntil("the helper holds the act", ready).then(inject);
+          else inject();
         }
         return accepted;
       },
@@ -1939,7 +1938,9 @@ async function lostConnectionHoldsSection(fault: "helper_closed" | InjectedFault
     const first = await prepareCustomView(ctx, FAKE_APP.appName, FAKE_WINDOW_TITLE);
     const second = await prepareCustomView(ctx, FAKE_APP_B.appName, FAKE_WINDOW_TITLE_B);
     const restoreNet =
-      fault === "helper_closed" ? undefined : injectFaultAfterForegroundActWrite(fault);
+      fault === "helper_closed"
+        ? undefined
+        : injectFaultAfterWrite(fault, isForegroundAct, () => fake.heldActs() > 0);
     let lost: JsonObject;
     try {
       lost = await actCustomView(ctx, first);
@@ -2008,10 +2009,8 @@ test("client: a JSON reply that is not a response envelope to a command without 
   const fake = await startDaemon({ script: "s1-ok" });
   for (const reply of ["{}", "null", "[]", '{"ok":"yes"}']) {
     const client = new helper.MacosHelperClient();
-    const restoreNet = injectFaultAfterForegroundActWrite(
-      { reply },
-      (chunk) => chunk.includes('"cmd":"listApps"'),
-      0,
+    const restoreNet = injectFaultAfterWrite({ reply }, (chunk) =>
+      chunk.includes('"cmd":"listApps"'),
     );
     const cancelsBefore = fake.requests.filter((request) => request.cmd === "cancel").length;
     let error: Error;

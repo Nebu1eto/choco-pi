@@ -6,6 +6,7 @@ import { after, afterEach, before, test } from "node:test";
 import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isJsonObject, isString, type JsonObject } from "../src/json.ts";
 import type { ComputerUsePlatformBackend } from "../src/platform/types.ts";
+import { fixturePid } from "./helpers/fixture-pids.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import {
   FAKE_APP,
@@ -33,7 +34,7 @@ const policy = await import("../src/app-policy.ts");
 const config = await import("../src/config.ts");
 const { runComputerUseCommand } = await import("../extensions/computer-use.ts");
 
-const TERMINAL = { appName: "Terminal", bundleId: "com.apple.Terminal", pid: 4141 };
+const TERMINAL = { appName: "Terminal", bundleId: "com.apple.Terminal", pid: fixturePid(4141) };
 const agentDir = path.join(scratch, "agent");
 const projectDir = path.join(scratch, "project");
 const userConfigPath = path.join(agentDir, "extensions", "pi-computer-use.json");
