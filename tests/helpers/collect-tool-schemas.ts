@@ -1,10 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
-import { discoverAndLoadExtensions, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { makeExtensionAPI } from "./host-fixtures.ts";
-import { importModuleRecord, isRuntimeFunction } from "./runtime-load.ts";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 
 export const OUTPUT_PREFIX = "TOOL_SCHEMAS_JSON:";
 
@@ -12,7 +9,6 @@ export type CollectedTool = { source: string; parameters: unknown };
 export type CollectedSchemas = {
   tools: Record<string, CollectedTool>;
   failures: Record<string, string>;
-  fallback: Record<string, string>;
 };
 
 const packageManifest = compile(
@@ -60,33 +56,6 @@ export async function packageExtensionEntries(root: string): Promise<string[]> {
   return entries;
 }
 
-async function registerWithStubApi(
-  entry: string,
-  onTool: (tool: Pick<ToolDefinition, "name" | "parameters">) => void,
-): Promise<string> {
-  try {
-    const loaded = await importModuleRecord(pathToFileURL(entry).href);
-    const factory = loaded.default;
-    if (!isRuntimeFunction(factory)) return "no default factory export";
-    const api = makeExtensionAPI({
-      registerTool: (tool) => {
-        onTool(tool);
-      },
-    });
-    const settled = await Promise.race([
-      Promise.resolve(factory(api)).then(() => "loaded"),
-      new Promise<string>((resolve) =>
-        setTimeout(() => {
-          resolve("loaded");
-        }, 5_000).unref(),
-      ),
-    ]);
-    return settled;
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
-}
-
 export async function collectToolSchemas(
   root: string,
   agentDir: string,
@@ -104,16 +73,10 @@ export async function collectToolSchemas(
     }
   }
   const failures: Record<string, string> = {};
-  const fallback: Record<string, string> = {};
   for (const failure of result.errors) {
-    const entry = path.resolve(root, failure.path);
-    const source = path.relative(root, entry);
-    failures[source] = failure.error;
-    fallback[source] = await registerWithStubApi(entry, (tool) => {
-      tools[tool.name] ??= { source, parameters: tool.parameters };
-    });
+    failures[path.relative(root, path.resolve(root, failure.path))] = failure.error;
   }
-  return { tools, failures, fallback };
+  return { tools, failures };
 }
 
 async function main(): Promise<void> {

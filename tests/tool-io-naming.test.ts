@@ -34,11 +34,6 @@ const ALLOWED_VALUES = new Set([
   "agent_message:type=REPLY",
 ]);
 
-const KNOWN_LOAD_FAILURES = {
-  "packages/choco-pi-compaction/src/index.ts": "pi-ai-extension-view.js/api/anthropic-messages",
-  "packages/choco-pi-subagents/src/index.ts": "pi-tui/dist/index.js/dist/tui.js",
-} satisfies Record<string, string>;
-
 const EXPECTED_TOOLS = [
   "web_search",
   "source_check",
@@ -66,7 +61,6 @@ const collectedSchemas = compile(
   obj({
     tools: map(obj({ source: str(), parameters: unknown() })),
     failures: map(str()),
-    fallback: map(str()),
   }),
 );
 
@@ -186,16 +180,9 @@ async function collect() {
 
 const collected = collect();
 
-test("the collector loads every repository extension except the known set", async () => {
-  const { tools, failures, fallback } = await collected;
-  assert.deepEqual(Object.keys(failures).sort(), Object.keys(KNOWN_LOAD_FAILURES).sort());
-  for (const [entry, reason] of Object.entries(KNOWN_LOAD_FAILURES)) {
-    assert.ok(
-      failures[entry]?.includes(reason),
-      entry + " failed for another reason: " + failures[entry],
-    );
-    assert.equal(fallback[entry], "loaded", entry + " did not load through the stub API");
-  }
+test("the host loads every repository extension", async () => {
+  const { tools, failures } = await collected;
+  assert.deepEqual(failures, {});
   const missing = EXPECTED_TOOLS.filter((name) => tools[name] === undefined);
   assert.deepEqual(missing, [], "expected tools were not registered");
 });

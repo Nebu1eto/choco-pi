@@ -1,13 +1,14 @@
-import type {
-  Api,
-  AssistantMessageEventStream,
-  Message,
-  Model,
-  Provider,
-  SimpleStreamOptions,
-  TranscriptContext,
+import {
+  type Api,
+  type AssistantMessageEventStream,
+  lazyStream,
+  type Message,
+  type Model,
+  type Provider,
+  type SimpleStreamOptions,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { streamSimple as installedStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import type { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import {
   convertToLlm,
   type ExtensionAPI,
@@ -551,7 +552,7 @@ export type ProviderStream = (
 ) => AssistantMessageEventStream;
 
 export interface CapturingProviderOptions {
-  readonly delegate?: typeof installedStreamSimple;
+  readonly delegate?: typeof streamSimple;
   readonly fetch?: typeof globalThis.fetch;
   readonly now?: () => number;
   readonly maxCapturesPerSession?: number;
@@ -604,6 +605,17 @@ function refuse(call: TransportCall, code: string, now: number, text?: string): 
 
 const DEFAULT_CAPTURES_PER_SESSION = 4;
 
+const installedStreamSimple: typeof streamSimple = (model, context, options) =>
+  lazyStream(
+    model,
+    async () => {
+      const installed = await import("@earendil-works/pi-ai/api/anthropic-messages");
+      return installed.streamSimple(model, context, options);
+    },
+    undefined,
+    options?.signal,
+  );
+
 export function createCapturingStreamSimple(
   options: CapturingProviderOptions = {},
 ): ProviderStream {
@@ -618,7 +630,7 @@ export function createCapturingStreamSimple(
 }
 
 interface CaptureSettings {
-  readonly delegate: typeof installedStreamSimple;
+  readonly delegate: typeof streamSimple;
   readonly now: () => number;
   readonly limit: number;
   readonly fetch: typeof globalThis.fetch | undefined;

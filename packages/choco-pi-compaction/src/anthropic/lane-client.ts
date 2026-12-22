@@ -1,5 +1,5 @@
 import { type Model, normalizeContext, type ProviderHeaders } from "@earendil-works/pi-ai";
-import { stream as installedStream } from "@earendil-works/pi-ai/api/anthropic-messages";
+import type { stream } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { arr, compile, lit, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 
@@ -39,7 +39,7 @@ interface LaneAuth {
   readonly env?: Record<string, string>;
 }
 
-export type LaneStream = typeof installedStream;
+export type LaneStream = typeof stream;
 
 export interface LaneRequest {
   readonly model: Model<"anthropic-messages">;
@@ -566,6 +566,11 @@ function collectStreamEvent(
   if (context.state.oversized) context.controller.abort();
 }
 
+async function loadInstalledStream(): Promise<LaneStream> {
+  const installed = await import("@earendil-works/pi-ai/api/anthropic-messages");
+  return installed.stream;
+}
+
 async function streamLane(request: LaneRequest, context: LaneStreamContext): Promise<LaneTerminal> {
   const { controller } = context;
   const payload = request.payload;
@@ -574,7 +579,8 @@ async function streamLane(request: LaneRequest, context: LaneStreamContext): Pro
     message: "lane stream ended without a terminal event",
   };
   try {
-    const events = (request.stream ?? installedStream)(request.model, LANE_CONTEXT, {
+    const streamRequest = request.stream ?? (await loadInstalledStream());
+    const events = streamRequest(request.model, LANE_CONTEXT, {
       apiKey: request.auth.apiKey,
       headers: request.auth.headers,
       env: request.auth.env,

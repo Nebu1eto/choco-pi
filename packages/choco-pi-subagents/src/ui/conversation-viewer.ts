@@ -26,13 +26,13 @@ import {
   type EditorTheme,
   matchesKey,
   type MarkdownTheme,
+  MouseRegion,
   Text,
   type TUI,
   type TuiMouseEvent,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { dispatchMouseEvent } from "@earendil-works/pi-tui/dist/tui.js";
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { isBoolean, isFiniteNumber, isString } from "../value-guards.ts";
@@ -580,7 +580,7 @@ export class ConversationViewer implements Component {
     }
     const hit = this.mouseLayout.find(({ y, height }) => event.y >= y && event.y < y + height);
     if (!hit) return undefined;
-    const result = dispatchMouseEvent(hit.component, {
+    const result = new MouseRegion(hit.component, () => undefined).handleMouse({
       ...event,
       y: event.y - hit.y,
       height: hit.height,
