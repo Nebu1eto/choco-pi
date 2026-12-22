@@ -363,12 +363,16 @@ interface PreparedTransportRequest {
   readonly reconstructedBody: ResponsesBody;
   readonly body: ResponsesBody;
   readonly canonicalHistory: CanonicalHistoryDecision | undefined;
-  readonly baseSseHeaders: Headers;
   readonly websocketHeaders: ReturnType<typeof buildWebSocketHeaders>;
   readonly bodyJson: string;
   readonly websocketBody: ResponsesBody;
-  readonly sseBody: string | Uint8Array;
+  readonly sseRequest: () => SseRequest;
   readonly streamMaxRetries: number;
+}
+
+interface SseRequest {
+  readonly body: string | Uint8Array;
+  readonly headers: Headers;
 }
 
 interface RetryBudget {
@@ -548,6 +552,17 @@ function buildTransportHeaders<TApi extends Api>(
   return { baseSseHeaders, websocketHeaders };
 }
 
+function lazySseRequest(bodyJson: string, headers: Headers): () => SseRequest {
+  let prepared: SseRequest | undefined;
+  return () => {
+    if (prepared) return prepared;
+    const compressedBody = compressRequestBodyZstd(bodyJson);
+    if (compressedBody) headers.set("content-encoding", "zstd");
+    prepared = { body: compressedBody ?? bodyJson, headers };
+    return prepared;
+  };
+}
+
 async function prepareTransportRequest<TApi extends Api>(
   run: TransportRun<TApi>,
 ): Promise<PreparedTransportRequest> {
@@ -568,7 +583,9 @@ async function prepareTransportRequest<TApi extends Api>(
   );
   effectiveOptions.signal?.throwIfAborted();
   const body = reconstructedBody;
-  const canonicalHistory = canonicalHistoryFor(effectiveOptions, model.baseUrl, accountId, body);
+  const canonicalHistory = run.diagnostics
+    ? canonicalHistoryFor(effectiveOptions, model.baseUrl, accountId, body)
+    : undefined;
   run.lane = diagnosticsLane(body);
   if (!backgroundLane) run.deps.onPreparedPayload?.(body);
   effectiveOptions.signal?.throwIfAborted();
@@ -582,9 +599,6 @@ async function prepareTransportRequest<TApi extends Api>(
   );
   const bodyJson = JSON.stringify(body);
   const websocketBody = responsesLite ? applyResponsesLiteWebSocketMetadata(body) : body;
-  const compressedBody = compressRequestBodyZstd(bodyJson);
-  if (compressedBody) baseSseHeaders.set("content-encoding", "zstd");
-  const sseBody = compressedBody ?? bodyJson;
   return {
     apiKey,
     accountId,
@@ -592,11 +606,10 @@ async function prepareTransportRequest<TApi extends Api>(
     reconstructedBody,
     body,
     canonicalHistory,
-    baseSseHeaders,
     websocketHeaders,
     bodyJson,
     websocketBody,
-    sseBody,
+    sseRequest: lazySseRequest(bodyJson, baseSseHeaders),
     streamMaxRetries: codexStreamMaxRetries(effectiveOptions),
   };
 }
@@ -897,10 +910,11 @@ async function runSseAttempt<TApi extends Api>(
   const { model, effectiveOptions } = run;
   const responseItems: ProviderOutputItem[] = [];
   recordSseRequest(run, request, attempt);
+  const sseRequest = request.sseRequest();
   const response = await openCodexSSE(
     model,
-    request.sseBody,
-    request.baseSseHeaders,
+    sseRequest.body,
+    sseRequest.headers,
     effectiveOptions,
     run.turnState,
   );

@@ -80,15 +80,15 @@ interface CanonicalReplayResult {
   decision: CanonicalHistoryDecision;
 }
 
-function replayCanonicalInput(
+function canonicalReplayDecision(
   state: CanonicalSessionState,
   preparedInput: readonly ProtocolValue[],
   requestPrefixLength = 0,
-): CanonicalReplayResult {
+): CanonicalHistoryDecision {
   const reconstructedRequestInput = state.reconstructedRequestInput.slice(requestPrefixLength);
   const minimumInputLength = reconstructedRequestInput.length + state.responseItems.length;
   if (preparedInput.length < minimumInputLength) {
-    return { decision: "input_shorter_than_baseline" };
+    return "input_shorter_than_baseline";
   }
   if (
     !responseInputsEqual(
@@ -96,23 +96,34 @@ function replayCanonicalInput(
       reconstructedRequestInput,
     )
   ) {
-    return { decision: "request_prefix_mismatch" };
+    return "request_prefix_mismatch";
   }
-  const reconstructedResponseEnd = reconstructedRequestInput.length + state.responseItems.length;
   if (
     !responseInputsEqual(
-      preparedInput.slice(reconstructedRequestInput.length, reconstructedResponseEnd),
+      preparedInput.slice(reconstructedRequestInput.length, minimumInputLength),
       state.responseItems,
     )
   ) {
-    return { decision: "response_prefix_mismatch" };
+    return "response_prefix_mismatch";
   }
+  return "validated";
+}
+
+function replayCanonicalInput(
+  state: CanonicalSessionState,
+  preparedInput: readonly ProtocolValue[],
+  requestPrefixLength = 0,
+): CanonicalReplayResult {
+  const decision = canonicalReplayDecision(state, preparedInput, requestPrefixLength);
+  if (decision !== "validated") return { decision };
+  const baselineLength =
+    state.reconstructedRequestInput.length - requestPrefixLength + state.responseItems.length;
   return {
     input: [
       ...structuredClone(materializedInput(state)),
-      ...structuredClone(preparedInput.slice(reconstructedResponseEnd)),
+      ...structuredClone(preparedInput.slice(baselineLength)),
     ],
-    decision: "validated",
+    decision,
   };
 }
 
@@ -180,8 +191,7 @@ export function validateCanonicalSessionRequest(
   }
 
   touchCanonicalSession(sessionId);
-  const replay = replayCanonicalInput(state, preparedBody.input);
-  return replay.decision;
+  return canonicalReplayDecision(state, preparedBody.input);
 }
 
 export function canonicalCompactionPromptInput(
