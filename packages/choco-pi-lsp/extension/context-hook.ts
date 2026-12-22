@@ -25,7 +25,7 @@ import {
 } from "../clients/cache-observability.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { runInSessionOf } from "./session-scope.ts";
-import { dbg, getStableSessionId, snapshotSessionOwner } from "./shared.ts";
+import { containStaleContext, dbg, getStableSessionId, snapshotSessionOwner } from "./shared.ts";
 
 export const SESSION_GUIDANCE_CUSTOM_TYPE = "choco-pi-lsp:guidance";
 export const CONTEXT_ADVISORY_CUSTOM_TYPE = "choco-pi-lsp:context";
@@ -520,7 +520,7 @@ export function registerContextHook(activation: ContextHookActivation): void {
     try {
       return await runInSessionOf(runtime, ctx, () => beforeAgentStartMessage(activation, ctx));
     } catch (err) {
-      dbg(`before_agent_start error: ${String(err)}`);
+      containStaleContext("before_agent_start", err);
       return undefined;
     }
   });

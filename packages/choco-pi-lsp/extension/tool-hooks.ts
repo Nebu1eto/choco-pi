@@ -24,7 +24,7 @@ import {
 import type { ExtensionActivation } from "./activation.ts";
 import { ensureLSPConfigInitialized } from "./process-state.ts";
 import { bindSessionOf, runInSessionOf } from "./session-scope.ts";
-import { dbg, getStableSessionId } from "./shared.ts";
+import { dbg, getStableSessionId, snapshotSessionOwner } from "./shared.ts";
 
 type ToolResultDispatchEvent = ToolResultEvent;
 
@@ -91,6 +91,8 @@ async function dispatchToolResults(
   ctx: ExtensionContext,
 ): Promise<ToolResultEventResult | undefined> {
   const { runtime, cacheManager, getLensFlag, getLensFlagSource } = activation;
+  const { cwd } = ctx;
+  const sessionId = getStableSessionId(ctx);
   const { biomeClient, ruffClient, metricsClient, agentBehaviorClient } =
     await loadBootstrapClients();
   const results: NestedToolResults = {
@@ -100,7 +102,7 @@ async function dispatchToolResults(
   };
   for (const [index, dispatchEvent] of dispatchEvents.entries()) {
     logEditResultReceived(dispatchEvent, index);
-    await loadEditedFileProjectConfig(dispatchEvent, ctx.cwd);
+    await loadEditedFileProjectConfig(dispatchEvent, cwd);
     const result = await handleToolResult({
       event: dispatchEvent,
       getFlag: (name: string, filePath?: string) => getLensFlag(name, filePath),
@@ -114,7 +116,7 @@ async function dispatchToolResults(
       resetLSPService,
       readGuard: runtime.readGuard,
       ...agentBehaviorCallbacks(agentBehaviorClient),
-      sessionId: getStableSessionId(ctx),
+      sessionId,
     });
     if (index === 0) {
       results.outerResult = result;
@@ -167,10 +169,12 @@ async function handleToolCallEvent(
   ctx: ExtensionContext,
 ): Promise<ToolCallEventResult | void> {
   const { runtime, cacheManager, codeExplorationGate, activationState, getLensFlag } = activation;
+  const isOwner = snapshotSessionOwner(activationState);
   const generation = codeExplorationGate.generation;
   const toolName = event.toolName;
   const toolInput = event.input;
   const callCwd = ctx.cwd;
+  const { ui } = ctx;
   const verdict = await codeExplorationGate.check({
     toolName,
     input: toolInput,
@@ -183,14 +187,16 @@ async function handleToolCallEvent(
   }
   const result = await handleToolCall({
     event,
-    ctx,
+    ctx: { cwd: callCwd, ui },
     lensEnabled: activationState.lensEnabled,
     getFlag: (name: string) => getLensFlag(name),
     dbg,
     runtime,
     cacheManager,
     ensureLSPConfigInitialized,
-    updateLspStatus: activation.updateLspStatus,
+    updateLspStatus: (setStatus, theme) => {
+      if (isOwner()) activation.updateLspStatus(setStatus, theme);
+    },
     resetLSPService,
   });
   if (result && codeExplorationGate.generation === generation)

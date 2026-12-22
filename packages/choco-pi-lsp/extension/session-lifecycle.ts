@@ -53,8 +53,8 @@ import {
 } from "./process-state.ts";
 import {
   cleanStaleTsBuildInfo,
+  containStaleContext,
   dbg,
-  errorStack,
   getStableSessionId,
   log,
   notifyUi,
@@ -201,7 +201,7 @@ async function runSessionStartHandler(
     bootstrapClientsDurationMs,
     getFlag: (name: string) => getLensFlag(name),
     notify: (msg, level) => {
-      notifyUi(ctx, msg, level);
+      if (start.isOwner()) notifyUi(ctx, msg, level);
     },
     dbg,
     log,
@@ -336,6 +336,8 @@ async function startPrimarySession(
   start: PrimarySessionStart,
 ): Promise<void> {
   const { sessionReason, stableSessionId } = start;
+  const { ui } = ctx;
+  const mode = readExtensionMode(ctx);
   try {
     restoreLazyToolSet(activation, lazyTools, sessionReason, ctx);
   } catch (toolSetErr) {
@@ -350,8 +352,7 @@ async function startPrimarySession(
   activation.updateRuntimeIdentityFromCtx(ctx);
   await runSessionStartHandler(activation, ctx, start);
   if (!start.isOwner()) return;
-  if (ctx.ui) {
-    const ui = ctx.ui;
+  if (ui) {
     activation.updateLspStatus((key, text) => {
       ui.setStatus(key, text);
     }, ui.theme);
@@ -369,7 +370,7 @@ async function startPrimarySession(
   }
 
   if (activation.activationState.lensWidgetVisible) {
-    activation.mountLensWidget(ctx.ui, readExtensionMode(ctx));
+    activation.mountLensWidget(ui, mode);
   }
 }
 
@@ -418,8 +419,7 @@ async function startSession(
       }),
     );
   } catch (sessionErr) {
-    dbg(`session_start crashed: ${String(sessionErr)}`);
-    dbg(`session_start crash stack: ${errorStack(sessionErr)}`);
+    containStaleContext("session_start", sessionErr);
   }
 }
 
@@ -458,6 +458,7 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
   const { pi, runtime, contextInjectionHistory } = activation;
   pi.on("session_shutdown", async (_event: RuntimeValue, ctx: RuntimeValue) => {
     const stableSessionId = getStableSessionId(ctx);
+    invalidateSessionOwnership(activation);
     contextInjectionHistory.clear(stableSessionId);
     endSessionTrust(stableSessionId);
     const sessionEnd = runtime.endSession(stableSessionId);
@@ -468,8 +469,6 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
       await sessionEnd;
       return;
     }
-    invalidateSessionOwnership(activation);
-
     clearCachePrefixSession(stableSessionId);
 
     cancelLSPIdleReset();

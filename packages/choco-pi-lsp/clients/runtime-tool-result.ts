@@ -146,12 +146,24 @@ function parseDiffRanges(diff: string): { start: number; end: number }[] {
 }
 
 interface InFlightPipeline {
+  readonly sessionId: string;
+  readonly stateHash: string;
   promise: Promise<unknown>;
   participantIds: string[];
   participantTotal: number;
 }
 
 const inFlightPipelines = new PathKeyedMap<Map<string, InFlightPipeline>>(normalizeEphemeralMapKey);
+
+function pipelineKey(sessionId: string, stateHash: string): string {
+  return `${sessionId}\0${stateHash}`;
+}
+
+function otherSessionPipelines(run: MutationRun, stateHash: string): Promise<unknown>[] {
+  return [...(inFlightPipelines.get(run.filePath)?.values() ?? [])]
+    .filter((entry) => entry.sessionId !== run.sessionId && entry.stateHash === stateHash)
+    .map((entry) => entry.promise);
+}
 
 type ToolResultReturn = {
   content: ToolResultContent;
@@ -204,7 +216,13 @@ interface DebouncedEntry {
   coalescedCount: number;
 }
 
-const debouncedPipelines = new PathKeyedMap<DebouncedEntry>(normalizeEphemeralMapKey);
+const debouncedPipelines = new Map<string, PathKeyedMap<DebouncedEntry>>();
+
+function takeDebounced(sessionId: string, filePath: string): void {
+  const entries = debouncedPipelines.get(sessionId);
+  entries?.delete(filePath);
+  if (entries?.size === 0) debouncedPipelines.delete(sessionId);
+}
 
 const DEFAULT_DEBOUNCE_MS = 0;
 const MAX_DEBOUNCE_MS = 1000;
@@ -215,38 +233,31 @@ function getDebounceMs(): number {
   return Math.min(raw, MAX_DEBOUNCE_MS);
 }
 
-function selectDebouncedEntries(
-  filePath?: string,
-): ReadonlyArray<readonly [string, DebouncedEntry]> {
-  if (!filePath) return [...debouncedPipelines.entries()];
-  const selectedEntry = debouncedPipelines.get(filePath);
-  return selectedEntry ? [[filePath, selectedEntry] as const] : [];
-}
-
 function runDebounced(entry: DebouncedEntry): void {
   entry
     .runAsCaller(() => handleToolResult({ ...entry.latestDeps, _bypassDebounce: true }))
     .then(entry.resolve, entry.reject);
 }
 
-export async function flushDebouncedToolResults(filePath?: string): Promise<void> {
-  const entries = selectDebouncedEntries(filePath);
-  for (const [key, entry] of entries) {
+export async function flushDebouncedToolResults(sessionId: string): Promise<void> {
+  const entries = [...(debouncedPipelines.get(sessionId)?.values() ?? [])];
+  debouncedPipelines.delete(sessionId);
+  for (const entry of entries) {
     clearTimeout(entry.timer);
-    debouncedPipelines.delete(key);
     runDebounced(entry);
   }
   if (entries.length > 0) {
-    await Promise.all(entries.map(([, entry]) => entry.promise.catch(() => undefined)));
+    await Promise.all(entries.map((entry) => entry.promise.catch(() => undefined)));
   }
 }
 
 function scheduleDebounced(
+  sessionId: string,
   filePath: string,
   debounceMs: number,
   deps: ToolResultDeps,
 ): Promise<ToolResultReturn> {
-  const existing = debouncedPipelines.get(filePath);
+  const existing = debouncedPipelines.get(sessionId)?.get(filePath);
   if (existing) {
     clearTimeout(existing.timer);
     const incomingId = deps._telemetryParticipantIds?.[0] ?? getReadGuardCorrelationId(deps.event);
@@ -260,7 +271,7 @@ function scheduleDebounced(
     existing.runAsCaller = AsyncLocalStorage.snapshot();
     existing.coalescedCount += 1;
     existing.timer = setTimeout(() => {
-      debouncedPipelines.delete(filePath);
+      takeDebounced(sessionId, filePath);
       deps.dbg(
         `tool_result: debounce fired after ${
           existing.coalescedCount
@@ -286,7 +297,7 @@ function scheduleDebounced(
   ];
   const entry: DebouncedEntry = {
     timer: setTimeout(() => {
-      debouncedPipelines.delete(filePath);
+      takeDebounced(sessionId, filePath);
       runDebounced(entry);
     }, debounceMs),
     promise,
@@ -301,7 +312,9 @@ function scheduleDebounced(
     scheduledAt: Date.now(),
     coalescedCount: 1,
   };
-  debouncedPipelines.set(filePath, entry);
+  const sessionEntries =
+    debouncedPipelines.get(sessionId) ?? new PathKeyedMap<DebouncedEntry>(normalizeEphemeralMapKey);
+  debouncedPipelines.set(sessionId, sessionEntries.set(filePath, entry));
   return promise;
 }
 
@@ -398,6 +411,7 @@ interface MutationRun {
   readonly filePath: string;
   readonly resolutionBasis: string;
   readonly workspaceRoot: string;
+  readonly sessionId: string;
   readonly generation: number;
   readonly correlationId: string;
   readonly requestedEditIndexes: number[];
@@ -752,7 +766,7 @@ function debounceMutation(
   if (run.deps._bypassDebounce) return undefined;
   const debounceMs = getDebounceMs();
   if (debounceMs <= 0) return undefined;
-  return scheduleDebounced(run.filePath, debounceMs, {
+  return scheduleDebounced(run.sessionId, run.filePath, debounceMs, {
     ...run.deps,
     _autofixMode: autofixMode,
     _telemetryParticipantIds: [run.correlationId],
@@ -1110,9 +1124,12 @@ async function runAnalysisPipeline(
 ): Promise<ToolResultReturn> {
   const { filePath } = run;
   const { initialStateHash } = analysis;
+  const key = pipelineKey(run.sessionId, initialStateHash);
   const pipelinePromise = trackThenStartPipeline(run, analysis, written);
   const participants = pipelineParticipants(run);
   const telemetry: InFlightPipeline = {
+    sessionId: run.sessionId,
+    stateHash: initialStateHash,
     promise: pipelinePromise,
     participantIds: [...new Set(participants.ids)].slice(0, 100),
     participantTotal: participants.total,
@@ -1122,7 +1139,7 @@ async function runAnalysisPipeline(
     filePipelines = new Map<string, InFlightPipeline>();
     inFlightPipelines.set(filePath, filePipelines);
   }
-  filePipelines.set(initialStateHash, telemetry);
+  filePipelines.set(key, telemetry);
   let result: PipelineResult | undefined;
   try {
     result = await pipelinePromise;
@@ -1130,7 +1147,7 @@ async function runAnalysisPipeline(
     return reportPipelineCrash(run, analysis, telemetry, pipelineErr);
   } finally {
     await settlePreAnalysisTurns(filePath);
-    filePipelines.delete(initialStateHash);
+    filePipelines.delete(key);
     if (filePipelines.size === 0) inFlightPipelines.delete(filePath);
   }
   if (!result) return undefined;
@@ -1519,6 +1536,19 @@ async function analyzeMutation(
   return prepared.outcome;
 }
 
+interface MutationState {
+  readonly stateHash: string;
+  readonly written: WrittenContent;
+}
+
+async function readMutationState(run: MutationRun): Promise<MutationState> {
+  const [stateHash, written] = await Promise.all([
+    getFileStateHash(run.filePath),
+    readWrittenContent(run),
+  ]);
+  return { stateHash, written };
+}
+
 async function prepareMutationAnalysis(
   run: MutationRun,
   behaviorWarnings: BehaviorWarning[],
@@ -1534,18 +1564,22 @@ async function prepareMutationAnalysis(
   if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
   await refreshCachedExports(run);
   if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
-  const [initialStateHash, writtenContent] = await Promise.all([
-    getFileStateHash(run.filePath),
-    readWrittenContent(run),
-  ]);
+  let state = await readMutationState(run);
   if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
-  const inFlight = inFlightPipelines.get(run.filePath)?.get(initialStateHash);
+  const otherSessions = otherSessionPipelines(run, state.stateHash);
+  if (otherSessions.length > 0) {
+    await Promise.allSettled(otherSessions);
+    state = await readMutationState(run);
+    if (!run.deps.runtime.isCurrentSession(generation)) return NO_MUTATION_OUTCOME;
+  }
+  const { stateHash, written } = state;
+  const inFlight = inFlightPipelines.get(run.filePath)?.get(pipelineKey(run.sessionId, stateHash));
   if (inFlight) return { outcome: joinInFlightPipeline(run, inFlight) };
-  if (wasAnalyzedThisTurn(run, initialStateHash)) return NO_MUTATION_OUTCOME;
+  if (wasAnalyzedThisTurn(run, stateHash)) return NO_MUTATION_OUTCOME;
 
-  const analysis = beginAnalysis(run, autofixMode, initialStateHash, placement);
+  const analysis = beginAnalysis(run, autofixMode, stateHash, placement);
   if (!analysis) return NO_MUTATION_OUTCOME;
-  return { outcome: runAnalysisPipeline(run, analysis, writtenContent, behaviorWarnings) };
+  return { outcome: runAnalysisPipeline(run, analysis, written, behaviorWarnings) };
 }
 
 export async function handleToolResult(deps: ToolResultDeps): Promise<{
@@ -1594,6 +1628,7 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
       filePath,
       resolutionBasis: target.resolutionBasis,
       workspaceRoot,
+      sessionId: runtime.turnSessionId,
       generation,
       correlationId: getReadGuardCorrelationId(event),
       requestedEditIndexes: getRequestedEditIndexes(event),

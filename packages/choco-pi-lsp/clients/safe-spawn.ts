@@ -195,6 +195,7 @@ export interface SafeSpawnOptions {
   maxOutputBytes?: number;
   lifetimeCoupled?: boolean;
   withoutProjectTrust?: boolean;
+  stdin?: "ignore";
 }
 
 interface TrackedSpawn {
@@ -1243,6 +1244,7 @@ async function spawnToResult(
       child = spawn(plan.command, plan.args, {
         cwd: spawnCwd,
         env: spawnEnv,
+        stdio: [options?.stdin ?? "pipe", "pipe", "pipe"],
         windowsHide: true,
         shell: false,
         detached: !isWindows,

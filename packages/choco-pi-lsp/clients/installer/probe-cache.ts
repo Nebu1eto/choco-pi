@@ -1,7 +1,6 @@
 import { bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
 import { isObjectRecord } from "../runtime-guards.ts";
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { BoundedLruCache } from "../bounded-cache.ts";
@@ -10,7 +9,7 @@ import { commitDurableStoreAsync } from "../durable-store.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
 import { isProjectExecutionAllowed } from "../project-trust.ts";
 import { TRANSIENT_MAX_COOLDOWN_MS } from "../dispatch/runners/utils/availability-policy.ts";
-import { lastManagedInstallVersion, resetPathWalkMemo } from "./command-probe.ts";
+import { lastManagedInstallVersion, resetPathWalkMemo, runVersionProbe } from "./command-probe.ts";
 import {
   ensureInFlight,
   installAttempts,
@@ -245,28 +244,8 @@ function isAstGrepVersionOutput(output: string): boolean {
 async function verifyAstGrepProbePath(binPath: string): Promise<boolean> {
   if (!isProjectExecutionAllowed()) return false;
 
-  return new Promise((resolve) => {
-    let proc: ReturnType<typeof spawn>;
-    try {
-      proc = spawn(binPath, ["--version"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(binPath),
-        timeout: 5000,
-      });
-    } catch {
-      resolve(false);
-      return;
-    }
-    let output = "";
-    proc.stdout?.on("data", (data) => (output += data));
-    proc.stderr?.on("data", (data) => (output += data));
-    proc.on("exit", (code) => {
-      resolve(code === 0 && isAstGrepVersionOutput(output));
-    });
-    proc.on("error", () => {
-      resolve(false);
-    });
-  });
+  const { status, stdout, stderr } = await runVersionProbe(binPath, 5000);
+  return status === 0 && isAstGrepVersionOutput(`${stdout}\n${stderr}`);
 }
 
 export async function checkProbeCache(toolId: string): Promise<string | undefined> {

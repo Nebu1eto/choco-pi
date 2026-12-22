@@ -231,7 +231,7 @@ function cacheParsedSnapshot(snapshotPath: string, entry: SnapshotParseCacheEntr
 
 interface AuthoritativeSnapshotEntry {
   snapshot: ProjectSnapshot;
-  knownMtime: number;
+  priorFile: SnapshotFileIdentity | undefined;
   writtenFile?: SnapshotFileIdentity;
   lastUsedAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -270,6 +270,10 @@ function scheduleAuthoritativeSnapshotEviction(
   entry.idleTimer = setTimeout(() => {
     entry.idleTimer = undefined;
     if (authoritativeSnapshots.get(key) !== entry || entry.lastUsedAt !== generation) return;
+    if (hasPendingSnapshotWrite(key, entry)) {
+      scheduleAuthoritativeSnapshotEviction(key, entry);
+      return;
+    }
     deleteAuthoritativeSnapshot(key);
   }, projectSnapshotIdleEvictMs());
   entry.idleTimer.unref?.();
@@ -282,9 +286,9 @@ function touchAuthoritativeSnapshot(key: string, entry: AuthoritativeSnapshotEnt
 
 function enforceAuthoritativeSnapshotCap(): void {
   while (authoritativeSnapshots.size > PROJECT_SNAPSHOT_MAX_WARM_ROOTS) {
-    const victim = [...authoritativeSnapshots.entries()].sort(
-      ([, a], [, b]) => a.lastUsedAt - b.lastUsedAt,
-    )[0];
+    const victim = [...authoritativeSnapshots.entries()]
+      .filter(([key, entry]) => !hasPendingSnapshotWrite(key, entry))
+      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt)[0];
     if (!victim) return;
     clearAuthoritativeSnapshotTimer(victim[1]);
     deleteAuthoritativeSnapshot(victim[0]);
@@ -301,6 +305,7 @@ export function _resetProjectSnapshotParseCacheForTests(): void {
   snapshotParseCache.clear();
   for (const entry of authoritativeSnapshots.values()) clearAuthoritativeSnapshotTimer(entry);
   authoritativeSnapshots.clear();
+  _localSnapshotFiles.clear();
 }
 
 export function _projectSnapshotParseCacheRetainsWordIndexForTests(): boolean {
@@ -400,18 +405,33 @@ function readSnapshotBodyShared(
 
 type CachedSnapshotLookup = { hit: true; snapshot: ProjectSnapshot | null } | { hit: false };
 
+const LOCAL_SNAPSHOT_FILES_KEPT = 2;
+const _localSnapshotFiles = new Map<string, SnapshotFileIdentity[]>();
+
+function rememberLocalSnapshotFile(key: string, file: SnapshotFileIdentity): void {
+  const files = [...(_localSnapshotFiles.get(key) ?? []), snapshotFileIdentity(file)];
+  _localSnapshotFiles.set(key, files.slice(-LOCAL_SNAPSHOT_FILES_KEPT));
+}
+
+function isKnownSnapshotFile(
+  key: string,
+  entry: AuthoritativeSnapshotEntry,
+  body: SnapshotFileIdentity | null,
+): boolean {
+  const { writtenFile, priorFile } = entry;
+  if (!body) return writtenFile === undefined;
+  if (writtenFile) return isSameSnapshotFile(body, writtenFile);
+  if (priorFile && isSameSnapshotFile(body, priorFile)) return true;
+  return (_localSnapshotFiles.get(key) ?? []).some((file) => isSameSnapshotFile(body, file));
+}
+
 function authoritativeSnapshotFor(
   key: string,
   body: SnapshotBodyLocation | null,
 ): ProjectSnapshot | undefined {
   const authoritative = authoritativeSnapshots.get(key);
   if (!authoritative) return undefined;
-  const diskMtime = body ? body.mtimeMs : Number.NEGATIVE_INFINITY;
-  const { writtenFile } = authoritative;
-  const isCurrent = writtenFile
-    ? body !== null && isSameSnapshotFile(body, writtenFile)
-    : diskMtime <= authoritative.knownMtime;
-  if (isCurrent) {
+  if (isKnownSnapshotFile(key, authoritative, body)) {
     touchAuthoritativeSnapshot(key, authoritative);
     return authoritative.snapshot;
   }
@@ -491,6 +511,13 @@ const _snapshotGenerations = new Map<string, number>();
 const _snapshotWrites = new Set<PendingSnapshotBody>();
 const _snapshotWriteChains = new Map<string, Promise<void>>();
 let _snapshotPromotionSeamForTests: (() => Promise<void>) | undefined;
+
+function hasPendingSnapshotWrite(key: string, entry: AuthoritativeSnapshotEntry): boolean {
+  for (const pending of _snapshotWrites) {
+    if (pending.key === key && pending.snapshot === entry.snapshot) return true;
+  }
+  return false;
+}
 
 function recordSnapshotPersistFailure(pending: PendingSnapshotBody, error: string): void {
   if (authoritativeEntryFor(pending)) deleteAuthoritativeSnapshot(pending.key);
@@ -589,7 +616,6 @@ function applyAuthoritativeReconcile(
     return;
   }
   if (!stat) return;
-  entry.knownMtime = stat.mtimeMs;
   entry.writtenFile = snapshotFileIdentity(stat);
   cacheParsedSnapshot(pending.gzPath, {
     ...entry.writtenFile,
@@ -646,6 +672,7 @@ async function promoteSnapshotStage(pending: PendingSnapshotBody, rawBytes: numb
   const { stagePath, gzPath, legacyPath } = pending;
   try {
     const stat = await statOrUndefinedAsync(stagePath);
+    if (stat) rememberLocalSnapshotFile(pending.key, stat);
     await fsp.rename(stagePath, gzPath);
     await fsp.rm(legacyPath, { force: true });
     reconcileAuthoritativeAfterWrite(pending, rawBytes, stat);
@@ -672,6 +699,7 @@ function enqueueSnapshotWrite(pending: PendingSnapshotBody): void {
     .catch(() => {})
     .finally(() => {
       _snapshotWrites.delete(pending);
+      enforceAuthoritativeSnapshotCap();
       if (_snapshotWriteChains.get(pending.key) === next) _snapshotWriteChains.delete(pending.key);
       releaseSnapshotPersistExitHook();
     });
@@ -775,15 +803,13 @@ function commitSnapshotSave(
   const { gzPath, legacyPath } = paths;
   const cacheDir = path.dirname(gzPath);
   const key = normalizeMapKey(cwd);
-  const knownMtime = priorBody ? priorBody.mtimeMs : Number.NEGATIVE_INFINITY;
   const authoritativeEntry: AuthoritativeSnapshotEntry = {
     snapshot,
-    knownMtime,
+    priorFile: priorBody ? snapshotFileIdentity(priorBody) : undefined,
     lastUsedAt: Date.now(),
   };
   authoritativeSnapshots.set(key, authoritativeEntry);
   scheduleAuthoritativeSnapshotEviction(key, authoritativeEntry);
-  enforceAuthoritativeSnapshotCap();
   snapshotParseCache.delete(gzPath);
 
   const generation = (_snapshotGenerations.get(key) ?? 0) + 1;
@@ -801,6 +827,7 @@ function commitSnapshotSave(
   sweepStaleSnapshotStageFiles(cacheDir);
 
   enqueueSnapshotWrite(pending);
+  enforceAuthoritativeSnapshotCap();
 }
 
 export async function waitForProjectSnapshotPersistsForTests(): Promise<void> {

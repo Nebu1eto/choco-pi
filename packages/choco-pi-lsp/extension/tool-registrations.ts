@@ -42,7 +42,7 @@ function createAlwaysActiveTools(activation: ExtensionActivation) {
       cacheManager,
       () => runtime.projectRoot,
       undefined,
-      () => flushDebouncedToolResults(),
+      () => flushDebouncedToolResults(runtime.turnSessionId),
       () => runtime.nextWriteIndex(),
       captureLspStatusRepaint,
       () => runtime,

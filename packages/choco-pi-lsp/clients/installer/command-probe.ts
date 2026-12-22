@@ -1,10 +1,10 @@
 import { errorCode } from "@choco-pi/shared/value-guards";
-import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 import { pathExists } from "../path-exists.ts";
 import { isProjectExecutionAllowed } from "../project-trust.ts";
+import { safeSpawnAsync, type SpawnResult } from "../safe-spawn.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { debugLog, installerPlatform } from "./installer-env.ts";
 
@@ -84,19 +84,29 @@ export function extractVersionToken(output: string): string | undefined {
 
 export const lastManagedInstallVersion = new Map<string, string>();
 
-async function versionProbeTarget(
-  binPath: string,
-): Promise<{ execPath: string; useShell: boolean }> {
+async function versionProbeTarget(binPath: string): Promise<string> {
   const isWindows = installerPlatform() === "win32";
   const hasKnownWindowsExt = /\.(cmd|exe|ps1)$/i.test(binPath);
   const execPath = isWindows && !hasKnownWindowsExt ? `${binPath}.cmd` : binPath;
-  if (!isWindows || !/\.ps1$/i.test(execPath)) {
-    return { execPath, useShell: isWindows && /\.(cmd|bat)$/i.test(execPath) };
-  }
+  if (!isWindows || !/\.ps1$/i.test(execPath)) return execPath;
   const cmdSibling = `${execPath.slice(0, -4)}.cmd`;
-  return (await pathExists(cmdSibling))
-    ? { execPath: cmdSibling, useShell: true }
-    : { execPath, useShell: false };
+  return (await pathExists(cmdSibling)) ? cmdSibling : execPath;
+}
+
+const PERMANENT_SPAWN_ERRORS = new Set(["EACCES", "EMFILE", "ENFILE", "ENOENT"]);
+
+function isTemporaryProbeFailure(result: SpawnResult): boolean {
+  if (result.failure !== "spawn") return result.status === null;
+  const code = errorCode(result.error);
+  return code !== undefined && !PERMANENT_SPAWN_ERRORS.has(code);
+}
+
+export function runVersionProbe(command: string, timeoutMs: number): Promise<SpawnResult> {
+  return safeSpawnAsync(command, ["--version"], {
+    timeout: timeoutMs,
+    ignoreAmbientSignal: true,
+    stdin: "ignore",
+  });
 }
 
 export async function verifyToolBinary(
@@ -107,57 +117,22 @@ export async function verifyToolBinary(
 ): Promise<boolean> {
   if (!isProjectExecutionAllowed()) return false;
 
-  const { execPath, useShell } = await versionProbeTarget(binPath);
+  const execPath = await versionProbeTarget(binPath);
   if (!isProjectExecutionAllowed()) return false;
 
-  return new Promise((resolve) => {
-    const spawnCmd = useShell ? `"${execPath}" --version` : execPath;
-    let proc: ReturnType<typeof spawn>;
-    try {
-      proc = spawn(spawnCmd, useShell ? [] : ["--version"], {
-        timeout: timeoutMs,
-        stdio: ["ignore", "pipe", "pipe"],
-        shell: useShell,
-      });
-    } catch (err) {
-      logSessionStart(
-        `auto-install verify: spawn threw for ${binPath} (${err instanceof Error ? err.message : String(err)})`,
-      );
-      onTransient?.();
-      resolve(false);
-      return;
-    }
-
-    let stdout = "";
-    let stderr = "";
-
-    proc.stdout?.on("data", (data) => (stdout += data));
-    proc.stderr?.on("data", (data) => (stderr += data));
-
-    proc.on("exit", (code, signal) => {
-      if (code === 0) {
-        debugLog(`Verified: ${binPath} (version: ${stdout.trim()})`);
-        onVersionOutput?.(stdout);
-        resolve(true);
-      } else if (isLspTransportRequiredError(`${stdout}\n${stderr}`)) {
-        debugLog(`Verified (stdio LSP, transport-required): ${binPath}`);
-        resolve(true);
-      } else {
-        if (code === null || signal) onTransient?.();
-        logSessionStart(
-          `auto-install verify: failed for ${binPath} (exit=${code}${signal ? `, signal=${signal}` : ""})`,
-        );
-        resolve(false);
-      }
-    });
-
-    proc.on("error", (err) => {
-      const errno = errorCode(err);
-      if (errno === "EAGAIN" || errno === "EBUSY" || errno === "ETIMEDOUT") {
-        onTransient?.();
-      }
-      logSessionStart(`auto-install verify: error for ${binPath}: ${err.message}`);
-      resolve(false);
-    });
-  });
+  const result = await runVersionProbe(execPath, timeoutMs);
+  if (result.status === 0) {
+    debugLog(`Verified: ${binPath} (version: ${result.stdout.trim()})`);
+    onVersionOutput?.(result.stdout);
+    return true;
+  }
+  if (isLspTransportRequiredError(`${result.stdout}\n${result.stderr}`)) {
+    debugLog(`Verified (stdio LSP, transport-required): ${binPath}`);
+    return true;
+  }
+  if (isTemporaryProbeFailure(result)) onTransient?.();
+  logSessionStart(
+    `auto-install verify: failed for ${binPath} (${result.error?.message ?? `exit=${result.status}`})`,
+  );
+  return false;
 }

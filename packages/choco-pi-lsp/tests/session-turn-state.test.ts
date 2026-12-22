@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { isFunction, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
 import type { ActionableWarningRecord } from "../clients/actionable-warnings.ts";
 import { getProjectDataDirAsync } from "../clients/file-utils.ts";
 import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
@@ -52,6 +53,7 @@ class ObservedRuntime extends RuntimeCoordinator {
   readonly analyses: Omit<Receipt, "file" | "autofixMode">[] = [];
   readonly warningsAtTurnEnd: string[][] = [];
   onReceipt: ((file: string) => Promise<void> | void) | undefined;
+  turnEndFailure: Error | undefined;
 
   override recordMutationToolReceipt(filePath: string, toolName: "write" | "edit") {
     const receipt = super.recordMutationToolReceipt(filePath, toolName);
@@ -73,6 +75,7 @@ class ObservedRuntime extends RuntimeCoordinator {
   }
 
   override clearActionableWarnings(): void {
+    if (this.turnEndFailure) throw this.turnEndFailure;
     this.warningsAtTurnEnd.push(this.peekActionableWarnings().map(({ id }) => id));
     super.clearActionableWarnings();
   }
@@ -92,6 +95,44 @@ function withEnv(t: TestContext, env: Record<string, string>): void {
 function invoke(fn: RuntimeValue, ...args: RuntimeValue[]): Promise<RuntimeValue> {
   assert.ok(isFunction(fn));
   return Promise.resolve(fn(...args));
+}
+
+function createSessionContext(cwd: string, id: string) {
+  const statuses: string[] = [];
+  const staleReads: string[] = [];
+  let expired = false;
+  const whileCurrent = <T>(name: string, value: T): T => {
+    if (!expired) return value;
+    staleReads.push(name);
+    throw new Error(STALE_CONTEXT_ERROR_PREFIX);
+  };
+  const ui = {
+    notify: () => {},
+    setStatus: (_key: string, text: string) => {
+      statuses.push(text);
+    },
+    theme: { fg: (_color: string, text: string) => text },
+  };
+  const ctx = (signal?: AbortSignal) => ({
+    get cwd() {
+      return whileCurrent("cwd", cwd);
+    },
+    get signal() {
+      return whileCurrent("signal", signal);
+    },
+    get ui() {
+      return whileCurrent("ui", ui);
+    },
+    isIdle: () => whileCurrent("isIdle", true),
+    isProjectTrusted: () => whileCurrent("isProjectTrusted", true),
+    get sessionManager() {
+      return whileCurrent("sessionManager", { getSessionId: () => id });
+    },
+  });
+  const expire = () => {
+    expired = true;
+  };
+  return { ctx, statuses, staleReads, expire };
 }
 
 async function openSession(
@@ -129,26 +170,39 @@ async function openSession(
   await invoke(registerTurnHooks, activation);
   if (quietWindow) await invoke(registerQuietWindowHooks, activation);
   await invoke(registerSessionShutdown, activation);
-  const ctx = (signal?: AbortSignal) => ({
-    cwd,
-    signal,
-    isIdle: () => true,
-    isProjectTrusted: () => true,
-
-    sessionManager: { getSessionId: () => id },
-  });
+  const { ctx, statuses, staleReads, expire } = createSessionContext(cwd, id);
   const fire = async (
     event: string,
     payload: Record<string, RuntimeValue>,
     signal?: AbortSignal,
   ) => {
+    const results: RuntimeValue[] = [];
     for (const handler of handlers.get(event) ?? []) {
-      await invoke(handler, { type: event, ...payload }, ctx(signal));
+      results.push(await invoke(handler, { type: event, ...payload }, ctx(signal)));
     }
+    return results;
   };
   let calls = 0;
+  const toolResult = (toolName: "write" | "edit", file: string, signal?: AbortSignal) => {
+    calls += 1;
+    return fire(
+      "tool_result",
+      {
+        toolName,
+        toolCallId: `${id}-${calls}`,
+        input: { path: join(cwd, file) },
+        content: [],
+        isError: false,
+      },
+      signal,
+    );
+  };
   return {
     messages,
+    statuses,
+    staleReads,
+    expire,
+    toolResult,
     agentSettled: () => fire("agent_settled", {}),
     start: (reason = "startup") => fire("session_start", { reason }),
     turnStart: () => fire("turn_start", {}),
@@ -156,19 +210,8 @@ async function openSession(
     agentEnd: () => fire("agent_end", { messages: [] }),
     shutdown: () => fire("session_shutdown", {}),
     mutate: async (toolName: "write" | "edit", file: string, signal?: AbortSignal) => {
-      calls += 1;
       await writeFile(join(cwd, file), `${id} ${calls}\n`);
-      await fire(
-        "tool_result",
-        {
-          toolName,
-          toolCallId: `${id}-${calls}`,
-          input: { path: join(cwd, file) },
-          content: [],
-          isError: false,
-        },
-        signal,
-      );
+      await toolResult(toolName, file, signal);
     },
   };
 }
@@ -382,7 +425,7 @@ test("a turn summary is sent to the session whose turn produced it", async (t) =
   assert.equal(primary.messages.length, 1);
 });
 
-test("a debounced result flushed by another session runs with its owner's turn and signal", async (t) => {
+test("a debounced result runs only when its own session flushes it", async (t) => {
   const { runtime, primary, secondary } = await createWorkspace(t);
   withEnv(t, { CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS: "1000" });
   await primary.turnStart();
@@ -393,11 +436,109 @@ test("a debounced result flushed by another session runs with its owner's turn a
   while (runtime.receipts.length === 0) await delay(5);
   await delay(20);
   await secondary.agentEnd();
+  assert.equal(runtime.analyses.length, 0);
+  await primary.agentEnd();
   assert.deepEqual(
     runtime.analyses.map((analysis) => [analysis.turnIndex, analysis.signal === signal]),
     [[1, true]],
   );
   await pending;
+});
+
+for (const debounceMs of ["0", "50"]) {
+  test(`two sessions editing one file each get their own analysis (debounce ${debounceMs} ms)`, async (t) => {
+    const { cwd, runtime, primary, secondary } = await createWorkspace(t);
+    withEnv(t, { CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS: debounceMs });
+    await primary.turnStart();
+    await secondary.turnStart();
+    await secondary.turnStart();
+    await writeFile(join(cwd, "shared.txt"), "shared\n");
+    const first = new AbortController().signal;
+    const second = new AbortController().signal;
+    const results = await Promise.all([
+      primary.toolResult("write", "shared.txt", first),
+      secondary.toolResult("write", "shared.txt", second),
+    ]);
+    runtime.analyses.sort((left, right) => left.turnIndex - right.turnIndex);
+    assert.deepEqual(
+      runtime.analyses.map(({ turnIndex, signal }) => [
+        turnIndex,
+        signal === first,
+        signal === second,
+      ]),
+      [
+        [1, true, false],
+        [2, false, true],
+      ],
+    );
+    for (const [result] of results) assert.match(JSON.stringify(result ?? null), /✓/);
+  });
+}
+
+type Session = Awaited<ReturnType<typeof openSession>>;
+const suspendedHandlers: Array<[string, (session: Session) => Promise<RuntimeValue>]> = [
+  ["turn_end", (session) => session.turnEnd()],
+  ["agent_end", (session) => session.agentEnd()],
+  ["agent_settled", (session) => session.agentSettled()],
+  ["tool_result", (session) => session.toolResult("write", "p.txt")],
+  ["session_start", (session) => session.start("new")],
+];
+
+for (const [event, emit] of suspendedHandlers) {
+  test(`a suspended ${event} handler never touches an expired context`, async (t) => {
+    const { cwd, primary } = await createWorkspace(t, true);
+    await writeFile(join(cwd, "p.txt"), "late\n");
+    const suspended = emit(primary);
+    primary.expire();
+    await suspended;
+    assert.deepEqual(primary.staleReads, []);
+  });
+}
+
+test("a session that shut down gets no late status update", async (t) => {
+  const { runtime, primary, secondary } = await createWorkspace(t);
+  withEnv(t, { CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS: "1000" });
+  for (const session of [secondary, primary]) {
+    runtime.receipts.length = 0;
+    const pending = session.mutate("write", "p.txt");
+    while (runtime.receipts.length === 0) await delay(5);
+    await delay(20);
+    session.statuses.length = 0;
+    const suspended = [pending, session.agentEnd(), session.turnEnd()];
+    const closed = session.shutdown();
+    await Promise.all([...suspended, closed]);
+    assert.deepEqual(session.statuses, []);
+  }
+});
+
+test("a failure at turn end that is not a stale context reaches the host", async (t) => {
+  const { runtime, primary } = await createWorkspace(t);
+  await primary.mutate("write", "p.txt");
+  runtime.turnEndFailure = new Error("fixture failure");
+  await assert.rejects(primary.turnEnd(), /fixture failure/);
+  runtime.turnEndFailure = new Error(STALE_CONTEXT_ERROR_PREFIX);
+  await primary.turnEnd();
+  runtime.turnEndFailure = undefined;
+});
+
+test("only the primary session's turn end saves the primary's session state", async (t) => {
+  const { cwd, primary, secondary } = await createWorkspace(t);
+  const directory = join(await getProjectDataDirAsync(cwd), "sessions");
+  const saved = async (): Promise<string[]> => {
+    try {
+      return await readdir(directory);
+    } catch {
+      return [];
+    }
+  };
+  await secondary.mutate("write", "s.txt");
+  await secondary.turnEnd();
+  await delay(200);
+  assert.equal((await saved()).length, 0);
+  await primary.turnEnd();
+  const deadline = Date.now() + 5000;
+  while (!(await saved()).includes("primary.json") && Date.now() < deadline) await delay(10);
+  assert.deepEqual(await saved(), ["primary.json"]);
 });
 
 function isAlive(pid: number): boolean {

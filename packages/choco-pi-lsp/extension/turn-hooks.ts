@@ -36,7 +36,7 @@ import type {
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
 import { runInSessionOf } from "./session-scope.ts";
-import { dbg, errorStack, notifyUi, snapshotSessionOwner } from "./shared.ts";
+import { containStaleContext, dbg, notifyUi, snapshotSessionOwner } from "./shared.ts";
 
 const LOOP_BLOCK_IDENTITY = "<choco-pi-lsp>";
 
@@ -126,13 +126,17 @@ async function noteSmellsIfDue(
   isOwner: () => boolean,
 ): Promise<void> {
   if (!shouldCheckSmellsThisTurn(runtime.turnIndex)) return;
+  let counts: Awaited<ReturnType<typeof countRecentSmellsAsync>>;
   try {
-    const counts = await countRecentSmellsAsync(undefined, runtime.sessionStartedAt);
-    if (!isOwner()) return;
-    for (const note of checkSmellsAndNoteOnce(counts)) {
-      notifyUi(ctx, note, "warning");
-    }
-  } catch {}
+    counts = await countRecentSmellsAsync(undefined, runtime.sessionStartedAt);
+  } catch (cause) {
+    dbg(`turn_end: smell count failed: ${String(cause)}`);
+    return;
+  }
+  if (!isOwner()) return;
+  for (const note of checkSmellsAndNoteOnce(counts)) {
+    notifyUi(ctx, note, "warning");
+  }
 }
 
 function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void {
@@ -163,6 +167,7 @@ function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void
 async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext): Promise<void> {
   const { runtime } = activation;
   const isOwner = snapshotSessionOwner(activation.activationState);
+  const ctxCwd: string | undefined = ctx.cwd;
   const repaintLspStatus = activation.captureLspStatusRepaint(ctx);
   logEventLoopBlock(runtime.turnIndex);
   resetEventLoopMonitor();
@@ -170,10 +175,12 @@ async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext
   await noteSmellsIfDue(runtime, ctx, isOwner);
   if (!isOwner()) return;
 
-  await flushDebouncedToolResults();
+  await flushDebouncedToolResults(runtime.turnSessionId);
+  if (!isOwner()) return;
   const { testRunnerClient } = await loadBootstrapClients();
+  if (!isOwner()) return;
   await handleTurnEnd({
-    ctxCwd: ctx.cwd,
+    ctxCwd,
     getFlag: (name: string) => activation.getLensFlag(name),
     dbg,
     runtime,
@@ -183,17 +190,18 @@ async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext
       try {
         resetLSPService({ reason: "idle" });
       } finally {
-        repaintLspStatus?.();
+        if (isOwner()) repaintLspStatus?.();
       }
     },
     resetFormatService,
   });
+  if (!isOwner()) return;
   repaintLspStatus?.();
 
-  if (runtime.hasStableSessionId) {
+  if (runtime.hasStableSessionId && runtime.isPrimarySession) {
     void saveSessionState(
-      ctx.cwd ?? process.cwd(),
-      runtime.telemetrySessionId,
+      ctxCwd ?? process.cwd(),
+      runtime.turnSessionId,
       exportWidgetState(),
       runtime.readGuard.exportState(),
     );
@@ -204,9 +212,10 @@ async function finishAgentRun(
   activation: TurnHooksActivation,
   ctx: AgentEndHookContext,
 ): Promise<void> {
-  await flushDebouncedToolResults();
-  if (!ctx.ui) return;
+  const isOwner = snapshotSessionOwner(activation.activationState);
   const ui = ctx.ui;
+  await flushDebouncedToolResults(activation.runtime.turnSessionId);
+  if (!ui || !isOwner()) return;
   activation.updateLspStatus((key, text) => {
     ui.setStatus(key, text);
   }, ui.theme);
@@ -227,8 +236,7 @@ export function registerTurnHooks(activation: TurnHooksActivation): void {
         runWithAmbientAbortSignal(ctx?.signal, () => finishAgentRun(activation, ctx)),
       );
     } catch (agentEndErr) {
-      dbg(`agent_end crashed: ${String(agentEndErr)}`);
-      dbg(`agent_end crash stack: ${errorStack(agentEndErr)}`);
+      containStaleContext("agent_end", agentEndErr);
     }
   });
 
@@ -239,8 +247,7 @@ export function registerTurnHooks(activation: TurnHooksActivation): void {
         runWithAmbientAbortSignal(ctx?.signal, () => finishTurn(activation, ctx)),
       );
     } catch (turnEndErr) {
-      dbg(`turn_end crashed: ${String(turnEndErr)}`);
-      dbg(`turn_end crash stack: ${errorStack(turnEndErr)}`);
+      containStaleContext("turn_end", turnEndErr);
     }
   });
 }

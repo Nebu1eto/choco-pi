@@ -436,6 +436,10 @@ export class RuntimeCoordinator {
     return this.turn.sessionId ?? this._telemetrySessionId;
   }
 
+  get isPrimarySession(): boolean {
+    return this.turn === this._primaryTurn;
+  }
+
   get telemetrySessionId(): string {
     return this._telemetrySessionId;
   }

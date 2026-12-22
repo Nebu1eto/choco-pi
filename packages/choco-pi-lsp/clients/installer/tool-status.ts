@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isProjectExecutionAllowed } from "../project-trust.ts";
-import { isCommandAvailable, verifyToolBinary } from "./command-probe.ts";
+import { isCommandAvailable, runVersionProbe, verifyToolBinary } from "./command-probe.ts";
 import { TOOLS_DIR } from "./install-lock.ts";
 import { installerPlatform } from "./installer-env.ts";
 import { TOOLS, type ToolDefinition } from "./tool-catalog.ts";
@@ -47,31 +46,10 @@ function markInstalled(status: ToolStatus, location: ToolLocation): void {
   status.path = location.path;
 }
 
-function readCommandVersion(command: string): Promise<string> {
-  if (!isProjectExecutionAllowed()) return Promise.resolve("");
-
-  return new Promise<string>((resolve) => {
-    let proc: ReturnType<typeof spawn>;
-    try {
-      proc = spawn(command, ["--version"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        shell: process.platform === "win32",
-        timeout: 5000,
-      });
-    } catch {
-      resolve("");
-      return;
-    }
-    let out = "";
-    proc.stdout?.on("data", (d) => (out += d));
-    proc.stderr?.on("data", (d) => (out += d));
-    proc.on("exit", () => {
-      resolve(out.trim().split("\n")[0]?.slice(0, 30) || "");
-    });
-    proc.on("error", () => {
-      resolve("");
-    });
-  });
+export async function readCommandVersion(command: string): Promise<string> {
+  if (!isProjectExecutionAllowed()) return "";
+  const { stdout, stderr } = await runVersionProbe(command, 5000);
+  return `${stdout}${stderr}`.trim().split("\n")[0].slice(0, 30);
 }
 
 function releaseSource(strategy: ToolDefinition["installStrategy"]): ToolSource {

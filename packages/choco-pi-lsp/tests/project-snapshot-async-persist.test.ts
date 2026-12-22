@@ -101,3 +101,88 @@ test("concurrent async saves persist in submission order", async () => {
     assert.equal(await persistedSeq(root), 3);
   });
 });
+
+const promoteOlderSaveUnderNewerOne = (cwd: string) =>
+  [
+    'import { access, rename, stat, utimes, writeFile } from "node:fs/promises";',
+    'import fsp from "node:fs/promises";',
+    'import assert from "node:assert/strict";',
+    'import { gzipSync } from "node:zlib";',
+    `const snapshots = await import(${JSON.stringify(snapshotModuleUrl)});`,
+    `const snapshot = ${snapshotLiteral(cwd)};`,
+    `const cwd = ${JSON.stringify(cwd)};`,
+    "const renaming = Promise.withResolvers();",
+    "const releaseRename = Promise.withResolvers();",
+    "const newerWrite = Promise.withResolvers();",
+    "fsp.rename = async (from, to) => {",
+    '  if (!String(to).endsWith("project-snapshot.json.gz")) return rename(from, to);',
+    "  fsp.rename = rename;",
+    "  renaming.resolve(String(to));",
+    "  await releaseRename.promise;",
+    "  return rename(from, to);",
+    "};",
+    "await snapshots.saveProjectSnapshotAsync(cwd, snapshot(1));",
+    "const gzPath = await renaming.promise;",
+    "snapshots.setProjectSnapshotPromotionSeamForTests(() => newerWrite.promise);",
+    "await snapshots.saveProjectSnapshotAsync(cwd, snapshot(2));",
+    "releaseRename.resolve();",
+    "while (!(await access(gzPath).then(() => true, () => false))) await new Promise(setImmediate);",
+  ].join("\n");
+
+test("an update builds on the newest save while an older one reaches the disk", async () => {
+  await withRoot(async (root, cwd) => {
+    const source = [
+      promoteOlderSaveUnderNewerOne(cwd),
+      "const base = [];",
+      "await snapshots.updateProjectSnapshotAsync(cwd, (existing) => {",
+      "  base.push(existing?.seq);",
+      "  return { ...existing, seq: existing.seq + 10 };",
+      "});",
+      "newerWrite.resolve();",
+      "await snapshots.waitForProjectSnapshotPersistsForTests();",
+      "assert.deepEqual(base, [2]);",
+    ].join("\n");
+    await runChild(source, root);
+    assert.equal(await persistedSeq(root), 12);
+  });
+});
+
+test("a pending save still notices a file that another process put in place", async () => {
+  await withRoot(async (root, cwd) => {
+    const source = [
+      promoteOlderSaveUnderNewerOne(cwd),
+      "const { mtimeMs } = await stat(gzPath);",
+      'const foreign = gzPath + ".foreign";',
+      "await writeFile(foreign, gzipSync(JSON.stringify(snapshot(99))));",
+      "await utimes(foreign, new Date(mtimeMs - 60_000), new Date(mtimeMs - 60_000));",
+      "await rename(foreign, gzPath);",
+      "assert.equal((await snapshots.loadProjectSnapshotAsync(cwd))?.seq, 99);",
+      "newerWrite.resolve();",
+    ].join("\n");
+    await runChild(source, root);
+  });
+});
+
+test("a save that is still being written survives the warm-root limit", async () => {
+  await withRoot(async (root, cwd) => {
+    const source = [
+      'import assert from "node:assert/strict";',
+      'import { mkdir } from "node:fs/promises";',
+      `const snapshots = await import(${JSON.stringify(snapshotModuleUrl)});`,
+      `const snapshot = ${snapshotLiteral(cwd)};`,
+      "const gate = Promise.withResolvers();",
+      "snapshots.setProjectSnapshotPromotionSeamForTests(() => gate.promise);",
+      `const roots = Array.from({ length: 9 }, (_, index) => ${JSON.stringify(cwd)} + "/" + index);`,
+      "for (const [index, directory] of roots.entries()) {",
+      "  await mkdir(directory);",
+      "  await snapshots.saveProjectSnapshotAsync(directory, snapshot(index + 1));",
+      "}",
+      "const loaded = await Promise.all(roots.map((directory) => snapshots.loadProjectSnapshotAsync(directory)));",
+      "assert.deepEqual(loaded.map((entry) => entry?.seq), [1, 2, 3, 4, 5, 6, 7, 8, 9]);",
+      "gate.resolve();",
+      "await snapshots.waitForProjectSnapshotPersistsForTests();",
+      "assert.equal(snapshots._getAuthoritativeSnapshotCacheKeysForTests().length, 8);",
+    ].join("\n");
+    await runChild(source, root);
+  });
+});

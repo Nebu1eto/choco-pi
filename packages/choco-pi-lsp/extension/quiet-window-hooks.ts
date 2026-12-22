@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isStaleContextError } from "@choco-pi/shared/lifecycle";
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeFunction } from "../tools/runtime-values.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
@@ -25,7 +26,13 @@ import { renderTurnSummaryMessage } from "../clients/turn-summary-render.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
 import { runInSessionOf } from "./session-scope.ts";
-import { dbg, getStableSessionId, isStaleExtensionCtxError, notifyUi } from "./shared.ts";
+import {
+  containStaleContext,
+  dbg,
+  getStableSessionId,
+  notifyUi,
+  snapshotSessionOwner,
+} from "./shared.ts";
 import type { LspStatusTheme } from "./widget-status.ts";
 
 export function registerTurnSummaryRenderer(activation: ExtensionActivation): void {
@@ -56,6 +63,8 @@ async function runDeferredMutationDrain(
   ctx: DeferredDrainCtx,
 ): Promise<void> {
   const { runtime, cacheManager, getLensFlag, getLensFlagSource, updateLspStatus } = activation;
+  const isOwner = snapshotSessionOwner(activation.activationState);
+  const { cwd, ui } = ctx;
   const currentSessionId = getStableSessionId(ctx);
   const emission = classifyCurrentSessionEmission(ctx, currentSessionId);
   if (emission === "concurrent-secondary") {
@@ -64,7 +73,7 @@ async function runDeferredMutationDrain(
     );
     logLatency({
       type: "phase",
-      filePath: ctx.cwd ?? "<choco-pi-lsp>",
+      filePath: cwd ?? "<choco-pi-lsp>",
       phase: "agent_end_concurrent_secondary_skip",
       durationMs: 0,
       metadata: { sessionId: currentSessionId },
@@ -72,11 +81,11 @@ async function runDeferredMutationDrain(
     return;
   }
   await handleAgentEnd({
-    ctxCwd: ctx.cwd,
+    ctxCwd: cwd,
     getFlag: (name: string, filePath?: string) => getLensFlag(name, filePath),
     getFlagSource: (name: string, filePath?: string) => getLensFlagSource(name, filePath),
     notify: (msg, level) => {
-      notifyUi(ctx, msg, level);
+      if (isOwner()) notifyUi(ctx, msg, level);
     },
     dbg,
     runtime,
@@ -88,8 +97,8 @@ async function runDeferredMutationDrain(
     },
     currentSessionId,
   });
-  if (ctx.ui?.setStatus && ctx.ui.theme) {
-    updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
+  if (isOwner() && ui?.setStatus && ui.theme) {
+    updateLspStatus(ui.setStatus, ui.theme);
   }
 }
 
@@ -125,7 +134,7 @@ function isTurnSummaryEnabled(emitCtx: TurnSummaryEmitCtx): boolean | string | u
   try {
     return emitCtx.getLensFlag("lens-turn-summary");
   } catch (err) {
-    if (isStaleExtensionCtxError(err)) {
+    if (isStaleContextError(err)) {
       dbg(
         "turn_summary_emit: skipped — captured pi ctx is stale (session replaced/reloaded before the quiet window ran)",
       );
@@ -157,7 +166,7 @@ function sendTurnSummary(
       details,
     });
   } catch (sendErr) {
-    if (isStaleExtensionCtxError(sendErr)) {
+    if (isStaleContextError(sendErr)) {
       dbg("turn_summary_emit: skipped emit — pi ctx went stale (session replaced/reloaded)");
       return "stale";
     }
@@ -228,19 +237,27 @@ async function settleAgentRun(
   turnSummaryEmitCtx: TurnSummaryEmitCtx,
   ctx: DeferredDrainCtx,
 ): Promise<void> {
+  const cwd = ctx?.cwd;
   try {
     await runWithAmbientAbortSignal(ctx?.signal, () => runDeferredMutationDrain(activation, ctx));
   } catch (drainErr) {
-    dbg(`agent_settled deferred_mutation_drain crashed: ${String(drainErr)}`);
+    containStaleContext("agent_settled deferred_mutation_drain", drainErr);
+  } finally {
+    startQuietWindow(activation, turnSummaryEmitCtx, cwd);
+    dumpActiveHandles("agent_settled");
   }
+}
+
+function startQuietWindow(
+  activation: ExtensionActivation,
+  turnSummaryEmitCtx: TurnSummaryEmitCtx,
+  cwd: string | undefined,
+): void {
   void turnSummaryEmitScope
-    .run(turnSummaryEmitCtx, () =>
-      runQuietWindow({ runtime: activation.runtime, dbg, cwd: ctx?.cwd }),
-    )
+    .run(turnSummaryEmitCtx, () => runQuietWindow({ runtime: activation.runtime, dbg, cwd }))
     .catch((cause: unknown) => {
       dbg(`quiet_window crashed: ${String(cause)}`);
     });
-  dumpActiveHandles("agent_settled");
 }
 
 export function registerQuietWindowHooks(activation: ExtensionActivation): void {

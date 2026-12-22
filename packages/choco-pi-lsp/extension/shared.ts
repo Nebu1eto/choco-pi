@@ -1,4 +1,6 @@
 import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
+import { isStaleContextError, rethrowUnlessStaleContext } from "@choco-pi/shared/lifecycle";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeString } from "../tools/runtime-values.ts";
 import { recordDegradation } from "../clients/degradation-ledger.ts";
@@ -67,8 +69,14 @@ export function snapshotSessionOwner(state: { readonly sessionToken: number }): 
   return () => state.sessionToken === sessionToken;
 }
 
-export function isStaleExtensionCtxError(err: HostValue): boolean {
-  return err instanceof Error && err.message.includes("stale after session replacement or reload");
+export function containStaleContext(hook: string, err: HostValue): void {
+  if (isStaleContextError(err)) {
+    dbg(`${hook}: stopped — its session was replaced or reloaded`);
+    return;
+  }
+  dbg(`${hook} crashed: ${errorMessage(err)}`);
+  dbg(`${hook} crash stack: ${errorStack(err)}`);
+  rethrowUnlessStaleContext(err);
 }
 
 export function normalizeCommandArgs(args: RuntimeValue): string[] {

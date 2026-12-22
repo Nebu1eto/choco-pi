@@ -1,5 +1,3 @@
-import { type ChildProcessByStdio, spawn } from "node:child_process";
-import type { Readable } from "node:stream";
 import { join } from "node:path";
 import { nodeExecutable } from "@choco-pi/shared/node-runtime";
 import {
@@ -24,73 +22,37 @@ export interface FreshAnalyzeOutcome {
   error?: string;
 }
 
-export function analyzeFileFresh(
+export async function analyzeFileFresh(
   workerPath: string,
   file: string,
   cwd: string,
   options: AnalyzeFileOptions = {},
   timeoutMs = 120_000,
 ): Promise<FreshAnalyzeOutcome> {
-  if (!isProjectExecutionAllowed()) return Promise.resolve({ error: projectTrustDenialReason() });
+  if (!isProjectExecutionAllowed()) return { error: projectTrustDenialReason() };
 
-  return new Promise((resolve) => {
-    const args = [workerPath, `--file=${file}`, `--cwd=${cwd}`];
-    if (options.flags) args.push(`--flags=${JSON.stringify(options.flags)}`);
-
-    let child: ChildProcessByStdio<null, Readable, Readable>;
-    try {
-      child = spawn(nodeExecutable(), args, {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (err) {
-      resolve({
-        error: `failed to fork worker: ${err instanceof Error ? err.message : String(err)}`,
-      });
-      return;
-    }
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (outcome: FreshAnalyzeOutcome) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(outcome);
-    };
-    const timer = setTimeout(() => {
-      child.kill();
-      finish({ error: `fresh analyze timed out after ${timeoutMs}ms` });
-    }, timeoutMs);
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => (stdout += chunk));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => (stderr += chunk));
-    child.on("error", (err) => {
-      finish({ error: `failed to fork worker: ${err.message}` });
-    });
-    child.on("close", (code) => {
-      if (code !== 0) {
-        finish({
-          error: `worker exited ${code}: ${stderr.trim() || "(no stderr)"}`,
-        });
-        return;
-      }
-      try {
-        const parsed: LspBoundaryValue = JSON.parse(stdout);
-        finish(
-          isMcpAnalyzeResult(parsed)
-            ? { result: parsed }
-            : { error: `worker produced an unexpected result shape (${stdout.slice(0, 200)})` },
-        );
-      } catch {
-        finish({
-          error: `worker produced invalid JSON (${stderr.trim() || stdout.slice(0, 200)})`,
-        });
-      }
-    });
+  const args = [workerPath, `--file=${file}`, `--cwd=${cwd}`];
+  if (options.flags) args.push(`--flags=${JSON.stringify(options.flags)}`);
+  const { status, stdout, stderr, failure, error } = await safeSpawnAsync(nodeExecutable(), args, {
+    timeout: timeoutMs,
+    ignoreAmbientSignal: true,
+    stdin: "ignore",
   });
+  if (failure === "timeout") return { error: `fresh analyze timed out after ${timeoutMs}ms` };
+  if (failure === "spawn") {
+    return { error: `failed to fork worker: ${error?.message ?? "unknown error"}` };
+  }
+  if (status !== 0) {
+    return { error: `worker exited ${status}: ${stderr.trim() || "(no stderr)"}` };
+  }
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(stdout);
+    return isMcpAnalyzeResult(parsed)
+      ? { result: parsed }
+      : { error: `worker produced an unexpected result shape (${stdout.slice(0, 200)})` };
+  } catch {
+    return { error: `worker produced invalid JSON (${stderr.trim() || stdout.slice(0, 200)})` };
+  }
 }
 
 export interface RebuildOutcome {
