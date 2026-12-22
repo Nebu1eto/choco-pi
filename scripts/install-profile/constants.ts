@@ -84,8 +84,10 @@ export const DEFAULT_PROFILE_ENABLED_MODELS: readonly string[] = [
   "anthropic/claude-fable-5-2",
   "anthropic/claude-mythos-5-1",
   "anthropic/claude-fable-5-1",
+  "anthropic/claude-opus-5-6",
   "anthropic/claude-opus-5-5",
   "anthropic/claude-opus-4-6",
+  "anthropic/claude-sonnet-5-6",
   "anthropic/claude-sonnet-5-5",
   "anthropic/claude-haiku-5-5",
   "openai-codex/gpt-6.3-astra",
@@ -143,6 +145,8 @@ export const DEFAULT_PROFILE_MODEL_THINKING_LEVELS = {
   "openai-codex/gpt-6.2-astra": "medium",
   "openai-codex/gpt-6.2-sol": "low",
   "openai-codex/gpt-6.3-astra": "medium",
+  "anthropic/claude-opus-5-6": "low",
+  "anthropic/claude-sonnet-5-6": "low",
 } as const satisfies Readonly<Record<string, string>>;
 
 export const PROFILE_DIRECTORY_NAMES = ["extensions", "skills", "prompts"] as const;

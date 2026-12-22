@@ -1,6 +1,6 @@
 ---
 description: General-purpose project leaf for tasks that do not fit a specialized role
-model: anthropic/claude-opus-5-5
+model: anthropic/claude-opus-5-6
 thinking: medium
 allowed_subagents: "*"
 prompt_mode: append

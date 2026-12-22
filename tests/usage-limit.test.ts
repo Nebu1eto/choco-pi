@@ -1091,44 +1091,7 @@ test("the repository fallback table loads and mirrors the model-guidance tiers",
   const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-fallbacks-"));
   try {
     const table = await loadModelFallbacks(agentDir);
-    assert.deepEqual(table.tiers.flagship?.primary, [
-      "anthropic/claude-fable-5-2",
-      "openai-codex/gpt-6.3-astra",
-    ]);
-    assert.deepEqual(table.tiers.flagship?.secondary, [
-      "anthropic/claude-mythos-5-2",
-      "anthropic/claude-fable-5-1",
-      "anthropic/claude-mythos-5-1",
-      "openai-codex/gpt-6.2-astra",
-      "openai-codex/gpt-6-astra",
-    ]);
-    assert.deepEqual(table.tiers.workhorse, {
-      primary: ["anthropic/claude-opus-5-5", "openai-codex/gpt-6.2-sol"],
-      secondary: [
-        "anthropic/claude-opus-5",
-        "openai-codex/gpt-6.1-sol",
-        "openai-codex/gpt-5.6-sol",
-      ],
-    });
-    assert.deepEqual(table.tiers.utility, {
-      primary: ["anthropic/claude-sonnet-5-5", "openai-codex/gpt-6.1-terra"],
-      secondary: ["anthropic/claude-sonnet-5", "openai-codex/gpt-5.6-terra"],
-    });
-    assert.deepEqual(table.tiers.micro?.primary, [
-      "openai-codex/gpt-6-luna",
-      "anthropic/claude-haiku-5-5",
-    ]);
-    assert.deepEqual(table.lastResort, ["xai/grok-4.7", "synthetic/hf:moonshotai/Kimi-K3.1-Pro"]);
-    assert.deepEqual(table.preferWhenAvailable, {
-      "anthropic/claude-fable-5-2": "anthropic/claude-mythos-5-2",
-      "anthropic/claude-fable-5-1": "anthropic/claude-mythos-5-1",
-    });
-    for (const refs of Object.values(table.tiers)) {
-      for (const ref of [...refs.primary, ...(refs.secondary ?? [])]) {
-        assert.equal(ref.startsWith("openai/"), false, `openai/* is no default fallback: ${ref}`);
-        assert.equal(ref.startsWith("xai/"), false, `xai/* is last resort only: ${ref}`);
-      }
-    }
+    assertRepositoryFallbackTiers(table);
 
     await writeFile(
       join(agentDir, "model-fallbacks.json"),
@@ -1170,6 +1133,54 @@ test("the repository fallback table loads and mirrors the model-guidance tiers",
     await rm(agentDir, { recursive: true, force: true });
   }
 });
+
+function assertRepositoryFallbackTiers(
+  table: Awaited<ReturnType<typeof loadModelFallbacks>>,
+): void {
+  assert.deepEqual(table.tiers.flagship?.primary, [
+    "anthropic/claude-fable-5-2",
+    "openai-codex/gpt-6.3-astra",
+  ]);
+  assert.deepEqual(table.tiers.flagship?.secondary, [
+    "anthropic/claude-mythos-5-2",
+    "anthropic/claude-fable-5-1",
+    "anthropic/claude-mythos-5-1",
+    "openai-codex/gpt-6.2-astra",
+    "openai-codex/gpt-6-astra",
+  ]);
+  assert.deepEqual(table.tiers.workhorse, {
+    primary: ["anthropic/claude-opus-5-6", "openai-codex/gpt-6.2-sol"],
+    secondary: [
+      "anthropic/claude-opus-5-5",
+      "anthropic/claude-opus-5",
+      "openai-codex/gpt-6.1-sol",
+      "openai-codex/gpt-5.6-sol",
+    ],
+  });
+  assert.deepEqual(table.tiers.utility, {
+    primary: ["anthropic/claude-sonnet-5-6", "openai-codex/gpt-6.1-terra"],
+    secondary: [
+      "anthropic/claude-sonnet-5-5",
+      "anthropic/claude-sonnet-5",
+      "openai-codex/gpt-5.6-terra",
+    ],
+  });
+  assert.deepEqual(table.tiers.micro?.primary, [
+    "openai-codex/gpt-6-luna",
+    "anthropic/claude-haiku-5-5",
+  ]);
+  assert.deepEqual(table.lastResort, ["xai/grok-4.7", "synthetic/hf:moonshotai/Kimi-K3.1-Pro"]);
+  assert.deepEqual(table.preferWhenAvailable, {
+    "anthropic/claude-fable-5-2": "anthropic/claude-mythos-5-2",
+    "anthropic/claude-fable-5-1": "anthropic/claude-mythos-5-1",
+  });
+  for (const refs of Object.values(table.tiers)) {
+    for (const ref of [...refs.primary, ...(refs.secondary ?? [])]) {
+      assert.equal(ref.startsWith("openai/"), false, `openai/* is no default fallback: ${ref}`);
+      assert.equal(ref.startsWith("xai/"), false, `xai/* is last resort only: ${ref}`);
+    }
+  }
+}
 
 function recheckPolicy(read: (provider: string) => Promise<ProviderUsageSnapshot | undefined>) {
   let clock = NOW;

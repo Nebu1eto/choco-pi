@@ -1,6 +1,6 @@
 ---
 description: Implementation leaf that supports caller-selected model and effort, edits only its assigned scope, and returns risk-based evidence
-model: anthropic/claude-opus-5-5
+model: anthropic/claude-opus-5-6
 thinking: medium
 allowed_subagents: "*"
 prompt_mode: append

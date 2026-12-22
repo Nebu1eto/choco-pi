@@ -140,7 +140,7 @@ for (const background of [false, true]) {
       assert.equal(result.details.outputFile, child.outputFile);
       const parentModel = fixture.ctx.model;
       assert.ok(parentModel, "fixture session has a model");
-      const modelNote = `Note: agent "implementer" default model "anthropic/claude-opus-5-5" is not available; running on ${parentModel.provider}/${parentModel.id} instead.\n\n`;
+      const modelNote = `Note: agent "implementer" default model "anthropic/claude-opus-5-6" is not available; running on ${parentModel.provider}/${parentModel.id} instead.\n\n`;
       assert.equal(result.content.length, 1);
       const text = result.content[0]?.type === "text" ? result.content[0].text : "";
       const modelLine = new RegExp(

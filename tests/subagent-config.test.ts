@@ -224,7 +224,7 @@ test("fallbacks and role defaults route OpenAI through openai-codex only", async
   ]);
   for (const file of expectedOpenAI.keys()) assert.ok(files.includes(file), file + " exists");
   const general = await readFile(resolve("profile/agents/general.md"), "utf8");
-  assert.equal(/^model:\s*(\S+)$/mu.exec(general)?.[1], "anthropic/claude-opus-5-5", "general.md");
+  assert.equal(/^model:\s*(\S+)$/mu.exec(general)?.[1], "anthropic/claude-opus-5-6", "general.md");
   assert.equal(/^thinking:\s*(\S+)$/mu.exec(general)?.[1], "medium", "general.md thinking");
   for (const file of files) {
     const content = await readFile(resolve("profile/agents", file), "utf8");

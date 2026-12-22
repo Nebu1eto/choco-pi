@@ -158,6 +158,24 @@ test("mixed-case model IDs such as Kimi K3.1 Pro receive their exact guidance se
   assert.ok(prompt.includes("Current model: " + JSON.stringify(kimiKey)));
 });
 
+test("Claude 5.6 models get their own guidance without inheriting 5.5 or cross-family advice", () => {
+  const opus = guidance.models.get("anthropic/claude-opus-5-6");
+  assert.ok(opus, "Opus 5.6 guidance section must parse");
+  assert.match(opus, /^Opus 5\.6: when the user fixes the reply format/u);
+  assert.notEqual(opus, guidance.models.get("anthropic/claude-opus-5-5"));
+  assertOnlySection(
+    runtimeResult("Base {{PI_CURRENT_MODEL}}", { provider: "anthropic", id: "claude-opus-5-6" }),
+    opus,
+  );
+  assert.equal(guidance.models.has("anthropic/claude-sonnet-5-6"), false);
+  const sonnet = runtimeResult("Base {{PI_CURRENT_MODEL}}", {
+    provider: "anthropic",
+    id: "claude-sonnet-5-6",
+  });
+  assertOnlySection(sonnet, undefined);
+  assert.ok(sonnet.includes('Current model: "anthropic/claude-sonnet-5-6"'));
+});
+
 test("google-ai-ultra Gemini 4 models receive the same section as their google counterparts", () => {
   for (const name of ["carbon", "neon", "hydrogen"]) {
     const expected = guidance.models.get("google/gemini-4-" + name);

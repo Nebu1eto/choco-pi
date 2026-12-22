@@ -200,7 +200,7 @@ test("a Fable limit falls back to gpt-6.3-astra, then to Opus before any last re
       pick((provider, account, modelId) =>
         provider === "openai-codex" ? true : fableClosed(provider, account, modelId),
       ),
-      { provider: "anthropic", id: "claude-opus-5-5" },
+      { provider: "anthropic", id: "claude-opus-5-6" },
     );
     assert.deepEqual(
       pick((provider) => provider === "openai-codex" || provider === "anthropic"),
@@ -296,7 +296,7 @@ test("after a switch to astra, an astra limit still reaches Opus before the last
       { provider: "openai-codex", id: "gpt-6.3-astra" },
       { available, scoped: [], isClosed },
     );
-    assert.deepEqual(picked, { provider: "anthropic", id: "claude-opus-5-5" });
+    assert.deepEqual(picked, { provider: "anthropic", id: "claude-opus-5-6" });
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
