@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { pathExists } from "./path-exists.ts";
 import { isString } from "./runtime-values.ts";
 
 const execFileAsync = promisify(execFile);
@@ -32,8 +31,27 @@ export function clearRuntimeInfoCache(): void {
   runtimeInfoCache.clear();
 }
 
-function topLevelFingerprint(entries: readonly string[]): string {
-  return entries.slice().sort().join("\0");
+type FolderListing = ReadonlyMap<string, "folder" | "file">;
+
+async function readFolderListing(cwd: string): Promise<FolderListing> {
+  const entries = await readdir(cwd, { withFileTypes: true });
+  return new Map(
+    await Promise.all(
+      entries.map(async (entry): Promise<[string, "folder" | "file"]> => {
+        const isFolder = entry.isSymbolicLink()
+          ? await directoryExists(join(cwd, entry.name))
+          : entry.isDirectory();
+        return [entry.name, isFolder ? "folder" : "file"];
+      }),
+    ),
+  );
+}
+
+function topLevelFingerprint(listing: FolderListing): string {
+  return [...listing]
+    .map(([name, kind]) => `${kind} ${name}`)
+    .sort()
+    .join("\0");
 }
 
 function cacheRuntimeInfo(
@@ -83,15 +101,6 @@ async function directoryExists(path: string): Promise<boolean> {
   }
 }
 
-async function hasAnyEntry(
-  cwd: string,
-  names: readonly string[],
-  exists: (path: string) => Promise<boolean>,
-): Promise<boolean> {
-  const found = await Promise.all(names.map((name) => exists(join(cwd, name))));
-  return found.includes(true);
-}
-
 function entryExtensions(entry: string): string[] {
   const baseName = entry.split(/[\\/]/).pop() ?? entry;
   if (!baseName || baseName.startsWith(".")) return [];
@@ -105,24 +114,23 @@ function entryExtensions(entry: string): string[] {
   return extensions;
 }
 
-function hasAnyExtension(entries: readonly string[], extensions: readonly string[]): boolean {
+function hasAnyExtension(listing: FolderListing, extensions: readonly string[]): boolean {
   const extensionSet = new Set(extensions);
-  return entries.some((entry) =>
+  return [...listing.keys()].some((entry) =>
     entryExtensions(entry).some((extension) => extensionSet.has(extension)),
   );
 }
 
-async function matchesDetection(
-  cwd: string,
-  entries: string[],
+function matchesDetection(
+  listing: FolderListing,
   spec: DetectionSpec,
   env: RuntimeEnvironment,
-): Promise<boolean> {
-  if (spec.excludedFiles && (await hasAnyEntry(cwd, spec.excludedFiles, pathExists))) return false;
+): boolean {
+  if (spec.excludedFiles?.some((name) => listing.has(name))) return false;
   return (
-    (spec.files !== undefined && (await hasAnyEntry(cwd, spec.files, pathExists))) ||
-    (spec.folders !== undefined && (await hasAnyEntry(cwd, spec.folders, directoryExists))) ||
-    (spec.extensions !== undefined && hasAnyExtension(entries, spec.extensions)) ||
+    spec.files?.some((name) => listing.has(name)) === true ||
+    spec.folders?.some((name) => listing.get(name) === "folder") === true ||
+    (spec.extensions !== undefined && hasAnyExtension(listing, spec.extensions)) ||
     Boolean(spec.env?.(env))
   );
 }
@@ -786,26 +794,22 @@ export const runtimeMetadata: RuntimeMetadata[] = runtimes.map(({ name, symbol, 
   style,
 }));
 
-async function detectRuntime(
-  cwd: string,
-  entries: string[],
+function detectRuntime(
+  listing: FolderListing,
   env: RuntimeEnvironment = process.env,
-): Promise<RuntimeDef | undefined> {
-  for (const runtime of sortedRuntimes) {
-    if (await matchesDetection(cwd, entries, runtime.detect, env)) return runtime;
-  }
-  return undefined;
+): RuntimeDef | undefined {
+  return sortedRuntimes.find((runtime) => matchesDetection(listing, runtime.detect, env));
 }
 
 export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
-  let entries: string[];
+  let listing: FolderListing;
   try {
-    entries = await readdir(cwd);
+    listing = await readFolderListing(cwd);
   } catch {
     return { kind: "error" };
   }
 
-  const fingerprint = topLevelFingerprint(entries);
+  const fingerprint = topLevelFingerprint(listing);
   const cacheKey = `${cwd}\0${fingerprint}`;
   const cached = runtimeInfoCache.get(cacheKey);
   if (cached?.fingerprint === fingerprint) {
@@ -813,10 +817,9 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
   }
 
   try {
-    const runtime = await detectRuntime(cwd, entries);
-    const unchanged = topLevelFingerprint(await readdir(cwd)) === fingerprint;
+    const runtime = detectRuntime(listing);
     if (!runtime) {
-      if (unchanged) cacheRuntimeInfo(cwd, fingerprint, undefined);
+      cacheRuntimeInfo(cwd, fingerprint, undefined);
       return { kind: "ok", runtime: undefined };
     }
     const info: RuntimeInfo = {
@@ -825,7 +828,7 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
       style: runtime.style,
       version: await runtime.version(cwd),
     };
-    if (unchanged) cacheRuntimeInfo(cwd, fingerprint, info);
+    cacheRuntimeInfo(cwd, fingerprint, info);
     return { kind: "ok", runtime: info };
   } catch {
     return { kind: "error" };

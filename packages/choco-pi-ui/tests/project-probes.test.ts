@@ -13,18 +13,20 @@ async function scratch(t: TestContext): Promise<string> {
   return directory;
 }
 
-test("a runtime found after the folder changed is not remembered for the old listing", async (t) => {
+test("a marker that exists only between two listings is not remembered", async (t) => {
   const cwd = await scratch(t);
   const marker = path.join(cwd, "go.mod");
-  const access = fs.access.bind(fs);
+  const readdir = fs.readdir.bind(fs);
   const search = process.env.PATH;
   t.after(() => {
     process.env.PATH = search;
   });
   process.env.PATH = cwd;
-  t.mock.method(fs, "access", async (file: string) => {
+  t.mock.method(fs, "readdir", async (...args: Parameters<typeof readdir>) => {
+    await fs.rm(marker, { force: true });
+    const listing = await readdir(...args);
     await fs.writeFile(marker, "module example\n");
-    await access(file);
+    return listing;
   });
   syncBuiltinESMExports();
   try {
@@ -36,6 +38,25 @@ test("a runtime found after the folder changed is not remembered for the old lis
   await fs.rm(marker);
 
   assert.deepEqual(await readRuntimeInfo(cwd), { kind: "ok", runtime: undefined });
+});
+
+test("folder markers match folders and links to folders, not files", async (t) => {
+  const cwd = await scratch(t);
+  const search = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = search;
+  });
+  process.env.PATH = cwd;
+  const marker = path.join(cwd, ".terraform");
+  const found = async () => {
+    const result = await readRuntimeInfo(cwd);
+    return result.kind === "ok" ? result.runtime?.name : result.kind;
+  };
+  await fs.writeFile(marker, "");
+  assert.equal(await found(), undefined);
+  await fs.rm(marker);
+  await fs.symlink(tmpdir(), marker);
+  assert.equal(await found(), "terraform");
 });
 
 test("an operation that starts while Git paths are resolved is shown", async (t) => {
