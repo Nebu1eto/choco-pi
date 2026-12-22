@@ -15,6 +15,7 @@
     "./exhaustiveness": "./src/exhaustiveness.ts",
     "./json": "./src/json.ts",
     "./lifecycle": "./src/lifecycle.ts",
+    "./long-timer": "./src/long-timer.ts",
     "./mistral-model": "./src/mistral-model.ts",
     "./node-runtime": "./src/node-runtime.ts",
     "./pi-paths": "./src/pi-paths.ts",
