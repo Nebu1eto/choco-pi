@@ -80,6 +80,7 @@ const ElectronLaunchRecordSchema = obj(
     launchId: str(),
     launchedByWrapper: lit(true),
     namespace: opt(str()),
+    ownerSessionId: opt(str()),
     packageSource: opt(str()),
     pid: opt(num()),
     platform: opt(str()),
@@ -96,6 +97,13 @@ const ElectronLaunchRecordSchema = obj(
 export type ElectronLaunchRecord = Static<typeof ElectronLaunchRecordSchema>;
 
 export const isElectronLaunchRecord = compile(ElectronLaunchRecordSchema).check;
+
+export function isElectronLaunchOwnedBy(
+  record: ElectronLaunchRecord,
+  sessionId: string | undefined,
+): boolean {
+  return sessionId !== undefined && record.ownerSessionId === sessionId;
+}
 
 export interface ElectronPolicyBlock {
   entry?: string;

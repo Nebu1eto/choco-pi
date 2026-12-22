@@ -24,6 +24,8 @@ export interface ElectronHostOutcome {
   result: AgentBrowserToolResult | undefined;
 }
 
+const OWNER_SESSION_ID = "fixture-session";
+
 function fakeLaunchRecord(
   harness: BrowserRunHarness,
   overrides: Partial<ElectronLaunchRecord>,
@@ -35,6 +37,7 @@ function fakeLaunchRecord(
     executablePath: "/nonexistent/fixture-app",
     launchId: "launch-1",
     launchedByWrapper: true,
+    ownerSessionId: OWNER_SESSION_ID,
     port: 1,
     userDataDir: join(harness.root, "electron-profile"),
     version: 1,
@@ -78,6 +81,7 @@ export async function runElectronHostStep(
     managedSessionNamespace: state.managedSessionNamespace,
     managedSessionRestoreState: state.managedSessionRestoreState,
     ownedManagedSessions: state.ownedManagedSessions,
+    ownerSessionId: OWNER_SESSION_ID,
     redactedCompiledElectron: input.redactedCompiledElectron,
     sessionPageState: state.sessionPageState,
   });

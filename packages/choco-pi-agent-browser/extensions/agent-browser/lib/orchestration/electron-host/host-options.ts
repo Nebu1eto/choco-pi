@@ -18,6 +18,7 @@ export interface ElectronHostInputOptions {
   managedSessionNamespace?: string;
   managedSessionRestoreState: ManagedSessionRestoreState;
   ownedManagedSessions: ReadonlyMap<string, OwnedManagedSessionReference>;
+  ownerSessionId: string | undefined;
   redactedCompiledElectron?: CompiledAgentBrowserElectron;
   sessionPageState: SessionPageState;
   signal?: AbortSignal;

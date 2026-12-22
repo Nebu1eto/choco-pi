@@ -20,7 +20,7 @@ import {
   type ElectronHostAction,
   type ElectronHostInputOptions,
 } from "./host-options.ts";
-import { selectElectronRecords } from "./launch-records.ts";
+import { selectOwnedElectronRecords } from "./launch-records.ts";
 import { nonEmptyOrUndefined } from "./result-helpers.ts";
 
 interface ElectronHostLaunchCleanupState {
@@ -185,7 +185,11 @@ export async function runElectronCleanupAction(
   compiledElectron: ElectronHostAction<"cleanup" | "status">,
 ): Promise<AgentBrowserToolResult> {
   const displayedElectron = getDisplayedCompiledElectron(options, compiledElectron);
-  const selection = selectElectronRecords(compiledElectron, options.electronLaunchRecords);
+  const selection = selectOwnedElectronRecords(
+    compiledElectron,
+    options.electronLaunchRecords,
+    options.ownerSessionId,
+  );
   if (selection.error)
     return buildElectronHostFailureResult({
       compiledElectron: displayedElectron,

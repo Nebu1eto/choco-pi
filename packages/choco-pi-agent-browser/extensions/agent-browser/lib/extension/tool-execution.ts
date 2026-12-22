@@ -78,6 +78,7 @@ import {
   isPlainTextInspectionArgs,
 } from "../runtime.ts";
 import { getCurrentToolCallAdmission } from "../tool-call-admission.ts";
+import { getSecureTempSessionId } from "../temp.ts";
 import { preflightWebMcpParams, type WebMcpOwner } from "../webmcp-policy.ts";
 import {
   commandClosesAllSessions,
@@ -725,6 +726,7 @@ class AgentBrowserToolExecution {
       managedSessionNamespace: state.managedSessionNamespace,
       managedSessionRestoreState: state.managedSessionRestoreState,
       ownedManagedSessions: state.ownedManagedSessions,
+      ownerSessionId: getSecureTempSessionId(),
       redactedCompiledElectron: this.redactedCompiledElectron,
       sessionPageState: state.sessionPageState,
       signal: this.invocation.signal,
@@ -743,6 +745,7 @@ class AgentBrowserToolExecution {
     replaceWithActiveElectronLaunchRecords(
       state.ownedElectronLaunchRecords,
       electronHostLaunchRecords,
+      getSecureTempSessionId(),
       state.branchOwnedElectronLaunchIds,
       getCleanedLaunchIds(cleanupRecords),
     );
@@ -1133,6 +1136,7 @@ class AgentBrowserToolExecution {
       state.electronLaunchRecords,
       {
         branchOwnedLaunchIds: state.branchOwnedElectronLaunchIds,
+        ownerSessionId: getSecureTempSessionId(),
         touchedLaunchIds: result.isError
           ? undefined
           : getTouchedElectronLaunchIds(

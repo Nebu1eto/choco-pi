@@ -16,6 +16,7 @@ import {
   extractUpstreamCommandTokens,
   parseWaitCommandTokens,
 } from "../../runtime.ts";
+import { getSecureTempSessionId } from "../../temp.ts";
 import {
   getUpstreamEffectiveBatchSteps,
   isBatchTokenList,
@@ -346,7 +347,10 @@ async function launchElectronForRun(
   const { signal, state } = scope.options;
   const launchResult = await launchElectronApp({ ...compiledElectron, signal });
   if (launchResult.ok) {
-    scope.electronLaunch = launchResult.value;
+    scope.electronLaunch = {
+      ...launchResult.value,
+      record: { ...launchResult.value.record, ownerSessionId: getSecureTempSessionId() },
+    };
     scope.runtimeToolArgs = ["connect", launchResult.value.connectArg];
     scope.runtimeToolStdin = undefined;
     return undefined;

@@ -35,6 +35,7 @@ import {
 } from "../results/presentation/errors.ts";
 import { classifyAgentBrowserDiagnostic } from "../results/categories.ts";
 import { formatAsStringConversion, truncateText } from "../results/text.ts";
+import { getSecureTempSessionId } from "../temp.ts";
 import type { AgentBrowserToolResult } from "./browser-run/index.ts";
 
 const SCRIPT_SESSION_ENTRY_TYPE = "agent-browser-script-session";
@@ -136,6 +137,7 @@ export interface ScriptSessionLease {
   cleanup: ScriptSessionCleanupState;
   closeCommandArgs: string[];
   launchAttempted: true;
+  ownerSessionId: string | undefined;
   sessionName: string;
 }
 
@@ -151,7 +153,7 @@ export function getScriptSessionLeasesFromBranch(
       !isRecord(entry.data)
     )
       continue;
-    const { cleanup, closeCommandArgs, launchAttempted, sessionName } = entry.data;
+    const { cleanup, closeCommandArgs, launchAttempted, ownerSessionId, sessionName } = entry.data;
     if (!isAgentBrowserScriptSessionName(sessionName)) continue;
     const expectedCloseCommandArgs = createAgentBrowserScriptCloseArgs(sessionName);
     if (
@@ -166,6 +168,7 @@ export function getScriptSessionLeasesFromBranch(
       cleanup,
       closeCommandArgs: expectedCloseCommandArgs,
       launchAttempted: true,
+      ownerSessionId: hasRuntimeType(ownerSessionId, "string") ? ownerSessionId : undefined,
       sessionName,
     });
   }
@@ -181,6 +184,7 @@ export function appendScriptSessionLease(
     cleanup,
     closeCommandArgs: createAgentBrowserScriptCloseArgs(sessionName),
     launchAttempted: true,
+    ownerSessionId: getSecureTempSessionId(),
     sessionName,
   });
 }

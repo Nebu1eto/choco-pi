@@ -1,4 +1,8 @@
-import { isElectronLaunchRecord, type ElectronLaunchRecord } from "../../electron/launch.ts";
+import {
+  isElectronLaunchOwnedBy,
+  isElectronLaunchRecord,
+  type ElectronLaunchRecord,
+} from "../../electron/launch.ts";
 import {
   hasRuntimeType,
   isRecord,
@@ -78,4 +82,21 @@ export function selectElectronRecords(
         "Multiple wrapper-tracked Electron launches are active; pass electron.launch_id or electron.all.",
     };
   return { records: activeRecords };
+}
+
+export function selectOwnedElectronRecords(
+  compiledElectron: ElectronHostAction<"cleanup" | "status">,
+  records: Map<string, ElectronLaunchRecord>,
+  ownerSessionId: string | undefined,
+): ElectronRecordSelection {
+  const { launchId } = compiledElectron;
+  const requested = launchId ? records.get(launchId) : undefined;
+  if (requested && !isElectronLaunchOwnedBy(requested, ownerSessionId))
+    return {
+      error: `Electron launch ${requested.launchId} is left running: it was launched by another session, or its record does not name the session that launched it. Clean it up from the launching session, or quit the app directly.`,
+    };
+  const owned = new Map(
+    [...records].filter(([, record]) => isElectronLaunchOwnedBy(record, ownerSessionId)),
+  );
+  return selectElectronRecords(compiledElectron, owned);
 }

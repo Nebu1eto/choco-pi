@@ -74,6 +74,7 @@ import {
 } from "../runtime.ts";
 import { SessionPageState } from "../session-page-state.ts";
 import { SnapshotRevisionStore } from "../snapshot-revisions.ts";
+import { getSecureTempSessionId } from "../temp.ts";
 import { createDeferredAgentBrowserWebSearchTool } from "../web-search-registration.ts";
 import { WebMcpInvocationRegistry, type WebMcpOwner } from "../webmcp-policy.ts";
 import {
@@ -509,8 +510,10 @@ export async function recoverScriptSessionLeasesWithinQueue(
       .map((session) => session.sessionName)
       .filter(isAgentBrowserScriptSessionName),
   );
+  const sessionId = getSecureTempSessionId();
   for (const lease of getScriptSessionLeasesFromBranch(branch).values()) {
-    if (lease.cleanup !== "closed") pendingSessionNames.add(lease.sessionName);
+    const owned = sessionId !== undefined && lease.ownerSessionId === sessionId;
+    if (owned && lease.cleanup !== "closed") pendingSessionNames.add(lease.sessionName);
   }
   for (const sessionName of pendingSessionNames) {
     if (!isCurrent()) return;
@@ -833,6 +836,7 @@ export function restoreBranchBackedState(
   mergeActiveElectronLaunchRecords(state.ownedElectronLaunchRecords, state.electronLaunchRecords, {
     branchOwnedLaunchIds: state.branchOwnedElectronLaunchIds,
     markBranchOwned: true,
+    ownerSessionId: sessionId,
   });
   if (!options.resetRuntimeOwnership) {
     restorePreviousAttachedSessionKeys(state, previous.attachedSessionKeys);

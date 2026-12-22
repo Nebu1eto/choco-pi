@@ -14,7 +14,11 @@ import {
   findElectronLaunchRecordForSession,
   getActiveElectronRecords,
 } from "../orchestration/browser-run/session-state.ts";
-import { isElectronLaunchRecord, type ElectronLaunchRecord } from "../electron/launch.ts";
+import {
+  isElectronLaunchOwnedBy,
+  isElectronLaunchRecord,
+  type ElectronLaunchRecord,
+} from "../electron/launch.ts";
 import { hasRuntimeType, isRecord, isRuntimeArray, type RuntimeRecord } from "../parsing.ts";
 import { extractUpstreamCommandTokens, type CompatibilityWorkaround } from "../runtime.ts";
 import {
@@ -174,10 +178,12 @@ export function mergeActiveElectronLaunchRecords(
   options: {
     branchOwnedLaunchIds?: Set<string>;
     markBranchOwned?: boolean;
+    ownerSessionId: string | undefined;
     touchedLaunchIds?: Set<string>;
-  } = {},
+  },
 ): void {
   for (const record of getActiveElectronRecords(source)) {
+    if (!isElectronLaunchOwnedBy(record, options.ownerSessionId)) continue;
     const alreadyRuntimeOwned =
       target.has(record.launchId) && options.branchOwnedLaunchIds?.has(record.launchId) === false;
     target.set(record.launchId, record);
@@ -230,6 +236,7 @@ export function mergeElectronLaunchRecordMaps(
 export function replaceWithActiveElectronLaunchRecords(
   target: Map<string, ElectronLaunchRecord>,
   source: Map<string, ElectronLaunchRecord>,
+  ownerSessionId: string | undefined,
   branchOwnedLaunchIds?: Set<string>,
   cleanedLaunchIds?: Set<string>,
 ): void {
@@ -244,7 +251,7 @@ export function replaceWithActiveElectronLaunchRecords(
   mergeActiveElectronLaunchRecords(
     target,
     source,
-    branchOwnedLaunchIds ? { branchOwnedLaunchIds } : {},
+    branchOwnedLaunchIds ? { branchOwnedLaunchIds, ownerSessionId } : { ownerSessionId },
   );
 }
 
