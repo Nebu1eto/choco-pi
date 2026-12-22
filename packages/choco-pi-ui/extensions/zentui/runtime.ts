@@ -31,17 +31,24 @@ export function clearRuntimeInfoCache(): void {
   runtimeInfoCache.clear();
 }
 
-type FolderListing = ReadonlyMap<string, "folder" | "file">;
+type EntryKind = "folder" | "file" | "broken link";
+type FolderListing = ReadonlyMap<string, EntryKind>;
+
+async function linkedKind(file: string): Promise<EntryKind> {
+  try {
+    return (await stat(file)).isDirectory() ? "folder" : "file";
+  } catch {
+    return "broken link";
+  }
+}
 
 async function readFolderListing(cwd: string): Promise<FolderListing> {
   const entries = await readdir(cwd, { withFileTypes: true });
   return new Map(
     await Promise.all(
-      entries.map(async (entry): Promise<[string, "folder" | "file"]> => {
-        const isFolder = entry.isSymbolicLink()
-          ? await directoryExists(join(cwd, entry.name))
-          : entry.isDirectory();
-        return [entry.name, isFolder ? "folder" : "file"];
+      entries.map(async (entry): Promise<[string, EntryKind]> => {
+        if (entry.isSymbolicLink()) return [entry.name, await linkedKind(join(cwd, entry.name))];
+        return [entry.name, entry.isDirectory() ? "folder" : "file"];
       }),
     ),
   );
@@ -93,14 +100,6 @@ type RuntimeDef = RuntimeMetadata & {
   version: (cwd: string) => Promise<string | undefined>;
 };
 
-async function directoryExists(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 function entryExtensions(entry: string): string[] {
   const baseName = entry.split(/[\\/]/).pop() ?? entry;
   if (!baseName || baseName.startsWith(".")) return [];
@@ -126,9 +125,10 @@ function matchesDetection(
   spec: DetectionSpec,
   env: RuntimeEnvironment,
 ): boolean {
-  if (spec.excludedFiles?.some((name) => listing.has(name))) return false;
+  const isPresent = (name: string) => listing.has(name) && listing.get(name) !== "broken link";
+  if (spec.excludedFiles?.some(isPresent)) return false;
   return (
-    spec.files?.some((name) => listing.has(name)) === true ||
+    spec.files?.some(isPresent) === true ||
     spec.folders?.some((name) => listing.get(name) === "folder") === true ||
     (spec.extensions !== undefined && hasAnyExtension(listing, spec.extensions)) ||
     Boolean(spec.env?.(env))

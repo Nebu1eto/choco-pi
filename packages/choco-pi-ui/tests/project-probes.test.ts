@@ -59,6 +59,13 @@ test("folder markers match folders and links to folders, not files", async (t) =
   assert.equal(await found(), "terraform");
 });
 
+test("a file marker whose link target is missing selects no runtime", async (t) => {
+  const cwd = await scratch(t);
+  await fs.symlink(path.join(cwd, "missing"), path.join(cwd, "go.mod"));
+
+  assert.deepEqual(await readRuntimeInfo(cwd), { kind: "ok", runtime: undefined });
+});
+
 test("an operation that starts while Git paths are resolved is shown", async (t) => {
   const cwd = await scratch(t);
   const bin = path.join(cwd, "bin");
