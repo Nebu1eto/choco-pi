@@ -19,7 +19,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { getSearchScope, registerSearchAdapter } from "../index.ts";
 import { isStringValue } from "../value-guards.ts";
-import { openObject, settle } from "./test-support.ts";
+import { openObject } from "./test-support.ts";
 
 const root = await mkdtemp(join(tmpdir(), "choco-pi-session-isolation-"));
 const agentDir = join(root, "agent");
@@ -65,6 +65,7 @@ await writeFile(
 await chmod(join(binDir, "gh"), 0o755);
 
 const { default: unifiedWebSearch } = await import("../extension.ts");
+const { sessionScope } = await import("../session-scope.ts");
 initTheme("dark", false);
 
 after(async () => {
@@ -78,6 +79,13 @@ const isSearchDetails = compile(
   openObject({ searchId: opt(str()), fetchId: opt(nullable(str())) }),
 ).check;
 
+interface SearchGate {
+  started: PromiseWithResolvers<void>;
+  released: PromiseWithResolvers<void>;
+}
+
+let searchGate: SearchGate | undefined;
+
 const fixtureAdapter: ExtensionFactory = (pi) => {
   registerSearchAdapter(getSearchScope(pi.events), {
     id: "fixture.brave",
@@ -86,17 +94,22 @@ const fixtureAdapter: ExtensionFactory = (pi) => {
     billing: "api",
     capabilities: { actions: ["search"], constraints: { includeContent: true } },
     availability: () => ({ status: "available", transport: "brave-api", billing: "api" }),
-    execute: (request) =>
-      settle(() => ({
+    execute: async (request) => {
+      searchGate?.started.resolve();
+      await searchGate?.released.promise;
+      return {
         answer: "Answer for " + (request.query ?? ""),
         results: [{ title: "Page", url: PAGE_URL, snippet: "snippet" }],
-      })),
+      };
+    },
   });
 };
 
 class SessionHost {
   readonly messages: string[] = [];
   readonly widgets: string[][] = [];
+  readonly updates: string[] = [];
+  readonly appended: string[] = [];
   readonly runner: ExtensionRunner;
 
   constructor(runner: ExtensionRunner, manager: SessionManager) {
@@ -107,8 +120,10 @@ class SessionHost {
           if (isStringValue(message.content)) this.messages.push(message.content);
         },
         sendUserMessage: () => undefined,
-        appendEntry: (customType: string, data?: RuntimeValue) =>
-          manager.appendCustomEntry(customType, data),
+        appendEntry: (customType: string, data?: RuntimeValue) => {
+          this.appended.push(customType);
+          return manager.appendCustomEntry(customType, data);
+        },
         appendUsage: () => undefined,
         setSessionName: () => undefined,
         getSessionName: () => undefined,
@@ -153,6 +168,10 @@ class SessionHost {
     await this.runner.emit({ type: "session_shutdown", reason: "quit" });
   }
 
+  async navigate(): Promise<void> {
+    await this.runner.emit({ type: "session_tree", newLeafId: null, oldLeafId: null });
+  }
+
   run(name: string, params: Record<string, RuntimeValue>): Promise<AgentToolResult<unknown>> {
     const tool = this.runner.getToolDefinition(name);
     assert.ok(tool, name);
@@ -160,7 +179,9 @@ class SessionHost {
       "call",
       params,
       undefined,
-      undefined,
+      (update) => {
+        this.updates.push(resultText(update));
+      },
       this.runner.createToolContext("call", undefined),
     );
   }
@@ -363,4 +384,78 @@ test("ending a session stops its running clone and leaves nothing behind", async
   assert.equal(await exists(join(clonePath, "clone-running")), false);
   assert.doesNotMatch(resultText(await fetched), /Repository cloned to/);
   assert.equal(await exists(join(clonePath, "clone-running")), false);
+});
+
+function gateSearch(t: TestContext): SearchGate {
+  const gate: SearchGate = {
+    started: Promise.withResolvers(),
+    released: Promise.withResolvers(),
+  };
+  searchGate = gate;
+  t.after(() => {
+    gate.released.resolve();
+    searchGate = undefined;
+  });
+  return gate;
+}
+
+const FOREGROUND_CALLS = [
+  { name: "web_search", params: { query: "gated query", summary: false } },
+  { name: "source_check", params: { claim: "a gated claim" } },
+  { name: "fetch_content", params: { url: PAGE_URL } },
+];
+
+for (const { name, params } of FOREGROUND_CALLS) {
+  for (const change of ["shutdown", "navigate"] as const) {
+    test(`${name} stores and reports nothing after a session ${change}`, async (t) => {
+      const pageGate = gatePageFetch(t);
+      const gate = gateSearch(t);
+      const host = await createHost(`stale-${name}-${change}`);
+      await host.start();
+      const { results } = sessionScope(host.runner.createContext());
+      const call = host.run(name, params);
+      await (name === "fetch_content" ? pageGate.requested : gate.started.promise);
+      const updates = host.updates.length;
+      await host[change]();
+      pageGate.release();
+      gate.released.resolve();
+      const result = await call;
+      assert.deepEqual(
+        { appended: host.appended, stored: results.entries.size, updates: host.updates.length },
+        { appended: [], stored: 0, updates },
+      );
+      assert.match(resultText(result), /session changed/iu);
+      if (change === "navigate") await host.shutdown();
+    });
+  }
+}
+
+test("each session's activity widget lists and evicts only its own entries", async (t) => {
+  globalThis.fetch = () =>
+    Promise.resolve(new Response("page body", { headers: { "content-type": "text/plain" } }));
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const parent = await createHost("activity-parent");
+  const child = await createHost("activity-child");
+  await parent.start();
+  await child.start();
+  await toggleActivity(parent);
+  await toggleActivity(child);
+  await parent.run("fetch_content", { url: "https://pages.test/parent" });
+  const parentRenders = parent.widgets.length;
+  for (let index = 0; index < 11; index += 1) {
+    await child.run("fetch_content", { url: `https://pages.test/child-${index}` });
+  }
+  assert.equal(parent.widgets.length, parentRenders);
+  const childWidget = child.widgets.at(-1)?.join("\n") ?? "";
+  assert.match(childWidget, /child-10/u);
+  assert.doesNotMatch(childWidget, /parent/u);
+  await child.shutdown();
+  await toggleActivity(parent);
+  await toggleActivity(parent);
+  const parentWidget = parent.widgets.at(-1)?.join("\n") ?? "";
+  assert.match(parentWidget, /pages\.test\/parent/u);
+  assert.doesNotMatch(parentWidget, /child-/u);
+  await parent.shutdown();
 });

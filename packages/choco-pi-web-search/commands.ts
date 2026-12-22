@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { sessionScope } from "./session-scope.ts";
+import { beginSessionRun, sessionScope } from "./session-scope.ts";
 import { deleteResult, getAllResults, type StoredSearchData } from "./storage.ts";
 import { isCommandEnabled, type WebSearchConfig } from "./extension-config.ts";
 import { nonEmptyString } from "./value-guards.ts";
@@ -18,17 +18,20 @@ export function registerWebAccessCommands(pi: ExtensionAPI, initConfig: WebSearc
 }
 
 async function browseStoredResults(ctx: ExtensionCommandContext): Promise<void> {
-  const store = sessionScope(ctx).results;
+  const session = beginSessionRun(sessionScope(ctx));
+  const store = session.scope.results;
   const results = getAllResults(store);
   if (results.length === 0) {
     ctx.ui.notify("No stored search results", "info");
     return;
   }
   const selected = await selectStoredResult(ctx, results);
-  if (!selected) return;
+  if (!selected || !session.isCurrent()) return;
   const action = await ctx.ui.select(`Result ${shortId(selected)}`, ["View details", "Delete"]);
+  if (!session.isCurrent()) return;
   if (action === "Delete") {
     await deleteResult(store, selected.id);
+    if (!session.isCurrent()) return;
     ctx.ui.notify(`Deleted ${shortId(selected)}`, "info");
     return;
   }

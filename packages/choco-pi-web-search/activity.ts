@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 export interface ActivityEntry {
   id: string;
   type: "api" | "fetch";
@@ -19,10 +21,21 @@ export interface RateLimitInfo {
   windowMs: number;
 }
 
+const activitySession = new AsyncLocalStorage<string>();
+
+export function runWithActivitySession<Result>(sessionId: string, run: () => Result): Result {
+  return activitySession.run(sessionId, run);
+}
+
+interface ActivityListener {
+  readonly sessionId: string;
+  readonly callback: () => void;
+}
+
 export class ActivityMonitor {
-  private entries: ActivityEntry[] = [];
+  private readonly entriesBySession = new Map<string | undefined, ActivityEntry[]>();
   private readonly maxEntries = 10;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<ActivityListener>();
   private rateLimitInfo: RateLimitInfo = {
     used: 0,
     max: 10,
@@ -39,34 +52,29 @@ export class ActivityMonitor {
       startTime: Date.now(),
       status: null,
     };
-    this.entries.push(entry);
-    if (this.entries.length > this.maxEntries) {
-      this.entries.shift();
-    }
-    this.notify();
+    const sessionId = activitySession.getStore();
+    const entries = this.entriesBySession.get(sessionId) ?? [];
+    entries.push(entry);
+    if (entries.length > this.maxEntries) entries.shift();
+    this.entriesBySession.set(sessionId, entries);
+    this.notify(sessionId);
     return id;
   }
 
   logComplete(id: string, status: number): void {
-    const entry = this.entries.find((e) => e.id === id);
-    if (entry) {
-      entry.endTime = Date.now();
+    this.finish(id, (entry) => {
       entry.status = status;
-      this.notify();
-    }
+    });
   }
 
   logError(id: string, error: string): void {
-    const entry = this.entries.find((e) => e.id === id);
-    if (entry) {
-      entry.endTime = Date.now();
+    this.finish(id, (entry) => {
       entry.error = error;
-      this.notify();
-    }
+    });
   }
 
-  getEntries(): readonly ActivityEntry[] {
-    return this.entries;
+  getEntries(sessionId?: string): readonly ActivityEntry[] {
+    return this.entriesBySession.get(sessionId) ?? [];
   }
 
   getRateLimitInfo(): RateLimitInfo {
@@ -75,26 +83,41 @@ export class ActivityMonitor {
 
   updateRateLimit(info: RateLimitInfo): void {
     this.rateLimitInfo = info;
-    this.notify();
+    for (const listener of this.listeners) this.deliver(listener);
   }
 
-  onUpdate(callback: () => void): () => void {
-    this.listeners.add(callback);
-    return () => this.listeners.delete(callback);
+  onUpdate(sessionId: string, callback: () => void): () => void {
+    const listener: ActivityListener = { sessionId, callback };
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
-  clear(): void {
-    this.entries = [];
-    this.rateLimitInfo = { used: 0, max: 10, oldestTimestamp: null, windowMs: 60000 };
-    this.notify();
+  clear(sessionId: string): void {
+    this.entriesBySession.delete(sessionId);
+    this.notify(sessionId);
   }
 
-  private notify(): void {
-    for (const cb of this.listeners) {
-      try {
-        cb();
-      } catch {}
+  private finish(id: string, update: (entry: ActivityEntry) => void): void {
+    for (const [sessionId, entries] of this.entriesBySession) {
+      const entry = entries.find((candidate) => candidate.id === id);
+      if (!entry) continue;
+      entry.endTime = Date.now();
+      update(entry);
+      this.notify(sessionId);
+      return;
     }
+  }
+
+  private notify(sessionId: string | undefined): void {
+    for (const listener of this.listeners) {
+      if (listener.sessionId === sessionId) this.deliver(listener);
+    }
+  }
+
+  private deliver(listener: ActivityListener): void {
+    try {
+      listener.callback();
+    } catch {}
   }
 }
 

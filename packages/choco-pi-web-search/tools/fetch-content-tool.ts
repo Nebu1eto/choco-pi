@@ -8,6 +8,7 @@ import { normalizeFetchContentParams, type FetchContentParams } from "../fetch-p
 import { buildSearchErrorPlan } from "../render-search-error.ts";
 import type { DetailObject, ExtensionTheme, ToolNames } from "../extension-config.ts";
 import { renderSearchErrorPlan } from "../search-formatting.ts";
+import { runSessionTool } from "../session-scope.ts";
 import { prepareFetchRequest, runFetchRequest } from "./fetch-content-execution.ts";
 import {
   detailBoolean,
@@ -217,14 +218,17 @@ export function registerFetchContentTool(
       ctx,
     ): Promise<AgentToolResult<DetailObject>> {
       rejectLegacyParamNames(Object.keys(params), ["forceClone", "answerModel"]);
-      const prepared = await prepareFetchRequest(params);
-      if ("result" in prepared) return prepared.result;
-      const { request } = prepared;
-      onUpdate?.({
-        content: [{ type: "text", text: `Fetching ${request.urlList.length} URL(s)...` }],
-        details: { phase: "fetch", progress: 0 },
+      return runSessionTool(ctx, async (session) => {
+        const prepared = await prepareFetchRequest(params);
+        session.assertCurrent();
+        if ("result" in prepared) return prepared.result;
+        const { request } = prepared;
+        onUpdate?.({
+          content: [{ type: "text", text: `Fetching ${request.urlList.length} URL(s)...` }],
+          details: { phase: "fetch", progress: 0 },
+        });
+        return runFetchRequest(env, request, params.prompt, signal, ctx, session);
       });
-      return runFetchRequest(env, request, params.prompt, signal, ctx);
     },
 
     renderCall: renderFetchCall,

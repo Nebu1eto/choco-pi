@@ -365,9 +365,9 @@ export function extractDomain(url: string): string {
   }
 }
 
-export function updateWidget(ctx: ExtensionContext): void {
+export function updateWidget(ctx: ExtensionContext, sessionId: string): void {
   const theme = ctx.ui.theme;
-  const entries = activityMonitor.getEntries();
+  const entries = activityMonitor.getEntries(sessionId);
   const lines: string[] = [];
 
   lines.push(theme.fg("accent", "─── Web Search Activity " + "─".repeat(36)));

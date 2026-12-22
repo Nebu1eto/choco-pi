@@ -20,7 +20,7 @@ import {
 } from "../extension-config.ts";
 import { formatSourceCheckResult } from "../search-formatting.ts";
 import { fetchAllContent, type SearchRuntime } from "../search-runtime.ts";
-import { sessionScope, type SessionScope } from "../session-scope.ts";
+import { runSessionTool, type SessionRun, type SessionScope } from "../session-scope.ts";
 
 const MAX_SOURCE_QUERIES = 8;
 const MAX_RANKED_SOURCES = 20;
@@ -157,6 +157,7 @@ async function searchSourceQuery(
 }
 
 async function searchSources(
+  session: SessionRun,
   request: SourceCheckRequest,
   signal: AbortSignal | undefined,
   ctx: ExtensionContext,
@@ -171,7 +172,9 @@ async function searchSources(
   };
   for (const query of request.queries) {
     if (signal?.aborted) break;
-    if ((await searchSourceQuery(request, query, collected, signal, ctx)) === "stop") break;
+    const outcome = await searchSourceQuery(request, query, collected, signal, ctx);
+    session.assertCurrent();
+    if (outcome === "stop") break;
   }
   return collected;
 }
@@ -242,34 +245,39 @@ export function registerSourceCheckTool(
           details: { error: "Missing claim" },
         };
       }
-      const scope = sessionScope(ctx);
       const request = buildSourceCheckRequest(params, claim);
-      const collected = await searchSources(request, signal, ctx);
-      const results = [...collected.resultsByUrl.values()]
-        .slice(0, MAX_RANKED_SOURCES)
-        .map((result, index) => ({ ...result, rank: index + 1 }));
-      const fetched =
-        params.fetch_content && results.length > 0
-          ? await fetchSourcePages(scope, results, signal)
-          : [];
-      const artifact = buildSourceArtifact(request, collected, results, fetched);
-      storeResearchArtifact(scope.results, artifact);
-      pi.appendEntry("web-search-results", {
-        id: artifact.id,
-        type: "research",
-        timestamp: artifact.timestamp,
-        artifact,
-      });
-      const contentToolName = getSearchContentEnabled ? toolNames.getSearchContent : null;
-      return {
-        content: [{ type: "text", text: formatSourceCheckResult(artifact, contentToolName) }],
-        details: {
-          responseId: artifact.id,
+      return runSessionTool(ctx, async (session) => {
+        const { scope } = session;
+        const collected = await searchSources(session, request, signal, ctx);
+        const results = [...collected.resultsByUrl.values()]
+          .slice(0, MAX_RANKED_SOURCES)
+          .map((result, index) => ({ ...result, rank: index + 1 }));
+        const fetched =
+          params.fetch_content && results.length > 0
+            ? await fetchSourcePages(scope, results, signal)
+            : [];
+        session.assertCurrent();
+        const artifact = buildSourceArtifact(request, collected, results, fetched);
+        storeResearchArtifact(scope.results, artifact);
+        pi.appendEntry("web-search-results", {
+          id: artifact.id,
+          type: "research",
+          timestamp: artifact.timestamp,
           artifact,
-          sourceCount: artifact.sources.length,
-          passageCount: artifact.passages.length,
-        },
-      };
+        });
+        const contentToolName = getSearchContentEnabled ? toolNames.getSearchContent : null;
+        return {
+          content: [
+            { type: "text" as const, text: formatSourceCheckResult(artifact, contentToolName) },
+          ],
+          details: {
+            responseId: artifact.id,
+            artifact,
+            sourceCount: artifact.sources.length,
+            passageCount: artifact.passages.length,
+          },
+        };
+      });
     },
   });
 }

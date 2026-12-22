@@ -37,7 +37,7 @@ import {
   searchOptionsForCanonicalRequest,
 } from "../search-formatting.ts";
 import type { SearchRuntime } from "../search-runtime.ts";
-import { sessionScope } from "../session-scope.ts";
+import { runSessionTool, type SessionRun } from "../session-scope.ts";
 
 const MAX_CONCURRENT_QUERIES = 3;
 
@@ -62,6 +62,7 @@ interface QueryOutcome {
 
 interface QueryRun {
   env: SearchToolEnvironment;
+  session: SessionRun;
   queryList: string[];
   canonicalRequest: CanonicalRequest;
   resolvedProvider: RequestedProvider;
@@ -145,6 +146,16 @@ export async function runDirectSearchAction(
       "Missing extension context",
     );
   }
+  return runSessionTool(ctx, (session) => executeDirectAction(env, session, params, signal, ctx));
+}
+
+async function executeDirectAction(
+  env: SearchToolEnvironment,
+  session: SessionRun,
+  params: CanonicalSearchParams,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionContext,
+): Promise<ToolResult> {
   const request = canonicalRequestForQuery(params);
   env.runtime.resolveCoreReference(request);
   const config = loadConfigForExtensionInit();
@@ -157,6 +168,7 @@ export async function runDirectSearchAction(
     attemptDeadlineMs: deadlines.attemptDeadlineMs,
     totalDeadlineMs: deadlines.totalDeadlineMs,
   });
+  session.assertCurrent();
   const references = env.runtime.publishReferences(response.references);
   return {
     content: [{ type: "text", text: directActionText(request, response, references) }],
@@ -226,6 +238,7 @@ function reportQuerySearched(run: QueryRun, query: string): void {
 
 async function searchQuery(run: QueryRun, query: string): Promise<QueryOutcome> {
   if (run.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  run.session.assertCurrent();
   try {
     const options = searchOptionsForCanonicalRequest(
       run.canonicalRequest,
@@ -233,7 +246,9 @@ async function searchQuery(run: QueryRun, query: string): Promise<QueryOutcome> 
       run.signal,
       run.ctx,
     );
-    const response = run.env.runtime.publishAttributedReferences(await search(query, options));
+    const found = await search(query, options);
+    run.session.assertCurrent();
+    const response = run.env.runtime.publishAttributedReferences(found);
     run.completed += 1;
     reportQuerySearched(run, query);
     return {
@@ -241,6 +256,7 @@ async function searchQuery(run: QueryRun, query: string): Promise<QueryOutcome> 
       inlineContent: response.inlineContent ?? [],
     };
   } catch (cause) {
+    run.session.assertCurrent();
     if (run.signal?.aborted || isAbortError(cause)) throw cause;
     run.completed += 1;
     return { result: failedQueryResult(query, cause, run.resolvedProvider), inlineContent: [] };
@@ -286,6 +302,7 @@ async function summarizeSearchResults(
   });
   const summaryContext = summaryContextFor(ctx);
   const summaryModelChoices = await run.env.runtime.loadSummaryModelChoices(summaryContext);
+  run.session.assertCurrent();
   const generated = await generateSummaryDraft(
     results,
     summaryContext,
@@ -326,25 +343,38 @@ export async function runQuerySearch(
       "No query provided",
     );
   }
-  const scope = sessionScope(ctx);
-  const run: QueryRun = {
-    env,
-    queryList,
-    canonicalRequest,
-    resolvedProvider: resolveRequestedProvider(params.provider),
-    signal,
-    onUpdate,
-    ctx,
-    completed: 0,
-  };
+  return runSessionTool(ctx, (session) =>
+    executeQuerySearch(
+      {
+        env,
+        session,
+        queryList,
+        canonicalRequest,
+        resolvedProvider: resolveRequestedProvider(params.provider),
+        signal,
+        onUpdate,
+        ctx,
+        completed: 0,
+      },
+      params,
+    ),
+  );
+}
+
+async function executeQuerySearch(
+  run: QueryRun,
+  params: CanonicalSearchParams,
+): Promise<ToolResult> {
+  const { env, queryList, session } = run;
   const limit = pLimit(MAX_CONCURRENT_QUERIES);
-  reportSearchStarted(onUpdate, queryList);
+  reportSearchStarted(run.onUpdate, queryList);
   const outcomes = await Promise.all(
     queryList.map((query) => limit(() => searchQuery(run, query))),
   );
   const { results, urls, inlineContent } = collectQueryOutcomes(outcomes);
+  session.assertCurrent();
   const summary = await summarizeSearchResults(run, results, params.summary);
-  return env.runtime.buildSearchReturn(scope, {
+  return env.runtime.buildSearchReturn(session, {
     queryList,
     results,
     urls,

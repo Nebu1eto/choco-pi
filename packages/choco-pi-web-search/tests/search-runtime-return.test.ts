@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -13,7 +13,8 @@ process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 const { saveWebSearchConfig } = await import("../config-loader.ts");
 const { DEFAULT_TOOL_NAMES } = await import("../extension-config.ts");
 const { createSearchRuntime } = await import("../search-runtime.ts");
-const { sessionScope } = await import("../session-scope.ts");
+const { beginSessionRun, sessionScope } = await import("../session-scope.ts");
+const { PREFERRED_SUMMARY_MODELS } = await import("../summary-model-scope.ts");
 type SearchRuntime = ReturnType<typeof createSearchRuntime>;
 type SummaryContext = Parameters<SearchRuntime["loadSummaryModelChoices"]>[0];
 type ReturnOptions = Parameters<SearchRuntime["buildSearchReturn"]>[1];
@@ -141,7 +142,7 @@ test("buildSearchReturn renders results, summaries, stored content, and details"
   for (const variant of variants) {
     const payloadStart = harness.appendedPayloads.length;
     const result = await searchRuntime().buildSearchReturn(
-      sessionScope(harness.context()),
+      beginSessionRun(sessionScope(harness.context())),
       variant,
     );
     const entries = harness.appendedPayloads.slice(payloadStart);
@@ -198,4 +199,39 @@ test("loadSummaryModelChoices scopes available models and picks defaults", async
   );
   t.assert.snapshot(outcomes);
   assert.equal(outcomes.length, 7);
+});
+
+async function bundledSyntheticModelIds(): Promise<string[]> {
+  const catalogue = new URL(
+    "../../choco-pi-provider-synthetic/extensions/provider/models.ts",
+    import.meta.url,
+  );
+  const source = await readFile(catalogue, "utf8");
+  return [...source.matchAll(/^ {4}id: "([^"]+)",$/gmu)].map(([, id = ""]) => id);
+}
+
+test("the bundled Synthetic catalogue alone offers a default summary model", async () => {
+  const bundled = (await bundledSyntheticModelIds()).map((id) => fixtureModel("synthetic", id));
+  const choices = await searchRuntime().loadSummaryModelChoices({
+    model: undefined,
+    cwd: root,
+    isProjectTrusted: () => false,
+    modelRegistry: {
+      getAvailable: () => bundled,
+      find: (provider, id) =>
+        bundled.find((model) => model.provider === provider && model.id === id),
+      getApiKeyAndHeaders: () => Promise.resolve({ ok: true, apiKey: "k" }),
+    },
+  });
+  assert.match(choices.defaultSummaryModel ?? "", /^synthetic\/hf:/u);
+});
+
+test("every preferred Synthetic summary model is in the bundled catalogue", async () => {
+  const bundled = new Set(await bundledSyntheticModelIds());
+  const preferred = PREFERRED_SUMMARY_MODELS.filter(({ provider }) => provider === "synthetic");
+  assert.ok(preferred.length > 0);
+  assert.deepEqual(
+    preferred.filter(({ id }) => !bundled.has(id)),
+    [],
+  );
 });

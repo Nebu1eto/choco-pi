@@ -9,8 +9,8 @@ import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 import { clearCloneCache } from "./github-extract.ts";
 import {
   endSessionScope,
-  hasOtherActiveScope,
   sessionScope,
+  type SessionRun,
   type SessionScope,
 } from "./session-scope.ts";
 import type { AttributedSearchResponse } from "./gemini-search.ts";
@@ -30,6 +30,7 @@ import {
   findModelWithProviderRouting,
   loadEnabledModelPatterns,
   modelMatchesEnabledPatterns,
+  PREFERRED_SUMMARY_MODELS,
   splitThinkingSuffix,
 } from "./summary-model-scope.ts";
 import { isStringValue } from "./value-guards.ts";
@@ -72,14 +73,11 @@ function unsubscribeWidget(scope: SessionScope): void {
 }
 
 function subscribeWidget(scope: SessionScope, ctx: ExtensionContext): void {
-  scope.widgetUnsubscribe = activityMonitor.onUpdate(() => {
-    updateWidget(ctx);
+  const { sessionId } = scope;
+  scope.widgetUnsubscribe = activityMonitor.onUpdate(sessionId, () => {
+    updateWidget(ctx, sessionId);
   });
-  updateWidget(ctx);
-}
-
-function clearUnsharedActivity(scope: SessionScope): void {
-  if (!hasOtherActiveScope(scope)) activityMonitor.clear();
+  updateWidget(ctx, sessionId);
 }
 
 export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetReason): void {
@@ -89,7 +87,7 @@ export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetR
   scope.active = true;
   restoreFromSession(scope.results, ctx, reason);
   unsubscribeWidget(scope);
-  clearUnsharedActivity(scope);
+  activityMonitor.clear(scope.sessionId);
   if (scope.widgetVisible) subscribeWidget(scope, ctx);
 }
 
@@ -110,7 +108,7 @@ export function shutdownSessionState(ctx: ExtensionContext): Promise<void> {
   abortPendingFetches(scope);
   clearResults(scope.results, "shutdown");
   unsubscribeWidget(scope);
-  clearUnsharedActivity(scope);
+  activityMonitor.clear(scope.sessionId);
   scope.widgetVisible = false;
   return clearCloneCache(scope.clones);
 }
@@ -259,21 +257,6 @@ function storeAndPublishSearch(
   return id;
 }
 
-const PREFERRED_SUMMARY_DEFAULTS = [
-  { provider: "anthropic", id: "claude-haiku-5-5" },
-  { provider: "openai", id: "gpt-6-luna" },
-  { provider: "openai-codex", id: "gpt-6-luna" },
-  { provider: "synthetic", id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
-  { provider: "anthropic", id: "claude-haiku-4-5" },
-  { provider: "openai", id: "gpt-5.6-luna" },
-  { provider: "openai", id: "gpt-6.1-terra" },
-  { provider: "openai-codex", id: "gpt-5.6-luna" },
-  { provider: "openai-codex", id: "gpt-6.1-terra" },
-  { provider: "google", id: "gemini-3.6-flash" },
-  { provider: "openai", id: "gpt-5-mini" },
-  { provider: "deepseek", id: "deepseek-v4-flash" },
-];
-
 interface SummaryModelCatalog {
   summaryModels: Array<{ value: string; label: string }>;
   seen: Set<string>;
@@ -359,7 +342,7 @@ function preferredDefaultSummaryModel(
   catalog: SummaryModelCatalog,
   summaryContext: SummaryGenerationContext,
 ): string | null {
-  for (const preferred of PREFERRED_SUMMARY_DEFAULTS) {
+  for (const preferred of PREFERRED_SUMMARY_MODELS) {
     const model = findModelWithProviderRouting(
       summaryContext.modelRegistry,
       preferred.provider,
@@ -408,9 +391,10 @@ interface ContentAttachment {
 
 async function attachFetchedContent(
   pi: ExtensionAPI,
-  scope: SessionScope,
+  session: SessionRun,
   opts: SearchReturnOptions,
 ): Promise<ContentAttachment> {
+  const { scope } = session;
   const hasInlineReady = hasFullInlineCoverage(opts.urls, opts.inlineContent);
   if (hasInlineReady && opts.inlineContent) {
     const fetchId = generateId();
@@ -421,6 +405,7 @@ async function attachFetchedContent(
       urls: opts.inlineContent,
     } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
     const sessionData = await storeFetchedContentResult(scope.results, fetchId, data);
+    session.assertCurrent();
     if (sessionData) pi.appendEntry("web-search-results", sessionData);
     const text = `\n\n---\nFull content for ${opts.inlineContent.length} sources available [${fetchId}].`;
     return { text, fetchId, hasInlineReady };
@@ -462,14 +447,15 @@ function approvedSummaryDetails(
 async function buildSearchReturn(
   pi: ExtensionAPI,
   toolNames: ToolNames,
-  scope: SessionScope,
+  session: SessionRun,
   opts: SearchReturnOptions,
 ): Promise<AgentToolResult<DetailObject>> {
+  session.assertCurrent();
   const approvedSummary = isStringValue(opts.approvedSummary) ? opts.approvedSummary.trim() : "";
   const hasApprovedSummary = approvedSummary.length > 0;
   const searchId = storeAndPublishSearch(
     pi,
-    scope,
+    session.scope,
     opts.results,
     hasApprovedSummary ? approvedSummary : undefined,
     hasApprovedSummary ? opts.summaryMeta : undefined,
@@ -478,7 +464,7 @@ async function buildSearchReturn(
   let output = hasApprovedSummary
     ? approvedSummary
     : opts.results.map((queryData) => queryResultText(queryData, multipleQueries)).join("");
-  const attachment = await attachFetchedContent(pi, scope, opts);
+  const attachment = await attachFetchedContent(pi, session, opts);
   output += attachment.text;
   if (hasApprovedSummary && opts.getSearchContentEnabled !== false) {
     output += storedResultsHint(toolNames, searchId, opts.results.length);
@@ -521,8 +507,8 @@ export function createSearchRuntime(pi: ExtensionAPI, toolNames: ToolNames) {
       resolveCoreReference(ids, request);
     },
     loadSummaryModelChoices,
-    buildSearchReturn: (scope: SessionScope, opts: SearchReturnOptions) =>
-      buildSearchReturn(pi, toolNames, scope, opts),
+    buildSearchReturn: (session: SessionRun, opts: SearchReturnOptions) =>
+      buildSearchReturn(pi, toolNames, session, opts),
   };
 }
 

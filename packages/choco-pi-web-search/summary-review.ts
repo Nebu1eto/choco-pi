@@ -16,6 +16,7 @@ import {
   findModelWithProviderRouting,
   loadEnabledModelPatterns,
   modelMatchesEnabledPatterns,
+  PREFERRED_SUMMARY_MODELS,
   splitThinkingSuffix,
   type SummaryThinkingLevel,
 } from "./summary-model-scope.ts";
@@ -48,21 +49,6 @@ interface SummaryModelCandidates {
   candidates: SummaryModelCandidate[];
   errors: string[];
 }
-
-const PREFERRED_SUMMARY_MODELS = [
-  { provider: "anthropic", id: "claude-haiku-5-5" },
-  { provider: "openai", id: "gpt-6-luna" },
-  { provider: "openai-codex", id: "gpt-6-luna" },
-  { provider: "synthetic", id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
-  { provider: "anthropic", id: "claude-haiku-4-5" },
-  { provider: "openai", id: "gpt-5.6-luna" },
-  { provider: "openai", id: "gpt-6.1-terra" },
-  { provider: "openai-codex", id: "gpt-5.6-luna" },
-  { provider: "openai-codex", id: "gpt-6.1-terra" },
-  { provider: "google", id: "gemini-3.6-flash" },
-  { provider: "openai", id: "gpt-5-mini" },
-  { provider: "deepseek", id: "deepseek-v4-flash" },
-] as const;
 
 export const SUMMARY_GENERATION_DEADLINE_MS = 15_000;
 

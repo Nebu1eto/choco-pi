@@ -1,4 +1,5 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runWithActivitySession } from "./activity.ts";
 import { createCloneStore, type CloneStore } from "./github-extract.ts";
 import { createResultStore, type ResultStore } from "./storage.ts";
 
@@ -41,9 +42,44 @@ export function endSessionScope(scope: SessionScope): void {
   for (const expired of ended.slice(0, -MAX_ENDED_SCOPES)) scopes.delete(expired.sessionId);
 }
 
-export function hasOtherActiveScope(scope: SessionScope): boolean {
-  for (const candidate of scopes.values()) {
-    if (candidate !== scope && candidate.active) return true;
+class SessionChangedError extends Error {
+  constructor() {
+    super("The session changed before this call finished; its result was not stored.");
+    this.name = "SessionChangedError";
   }
-  return false;
+}
+
+export interface SessionRun {
+  readonly scope: SessionScope;
+  isCurrent(): boolean;
+  assertCurrent(): void;
+}
+
+export function beginSessionRun(scope: SessionScope): SessionRun {
+  const { epoch } = scope.results;
+  const isCurrent = () => scope.results.epoch === epoch;
+  return {
+    scope,
+    isCurrent,
+    assertCurrent() {
+      if (!isCurrent()) throw new SessionChangedError();
+    },
+  };
+}
+
+export async function runSessionTool<Result>(
+  ctx: Pick<ExtensionContext, "sessionManager">,
+  run: (session: SessionRun) => Promise<Result>,
+): Promise<Result | AgentToolResult<{ error: string }>> {
+  const scope = sessionScope(ctx);
+  const session = beginSessionRun(scope);
+  try {
+    return await runWithActivitySession(scope.sessionId, () => run(session));
+  } catch (cause) {
+    if (!(cause instanceof SessionChangedError)) throw cause;
+    return {
+      content: [{ type: "text", text: `Error: ${cause.message}` }],
+      details: { error: cause.message },
+    };
+  }
 }

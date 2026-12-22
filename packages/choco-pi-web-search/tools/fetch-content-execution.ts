@@ -1,8 +1,4 @@
-import type {
-  AgentToolResult,
-  ExtensionAPI,
-  ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai/compat";
 import type { ExtractedContent, ExtractOptions } from "../extract.ts";
 import { normalizeFetchContentParams, type NormalizedFetchContentParams } from "../fetch-params.ts";
@@ -20,7 +16,7 @@ import {
   type ToolNames,
 } from "../extension-config.ts";
 import { fetchAllContent } from "../search-runtime.ts";
-import { sessionScope } from "../session-scope.ts";
+import type { SessionRun } from "../session-scope.ts";
 
 type ToolResult = AgentToolResult<DetailObject>;
 type FetchOptions = NormalizedFetchContentParams["options"];
@@ -293,20 +289,23 @@ export async function runFetchRequest(
   request: FetchRequest,
   prompt: string | undefined,
   signal: AbortSignal | undefined,
-  ctx: PageAnswerContext & Pick<ExtensionContext, "sessionManager">,
+  ctx: PageAnswerContext,
+  session: SessionRun,
 ): Promise<ToolResult> {
-  const scope = sessionScope(ctx);
+  const { scope } = session;
   const fetchResults = await fetchAllContent(
     scope,
     request.urlList,
     signal,
     buildExtractOptions(request),
   );
+  session.assertCurrent();
   const question = request.answerQuestion;
   const presented =
     question === undefined
       ? fetchResults
       : await answerPages(fetchResults, question, request.options.answerModel, ctx, signal);
+  session.assertCurrent();
   const responseId = generateId();
   const data: StoredFetchData = {
     id: responseId,
@@ -324,6 +323,7 @@ export async function runFetchRequest(
       request.authFetchProfile,
     ),
   };
+  session.assertCurrent();
   if (request.urlList.length === 1) {
     return singleUrlResult(env, request, presented[0], stored, prompt);
   }

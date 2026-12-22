@@ -25,6 +25,21 @@ export interface ModelLike {
   id: string;
 }
 
+export const PREFERRED_SUMMARY_MODELS: readonly Readonly<ModelLike>[] = [
+  { provider: "anthropic", id: "claude-haiku-5-5" },
+  { provider: "openai", id: "gpt-6-luna" },
+  { provider: "openai-codex", id: "gpt-6-luna" },
+  { provider: "synthetic", id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214" },
+  { provider: "anthropic", id: "claude-haiku-4-5" },
+  { provider: "openai", id: "gpt-5.6-luna" },
+  { provider: "openai", id: "gpt-6.1-terra" },
+  { provider: "openai-codex", id: "gpt-5.6-luna" },
+  { provider: "openai-codex", id: "gpt-6.1-terra" },
+  { provider: "google", id: "gemini-3.6-flash" },
+  { provider: "openai", id: "gpt-5-mini" },
+  { provider: "deepseek", id: "deepseek-v4-flash" },
+];
+
 export interface ModelRegistryLike<T extends ModelLike = ModelLike> {
   find(provider: string, id: string): T | undefined;
   getAvailable(): readonly T[];
