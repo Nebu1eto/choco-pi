@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import { lstat, open, readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 
@@ -27,9 +27,13 @@ type RestorePlanOptions = {
   leftOut: ReadonlySet<string>;
   interrupted: boolean;
   hashFiles: (relativePaths: readonly string[]) => Promise<string[]>;
-  filteredPaths: (relativePaths: readonly string[]) => Promise<ReadonlySet<string>>;
+  filterDrivers: (relativePaths: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   checkoutBytes: (relativePath: string, oid: string) => Promise<Buffer | undefined>;
-  checkoutTextDigest: (relativePath: string, oid: string) => Promise<string | undefined>;
+  differsOnlyByGitConversion: (
+    relativePath: string,
+    oid: string,
+    driver: string,
+  ) => Promise<boolean>;
 };
 
 type DirectoryState =
@@ -108,18 +112,6 @@ async function fileOid(file: string, oidLength: number): Promise<string> {
   }
 }
 
-export async function textDigest(content: AsyncIterable<Buffer | string>): Promise<string> {
-  const hash = createHash("sha256");
-  let pending = "";
-  for await (const chunk of content) {
-    const text = pending + (Buffer.isBuffer(chunk) ? chunk.toString("latin1") : chunk);
-    pending = text.endsWith("\r") ? "\r" : "";
-    const complete = text.slice(0, text.length - pending.length);
-    hash.update(complete.replaceAll("\r\n", "\n"), "latin1");
-  }
-  return hash.update(pending).digest("hex");
-}
-
 class RestorePlanner {
   private readonly options: RestorePlanOptions;
   private readonly directories = new Map<string, DirectoryState>();
@@ -132,7 +124,7 @@ class RestorePlanner {
   private readonly keptFiles: string[] = [];
   private readonly writes: string[] = [];
   private readonly comparisons: FileComparison[] = [];
-  private filteredPaths: ReadonlySet<string> = new Set();
+  private filterDrivers: ReadonlyMap<string, string> = new Map();
 
   constructor(options: RestorePlanOptions) {
     this.options = options;
@@ -317,7 +309,7 @@ class RestorePlanner {
     const oids = await this.options.hashFiles(
       this.comparisons.map((comparison) => comparison.relativePath),
     );
-    this.filteredPaths = await this.pathsWithFilter();
+    this.filterDrivers = await this.findFilterDrivers();
     for (const [index, comparison] of this.comparisons.entries()) {
       const { relativePath } = comparison;
       const cleanOid = oids[index] ?? "";
@@ -333,30 +325,27 @@ class RestorePlanner {
     }
   }
 
-  private async pathsWithFilter(): Promise<ReadonlySet<string>> {
+  private async findFilterDrivers(): Promise<ReadonlyMap<string, string>> {
     const captured = this.comparisons.filter((comparison) => comparison.kind === "captured");
-    if (this.options.interrupted || captured.length === 0) return new Set();
-    return this.options.filteredPaths(captured.map((comparison) => comparison.relativePath));
+    if (this.options.interrupted || captured.length === 0) return new Map();
+    return this.options.filterDrivers(captured.map((comparison) => comparison.relativePath));
   }
 
   private async holdsCapturedContent(relativePath: string, cleanOid: string): Promise<boolean> {
     const isClean = this.capturedOids.has(cleanOid);
-    if (isClean && !this.filteredPaths.has(relativePath)) return true;
+    const driver = this.filterDrivers.get(relativePath);
+    if (isClean && driver === undefined) return true;
     const file = path.join(this.options.root, relativePath);
     if (this.capturedOids.has(await fileOid(file, cleanOid.length))) return true;
-    if (isClean && (await this.matchesCheckoutText(relativePath, cleanOid))) return true;
+    if (isClean && driver !== undefined) {
+      if (await this.options.differsOnlyByGitConversion(relativePath, cleanOid, driver))
+        return true;
+    }
     for (const entries of [this.options.current, this.options.target]) {
       const oid = entries.get(relativePath)?.oid;
       if (oid && (await this.holdsCheckout(relativePath, oid))) return true;
     }
     return false;
-  }
-
-  private async matchesCheckoutText(relativePath: string, oid: string): Promise<boolean> {
-    const written = await this.options.checkoutTextDigest(relativePath, oid);
-    if (written === undefined) return false;
-    const content = createReadStream(path.join(this.options.root, relativePath));
-    return (await textDigest(content)) === written;
   }
 
   private async matchesCheckout(

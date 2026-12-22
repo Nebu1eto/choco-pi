@@ -13,6 +13,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { text } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
 import {
   execFileCapture,
   execFileCaptureBuffer,
@@ -26,7 +28,6 @@ import {
   parseTreeEntries,
   planRestore,
   type RestorePlan,
-  textDigest,
   type TreeEntries,
 } from "./restore-plan.ts";
 
@@ -532,33 +533,81 @@ async function hashFiles(root: string, relativePaths: readonly string[]): Promis
   return relativePaths.map((relativePath) => oids.get(relativePath) ?? "");
 }
 
-async function filteredPaths(root: string, relativePaths: readonly string[]): Promise<Set<string>> {
+const NO_FILTER_VALUES = ["unspecified", "unset"];
+
+async function driversNamedLikeNoFilter(root: string): Promise<Set<string>> {
+  const listing = await git(root, ["config", "--list", "--name-only", "-z"]);
+  const keys = listing.split("\0");
+  return new Set(
+    NO_FILTER_VALUES.filter((name) => keys.some((key) => key.startsWith(`filter.${name}.`))),
+  );
+}
+
+async function filterDrivers(
+  root: string,
+  relativePaths: readonly string[],
+): Promise<Map<string, string>> {
   const output = await gitWithInput(
     root,
     ["check-attr", "-z", "--stdin", "filter"],
     `${relativePaths.join("\0")}\0`,
   );
   const fields = output.split("\0");
-  return new Set(
-    relativePaths.filter((_relativePath, index) => {
-      const driver = fields[index * 3 + 2];
-      return driver !== "unspecified" && driver !== "unset";
-    }),
-  );
+  const drivers = relativePaths.map((_relativePath, index) => fields[index * 3 + 2] ?? "");
+  const isAmbiguous = (driver: string) => NO_FILTER_VALUES.includes(driver);
+  const configured = drivers.some(isAmbiguous)
+    ? await driversNamedLikeNoFilter(root)
+    : new Set<string>();
+  const filtered = new Map<string, string>();
+  for (const [index, relativePath] of relativePaths.entries()) {
+    const driver = drivers[index] ?? "";
+    if (!isAmbiguous(driver) || configured.has(driver)) filtered.set(relativePath, driver);
+  }
+  return filtered;
 }
 
-async function checkoutTextDigest(
+function hashWithoutDriver(driver: string): string[] {
+  const settings = ["clean=", "process=", "required=false"];
+  return [...settings.flatMap((setting) => ["-c", `filter.${driver}.${setting}`]), "hash-object"];
+}
+
+async function checkoutOidWithoutDriver(
   root: string,
   relativePath: string,
   oid: string,
+  driver: string,
 ): Promise<string | undefined> {
-  const child = spawn("git", ["cat-file", "--filters", `--path=${relativePath}`, oid], {
-    cwd: root,
-    env: identityEnvironment(),
+  const options = { cwd: root, env: identityEnvironment() };
+  const checkout = spawn("git", ["cat-file", "--filters", `--path=${relativePath}`, oid], {
+    ...options,
     stdio: ["ignore", "pipe", "ignore"],
   });
-  const [digest] = await Promise.all([textDigest(child.stdout), once(child, "close")]);
-  return child.exitCode === 0 ? digest : undefined;
+  const hashing = spawn(
+    "git",
+    [...hashWithoutDriver(driver), "--stdin", `--path=${relativePath}`],
+    { ...options, stdio: ["pipe", "pipe", "ignore"] },
+  );
+  const [hashed] = await Promise.allSettled([
+    text(hashing.stdout),
+    pipeline(checkout.stdout, hashing.stdin),
+    once(checkout, "close"),
+    once(hashing, "close"),
+  ]);
+  const succeeded = checkout.exitCode === 0 && hashing.exitCode === 0;
+  return succeeded && hashed.status === "fulfilled" ? hashed.value.trim() : undefined;
+}
+
+async function differsOnlyByGitConversion(
+  root: string,
+  relativePath: string,
+  oid: string,
+  driver: string,
+): Promise<boolean> {
+  if (driver.includes("=")) return false;
+  const written = await checkoutOidWithoutDriver(root, relativePath, oid, driver);
+  if (written === undefined) return false;
+  const onDisk = await optionalGit(root, [...hashWithoutDriver(driver), "--", relativePath]);
+  return onDisk === written;
 }
 
 function checkoutBytes(
@@ -618,8 +667,9 @@ async function planSnapshotRestore(
     interrupted,
     hashFiles: (relativePaths) => hashFiles(root, relativePaths),
     checkoutBytes: (relativePath, oid) => checkoutBytes(root, relativePath, oid),
-    filteredPaths: (relativePaths) => filteredPaths(root, relativePaths),
-    checkoutTextDigest: (relativePath, oid) => checkoutTextDigest(root, relativePath, oid),
+    filterDrivers: (relativePaths) => filterDrivers(root, relativePaths),
+    differsOnlyByGitConversion: (relativePath, oid, driver) =>
+      differsOnlyByGitConversion(root, relativePath, oid, driver),
   });
   assertRestorable(plan);
   return { plan, targetEntries };

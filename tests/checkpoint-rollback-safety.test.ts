@@ -708,31 +708,62 @@ test("rollback converts files with the attributes of the checkpoint", async (t) 
   assert.equal(await text(root, "data.txt"), "newer\n");
 });
 
-async function configureFilter(root: string, clean: string, smudge: string): Promise<void> {
-  await git(root, "config", "filter.local.clean", clean);
-  await git(root, "config", "filter.local.smudge", smudge);
-  await put(root, ".gitattributes", "*.cfg filter=local\n");
+async function configureFilter(
+  root: string,
+  clean: string,
+  smudge: string,
+  driver = "local",
+): Promise<void> {
+  await git(root, "config", `filter.${driver}.clean`, clean);
+  await git(root, "config", `filter.${driver}.smudge`, smudge);
+  await put(root, ".gitattributes", `*.cfg filter=${driver}\n`);
 }
 
-test("rollback stops before losing text that a clean filter removes", async (t) => {
-  const root = await createRepository(t);
-  await configureFilter(root, "sed /^local/d", "cat");
-  await put(root, "app.cfg", "one\n");
-  const target = await capture(root);
-  await put(root, "app.cfg", "two\nlocal secret\n");
-  await put(root, "later.cfg", "three\nlocal secret\n");
-  await put(root, "tracked.txt", "newer\n");
-  const safety = await capture(root, target);
-  const files = await fingerprint(root, ".");
+for (const driver of ["local", "unset", "unspecified"]) {
+  test(`rollback stops before losing text that the clean filter "${driver}" removes`, async (t) => {
+    const root = await createRepository(t);
+    await configureFilter(root, "sed /^local/d", "cat", driver);
+    await put(root, "app.cfg", "one\n");
+    const target = await capture(root);
+    await put(root, "app.cfg", "two\nlocal secret\n");
+    await put(root, "later.cfg", "three\nlocal secret\n");
+    await put(root, "tracked.txt", "newer\n");
+    const safety = await capture(root, target);
+    const files = await fingerprint(root, ".");
 
-  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("app.cfg", "later.cfg"));
-  assert.deepEqual(await fingerprint(root, "."), files);
-});
+    await assert.rejects(
+      restoreGitSnapshot(root, target, safety),
+      blockedBy("app.cfg", "later.cfg"),
+    );
+    assert.deepEqual(await fingerprint(root, "."), files);
+  });
+}
+
+for (const [kind, autocrlf, attributes, content] of [
+  ["text that Git does not convert", "false", "", "two\r\n"],
+  ["a file marked -text", "input", " -text", "two\r\n"],
+  ["binary content", "input", "", "two\0\r\n"],
+] as const) {
+  test(`rollback stops when a filter drops the carriage returns of ${kind}`, async (t) => {
+    const root = await createRepository(t);
+    await configureFilter(root, "tr -d '\\r'", "cat");
+    await put(root, ".gitattributes", `*.cfg filter=local${attributes}\n`);
+    await git(root, "config", "core.autocrlf", autocrlf);
+    await put(root, "app.cfg", "one\n");
+    const target = await capture(root);
+    await put(root, "app.cfg", content);
+    const safety = await capture(root, target);
+
+    await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("app.cfg"));
+    assert.equal(await text(root, "app.cfg"), content);
+  });
+}
 
 test("rollback replaces files whose filter restores them, whatever their line endings", async (t) => {
   const root = await createRepository(t);
   const swap = "tr A-Za-z N-ZA-Mn-za-m";
   await configureFilter(root, swap, swap);
+  await git(root, "config", "filter.local.required", "true");
   await git(root, "config", "core.autocrlf", "input");
   await put(root, "app.cfg", "one\n");
   await put(root, "dos.cfg", "one\n");
