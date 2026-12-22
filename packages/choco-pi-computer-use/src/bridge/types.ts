@@ -1,4 +1,3 @@
-import type { ChildProcess } from "node:child_process";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PreparedAction } from "../actions.ts";
 import type { CdpConsoleEntry, CdpPageSnapshot } from "../cdp.ts";
@@ -379,9 +378,6 @@ export interface RuntimeState {
   browserRootByContext: Map<string, string>;
   browserContextByRoot: Map<string, string>;
   nextRootRefIndex: number;
-  managedBrowser?: ChildProcess;
-  managedBrowserCdpPort?: string;
-  previousCdpPort?: string;
   permissionStatus?: PermissionStatus;
   helperDiagnostics?: PlatformDiagnostics;
   lastPermissionCheckAt: number;

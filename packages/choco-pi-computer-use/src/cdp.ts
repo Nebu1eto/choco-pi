@@ -17,6 +17,7 @@ import {
   type Outline,
   type SerializedOutline,
 } from "./outline.ts";
+import { currentSessionScope, type SessionScope } from "./runtime.ts";
 
 export interface CdpConsoleEntry {
   level: string;
@@ -759,19 +760,53 @@ export class CdpTab {
   }
 }
 
-const connectedTabs = new Map<string, CdpTab>();
-const connectingTabs = new Map<string, Promise<CdpTab>>();
-let lastConnectFailureAt = 0;
+interface CdpConnections {
+  readonly managedPort: string | undefined;
+  readonly connectedTabs: Map<string, CdpTab>;
+  readonly connectingTabs: Map<string, Promise<CdpTab>>;
+  readonly disconnect: () => void;
+  lastConnectFailureAt: number;
+}
 
-export function disconnectCdp(): void {
-  for (const tab of connectedTabs.values()) tab.close();
-  connectedTabs.clear();
-  connectingTabs.clear();
-  lastConnectFailureAt = 0;
+const connectionsByScope = new WeakMap<SessionScope, CdpConnections>();
+
+function openConnections(scope: SessionScope, managedPort?: string): CdpConnections {
+  const connections: CdpConnections = {
+    managedPort,
+    connectedTabs: new Map(),
+    connectingTabs: new Map(),
+    disconnect: () => {
+      disconnectCdp(scope);
+    },
+    lastConnectFailureAt: 0,
+  };
+  connectionsByScope.set(scope, connections);
+  scope.signal.addEventListener("abort", connections.disconnect, { once: true });
+  return connections;
+}
+
+export function disconnectCdp(scope: SessionScope): void {
+  const connections = connectionsByScope.get(scope);
+  if (!connections) return;
+  connectionsByScope.delete(scope);
+  scope.signal.removeEventListener("abort", connections.disconnect);
+  for (const tab of connections.connectedTabs.values()) tab.close();
+}
+
+export function connectToManagedBrowser(scope: SessionScope, port: string): void {
+  disconnectCdp(scope);
+  openConnections(scope, port);
+}
+
+function cdpPort(): string | undefined {
+  return (
+    connectionsByScope.get(currentSessionScope())?.managedPort ??
+    process.env.PI_COMPUTER_USE_CDP_PORT
+  );
 }
 
 function cdpEnabled(): boolean {
-  const rawPort = process.env.PI_COMPUTER_USE_CDP_PORT ?? "";
+  const rawPort = cdpPort() ?? "";
   if (!/^\d+$/.test(rawPort)) return false;
   const port = Number(rawPort);
   return Number.isInteger(port) && port > 0 && port <= 65535 && globalThis.WebSocket !== undefined;
@@ -782,7 +817,11 @@ export async function cdpTabForWindow(
   frame?: WindowFrame,
 ): Promise<CdpTab | undefined> {
   if (!cdpEnabled()) return undefined;
-  if (Date.now() - lastConnectFailureAt < CONNECT_FAILURE_RETRY_MS) return undefined;
+  const scope = currentSessionScope();
+  if (scope.retired) return undefined;
+  const connections = connectionsByScope.get(scope) ?? openConnections(scope);
+  const { connectedTabs, connectingTabs } = connections;
+  if (Date.now() - connections.lastConnectFailureAt < CONNECT_FAILURE_RETRY_MS) return undefined;
 
   for (const tab of connectedTabs.values()) {
     if (tab.isOpen && titlesMatch(tab.title, windowTitle) && (await tabMatchesFrame(tab, frame)))
@@ -810,10 +849,14 @@ export async function cdpTabForWindow(
     } finally {
       connectingTabs.delete(match.id);
     }
+    if (connectionsByScope.get(scope) !== connections) {
+      connected.close();
+      return undefined;
+    }
     connectedTabs.set(match.id, connected);
     return connected;
   } catch {
-    lastConnectFailureAt = Date.now();
+    connections.lastConnectFailureAt = Date.now();
     return undefined;
   }
 }
@@ -1116,7 +1159,7 @@ async function cdpPageForContext(
 
 async function cdpPages(signal?: AbortSignal): Promise<CdpPageTarget[]> {
   if (!cdpEnabled()) return [];
-  const port = process.env.PI_COMPUTER_USE_CDP_PORT;
+  const port = cdpPort();
   const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
     signal: signal
       ? AbortSignal.any([signal, AbortSignal.timeout(2_000)])

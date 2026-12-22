@@ -1,7 +1,8 @@
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isObject } from "@choco-pi/shared/runtime-values";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { disconnectCdp } from "../cdp.ts";
+import { connectToManagedBrowser, disconnectCdp } from "../cdp.ts";
 import { getBackgroundDelivery, getComputerUseConfig, isHeadlessMode } from "../config.ts";
 import type { ImageMode, UiAction } from "../contract.ts";
 import { isNumber, isString, type JsonField, type JsonObject } from "../json.ts";
@@ -330,27 +331,39 @@ export async function acquireForegroundSection(
   };
 }
 
-function releaseManagedBrowser(): void {
-  disconnectCdp();
-  const managedBrowser = runtimeState.managedBrowser;
-  runtimeState.managedBrowser = undefined;
-  if (managedBrowser) {
-    managedBrowser.kill("SIGTERM");
-    managedBrowser.unref();
-  }
-  if (
-    runtimeState.managedBrowserCdpPort &&
-    process.env.PI_COMPUTER_USE_CDP_PORT === runtimeState.managedBrowserCdpPort
-  ) {
-    if (runtimeState.previousCdpPort === undefined) delete process.env.PI_COMPUTER_USE_CDP_PORT;
-    else process.env.PI_COMPUTER_USE_CDP_PORT = runtimeState.previousCdpPort;
-  }
-  runtimeState.managedBrowserCdpPort = undefined;
-  runtimeState.previousCdpPort = undefined;
+interface ManagedBrowser {
+  readonly process: ChildProcess;
+  readonly release: () => void;
+}
+
+const managedBrowsers = new WeakMap<SessionScope, ManagedBrowser>();
+
+export function releaseManagedBrowser(scope: SessionScope, browser: ChildProcess): void {
+  const managed = managedBrowsers.get(scope);
+  if (!managed || managed.process !== browser) return;
+  managedBrowsers.delete(scope);
+  scope.signal.removeEventListener("abort", managed.release);
+  disconnectCdp(scope);
+  browser.kill("SIGTERM");
+}
+
+export function adoptManagedBrowser(
+  scope: SessionScope,
+  browser: ChildProcess,
+  port: string,
+): void {
+  managedBrowsers.get(scope)?.release();
+  const release = () => {
+    releaseManagedBrowser(scope, browser);
+  };
+  managedBrowsers.set(scope, { process: browser, release });
+  connectToManagedBrowser(scope, port);
+  browser.on("error", release);
+  scope.signal.addEventListener("abort", release, { once: true });
+  if (scope.retired) release();
 }
 
 async function releaseInstanceProcessResources(): Promise<void> {
-  releaseManagedBrowser();
   await currentPlatformBackend.shutdown?.();
 }
 
@@ -426,7 +439,6 @@ async function releaseInstanceResources(slot: ProcessSlot): Promise<void> {
   retireAllSessionScopes();
 
   if (!processEnding || slot.sessions.size > 0) return;
-  releaseManagedBrowser();
   const releasers = [...slot.releasers.values()];
   slot.releasers.clear();
   await Promise.allSettled(

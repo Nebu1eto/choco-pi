@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { constants as fsConstants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,6 @@ import {
   cdpEvaluateForContext,
   cdpNavigateContext,
   cdpSnapshotForContext,
-  disconnectCdp,
   listCdpPageContexts,
   type CdpPageSnapshot,
 } from "../cdp.ts";
@@ -22,14 +22,16 @@ import type {
 import { isString } from "../json.ts";
 import { foldToBudget, restoreOutline, type SerializedOutline } from "../outline.ts";
 import { managedBrowserExecutableCandidates } from "../platform/index.ts";
+import { currentSessionScope } from "../runtime.ts";
 import { changesBetween, renderChanges } from "../view.ts";
 import {
   BROWSER_CONTEXT_PREFIX,
   MANAGED_BROWSER_READY_TIMEOUT_MS,
+  adoptManagedBrowser,
   isBrowserContextId,
   operationState,
+  releaseManagedBrowser,
   resourceScheduler,
-  runtimeState,
   savedStates,
   sleep,
   storeBrowserRootRef,
@@ -137,7 +139,7 @@ export async function managedBrowserExecutable(browser: "helium" | "chrome"): Pr
   for (const candidate of candidates) {
     try {
       await access(candidate, fsConstants.X_OK);
-      return candidate;
+      if ((await stat(candidate)).isFile()) return candidate;
     } catch {}
   }
   const overrideName =
@@ -184,10 +186,29 @@ export async function waitForCdpPort(port: number, signal?: AbortSignal): Promis
   );
 }
 
+async function startManagedBrowser(
+  browser: "helium" | "chrome",
+  executable: string,
+  args: string[],
+): Promise<ChildProcess> {
+  try {
+    const child = spawn(executable, args, { stdio: "ignore", detached: false });
+    await once(child, "spawn");
+    child.unref();
+    return child;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`${browser} could not be started from ${executable}: ${reason}`, {
+      cause: error,
+    });
+  }
+}
+
 export async function performLaunchBrowser(
   params: LaunchBrowserParams,
   signal?: AbortSignal,
 ): Promise<AgentToolResult<BrowserObservationDetails>> {
+  const scope = currentSessionScope();
   const browser = getComputerUseConfig().managed_browser;
   const executable = await managedBrowserExecutable(browser);
   const port = await freeTcpPort();
@@ -196,8 +217,6 @@ export async function performLaunchBrowser(
     throw new Error("launch_browser.url must be an absolute HTTP(S) URL.");
   const url = requestedUrl ?? "about:blank";
   const profileDir = path.join(os.tmpdir(), `pi-${browser}-cdp-${port}`);
-  disconnectCdp();
-  runtimeState.managedBrowser?.kill("SIGTERM");
   const args = [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profileDir}`,
@@ -205,28 +224,12 @@ export async function performLaunchBrowser(
     "--no-default-browser-check",
     url,
   ];
-  if (
-    runtimeState.previousCdpPort === undefined &&
-    runtimeState.managedBrowserCdpPort === undefined
-  ) {
-    runtimeState.previousCdpPort = process.env.PI_COMPUTER_USE_CDP_PORT;
-  }
-  const managedBrowser = spawn(executable, args, { stdio: "ignore", detached: false });
-  managedBrowser.unref();
-  runtimeState.managedBrowser = managedBrowser;
-  runtimeState.managedBrowserCdpPort = String(port);
-  process.env.PI_COMPUTER_USE_CDP_PORT = String(port);
+  const managedBrowser = await startManagedBrowser(browser, executable, args);
+  adoptManagedBrowser(scope, managedBrowser, String(port));
   try {
-    await waitForCdpPort(port, signal);
+    await waitForCdpPort(port, AbortSignal.any([scope.signal, ...(signal ? [signal] : [])]));
   } catch (error) {
-    if (runtimeState.managedBrowser === managedBrowser) {
-      runtimeState.managedBrowser = undefined;
-      managedBrowser.kill("SIGTERM");
-      if (runtimeState.previousCdpPort === undefined) delete process.env.PI_COMPUTER_USE_CDP_PORT;
-      else process.env.PI_COMPUTER_USE_CDP_PORT = runtimeState.previousCdpPort;
-      runtimeState.managedBrowserCdpPort = undefined;
-      runtimeState.previousCdpPort = undefined;
-    }
+    releaseManagedBrowser(scope, managedBrowser);
     throw error;
   }
   const page = (await listCdpPageContexts())[0];

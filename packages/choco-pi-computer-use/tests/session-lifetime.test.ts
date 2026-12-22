@@ -14,10 +14,10 @@ import {
   shutdownComputerUseSession,
 } from "../src/bridge.ts";
 import {
+  adoptManagedBrowser,
   helperRequestSession,
   liveComputerUseSessions,
   resourceScheduler,
-  runtimeState,
   sessionKeyOf,
 } from "../src/bridge/state-store.ts";
 import { foregroundGrantCovers, getSessionGrants, grantForSession } from "../src/config.ts";
@@ -259,9 +259,7 @@ async function startParent(fixture: Fixture) {
     fixture.parent,
   );
   const stateId = stateIdFromContent(observed.content);
-  runtimeState.managedBrowser = fixture.browser;
-  runtimeState.managedBrowserCdpPort = "9555";
-  process.env.PI_COMPUTER_USE_CDP_PORT = "9555";
+  adoptManagedBrowser(sessionScopeFor(sessionKeyOf(fixture.parent)), fixture.browser, "9555");
   return { parentLoad, stateId };
 }
 
@@ -300,9 +298,6 @@ test("another session starting and ending leaves the parent session's state inta
       "the parent's saved observation is still usable by state_id",
     );
     assert.equal(resourceScheduler, scheduler, "the scheduler was not closed or replaced");
-    assert.equal(runtimeState.managedBrowser, fixture.browser, "managed browser is still tracked");
-    assert.equal(runtimeState.managedBrowserCdpPort, "9555");
-    assert.equal(process.env.PI_COMPUTER_USE_CDP_PORT, "9555");
     assert.equal(fixture.browser.killed, false, "the managed browser was not signalled");
     assert.equal(fixture.record.shutdowns, 0, "the helper owner claim was not released");
     assert.equal(helperRequestSession.id, ownerId);
@@ -325,9 +320,6 @@ test("the last session ending performs the full cleanup", async () => {
 
     assert.deepEqual(liveComputerUseSessions(), []);
     assert.notEqual(resourceScheduler, scheduler, "the scheduler was closed and replaced");
-    assert.equal(runtimeState.managedBrowser, undefined);
-    assert.equal(runtimeState.managedBrowserCdpPort, undefined);
-    assert.equal(process.env.PI_COMPUTER_USE_CDP_PORT, undefined);
     assert.equal(fixture.browser.killed, true, "the managed browser was terminated");
     await exited(fixture.browser);
     assert.equal(fixture.record.shutdowns, 1, "the helper owner claim was released once");
@@ -393,7 +385,7 @@ function isStateStoreInstance<T>(value: T): value is T & StateStoreInstance {
   );
 }
 
-test("a separately evaluated module instance shares the helper owner, the live sessions, and the managed browser", async () => {
+test("a separately evaluated module instance shares the helper owner and the live sessions, not the managed browser", async () => {
   await withFixture(async (fixture) => {
     const specifier = new URL("../src/bridge/state-store.ts?second-instance", import.meta.url).href;
     const second: unknown = await import(specifier);
@@ -405,9 +397,7 @@ test("a separately evaluated module instance shares the helper owner, the live s
     const generation = helperRequestSession.generation;
 
     await parentLoad.sessionShutdown({ type: "session_shutdown", reason: "quit" }, fixture.parent);
-    assert.equal(fixture.browser.killed, false, "the managed browser outlives this instance");
-    assert.equal(runtimeState.managedBrowser, fixture.browser);
-    assert.equal(process.env.PI_COMPUTER_USE_CDP_PORT, "9555", "the CDP port stays exported");
+    assert.equal(fixture.browser.killed, true, "the managed browser ends with its own session");
     assert.equal(fixture.record.shutdowns, 0, "the helper claim outlives this instance");
     assert.equal(helperRequestSession.generation, generation);
     assert.deepEqual(liveComputerUseSessions(), ["worktree-child"]);
@@ -415,10 +405,7 @@ test("a separately evaluated module instance shares the helper owner, the live s
     await second.endComputerUseSession("worktree-child");
     assert.deepEqual(liveComputerUseSessions(), []);
     assert.equal(helperRequestSession.generation, generation + 1);
-    assert.equal(fixture.browser.killed, true, "the last live session stopped the browser");
     await exited(fixture.browser);
-    assert.equal(runtimeState.managedBrowser, undefined);
-    assert.equal(process.env.PI_COMPUTER_USE_CDP_PORT, undefined, "the CDP port was restored");
     assert.equal(fixture.record.shutdowns, 2, "the last session released every instance's claim");
   });
 });
