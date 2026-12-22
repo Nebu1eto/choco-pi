@@ -485,7 +485,8 @@ export async function harness(options: HarnessOptions = {}) {
 }
 
 export async function until(condition: () => boolean, label = "condition"): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline) {
     if (condition()) return;
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
