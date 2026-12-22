@@ -1,13 +1,24 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { restoreGitSnapshot, type GitSnapshot } from "./git-snapshot.ts";
+import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { restoreGitSnapshot, type GitSnapshot, type RestoreOutcome } from "./git-snapshot.ts";
 
-export type RollbackHost = Pick<ExtensionCommandContext, "cwd" | "navigateTree">;
+export type RollbackHost = Pick<ExtensionCommandContext, "cwd" | "navigateTree"> & {
+  ui?: Pick<ExtensionUIContext, "notify">;
+};
 
 export type SnapshotRestorer = (
   cwd: string,
   target: GitSnapshot,
   safety: GitSnapshot,
-) => Promise<void>;
+  keep?: readonly string[],
+) => Promise<RestoreOutcome>;
+
+function notifyKeptRepositories(host: RollbackHost, repositories: readonly string[]): void {
+  if (repositories.length === 0) return;
+  host.ui?.notify(
+    `Nested Git repositories are not rolled back and were left in place: ${repositories.join(", ")}`,
+    "warning",
+  );
+}
 
 export async function restoreTurn(
   host: RollbackHost,
@@ -16,13 +27,13 @@ export async function restoreTurn(
   safety: GitSnapshot,
   restore: SnapshotRestorer = restoreGitSnapshot,
 ): Promise<void> {
-  await restore(host.cwd, target, safety);
+  const outcome = await restore(host.cwd, target, safety);
   try {
     const navigation = await host.navigateTree(conversationTargetId, { summarize: false });
     if (navigation.cancelled) throw new Error("Conversation rewind was cancelled.");
   } catch (error) {
     try {
-      await restore(host.cwd, safety, target);
+      await restore(host.cwd, safety, target, [...outcome.keptFiles, ...outcome.keptRepositories]);
     } catch (rollbackError) {
       throw new AggregateError(
         [error, rollbackError],
@@ -31,4 +42,5 @@ export async function restoreTurn(
     }
     throw error;
   }
+  notifyKeptRepositories(host, outcome.keptRepositories);
 }

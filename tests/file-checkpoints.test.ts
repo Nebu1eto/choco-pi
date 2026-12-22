@@ -274,7 +274,7 @@ test("a rollback puts files back when the conversation move is cancelled", async
       safety,
       (_cwd: string, snapshot: GitSnapshot) => {
         restores.push(snapshot.worktreeTree);
-        return Promise.resolve();
+        return Promise.resolve({ keptRepositories: [], keptFiles: [] });
       },
     ),
     /Conversation rewind was cancelled/,
@@ -298,7 +298,7 @@ test("a rollback restores files before moving the conversation, without summariz
     safety,
     (_cwd: string, snapshot: GitSnapshot) => {
       events.push(`restore:${snapshot.worktreeTree}`);
-      return Promise.resolve();
+      return Promise.resolve({ keptRepositories: [], keptFiles: [] });
     },
   );
 

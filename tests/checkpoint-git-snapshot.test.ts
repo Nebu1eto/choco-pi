@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -57,6 +57,23 @@ async function createRepository(): Promise<string> {
 function capture(root: string, previous?: Awaited<ReturnType<typeof captureGitSnapshot>>) {
   return captureGitSnapshot(root, { ref: REF, message: "test checkpoint", previous });
 }
+
+test("a snapshot holds a same-size edit made right after the index was written", async (t) => {
+  const root = await createRepository();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "tracked.txt");
+  const written = new Date("2026-01-01T00:00:00Z");
+  await git(root, "config", "core.trustctime", "false");
+  await utimes(file, written, written);
+  await git(root, "update-index", "--refresh");
+  await utimes(path.join(root, ".git", "index"), written, written);
+
+  await writeFile(file, "edit\n");
+  await utimes(file, written, written);
+  const snapshot = await capture(root);
+
+  assert.equal(await git(root, "show", `${snapshot.worktreeTree}:tracked.txt`), "edit");
+});
 
 test("a snapshot restores staged, unstaged, untracked, and deleted state exactly", async (t) => {
   const root = await createRepository();

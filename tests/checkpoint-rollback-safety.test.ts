@@ -1,0 +1,544 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import {
+  captureGitSnapshot,
+  CheckpointError,
+  restoreGitSnapshot,
+  sessionCheckpointRef,
+  type GitSnapshot,
+} from "../profile/extensions/checkpoints/git-snapshot.ts";
+import { restoreTurn } from "../profile/extensions/checkpoints/rollback.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+
+const execFileAsync = promisify(execFile);
+const REF = sessionCheckpointRef("rollback-safety");
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await execFileAsync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+    },
+  });
+  return result.stdout.trim();
+}
+
+async function put(root: string, relativePath: string, content: string): Promise<void> {
+  const file = path.join(root, relativePath);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, content);
+}
+
+function text(root: string, relativePath: string): Promise<string> {
+  return readFile(path.join(root, relativePath), "utf8");
+}
+
+function exists(root: string, relativePath: string): Promise<boolean> {
+  return access(path.join(root, relativePath)).then(
+    () => true,
+    () => false,
+  );
+}
+
+async function createRepository(t: TestContext): Promise<string> {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "choco-pi-rollback-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await git(root, "init", "-q", "-b", "main", ".");
+  await put(root, "tracked.txt", "base\n");
+  await git(root, "add", "-A");
+  await git(root, "commit", "-qm", "base");
+  return root;
+}
+
+async function createNestedRepository(root: string, relativePath: string): Promise<string> {
+  const nested = path.join(root, relativePath);
+  await mkdir(nested, { recursive: true });
+  await git(nested, "init", "-q", "-b", "main", ".");
+  await put(nested, "work.txt", "committed\n");
+  await git(nested, "add", "-A");
+  await git(nested, "commit", "-qm", "unpushed");
+  await put(nested, "work.txt", "dirty\n");
+  return git(nested, "rev-parse", "HEAD");
+}
+
+function capture(root: string, previous?: GitSnapshot): Promise<GitSnapshot> {
+  return captureGitSnapshot(root, { ref: REF, message: "test checkpoint", previous });
+}
+
+function blockedBy(...paths: string[]): (error: RuntimeValue) => true {
+  return (error) => {
+    assert.ok(error instanceof CheckpointError);
+    assert.equal(error.kind, "blocked");
+    for (const blocker of paths) assert.ok(error.message.includes(blocker), error.message);
+    return true;
+  };
+}
+
+for (const occupied of ["lib", "lib/inner"]) {
+  test(`rollback stops before any change when a nested repository occupies ${occupied}`, async (t) => {
+    const root = await createRepository(t);
+    await put(root, occupied === "lib" ? "lib/source.txt" : "lib", "needed by the target\n");
+    const target = await capture(root);
+
+    await rm(path.join(root, "lib"), { recursive: true });
+    const head = await createNestedRepository(root, occupied);
+    await put(root, "tracked.txt", "newer\n");
+    await put(root, "later.txt", "later\n");
+    const safety = await capture(root, target);
+    const index = await readFile(path.join(root, ".git", "index"));
+
+    await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy(occupied));
+
+    assert.equal(await git(path.join(root, occupied), "rev-parse", "HEAD"), head);
+    assert.equal(await text(root, `${occupied}/work.txt`), "dirty\n");
+    assert.equal(await text(root, "tracked.txt"), "newer\n");
+    assert.equal(await text(root, "later.txt"), "later\n");
+    assert.deepEqual(await readFile(path.join(root, ".git", "index")), index);
+  });
+}
+
+test("a nested repository without commits is never removed", async (t) => {
+  const root = await createRepository(t);
+  await put(root, "vendor/lib/source.txt", "plain files at the checkpoint\n");
+  const target = await capture(root);
+
+  await rm(path.join(root, "vendor"), { recursive: true });
+  const nested = path.join(root, "vendor/lib");
+  await mkdir(nested, { recursive: true });
+  await git(nested, "init", "-q", "-b", "main", ".");
+  await put(nested, "draft.txt", "never committed\n");
+  await assert.rejects(capture(root, target), CheckpointError);
+
+  await put(root, ".gitignore", "vendor/\n");
+  const safety = await capture(root, target);
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("vendor/lib"));
+
+  assert.equal(await text(root, "vendor/lib/draft.txt"), "never committed\n");
+  assert.equal(await exists(root, "vendor/lib/.git/HEAD"), true);
+  assert.equal(await exists(root, "vendor/lib/source.txt"), false);
+});
+
+test("rollback keeps submodule work when Git is told to recurse into submodules", async (t) => {
+  const root = await createRepository(t);
+  const upstream = await createRepository(t);
+  await git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", upstream, "sub");
+  await git(root, "commit", "-qm", "submodule");
+  await git(root, "config", "submodule.recurse", "true");
+  const target = await capture(root);
+
+  const submodule = path.join(root, "sub");
+  await put(submodule, "tracked.txt", "local commit\n");
+  await git(submodule, "commit", "-qam", "local");
+  const head = await git(submodule, "rev-parse", "HEAD");
+  await put(submodule, "tracked.txt", "dirty submodule\n");
+  const safety = await capture(root, target);
+
+  const outcome = await restoreGitSnapshot(root, target, safety);
+
+  assert.equal(await git(submodule, "rev-parse", "HEAD"), head);
+  assert.equal(await text(root, "sub/tracked.txt"), "dirty submodule\n");
+  assert.deepEqual(outcome.keptRepositories, ["sub"]);
+});
+
+test("rollback stops before overwriting an ignored file the safety snapshot lacks", async (t) => {
+  const root = await createRepository(t);
+  await put(root, "settings.env", "old\n");
+  await put(root, "same.env", "same\n");
+  const target = await capture(root);
+
+  await put(root, ".gitignore", "*.env\n");
+  await put(root, "settings.env", "edited after it was ignored\n");
+  const safety = await capture(root, target);
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("settings.env"));
+  assert.equal(await text(root, "settings.env"), "edited after it was ignored\n");
+  assert.equal(await text(root, ".gitignore"), "*.env\n");
+});
+
+test("rollback stops when a checkpoint file is now a directory with ignored content", async (t) => {
+  const root = await createRepository(t);
+  await put(root, "build", "a file at the checkpoint\n");
+  const target = await capture(root);
+
+  await rm(path.join(root, "build"));
+  await put(root, ".gitignore", "*.log\n");
+  await put(root, "build/captured.txt", "captured\n");
+  await put(root, "build/deep/run.log", "ignored\n");
+  const safety = await capture(root, target);
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("build/deep/run.log"));
+  assert.equal(await text(root, "build/deep/run.log"), "ignored\n");
+  assert.equal(await text(root, "build/captured.txt"), "captured\n");
+});
+
+test("rollback stops when an ignored symlink replaced a checkpoint directory", async (t) => {
+  const root = await createRepository(t);
+  const elsewhere = await createRepository(t);
+  await put(root, "data/file.txt", "checkpoint\n");
+  const target = await capture(root);
+
+  await rm(path.join(root, "data"), { recursive: true });
+  await symlink(elsewhere, path.join(root, "data"));
+  await put(root, ".gitignore", "data\n");
+  const safety = await capture(root, target);
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy("data"));
+  assert.equal((await lstat(path.join(root, "data"))).isSymbolicLink(), true);
+});
+
+test("rollback swaps captured files, directories, and symlinks in both directions", async (t) => {
+  const root = await createRepository(t);
+  const elsewhere = await createRepository(t);
+  await put(root, "swap", "file\n");
+  await put(root, "tree/child.txt", "child\n");
+  await put(root, "link/tracked.txt", "inside the repository\n");
+  const target = await capture(root);
+
+  await rm(path.join(root, "swap"));
+  await rm(path.join(root, "tree"), { recursive: true });
+  await rm(path.join(root, "link"), { recursive: true });
+  await put(root, "swap/deep/child.txt", "nested\n");
+  await put(root, "tree", "file now\n");
+  await symlink(elsewhere, path.join(root, "link"));
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.equal(await text(root, "swap"), "file\n");
+  assert.equal(await text(root, "tree/child.txt"), "child\n");
+  assert.equal(await text(root, "link/tracked.txt"), "inside the repository\n");
+
+  await restoreGitSnapshot(root, safety, target);
+  assert.equal(await text(root, "swap/deep/child.txt"), "nested\n");
+  assert.equal(await text(root, "tree"), "file now\n");
+  assert.equal((await lstat(path.join(root, "link"))).isSymbolicLink(), true);
+  assert.equal(await text(elsewhere, "tracked.txt"), "base\n");
+});
+
+test("a cancelled rollback keeps an ignored file that already matched the checkpoint", async (t) => {
+  const root = await createRepository(t);
+  await put(root, "settings.env", "unchanged\n");
+  await git(root, "add", "settings.env");
+  const target = await capture(root);
+  await put(root, ".gitignore", "*.env\n");
+  await git(root, "rm", "-q", "--cached", "settings.env");
+  const safety = await capture(root, target);
+
+  await assert.rejects(
+    restoreTurn(
+      { cwd: root, navigateTree: () => Promise.resolve({ cancelled: true }) },
+      target,
+      "user-1",
+      safety,
+    ),
+    /Conversation rewind was cancelled/,
+  );
+  assert.equal(await text(root, "settings.env"), "unchanged\n");
+  assert.equal(await text(root, ".gitignore"), "*.env\n");
+});
+
+test("a failed rollback puts files back without removing ignored or linked files", async (t) => {
+  const root = await createRepository(t);
+  const elsewhere = await createRepository(t);
+  await put(root, "link/tracked.txt", "inside the repository\n");
+  const target = await capture(root);
+
+  await put(root, ".gitignore", "secret.txt\n");
+  await put(root, "secret.txt", "ignored\n");
+  await rm(path.join(root, "link"), { recursive: true });
+  await symlink(elsewhere, path.join(root, "link"));
+  const safety = await capture(root, target);
+  await writeFile(path.join(root, ".git", "index.lock"), "");
+
+  await assert.rejects(restoreGitSnapshot(root, target, safety), /holding the index lock/);
+  assert.equal(await text(root, "secret.txt"), "ignored\n");
+  assert.equal(await text(root, ".gitignore"), "secret.txt\n");
+  assert.equal((await lstat(path.join(root, "link"))).isSymbolicLink(), true);
+  assert.equal(await text(elsewhere, "tracked.txt"), "base\n");
+});
+
+test("a rollback can rename a file by case only", async (t) => {
+  const root = await createRepository(t);
+  await put(root, "Notes.md", "checkpoint\n");
+  const target = await capture(root);
+  await rm(path.join(root, "Notes.md"));
+  await put(root, "notes.md", "later\n");
+  const safety = await capture(root, target);
+
+  await restoreGitSnapshot(root, target, safety);
+  assert.equal(await text(root, "Notes.md"), "checkpoint\n");
+});
+
+async function fingerprint(root: string, relativePath: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  const visit = async (relative: string): Promise<void> => {
+    const file = path.join(root, relative);
+    const stats = await lstat(file, { bigint: true });
+    const identity = `${stats.mode}:${stats.ino}`;
+    if (stats.isDirectory()) {
+      files.set(relative, identity);
+      for (const name of await readdir(file)) {
+        if (relative !== "." || name !== ".git") await visit(path.join(relative, name));
+      }
+      return;
+    }
+    const content = stats.isSymbolicLink()
+      ? await readlink(file)
+      : (await readFile(file)).toString("base64");
+    files.set(relative, `${identity}:${stats.mtimeNs}:${content}`);
+  };
+  await visit(relativePath);
+  return files;
+}
+
+async function assertBlockedUntouched(
+  root: string,
+  target: GitSnapshot,
+  safety: GitSnapshot,
+  directory: string,
+): Promise<void> {
+  const files = await fingerprint(root, ".");
+  const index = await readFile(path.join(root, ".git", "index"));
+  await assert.rejects(restoreGitSnapshot(root, target, safety), blockedBy(`(${directory})`));
+  assert.deepEqual(await fingerprint(root, "."), files);
+  assert.deepEqual(await readFile(path.join(root, ".git", "index")), index);
+}
+
+async function trackDirectory(root: string, directory: string): Promise<void> {
+  await put(root, `${directory}/a.txt`, "outer\n");
+  await git(root, "add", "-A");
+  await git(root, "commit", "-qm", "directory");
+}
+
+async function treeModes(root: string, snapshot: GitSnapshot, directory: string): Promise<string> {
+  return git(root, "ls-tree", "-r", snapshot.worktreeTree, "--", directory);
+}
+
+for (const recreated of [false, true]) {
+  const origin = recreated ? "after the directory was recreated" : "in place";
+  test(`rollback stops when a nested repository was created ${origin} over tracked files`, async (t) => {
+    const root = await createRepository(t);
+    await trackDirectory(root, "lib");
+    const target = await capture(root);
+
+    if (recreated) await rm(path.join(root, "lib"), { recursive: true });
+    await createNestedRepository(root, "lib");
+    await put(root, "lib/dirty.txt", "uncommitted\n");
+    await put(root, "tracked.txt", "newer\n");
+    await put(root, "later.txt", "later\n");
+    const safety = await capture(root, target);
+    assert.match(await treeModes(root, safety, "lib"), /100644 blob \S+\tlib\/work\.txt/);
+
+    await assertBlockedUntouched(root, target, safety, "lib");
+  });
+}
+
+test("rollback stops for a nested repository without commits over tracked files", async (t) => {
+  const root = await createRepository(t);
+  await trackDirectory(root, "lib");
+  const target = await capture(root);
+
+  await git(path.join(root, "lib"), "init", "-q", "-b", "main", ".");
+  await put(root, "lib/draft.txt", "never committed\n");
+  await put(root, "tracked.txt", "newer\n");
+  const safety = await capture(root, target);
+
+  await assertBlockedUntouched(root, target, safety, "lib");
+});
+
+test("rollback finds a nested repository several levels above the changed file", async (t) => {
+  const root = await createRepository(t);
+  await trackDirectory(root, "packages/tool/src/deep");
+  const target = await capture(root);
+
+  await createNestedRepository(root, "packages/tool");
+  await rm(path.join(root, "packages/tool/work.txt"));
+  await put(root, "packages/tool/src/deep/a.txt", "edited inside\n");
+  await put(root, "tracked.txt", "newer\n");
+  const safety = await capture(root, target);
+
+  await assertBlockedUntouched(root, target, safety, "packages/tool");
+});
+
+test("rollback stops when a linked worktree replaced tracked files", async (t) => {
+  const root = await createRepository(t);
+  const other = await createRepository(t);
+  await trackDirectory(root, "lib");
+  const target = await capture(root);
+
+  await rm(path.join(root, "lib"), { recursive: true });
+  await git(other, "worktree", "add", "-q", "-b", "side", path.join(root, "lib"));
+  assert.equal((await lstat(path.join(root, "lib/.git"))).isFile(), true);
+  await put(root, "lib/dirty.txt", "uncommitted\n");
+  const safety = await capture(root, target);
+
+  await assertBlockedUntouched(root, target, safety, "lib");
+});
+
+test("an unchanged nested repository recorded as files does not stop other files", async (t) => {
+  const root = await createRepository(t);
+  await trackDirectory(root, "lib");
+  await createNestedRepository(root, "lib");
+  await put(root, "lib/a.txt", "newer than the outer index\n");
+  const target = await capture(root);
+  assert.match(await treeModes(root, target, "lib"), /100644 blob \S+\tlib\/work\.txt/);
+
+  await put(root, "tracked.txt", "newer\n");
+  await put(root, "later.txt", "later\n");
+  const safety = await capture(root, target);
+  const nested = await fingerprint(root, "lib");
+
+  const outcome = await restoreGitSnapshot(root, target, safety);
+  assert.deepEqual(await fingerprint(root, "lib"), nested);
+  assert.deepEqual(outcome.keptRepositories, ["lib"]);
+  assert.equal(await text(root, "tracked.txt"), "base\n");
+  assert.equal(await exists(root, "later.txt"), false);
+
+  await restoreGitSnapshot(root, safety, target, outcome.keptRepositories);
+  assert.deepEqual(await fingerprint(root, "lib"), nested);
+  assert.equal(await text(root, "tracked.txt"), "newer\n");
+  assert.equal(await text(root, "later.txt"), "later\n");
+});
+
+for (const change of ["edited", "added", "removed"]) {
+  test(`rollback stops when a file was ${change} in a nested repository recorded as files`, async (t) => {
+    const root = await createRepository(t);
+    await trackDirectory(root, "lib");
+    await createNestedRepository(root, "lib");
+    const target = await capture(root);
+
+    if (change === "edited") await put(root, "lib/work.txt", "edited\n");
+    if (change === "added") await put(root, "lib/new.txt", "new\n");
+    if (change === "removed") await rm(path.join(root, "lib/work.txt"));
+    await put(root, "tracked.txt", "newer\n");
+    const safety = await capture(root, target);
+
+    await assertBlockedUntouched(root, target, safety, "lib");
+  });
+}
+
+test("a nested repository keeps its files when only the outer index started listing them", async (t) => {
+  const root = await createRepository(t);
+  await createNestedRepository(root, "lib");
+  const target = await capture(root);
+  assert.match(await treeModes(root, target, "lib"), /^160000/);
+
+  const blob = await git(root, "hash-object", "-w", "lib/work.txt");
+  await git(root, "update-index", "--add", "--cacheinfo", `100644,${blob},lib/work.txt`);
+  await put(root, "tracked.txt", "newer\n");
+  const safety = await capture(root, target);
+  assert.match(await treeModes(root, safety, "lib"), /100644 blob/);
+  const nested = await fingerprint(root, "lib");
+
+  const outcome = await restoreGitSnapshot(root, target, safety);
+  assert.deepEqual(await fingerprint(root, "lib"), nested);
+  assert.deepEqual(outcome.keptRepositories, ["lib"]);
+  assert.equal(await text(root, "tracked.txt"), "base\n");
+});
+
+for (const edited of [false, true]) {
+  const result = edited ? "stops" : "continues";
+  test(`rollback ${result} when files became a nested repository and were ${edited ? "edited" : "not edited"}`, async (t) => {
+    const root = await createRepository(t);
+    await trackDirectory(root, "lib");
+    await put(root, ".gitattributes", "*.txt text eol=lf\n");
+    const target = await capture(root);
+
+    const nestedRoot = path.join(root, "lib");
+    await git(nestedRoot, "init", "-q", "-b", "main", ".");
+    await git(nestedRoot, "add", "-A");
+    await git(nestedRoot, "commit", "-qm", "inner");
+    if (edited) await put(root, "lib/a.txt", "edited inside\n");
+    await git(root, "rm", "-qr", "--cached", "lib");
+    await put(root, "tracked.txt", "newer\n");
+    const safety = await capture(root, target);
+    assert.match(await treeModes(root, safety, "lib"), /^160000/);
+
+    if (edited) {
+      await assertBlockedUntouched(root, target, safety, "lib");
+      return;
+    }
+    const nested = await fingerprint(root, "lib");
+    const outcome = await restoreGitSnapshot(root, target, safety);
+    assert.deepEqual(await fingerprint(root, "lib"), nested);
+    assert.deepEqual(outcome.keptRepositories, ["lib"]);
+    assert.equal(await text(root, "tracked.txt"), "base\n");
+  });
+}
+
+for (const interruption of ["cancelled", "failed"]) {
+  test(`undoing a ${interruption} rollback leaves nested repositories alone`, async (t) => {
+    const root = await createRepository(t);
+    await trackDirectory(root, "blobs");
+    await trackDirectory(root, "converted");
+    await createNestedRepository(root, "blobs");
+    await put(root, "blobs/a.txt", "newer than the outer index\n");
+    await put(root, "converted/a.txt", "crlf\r\n");
+    const target = await capture(root);
+
+    const converted = path.join(root, "converted");
+    await git(converted, "init", "-q", "-b", "main", ".");
+    await git(converted, "add", "-A");
+    await git(converted, "commit", "-qm", "inner");
+    await git(root, "rm", "-qr", "-f", "--cached", "converted");
+    await put(root, "tracked.txt", "newer\n");
+    await put(root, "later/deep.txt", "later\n");
+    const safety = await capture(root, target);
+    const files = await fingerprint(root, "blobs");
+    const convertedFiles = await fingerprint(root, "converted");
+    const lock = path.join(root, ".git", "index.lock");
+    if (interruption === "failed") await writeFile(lock, "");
+
+    await assert.rejects(
+      restoreTurn(
+        { cwd: root, navigateTree: () => Promise.resolve({ cancelled: true }) },
+        target,
+        "user-1",
+        safety,
+      ),
+      interruption === "failed" ? /holding the index lock/ : /Conversation rewind was cancelled/,
+    );
+    assert.deepEqual(await fingerprint(root, "blobs"), files);
+    assert.deepEqual(await fingerprint(root, "converted"), convertedFiles);
+    assert.equal(await text(root, "tracked.txt"), "newer\n");
+    assert.equal(await text(root, "later/deep.txt"), "later\n");
+  });
+}
+
+test("rollback leaves a submodule in place when the checkpoint predates it", async (t) => {
+  const root = await createRepository(t);
+  const upstream = await createRepository(t);
+  const target = await capture(root);
+  await git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", upstream, "sub");
+  await git(root, "commit", "-qm", "submodule");
+  await put(root, "sub/dirty.txt", "uncommitted\n");
+  const safety = await capture(root, target);
+  const submodule = await fingerprint(root, "sub");
+
+  const outcome = await restoreGitSnapshot(root, target, safety);
+  assert.deepEqual(await fingerprint(root, "sub"), submodule);
+  assert.deepEqual(outcome.keptRepositories, ["sub"]);
+  assert.equal(await exists(root, ".gitmodules"), false);
+});

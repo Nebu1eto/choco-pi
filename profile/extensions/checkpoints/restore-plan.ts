@@ -1,0 +1,316 @@
+import { createHash } from "node:crypto";
+import type { Stats } from "node:fs";
+import { lstat, readdir, readlink } from "node:fs/promises";
+import path from "node:path";
+
+const GITLINK_MODE = "160000";
+const SYMLINK_MODE = "120000";
+
+export type TreeEntry = { mode: string; oid: string };
+
+export type TreeEntries = ReadonlyMap<string, TreeEntry>;
+
+export type RestorePlan = {
+  deletions: string[];
+  keptRepositories: string[];
+  keptFiles: string[];
+  nestedRepositories: string[];
+  occupyingRepositories: string[];
+  uncapturedPaths: string[];
+};
+
+export type RestorePlanOptions = {
+  root: string;
+  current: TreeEntries;
+  target: TreeEntries;
+  keep: ReadonlySet<string>;
+  hashFiles: (relativePaths: readonly string[]) => Promise<string[]>;
+};
+
+type DirectoryState =
+  | { kind: "directory" | "missing" | "replaceable" }
+  | { kind: "repository" | "uncaptured"; path: string };
+
+type FileComparison = { relativePath: string; oid: string; repository?: string };
+
+export function parseTreeEntries(listing: string): TreeEntries {
+  const entries = new Map<string, TreeEntry>();
+  for (const record of listing.split("\0")) {
+    const separator = record.indexOf("\t");
+    if (separator === -1) continue;
+    const [mode, , oid] = record.slice(0, separator).split(" ");
+    if (mode && oid) entries.set(record.slice(separator + 1), { mode, oid });
+  }
+  return entries;
+}
+
+function isMissing(error: Error): boolean {
+  return "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
+}
+
+async function statIfPresent(file: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(file);
+  } catch (error) {
+    if (error instanceof Error && isMissing(error)) return undefined;
+    throw error;
+  }
+}
+
+function foldedPath(relativePath: string): string {
+  return relativePath.normalize("NFC").toLowerCase();
+}
+
+function foldedPaths(entries: TreeEntries): Map<string, string[]> {
+  const folded = new Map<string, string[]>();
+  for (const [relativePath, entry] of entries) {
+    if (entry.mode === GITLINK_MODE) continue;
+    const key = foldedPath(relativePath);
+    const spellings = folded.get(key);
+    if (spellings) spellings.push(relativePath);
+    else folded.set(key, [relativePath]);
+  }
+  return folded;
+}
+
+async function linkOid(file: string, oidLength: number): Promise<string> {
+  const content = await readlink(file, { encoding: "buffer" });
+  return createHash(oidLength === 64 ? "sha256" : "sha1")
+    .update(`blob ${content.length}\0`)
+    .update(content)
+    .digest("hex");
+}
+
+class RestorePlanner {
+  private readonly options: RestorePlanOptions;
+  private readonly directories = new Map<string, DirectoryState>();
+  private readonly currentSpellings: Map<string, string[]>;
+  private readonly nestedRepositories = new Set<string>();
+  private readonly occupyingRepositories = new Set<string>();
+  private readonly uncapturedPaths = new Set<string>();
+  private readonly keptFiles: string[] = [];
+  private readonly comparisons: FileComparison[] = [];
+
+  constructor(options: RestorePlanOptions) {
+    this.options = options;
+    this.currentSpellings = foldedPaths(options.current);
+  }
+
+  async plan(): Promise<RestorePlan> {
+    for (const [relativePath, entry] of this.options.target) {
+      const parent = await this.directoryState(path.posix.dirname(relativePath));
+      if (parent.kind === "repository") {
+        await this.inspectNestedTarget(parent.path, relativePath, entry);
+        continue;
+      }
+      const captured = this.options.current.get(relativePath);
+      if (captured && captured.mode !== GITLINK_MODE) continue;
+      await this.inspectTarget(relativePath, entry, parent);
+    }
+    await this.compareFiles();
+    const deletions = await this.deletions();
+    return {
+      deletions,
+      keptRepositories: await this.keptRepositories(),
+      keptFiles: this.keptFiles,
+      nestedRepositories: [...this.nestedRepositories],
+      occupyingRepositories: [...this.occupyingRepositories],
+      uncapturedPaths: [...this.uncapturedPaths],
+    };
+  }
+
+  private stat(relativePath: string): Promise<Stats | undefined> {
+    return statIfPresent(path.join(this.options.root, relativePath));
+  }
+
+  private async isCaptured(relativePath: string, stats: Stats): Promise<boolean> {
+    const entry = this.options.current.get(relativePath);
+    if (entry && entry.mode !== GITLINK_MODE) return true;
+    for (const spelling of this.currentSpellings.get(foldedPath(relativePath)) ?? []) {
+      const other = await this.stat(spelling);
+      if (other && other.dev === stats.dev && other.ino === stats.ino) return true;
+    }
+    return false;
+  }
+
+  private async directoryState(relativePath: string): Promise<DirectoryState> {
+    if (relativePath === ".") return { kind: "directory" };
+    const known = this.directories.get(relativePath);
+    if (known) return known;
+    const parent = await this.directoryState(path.posix.dirname(relativePath));
+    const state = parent.kind === "directory" ? await this.inspectDirectory(relativePath) : parent;
+    this.directories.set(relativePath, state);
+    return state;
+  }
+
+  private async inspectDirectory(relativePath: string): Promise<DirectoryState> {
+    const stats = await this.stat(relativePath);
+    if (!stats) return { kind: "missing" };
+    if (!stats.isDirectory()) {
+      return (await this.isCaptured(relativePath, stats))
+        ? { kind: "replaceable" }
+        : { kind: "uncaptured", path: relativePath };
+    }
+    return (await this.isRepository(relativePath))
+      ? { kind: "repository", path: relativePath }
+      : { kind: "directory" };
+  }
+
+  private async isRepository(directory: string): Promise<boolean> {
+    return (await this.stat(`${directory}/.git`)) !== undefined;
+  }
+
+  private async inspectNestedTarget(
+    repository: string,
+    relativePath: string,
+    entry: TreeEntry,
+  ): Promise<void> {
+    this.nestedRepositories.add(repository);
+    if (this.options.keep.has(repository)) return;
+    const captured = this.options.current.get(relativePath);
+    if (captured?.mode === entry.mode && captured.oid === entry.oid) return;
+    if (
+      (captured && captured.mode !== GITLINK_MODE) ||
+      !(await this.mayMatchNestedFile(repository, relativePath, entry))
+    ) {
+      this.occupyingRepositories.add(repository);
+    }
+  }
+
+  private async mayMatchNestedFile(
+    repository: string,
+    relativePath: string,
+    entry: TreeEntry,
+  ): Promise<boolean> {
+    const stats = await this.stat(relativePath);
+    if (!stats) return false;
+    if (entry.mode === GITLINK_MODE) return stats.isDirectory();
+    if (entry.mode === SYMLINK_MODE) {
+      if (!stats.isSymbolicLink()) return false;
+      const file = path.join(this.options.root, relativePath);
+      return (await linkOid(file, entry.oid.length)) === entry.oid;
+    }
+    const mode = stats.mode & 0o100 ? "100755" : "100644";
+    if (!stats.isFile() || mode !== entry.mode || relativePath.includes("\n")) return false;
+    this.comparisons.push({ relativePath, oid: entry.oid, repository });
+    return true;
+  }
+
+  private async inspectTarget(
+    relativePath: string,
+    entry: TreeEntry,
+    parent: DirectoryState,
+  ): Promise<void> {
+    if (parent.kind === "uncaptured") this.uncapturedPaths.add(parent.path);
+    if (parent.kind !== "directory") return;
+    const stats = await this.stat(relativePath);
+    if (!stats) return;
+    if (stats.isDirectory()) {
+      if (entry.mode !== GITLINK_MODE) await this.inspectReplacedDirectory(relativePath);
+      return;
+    }
+    if (await this.isCaptured(relativePath, stats)) return;
+    if (stats.isFile() && entry.mode.startsWith("100") && !relativePath.includes("\n")) {
+      this.comparisons.push({ relativePath, oid: entry.oid });
+      return;
+    }
+    const unchangedLink =
+      stats.isSymbolicLink() &&
+      entry.mode === SYMLINK_MODE &&
+      (await linkOid(path.join(this.options.root, relativePath), entry.oid.length)) === entry.oid;
+    if (unchangedLink) this.keptFiles.push(relativePath);
+    else this.uncapturedPaths.add(relativePath);
+  }
+
+  private async inspectReplacedDirectory(relativePath: string): Promise<void> {
+    const entries = await readdir(path.join(this.options.root, relativePath));
+    if (await this.isRepository(relativePath)) {
+      this.occupyingRepositories.add(relativePath);
+      return;
+    }
+    for (const name of entries) {
+      const child = `${relativePath}/${name}`;
+      const stats = await this.stat(child);
+      if (!stats) continue;
+      if (stats.isDirectory()) await this.inspectReplacedDirectory(child);
+      else if (!(await this.isCaptured(child, stats))) this.uncapturedPaths.add(child);
+    }
+  }
+
+  private async compareFiles(): Promise<void> {
+    if (this.comparisons.length === 0) return;
+    const oids = await this.options.hashFiles(
+      this.comparisons.map((comparison) => comparison.relativePath),
+    );
+    for (const [index, { relativePath, oid, repository }] of this.comparisons.entries()) {
+      const matches = oids[index] === oid;
+      if (repository) {
+        if (!matches) this.occupyingRepositories.add(repository);
+      } else if (matches) this.keptFiles.push(relativePath);
+      else this.uncapturedPaths.add(relativePath);
+    }
+  }
+
+  private async isInsideTargetRepository(
+    repository: string,
+    relativePath: string,
+  ): Promise<boolean> {
+    let directory = relativePath;
+    while (directory !== repository) {
+      directory = path.posix.dirname(directory);
+      const recorded = this.options.target.get(directory)?.mode === GITLINK_MODE;
+      if (recorded && (await this.isRepository(directory))) return true;
+    }
+    return false;
+  }
+
+  private async inspectNestedDeletion(
+    repository: string,
+    relativePath: string,
+    entry: TreeEntry,
+  ): Promise<void> {
+    this.nestedRepositories.add(repository);
+    const { target, keep } = this.options;
+    if (entry.mode === GITLINK_MODE || target.has(relativePath) || keep.has(repository)) return;
+    if (await this.isInsideTargetRepository(repository, relativePath)) return;
+    if (await this.stat(relativePath)) this.occupyingRepositories.add(repository);
+  }
+
+  private async deletions(): Promise<string[]> {
+    const { current, target, keep } = this.options;
+    const deletions: string[] = [];
+    for (const [relativePath, entry] of current) {
+      const parent = await this.directoryState(path.posix.dirname(relativePath));
+      if (parent.kind === "repository") {
+        await this.inspectNestedDeletion(parent.path, relativePath, entry);
+        continue;
+      }
+      if (entry.mode === GITLINK_MODE || target.has(relativePath) || keep.has(relativePath)) {
+        continue;
+      }
+      if (parent.kind !== "directory") continue;
+      const stats = await this.stat(relativePath);
+      if (stats && !stats.isDirectory()) deletions.push(relativePath);
+    }
+    return deletions;
+  }
+
+  private async keptRepositories(): Promise<string[]> {
+    const { root, current, target } = this.options;
+    const kept = new Set(this.nestedRepositories);
+    for (const [relativePath, entry] of current) {
+      if (entry.mode !== GITLINK_MODE || target.get(relativePath)?.oid === entry.oid) continue;
+      const parent = await this.directoryState(path.posix.dirname(relativePath));
+      if (parent.kind !== "directory") continue;
+      const stats = await this.stat(relativePath);
+      if (!stats?.isDirectory()) continue;
+      const content = await readdir(path.join(root, relativePath));
+      if (content.length > 0) kept.add(relativePath);
+    }
+    return [...kept];
+  }
+}
+
+export function planRestore(options: RestorePlanOptions): Promise<RestorePlan> {
+  return new RestorePlanner(options).plan();
+}

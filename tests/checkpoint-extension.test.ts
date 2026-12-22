@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -713,4 +713,110 @@ test("a working tree without Git warns once and then stays quiet", async (t) => 
     /Conversation rewind and fork still work/,
     "the warning says what is still possible",
   );
+});
+
+test("rollback keeps a nested repository and says it was left in place", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "choco-pi-nested-repository-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(restoreForkSelector);
+  const git = async (cwd: string, ...args: string[]): Promise<string> =>
+    (
+      await execFileAsync(
+        "git",
+        ["-c", "user.name=test", "-c", "user.email=test@example.com", ...args],
+        { cwd, encoding: "utf8" },
+      )
+    ).stdout.trim();
+  await git(root, "init", "-q", "-b", "main", ".");
+  await writeFile(path.join(root, "note.txt"), "rollback target\n");
+
+  const harness = await createHarness(root);
+  await beginUserTurn(harness, "rollback target", 1);
+  persistUserEntry(harness, "rollback target");
+
+  const nested = path.join(root, "vendor", "tool");
+  await mkdir(nested, { recursive: true });
+  await git(nested, "init", "-q", "-b", "main", ".");
+  await writeFile(path.join(nested, "work.txt"), "committed\n");
+  await git(nested, "add", "-A");
+  await git(nested, "-c", "commit.gpgSign=false", "commit", "-qm", "unpushed");
+  const unpushed = await git(nested, "rev-parse", "HEAD");
+  await writeFile(path.join(nested, "work.txt"), "dirty\n");
+  await writeFile(path.join(root, "note.txt"), "live state\n");
+
+  const checkpoint = harness.commands.get("checkpoint");
+  assert.ok(checkpoint);
+  await checkpoint.handler(
+    "",
+    commandContext(harness, (title, choices) =>
+      Promise.resolve(
+        title === "Checkpoints"
+          ? choices.find((choice) => choice.startsWith("Turn 1"))
+          : "Rollback",
+      ),
+    ),
+  );
+
+  assert.equal(await readFile(path.join(root, "note.txt"), "utf8"), "rollback target\n");
+  assert.equal(await git(nested, "rev-parse", "HEAD"), unpushed);
+  assert.equal(await git(nested, "log", "-1", "--format=%s"), "unpushed");
+  assert.equal(await readFile(path.join(nested, "work.txt"), "utf8"), "dirty\n");
+  const warnings = harness.notices.filter((notice) => notice.level === "warning");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]?.message ?? "", /left in place.*vendor\/tool/);
+});
+
+test("rollback refuses to touch a nested repository that Git recorded as plain files", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "choco-pi-nested-files-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(restoreForkSelector);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgSign=false",
+        ...args,
+      ],
+      { cwd, encoding: "utf8" },
+    );
+  const lib = path.join(root, "lib");
+  await mkdir(lib);
+  await git(root, "init", "-q", "-b", "main", ".");
+  await writeFile(path.join(lib, "a.txt"), "outer\n");
+  await writeFile(path.join(root, "note.txt"), "rollback target\n");
+  await git(root, "add", "-A");
+
+  const harness = await createHarness(root);
+  await beginUserTurn(harness, "rollback target", 1);
+  persistUserEntry(harness, "rollback target");
+
+  await git(lib, "init", "-q", "-b", "main", ".");
+  await writeFile(path.join(lib, "work.txt"), "committed\n");
+  await git(lib, "add", "-A");
+  await git(lib, "commit", "-qm", "unpushed");
+  await writeFile(path.join(lib, "dirty.txt"), "uncommitted\n");
+  await writeFile(path.join(root, "note.txt"), "live state\n");
+
+  const checkpoint = harness.commands.get("checkpoint");
+  assert.ok(checkpoint);
+  await checkpoint.handler(
+    "",
+    commandContext(harness, (title, choices) =>
+      Promise.resolve(
+        title === "Checkpoints"
+          ? choices.find((choice) => choice.startsWith("Turn 1"))
+          : "Rollback",
+      ),
+    ),
+  );
+
+  assert.equal(await readFile(path.join(root, "note.txt"), "utf8"), "live state\n");
+  assert.equal(await readFile(path.join(lib, "work.txt"), "utf8"), "committed\n");
+  assert.equal(await readFile(path.join(lib, "dirty.txt"), "utf8"), "uncommitted\n");
+  assert.ok(harness.notices.some((notice) => /No file was changed.*\(lib\)/.test(notice.message)));
 });
