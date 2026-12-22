@@ -55,8 +55,12 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       init.body = isStringValue(body) ? body : JSON.stringify(body);
     }
 
-    const response = await fetchWithTimeout(url, init, timeoutMs ?? options.timeoutMs);
-    return parseResponse(response, options.service);
+    return fetchWithTimeout(
+      url,
+      init,
+      (response) => parseResponse(response, options.service),
+      timeoutMs ?? options.timeoutMs,
+    );
   }
 
   async function download(
@@ -64,16 +68,22 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
     requestOptions: RequestJsonOptions = {},
   ): Promise<ArrayBuffer> {
     const { body: _body, headers: _headers, timeoutMs, ...initOptions } = requestOptions;
-    const response = await fetchWithTimeout(url, initOptions, timeoutMs ?? options.timeoutMs);
-    if (!response.ok) {
-      throw new ApiError(
-        response.statusText || `HTTP ${response.status}`,
-        response.status,
-        await safeBody(response),
-        options.service,
-      );
-    }
-    return response.arrayBuffer();
+    return fetchWithTimeout(
+      url,
+      initOptions,
+      async (response) => {
+        if (!response.ok) {
+          throw new ApiError(
+            response.statusText || `HTTP ${response.status}`,
+            response.status,
+            await safeBody(response),
+            options.service,
+          );
+        }
+        return response.arrayBuffer();
+      },
+      timeoutMs ?? options.timeoutMs,
+    );
   }
 
   return {
@@ -91,11 +101,12 @@ function buildUrl(baseUrl: string | undefined, path: string): string {
   return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
 }
 
-async function fetchWithTimeout(
+async function fetchWithTimeout<T>(
   url: string,
   init: RequestInit,
+  consume: (response: Response) => Promise<T>,
   timeoutMs = 30_000,
-): Promise<Response> {
+): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => {
     controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
@@ -107,11 +118,32 @@ async function fetchWithTimeout(
   upstream?.addEventListener("abort", abort, { once: true });
 
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    timeout.refresh();
+    return await consume(
+      observeBody(response, controller.signal, () => {
+        timeout.refresh();
+      }),
+    );
   } finally {
     clearTimeout(timeout);
     upstream?.removeEventListener("abort", abort);
   }
+}
+
+function observeBody(response: Response, signal: AbortSignal, onData: () => void): Response {
+  if (!response.body) return response;
+  const observer = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      onData();
+      controller.enqueue(chunk);
+    },
+  });
+  return new Response(response.body.pipeThrough(observer, { signal }), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 async function parseResponse(response: Response, service?: string): Promise<FigmaValue> {
