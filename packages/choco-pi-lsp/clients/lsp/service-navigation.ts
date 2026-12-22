@@ -4,7 +4,7 @@ import { isProjectExecutionAllowed } from "../project-trust.ts";
 import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { type LSPCapabilitySnapshot } from "./wait-policy/index.ts";
-import { checkDestroyed, resolveServerRoot } from "./service-clients.ts";
+import { checkDestroyed, resolveServerRoot } from "./service-client-capacity.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import { NAV_CLIENT_WAIT_TIMEOUT_MS } from "./service-tunables.ts";
 

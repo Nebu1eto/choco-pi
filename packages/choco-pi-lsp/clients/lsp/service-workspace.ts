@@ -15,7 +15,8 @@ import {
   type WorkspaceDiagnosticsCacheContextAsync,
 } from "./workspace-diagnostics-cache.ts";
 import { isWarmAttached, tryWarmAttachedDiagnostics } from "../warm-attach.ts";
-import { checkDestroyed, demonstratedReadyKeyFor } from "./service-clients.ts";
+import { checkDestroyed } from "./service-client-capacity.ts";
+import { demonstratedReadyKeyFor } from "./service-clients.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import { auxNotifyBacklogAtCeiling, noteAuxNotifyIssued } from "./service-notify-pacing.ts";
 import {

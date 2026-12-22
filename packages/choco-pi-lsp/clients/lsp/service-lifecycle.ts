@@ -1,7 +1,7 @@
 import { logLatency } from "../latency-logger.ts";
 import type { LSPPullFailure, LSPShutdownOptions } from "./client.ts";
 import { LSP_SERVERS } from "./server.ts";
-import { checkDestroyed, clearTypeScriptIdleTimer } from "./service-clients.ts";
+import { checkDestroyed, clearTypeScriptIdleTimer } from "./service-client-capacity.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 
 export async function shutdown(

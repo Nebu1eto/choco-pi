@@ -21,7 +21,7 @@ import {
   resolveServerRoot,
   scheduleTypeScriptIdleEviction,
   withClientSpawnGate,
-} from "./service-clients.ts";
+} from "./service-client-capacity.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import {
   BROKEN_BASE_COOLDOWN_MS,

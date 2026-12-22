@@ -2,7 +2,8 @@ import * as nodeFs from "node:fs";
 import { logLatency } from "../latency-logger.ts";
 import { withDeadline } from "../deadline-utils.ts";
 import { getServersForFileWithConfig } from "./config.ts";
-import { checkDestroyed, demonstratedReadyKeyFor } from "./service-clients.ts";
+import { checkDestroyed } from "./service-client-capacity.ts";
+import { demonstratedReadyKeyFor } from "./service-clients.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import { warmupRetryBackoffMs, warmupTimeoutMs } from "./service-tunables.ts";
 

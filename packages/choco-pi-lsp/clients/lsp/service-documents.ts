@@ -1,7 +1,8 @@
 import { normalizeFilePath } from "../path-utils.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getLanguageId } from "./language.ts";
-import { checkDestroyed, resolveServerRoot, withClientForFileUse } from "./service-clients.ts";
+import { checkDestroyed, resolveServerRoot } from "./service-client-capacity.ts";
+import { withClientForFileUse } from "./service-clients.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import { TOUCH_DEBOUNCE_MS } from "./service-tunables.ts";
 import type { LSPTouchClientScope } from "./service-types.ts";

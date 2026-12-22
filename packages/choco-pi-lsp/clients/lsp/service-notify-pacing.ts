@@ -2,7 +2,7 @@ import { logLatency } from "../latency-logger.ts";
 import { withDeadline } from "../deadline-utils.ts";
 import { normalizeFilePath } from "../path-utils.ts";
 import type { LSPClientInfo } from "./client.ts";
-import { clearTypeScriptIdleTimer } from "./service-clients.ts";
+import { clearTypeScriptIdleTimer } from "./service-client-capacity.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import {
   auxNotifyInflightLimit,

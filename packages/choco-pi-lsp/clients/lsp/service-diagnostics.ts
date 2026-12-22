@@ -12,7 +12,7 @@ import {
 import { getServersForFileWithConfig } from "./config.ts";
 import { getStrategy } from "./wait-policy/index.ts";
 import { raceToCompletion, type PromiseDescriptor } from "./aggregation.ts";
-import { checkDestroyed } from "./service-clients.ts";
+import { checkDestroyed } from "./service-client-capacity.ts";
 import type { LSPServiceInternals } from "./service-internals.ts";
 import {
   CASCADE_DIAGNOSTICS_TTL_MS,

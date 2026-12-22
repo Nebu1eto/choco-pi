@@ -20,10 +20,10 @@ import {
   type LSPCapabilitySnapshot,
 } from "./wait-policy/index.ts";
 import { attemptTsserverSyncDiagnostics } from "./tsserver-sync.ts";
+import { checkDestroyed } from "./service-client-capacity.ts";
 import {
   acquireClientLeases,
   brokenSkippedAuxiliaryServerIds,
-  checkDestroyed,
   demonstratedReadyKeyFor,
   markDemonstratedReadyKey,
   releaseClientLease,
