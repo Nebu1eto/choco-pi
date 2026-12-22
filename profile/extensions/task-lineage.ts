@@ -51,6 +51,7 @@ import {
   createTaskArchiveRecord,
   createTaskOutcomeRecord,
   createTaskStartRecord,
+  sessionSnapshotSince,
   snapshotProjectSessions,
   writeTaskSummary,
   type FindingCounts,
@@ -401,10 +402,11 @@ class TaskLineageRuntime {
         purpose: "coordination",
         workflowKind: inputKind,
         startedAt,
-        snapshot,
+        snapshot: sessionSnapshotSince(owner.recordedSnapshot, snapshot),
       }),
     );
     if (!this.isOwner(owner)) return;
+    owner.recordedSnapshot = { taskId, snapshot };
     owner.retryCount = 0;
     owner.active = rootTask(taskId, sessionId, startedAt, inputKind);
   }

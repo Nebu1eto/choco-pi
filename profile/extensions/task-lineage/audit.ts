@@ -45,7 +45,9 @@ import {
   type UnavailableSessionHeader,
 } from "./types.ts";
 
-async function firstJsonLine(filePath: string, maxBytes: number): Promise<JsonValue | undefined> {
+type FirstLine = { readable: boolean; value?: JsonValue };
+
+async function firstJsonLine(filePath: string, maxBytes: number): Promise<FirstLine> {
   const stablePath = filePath;
   const stableMax = Math.max(1, Math.floor(maxBytes));
   let bytes = Buffer.alloc(0);
@@ -58,15 +60,15 @@ async function firstJsonLine(filePath: string, maxBytes: number): Promise<JsonVa
       if (newline !== -1 || bytes.length >= stableMax) break;
     }
   } catch {
-    return undefined;
+    return { readable: false };
   } finally {
     stream.destroy();
   }
-  if (bytes.length === 0 || bytes.length >= stableMax) return undefined;
+  if (bytes.length === 0 || bytes.length >= stableMax) return { readable: true };
   try {
-    return parseJsonValue(bytes.toString("utf8"));
+    return { readable: true, value: parseJsonValue(bytes.toString("utf8")) };
   } catch {
-    return undefined;
+    return { readable: true };
   }
 }
 
@@ -135,13 +137,48 @@ function supersedes(header: SessionJsonlHeader, previous: SessionJsonlHeader | u
   return previous.cursor === header.cursor && previous.filePath > header.filePath;
 }
 
-async function fileSize(filePath: string): Promise<number | undefined> {
+type CachedSession = {
+  mtimeMs: number;
+  size: number;
+  header?: SessionJsonlHeader;
+  unavailable?: UnavailableSessionHeader;
+};
+
+type SessionCache = Map<string, CachedSession>;
+
+const sessionCaches = new Map<string, SessionCache>();
+
+async function fileVersion(
+  filePath: string,
+): Promise<Pick<CachedSession, "mtimeMs" | "size"> | undefined> {
   try {
-    const metadata = await stat(filePath);
-    return metadata.size;
+    const { mtimeMs, size } = await stat(filePath);
+    return { mtimeMs, size };
   } catch {
     return undefined;
   }
+}
+
+async function readSession(
+  filePath: string,
+  previous: SessionCache | undefined,
+  next: SessionCache,
+): Promise<CachedSession | undefined> {
+  const version = await fileVersion(filePath);
+  if (!version) return undefined;
+  const cached = previous?.get(filePath);
+  if (cached && cached.mtimeMs === version.mtimeMs && cached.size === version.size) {
+    next.set(filePath, cached);
+    return cached;
+  }
+  const cursor = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, version.size));
+  const firstLine = await firstJsonLine(filePath, Math.min(MAX_HEADER_BYTES, cursor + 1));
+  const header = parseHeader(firstLine.value, filePath, cursor);
+  const session: CachedSession = header
+    ? { ...version, header }
+    : { ...version, unavailable: unavailableHeader(filePath, firstLine.value) };
+  if (firstLine.readable) next.set(filePath, session);
+  return session;
 }
 
 export async function listProjectSessionJsonl(
@@ -161,18 +198,16 @@ export async function listProjectSessionJsonl(
   }
   const byId = new Map<string, SessionJsonlHeader>();
   const unavailable: UnavailableSessionHeader[] = [];
+  const previousCache = sessionCaches.get(directory);
+  const nextCache: SessionCache = new Map();
   for (const filePath of listing.files) {
-    const size = await fileSize(filePath);
-    if (size === undefined) continue;
-    const cursor = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, size));
-    const firstLine = await firstJsonLine(filePath, Math.min(MAX_HEADER_BYTES, cursor + 1));
-    const header = parseHeader(firstLine, filePath, cursor);
-    if (!header) {
-      unavailable.push(unavailableHeader(filePath, firstLine));
-      continue;
-    }
-    if (supersedes(header, byId.get(header.sessionId))) byId.set(header.sessionId, header);
+    const session = await readSession(filePath, previousCache, nextCache);
+    if (session?.unavailable) unavailable.push(session.unavailable);
+    const header = session?.header;
+    if (header && supersedes(header, byId.get(header.sessionId)))
+      byId.set(header.sessionId, header);
   }
+  sessionCaches.set(directory, nextCache);
   return {
     sessions: [...byId.values()].sort((left, right) =>
       left.sessionId.localeCompare(right.sessionId),
@@ -275,25 +310,40 @@ function recordIdentity(record: RuntimeRecord, fallback: string): string {
   return safeString(record.id) ?? fallback;
 }
 
+type TaskStart = TaskBoundaryRecord & { event: "start" };
+
+type RecordedCursors = { taskId: string; cursors: Map<string, number> };
+
+function recordedCursors(
+  start: TaskStart,
+  previous: RecordedCursors | undefined,
+): RecordedCursors | undefined {
+  const { baseTaskId, sessions } = start.snapshot;
+  if (baseTaskId !== undefined && previous?.taskId !== baseTaskId) return undefined;
+  const cursors =
+    baseTaskId === undefined || !previous ? new Map<string, number>() : previous.cursors;
+  for (const { sessionId, cursor } of sessions) cursors.set(sessionId, cursor);
+  return { taskId: start.taskId, cursors };
+}
+
 async function findTaskStart(
   header: SessionJsonlHeader,
   taskId: string,
   rootSessionId: string,
-): Promise<TaskBoundaryRecord & { event: "start" }> {
+): Promise<{ start: TaskStart; snapshotCursors: Map<string, number> }> {
   const stableHeader = { ...header };
   const stableTaskId = taskId;
   const stableRootId = rootSessionId;
-  let found: (TaskBoundaryRecord & { event: "start" }) | undefined;
+  let recorded: RecordedCursors | undefined;
+  let found: { start: TaskStart; snapshotCursors: Map<string, number> } | undefined;
   for await (const line of readJsonLines(stableHeader.filePath, stableHeader.cursor)) {
     if (line.value.type !== "custom" || line.value.customType !== TASK_BOUNDARY_CUSTOM_TYPE)
       continue;
     const boundary = parseBoundary(line.value.data);
-    if (
-      boundary?.event === "start" &&
-      boundary.taskId === stableTaskId &&
-      boundary.rootSessionId === stableRootId
-    )
-      found = boundary;
+    if (boundary?.event !== "start" || boundary.rootSessionId !== stableRootId) continue;
+    recorded = recordedCursors(boundary, recorded);
+    if (boundary.taskId === stableTaskId)
+      found = recorded && { start: boundary, snapshotCursors: new Map(recorded.cursors) };
   }
   if (!found)
     throw new TaskLineageOperationalError(
@@ -467,8 +517,6 @@ function addFindings(target: FindingCounts, source: FindingCounts): void {
   target.info += source.info;
 }
 
-type TaskStart = TaskBoundaryRecord & { event: "start" };
-
 type AuditRequest = {
   directory: string;
   sessionFiles: string[];
@@ -554,10 +602,7 @@ async function loadLineageGraph(request: AuditRequest): Promise<LineageGraph> {
       "root-session-unavailable",
       `root session JSONL unavailable for ${rootSessionId}`,
     );
-  const start = await findTaskStart(root, taskId, rootSessionId);
-  const snapshotCursors = new Map(
-    start.snapshot.sessions.map((entry) => [entry.sessionId, entry.cursor]),
-  );
+  const { start, snapshotCursors } = await findTaskStart(root, taskId, rootSessionId);
   const children = childrenByParent(listing, new Set(headers.keys()));
   return { taskId, rootSessionId, listing, headers, start, snapshotCursors, children };
 }

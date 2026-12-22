@@ -19,6 +19,7 @@ import {
   type LineagePurpose,
   type LineageRole,
   type ParticipantSpawnRecord,
+  type TaskSessionSnapshot,
   type TerminalOutcome,
   type WorkflowKind,
 } from "./store.ts";
@@ -100,6 +101,7 @@ export type HostState = {
   active?: ActiveTask;
   pendingSessionCreates: Map<string, PendingResource>;
   retryCount: number;
+  recordedSnapshot?: { taskId: string; snapshot: TaskSessionSnapshot };
 };
 
 type ChildClassification = {

@@ -164,6 +164,8 @@ function parseSessionSnapshot(raw: JsonValue): TaskSessionSnapshot | undefined {
   if (!value || !Array.isArray(value.sessions)) return undefined;
   const capturedAt = safeTimestamp(value.capturedAt);
   if (!capturedAt || !isBoolean(value.truncated)) return undefined;
+  const baseTaskId = value.baseTaskId === undefined ? undefined : safeIdentifier(value.baseTaskId);
+  if (value.baseTaskId !== undefined && !baseTaskId) return undefined;
   const sessions: SessionCursor[] = [];
   const seen = new Set<string>();
   for (const entry of value.sessions.slice(0, MAX_SESSIONS)) {
@@ -176,7 +178,9 @@ function parseSessionSnapshot(raw: JsonValue): TaskSessionSnapshot | undefined {
     seen.add(sessionId);
     sessions.push({ sessionId, cursor });
   }
-  return { capturedAt, sessions, truncated: value.truncated };
+  const snapshot: TaskSessionSnapshot = { capturedAt, sessions, truncated: value.truncated };
+  if (baseTaskId) snapshot.baseTaskId = baseTaskId;
+  return snapshot;
 }
 
 function parseStartBoundary(
@@ -395,6 +399,23 @@ export function createTaskSessionSnapshot(
     sessions,
     truncated: listing.truncated || listing.sessions.length > MAX_SESSIONS,
   };
+}
+
+export function sessionSnapshotSince(
+  recorded: { taskId: string; snapshot: TaskSessionSnapshot } | undefined,
+  snapshot: TaskSessionSnapshot,
+): TaskSessionSnapshot {
+  if (!recorded) return snapshot;
+  const unseen = new Map(
+    recorded.snapshot.sessions.map((entry) => [entry.sessionId, entry.cursor]),
+  );
+  const changed: SessionCursor[] = [];
+  for (const entry of snapshot.sessions) {
+    if (unseen.get(entry.sessionId) !== entry.cursor) changed.push(entry);
+    unseen.delete(entry.sessionId);
+  }
+  if (unseen.size > 0) return snapshot;
+  return { ...snapshot, baseTaskId: recorded.taskId, sessions: changed };
 }
 
 export function createTaskStartRecord(input: {

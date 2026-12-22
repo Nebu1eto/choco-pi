@@ -40,6 +40,7 @@ export {
   createTaskOutcomeRecord,
   createTaskSessionSnapshot,
   createTaskStartRecord,
+  sessionSnapshotSince,
 } from "./records.ts";
 export { auditTaskLineage, listProjectSessionJsonl, snapshotProjectSessions } from "./audit.ts";
 export { paginateTaskSummaries, validateSummary, writeTaskSummary } from "./summary-storage.ts";

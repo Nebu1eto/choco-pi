@@ -43,6 +43,7 @@ export type SessionCursor = {
 
 export type TaskSessionSnapshot = {
   capturedAt: string;
+  baseTaskId?: string;
   sessions: SessionCursor[];
   truncated: boolean;
 };
