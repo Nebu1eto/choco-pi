@@ -17,6 +17,7 @@ import {
   capFileContent,
   capTotalAppendixSize,
   type ForeignAgentsFile,
+  MAX_FILE_CHARS,
 } from "./appendix.ts";
 import {
   contentRootForTarget,
@@ -174,6 +175,21 @@ async function targetsForEvent(
   return [];
 }
 
+function isAgentsFile(target: string): boolean {
+  return path.basename(target) === "AGENTS.md";
+}
+
+function printableAgentsFiles(
+  events: DiscoveryToolResultEvent[],
+  targetLists: string[][],
+): string[] {
+  return events.flatMap(({ toolName }, index) =>
+    toolName === "read" || SHELL_TOOLS.has(toolName)
+      ? (targetLists[index] ?? []).filter(isAgentsFile)
+      : [],
+  );
+}
+
 function sourceFor(scope: SessionScope, absolutePath: string): AgentsFileSource | undefined {
   if (isInsideRoot(scope.sessionRoot, absolutePath)) return "project";
   if (scope.trustedRoots.some((root) => isInsideRoot(root, absolutePath))) return "trusted-root";
@@ -252,6 +268,27 @@ class AgentsMdAutoload {
     if (!this.currentCwd) this.resetSession(cwd, false);
   }
 
+  private async markDeliveredAgents(
+    agentsPaths: string[],
+    content: ToolContent[],
+    generation: number,
+  ): Promise<void> {
+    const deliveredText = content.map((item) => item.text ?? "").join("\n");
+    for (const agentsPath of new Set(agentsPaths)) {
+      if (this.loadedAgents.has(agentsPath)) continue;
+      let guidance: string;
+      try {
+        guidance = await this.readFile(agentsPath);
+      } catch {
+        continue;
+      }
+      if (this.isStale(generation)) return;
+      if (deliveredText.includes(guidance.slice(0, MAX_FILE_CHARS).trim())) {
+        this.loadedAgents.add(agentsPath);
+      }
+    }
+  }
+
   private async agentsForTargets(
     targets: string[],
     rootAgentsPath: string,
@@ -261,12 +298,9 @@ class AgentsMdAutoload {
     const allowed = new Map<string, AllowedAgentsFile>();
     const foreign = new Set<string>();
     for (const target of targets) {
+      if (isAgentsFile(target)) continue;
       const searchRoot = contentRootForTarget(target);
       if (!searchRoot) continue;
-      if (path.basename(target) === "AGENTS.md") {
-        this.loadedAgents.add(path.normalize(target));
-        continue;
-      }
       const targetIsDirectory = await isDirectory(target);
       if (this.isStale(generation)) return undefined;
       const probe = targetIsDirectory ? path.join(target, "__probe__") : target;
@@ -357,6 +391,11 @@ class AgentsMdAutoload {
     const targets = targetLists.flat();
     if (!targets.length) return undefined;
 
+    await this.markDeliveredAgents(
+      printableAgentsFiles(discoveryEvents, targetLists),
+      event.content,
+      generation,
+    );
     const scope = await scopePromise;
     if (this.isStale(generation)) return undefined;
     const targetAgents = await this.agentsForTargets(

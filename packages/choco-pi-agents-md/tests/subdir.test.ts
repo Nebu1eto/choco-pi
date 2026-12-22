@@ -445,6 +445,78 @@ test("trustedRoots allows a sibling repository with trusted-root provenance", as
   }
 });
 
+test("listing AGENTS.md does not mark its rules as delivered", async () => {
+  const fixture = await createContainmentFixture();
+  try {
+    const nested = path.join(fixture.root, "src");
+    const listing = (toolName: string, target: string, text: string) => ({
+      ...readEvent(target),
+      toolName,
+      content: [{ type: "text", text }],
+    });
+
+    const listed = await createRegisteredStubPi();
+    const listedCtx = await startSession(listed, fixture.root);
+    const listedResult = await listed.handlers.get("tool_result")?.(
+      listing("ls", nested, "AGENTS.md\na.ts"),
+      listedCtx,
+    );
+    assert.match(appendixText(listedResult) ?? "", /PROJECT-NESTED-GUIDANCE/);
+
+    const found = await createRegisteredStubPi();
+    const foundCtx = await startSession(found, fixture.root);
+    await found.handlers.get("tool_result")?.(
+      listing("find", fixture.root, "src/AGENTS.md"),
+      foundCtx,
+    );
+    assert.match(
+      appendixText(await runRead(found, fixture.projectTarget, foundCtx)) ?? "",
+      /PROJECT-NESTED-GUIDANCE/,
+    );
+  } finally {
+    await removeFixture(fixture.workspace);
+  }
+});
+
+test("reading AGENTS.md counts as delivery only when its text reached the model", async () => {
+  const fixture = await createContainmentFixture();
+  try {
+    const agentsPath = path.join(fixture.root, "src", "AGENTS.md");
+    const guidance = "FIRST-RULE\nSECOND-RULE\n";
+    await fs.promises.writeFile(agentsPath, guidance);
+    const outcomes: [string, TestEvent, boolean][] = [
+      [
+        "full read",
+        { ...readEvent(agentsPath), content: [{ type: "text", text: guidance }] },
+        false,
+      ],
+      [
+        "partial read",
+        { ...readEvent(agentsPath), content: [{ type: "text", text: "FIRST-RULE" }] },
+        true,
+      ],
+      ["script that kept the text", realHostCodeModeEvent(agentsPath, fixture.root), true],
+      [
+        "script that printed the text",
+        {
+          ...realHostCodeModeEvent(agentsPath, fixture.root),
+          content: [{ type: "text", text: `Script completed\n${guidance}` }],
+        },
+        false,
+      ],
+    ];
+    for (const [label, event, injectedLater] of outcomes) {
+      const harness = await createRegisteredStubPi();
+      const ctx = await startSession(harness, fixture.root);
+      assert.equal(await harness.handlers.get("tool_result")?.(event, ctx), undefined, label);
+      const appendix = appendixText(await runRead(harness, fixture.projectTarget, ctx));
+      assert.equal(appendix?.includes("SECOND-RULE") ?? false, injectedLater, label);
+    }
+  } finally {
+    await removeFixture(fixture.workspace);
+  }
+});
+
 test("agentsMd settings keep absolute and home-relative trusted roots only", async () => {
   const agentDir = await fs.promises.mkdtemp(
     path.join(os.tmpdir(), "choco-pi-agents-md-settings-"),

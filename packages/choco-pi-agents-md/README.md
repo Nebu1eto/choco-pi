@@ -67,6 +67,10 @@ and the characters appended to tool results. At session end
 - Each `AGENTS.md` is injected at most once per session (tracked in memory,
   keyed by resolved absolute path). Touching the same subdirectory again
   in the same session does not re-inject its `AGENTS.md`.
+- Reading an `AGENTS.md` yourself (`read` or a shell command) counts as
+  delivery only when its text, up to the per-file cap, appears in the tool
+  result. Naming the file in a listing, reading part of it, or reading it in a
+  script that does not print it leaves it eligible for injection.
 - Missing `AGENTS.md` files at any level are skipped silently.
 - Individual files are capped at `MAX_FILE_CHARS` (12,000 characters); the
   total appendix per tool result is capped at `MAX_TOTAL_APPENDIX_CHARS`
