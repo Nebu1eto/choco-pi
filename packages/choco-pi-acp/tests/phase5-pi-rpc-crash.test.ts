@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +16,12 @@ function executable(root: string, source: string): string {
   const path = join(root, "fake-pi");
   writeFileSync(path, `#!/usr/bin/env node\n${source}`, { mode: 0o755 });
   chmodSync(path, 0o755);
+  return path;
+}
+
+async function writeExecutable(root: string, name: string, source: string): Promise<string> {
+  const path = join(root, name);
+  await writeFile(path, source, { mode: 0o755 });
   return path;
 }
 
@@ -111,12 +118,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 });
 
 test("a Pi that closes its stdin fails only its own session", async () => {
-  const root = mkdtempSync(join(tmpdir(), "choco-pi-stdin-"));
-  const brokenPi = join(root, "broken-pi");
-  writeFileSync(brokenPi, "#!/bin/sh\nexec 0<&-\nexec sleep 30\n", { mode: 0o755 });
-  const healthyPi = executable(
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-stdin-"));
+  const brokenPi = await writeExecutable(
     root,
-    `
+    "broken-pi",
+    "#!/bin/sh\nexec 0<&-\nexec sleep 30\n",
+  );
+  const healthyPi = await writeExecutable(
+    root,
+    "healthy-pi",
+    `#!/usr/bin/env node
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line);
   process.stdout.write(JSON.stringify({ type: "response", id: request.id, command: request.type, success: true, data: {} }) + "\\n");
@@ -146,23 +157,28 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     await bounded(healthy.getState(), "healthy Pi still answers");
   } finally {
     await Promise.all([broken?.shutdown(50), healthy?.shutdown(50)]);
-    rmSync(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });
 
 test("the prompt after a Pi crash revives the stored session in a fresh child", async () => {
-  const root = mkdtempSync(join(tmpdir(), "choco-pi-revive-"));
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-revive-"));
   const recordsPath = join(root, "records.jsonl");
   const sessionFile = join(root, "session.jsonl");
-  const piCommand = executable(
+  const piCommand = await writeExecutable(
     root,
-    `
-const fs = require("node:fs");
+    "fake-pi",
+    `#!/usr/bin/env node
+const { appendFile } = require("node:fs/promises");
 const readline = require("node:readline");
-if (!process.argv.includes("--version")) fs.appendFileSync(${JSON.stringify(recordsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const recorded = process.argv.includes("--version")
+  ? Promise.resolve()
+  : appendFile(${JSON.stringify(recordsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const request = JSON.parse(line);
+  void recorded.then(() => answer(JSON.parse(line)));
+});
+function answer(request) {
   let data = {};
   if (request.type === "get_state") data = { sessionId: "revived-session", sessionFile: ${JSON.stringify(sessionFile)} };
   if (request.type === "get_available_models") data = { models: [{ provider: "test", id: "model", name: "Model" }] };
@@ -172,7 +188,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (request.type !== "prompt") return;
   if (request.message === "crash") process.exit(9);
   send({ type: "agent_settled" });
-});
+}
 `,
   );
   const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), { piCommand });
@@ -186,12 +202,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await bounded(agent.newSession({ cwd: root, mcpServers: [] }), "new session");
     await prompt("crash");
     assert.deepEqual(await prompt("again"), { stopReason: "end_turn" });
-    const spawns = readFileSync(recordsPath, "utf8").trim().split("\n");
+    const spawns = (await readFile(recordsPath, "utf8")).trim().split("\n");
     assert.equal(spawns.length, 2);
     assert.ok(spawns[1]?.endsWith(`"--session",${JSON.stringify(sessionFile)}]`));
   } finally {
     await bounded(agent.shutdown(100), "shutdown revived session");
-    rmSync(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -112,6 +112,10 @@ export function detachFromSource(text: string): string {
   return Buffer.from(text, "utf8").toString("utf8");
 }
 
+export function storedByteLength(text: string): number {
+  return /[\u0100-\uffff]/.test(text) ? text.length * 2 : text.length;
+}
+
 export function releaseConsumedOutput(session: ExecOutputSessionState): void {
   const consumed = Math.max(0, session.emittedOffset - session.bufferStartOffset);
   session.buffer = detachFromSource(session.buffer.slice(consumed));

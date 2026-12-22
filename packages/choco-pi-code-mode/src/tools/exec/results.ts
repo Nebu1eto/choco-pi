@@ -10,6 +10,10 @@ import {
 } from "./output.ts";
 
 export const EARLIER_OUTPUT_OMITTED_NOTICE = "[Earlier completed output omitted]\n";
+const UNREAD_OUTPUT_DROPPED_NOTICE =
+  "[The unread output of this finished command was dropped to limit memory use]\n";
+const RETURNED_OUTPUT_DROPPED_NOTICE =
+  "[The output of this finished command was already returned and is no longer kept]\n";
 
 export interface ExecResultSessionState extends ExecOutputSessionState {
   id: number;
@@ -26,6 +30,35 @@ export interface CompletedResult {
   result: UnifiedExecResult;
   notice: string;
   delivered: boolean;
+}
+
+export interface RetiredResult {
+  exitCode: number | undefined;
+  notice: string;
+  originalTokenCount: number | undefined;
+}
+
+export function retireResult({ result, notice, delivered }: CompletedResult): RetiredResult {
+  const hadOutput = result.output !== "" || notice !== "";
+  const dropped = delivered ? RETURNED_OUTPUT_DROPPED_NOTICE : UNREAD_OUTPUT_DROPPED_NOTICE;
+  return {
+    exitCode: result.exit_code,
+    notice: hadOutput ? dropped : "",
+    originalTokenCount: result.original_token_count,
+  };
+}
+
+export function makeRetiredResult(retired: RetiredResult): UnifiedExecResult {
+  const result: UnifiedExecResult = {
+    chunk_id: generateChunkId(),
+    wall_time_seconds: 0,
+    output: retired.notice,
+    exit_code: retired.exitCode,
+  };
+  if (retired.originalTokenCount !== undefined) {
+    result.original_token_count = retired.originalTokenCount;
+  }
+  return result;
 }
 
 function unreportedDropNotice(session: ExecResultSessionState): string {

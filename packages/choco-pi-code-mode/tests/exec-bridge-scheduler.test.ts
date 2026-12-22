@@ -26,12 +26,12 @@ const respond = (request, result) =>
   process.stdout.write(JSON.stringify({ request_id: request.request_id, ok: true, result, error: null }) + "\\n");
 
 function start(command) {
-  const [kind, size, tag] = command.split(" ");
-  const entry = { chunks: [], closed: false, kind, held: undefined };
+  const [kind, size, tag, unit = "x", exitCode = "0"] = command.split(" ");
+  const entry = { chunks: [], closed: false, kind, held: undefined, exitCode: Number(exitCode) };
   if (kind === "say") Object.assign(entry, { chunks: [chunk(1, "hi")], closed: true });
   if (kind === "late") {
     setTimeout(() => {
-      Object.assign(entry, { chunks: [chunk(1, "x".repeat(Number(size) - tag.length) + tag)], closed: true });
+      Object.assign(entry, { chunks: [chunk(1, unit.repeat(Number(size) - tag.length) + tag)], closed: true });
     }, 700);
   }
   return entry;
@@ -39,7 +39,7 @@ function start(command) {
 
 function answer(request, entry, upTo, closed) {
   const chunks = entry.chunks.filter(({ seq }) => seq > request.after_seq && seq <= upTo);
-  respond(request, { chunks, nextSeq: upTo + 1, exited: closed, exitCode: closed ? 0 : null, closed, failure: null });
+  respond(request, { chunks, nextSeq: upTo + 1, exited: closed, exitCode: closed ? entry.exitCode : null, closed, failure: null });
 }
 
 async function read(request) {
@@ -110,7 +110,11 @@ function start(manager: ExecSessionManager, cmd: string, yieldTimeMs = 250) {
   );
 }
 
-async function leaveUnreadOutput(manager: ExecSessionManager, count: number): Promise<number[]> {
+async function finishUnattended(
+  manager: ExecSessionManager,
+  count: number,
+  command: (index: number) => string,
+): Promise<number[]> {
   let exits = 0;
   const allExited = new Promise<void>((resolve) => {
     manager.onSessionExit(() => {
@@ -119,13 +123,28 @@ async function leaveUnreadOutput(manager: ExecSessionManager, count: number): Pr
     });
   });
   const started = await Promise.all(
-    Array.from({ length: count }, (_, index) => start(manager, `late ${MIB} tail-${index}`)),
+    Array.from({ length: count }, (_, index) => start(manager, command(index))),
   );
   await allExited;
   return started.map(({ session_id }) => {
     assert.ok(session_id !== undefined, "the command yielded before it printed");
     return session_id;
   });
+}
+
+function leaveUnreadOutput(manager: ExecSessionManager, count: number): Promise<number[]> {
+  return finishUnattended(manager, count, (index) => `late ${MIB} tail-${index}`);
+}
+
+function createMemoryProbe(): () => number {
+  v8.setFlagsFromString("--expose-gc");
+  const collector = new vm.Script("gc()");
+  const gcContext = vm.createContext();
+  return () => {
+    collector.runInContext(gcContext);
+    const { heapUsed, external } = process.memoryUsage();
+    return heapUsed + external;
+  };
 }
 
 test("overlapping foreground and background reads emit each line once", async () => {
@@ -187,14 +206,7 @@ test("unread output of exited sessions stays complete within the memory budget",
 });
 
 test("unread output beyond the budget is compacted oldest first with a notice", async () => {
-  v8.setFlagsFromString("--expose-gc");
-  const collector = new vm.Script("gc()");
-  const gcContext = vm.createContext();
-  const memoryHeld = () => {
-    collector.runInContext(gcContext);
-    const { heapUsed, external } = process.memoryUsage();
-    return heapUsed + external;
-  };
+  const memoryHeld = createMemoryProbe();
   await withFakeManager(async (manager) => {
     const before = memoryHeld();
     const ids = await leaveUnreadOutput(manager, 40);
@@ -216,5 +228,82 @@ test("unread output beyond the budget is compacted oldest first with a notice", 
         compactedIds.includes(session_id),
       );
     }
+  });
+});
+
+test("a finished command whose output was dropped still reports its exit code", async () => {
+  await withFakeManager(async (manager) => {
+    const ids = await finishUnattended(manager, 50, (index) => `late ${MIB} tail-${index} x 7`);
+    const dropped: number[] = [];
+    for (const [index, session_id] of ids.entries()) {
+      const result = await manager.write({ session_id, max_output_tokens: 1_000 });
+      assert.equal(result.exit_code, 7);
+      assert.equal(result.session_id, undefined);
+      assert.equal(result.original_token_count, MIB / 4);
+      if (result.output.endsWith(`tail-${index}`)) continue;
+      assert.match(result.output, /unread output .* was dropped/);
+      dropped.push(session_id);
+    }
+    assert.equal(dropped.length, 2);
+    await assert.rejects(manager.write({ session_id: dropped[0]!, chars: "x" }), {
+      message: `Process id ${dropped[0]} already exited with code 7; cannot write stdin`,
+    });
+    await assert.rejects(manager.write({ session_id: 51 }), { message: "Unknown process id 51" });
+  });
+});
+
+test("unread non-Latin-1 output is charged for the two bytes each character takes", async () => {
+  const memoryHeld = createMemoryProbe();
+  await withFakeManager(async (manager) => {
+    const before = memoryHeld();
+    const ids = await finishUnattended(manager, 40, (index) => `late ${MIB / 2} tail-${index} 한`);
+    await delay(50);
+    const retained = (memoryHeld() - before) / MIB;
+    assert.ok(retained < 24, `${retained.toFixed(1)} MiB stayed reachable`);
+    assert.equal(ids.filter((id) => manager.hasSession(id)).length, 16);
+  });
+});
+
+test("a finished command without unread output is retired and keeps its exit status", async () => {
+  await withFakeManager(async (manager) => {
+    const ids = await finishUnattended(manager, 40, () => "late 0  x 5");
+    assert.deepEqual(
+      ids.filter((id) => manager.hasSession(id)),
+      [],
+    );
+    for (const session_id of ids) {
+      const result = await manager.write({ session_id });
+      assert.equal(result.exit_code, 5);
+      assert.equal(result.output, "");
+    }
+  });
+});
+
+test("results that left the bounded history are never reported as unknown ids", async () => {
+  await withFakeManager(async (manager) => {
+    const runs = await Promise.all(
+      Array.from({ length: 1_100 }, () => start(manager, "say", 10_000)),
+    );
+    assert.ok(runs.every(({ exit_code }) => exit_code === 0));
+    const alreadyRead = await manager.write({ session_id: 1_000 });
+    assert.equal(alreadyRead.exit_code, 0);
+    assert.match(alreadyRead.output, /already returned/);
+    await assert.rejects(manager.write({ session_id: 1 }), {
+      message: "Process id 1 is no longer tracked; its exit code and output were discarded",
+    });
+    await assert.rejects(manager.write({ session_id: 1_101 }), {
+      message: "Unknown process id 1101",
+    });
+  });
+});
+
+test("a second concurrent reader does not erase the replayable result", async () => {
+  await withFakeManager(async (manager) => {
+    const { session_id } = await start(manager, "late 10 tail");
+    assert.ok(session_id !== undefined);
+    const poll = () => manager.write({ session_id, yield_time_ms: 5_000 });
+    const results = await Promise.all([poll(), poll()]);
+    assert.deepEqual(results.map(({ output }) => output).sort(), ["", "xxxxxxtail"]);
+    assert.equal((await poll()).output, "xxxxxxtail");
   });
 });
