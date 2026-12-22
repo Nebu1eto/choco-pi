@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -208,7 +208,17 @@ test("closes unbounded sed/tail, declaration grep, @ paths, and stale edit unloc
   const grep = (input: GateInput) => gate.check({ toolName: "grep", input, cwd });
   const shell = (command: string) => gate.check({ toolName: "bash", input: { command }, cwd });
   const slice = { path: "src/big.ts", offset: 1, limit: 40 };
-  assert.equal((await read({ path: "@src/big.ts" })).action, "block");
+  await mkdir(path.join(cwd, "@types"));
+  await writeFile(
+    path.join(cwd, "@types/global.d.ts"),
+    await readFile(path.join(cwd, "src/big.ts")),
+  );
+  assert.equal((await read({ path: "@types/global.d.ts" })).action, "block");
+  assert.equal(
+    (await grep({ pattern: "handleToolCall", path: "@types/global.d.ts" })).action,
+    "block",
+  );
+  assert.equal((await read({ path: "@src/big.ts" })).action, "allow");
   assert.equal(
     (await grep({ path: "src/big.ts", pattern: "export function handleToolCall" })).action,
     "block",
@@ -319,4 +329,38 @@ test("Code Mode preflight blocks nested tools.read through the broker", async (t
   assert.equal(await preflight({ toolName: "read", input: { path: "README.md" }, cwd }), undefined);
   dispose();
   assert.equal(registered.length, 0);
+});
+
+test("gates native read when literal @ path resolves through Unicode-space fallback", async (t) => {
+  const cwd = await workspace(t);
+  const big = Array.from({ length: 200 }, (_, index) => `export const n${index} = ${index};`).join(
+    "\n",
+  );
+  await mkdir(path.join(cwd, "@src"));
+  await writeFile(path.join(cwd, "@src/large file.ts"), big);
+  const { gate } = createGate();
+  const blocked = await gate.check({
+    toolName: "read",
+    input: { path: "@src/large\u00a0file.ts" },
+    cwd,
+  });
+  assert.equal(blocked.action, "block");
+  const outline = semanticTool("ast_grep_outline", {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          outline: [{ path: "@src/large file.ts", items: [{ name: "n0" }] }],
+        }),
+      },
+    ],
+  });
+  gate.instrument(outline);
+  await outline.execute("1", { paths: ["@src/large file.ts"] }, undefined, undefined, { cwd });
+  const allowedSlice = await gate.check({
+    toolName: "read",
+    input: { path: "@src/large\u00a0file.ts", offset: 1, limit: 40 },
+    cwd,
+  });
+  assert.equal(allowedSlice.action, "allow");
 });

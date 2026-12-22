@@ -33,8 +33,8 @@ import { pathExists } from "./path-exists.ts";
 import {
   type HostPathVariantResolution,
   isExternalOrVendorFile,
-  resolveHostPathVariantsAsync,
   resolveHostToolPath,
+  resolveHostToolPathVariantsAsync,
 } from "./path-utils.ts";
 import { EXPANSION_BUDGET_MS, EXPANSION_LIMIT_LINES, tryExpandRead } from "./read-expansion.ts";
 import {
@@ -127,12 +127,21 @@ function requestedEditCount(toolName: string, event: LspBoundaryValue): number {
 }
 
 async function resolveToolCallFilePath(
+  toolName: string,
   rawFilePath: string | undefined,
   cwd: string | undefined,
   projectRoot: string,
 ): Promise<HostPathVariantResolution | undefined> {
   if (!rawFilePath) return undefined;
-  return resolveHostPathVariantsAsync(resolveHostToolPath(rawFilePath, cwd ?? projectRoot));
+  const baseDir = cwd ?? projectRoot;
+  if (toolName === "write") {
+    return {
+      path: resolveHostToolPath(rawFilePath, baseDir),
+      unresolved: false,
+      triedVariants: [],
+    };
+  }
+  return resolveHostToolPathVariantsAsync(rawFilePath, baseDir);
 }
 
 interface ReadToolInput {
@@ -442,6 +451,7 @@ async function resolveTargetPath(
 ): Promise<HostPathVariantResolution | undefined> {
   const rawFilePath = getToolCallRawFilePath(toolName, deps.event);
   const resolution = await resolveToolCallFilePath(
+    toolName,
     rawFilePath,
     deps.ctx.cwd,
     deps.runtime.projectRoot,

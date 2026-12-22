@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-schema";
 import { detectFileKind, isCodeKindFile } from "./file-kinds.ts";
 import { subscribeCodeModeBroker, type PreflightEventBus } from "./code-mode-broker.ts";
+import { resolveHostToolPathVariantsAsync } from "./path-utils.ts";
 import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export {
@@ -182,6 +183,7 @@ interface ReadRequest {
   readonly root: string;
   readonly cwd: string;
   readonly sliceLines: number | undefined;
+  readonly resolveFallbackVariants?: boolean;
 }
 
 interface SearchRequest {
@@ -291,10 +293,6 @@ function codeSearchToken(pattern: string, fixed: boolean): string | undefined {
       : undefined;
   if (!isCodePattern(pattern) || (fixed && !/^[\w$]+$/.test(pattern))) return undefined;
   return pattern;
-}
-
-function stripAtPrefix(filePath: string): string {
-  return filePath.startsWith("@") ? filePath.slice(1) : filePath;
 }
 
 function countNewlines(buffer: Buffer, bytesRead: number): number {
@@ -740,7 +738,7 @@ function readToolRequest(input: ToolInput, cwd: string): ReadRequest | undefined
   if (!filePath) return undefined;
   const sliceLines =
     input.offset !== undefined && input.limit !== undefined ? input.limit : undefined;
-  return { filePath: stripAtPrefix(filePath), root: cwd, cwd, sliceLines };
+  return { filePath, root: cwd, cwd, sliceLines, resolveFallbackVariants: true };
 }
 
 function grepToolRequest(input: ToolInput, cwd: string): SearchRequest | undefined {
@@ -751,7 +749,7 @@ function grepToolRequest(input: ToolInput, cwd: string): SearchRequest | undefin
     pattern,
     root: cwd,
     cwd,
-    targets: [target ? stripAtPrefix(target) : "."],
+    targets: [target ?? "."],
     globs: present(input.glob) ? [input.glob ?? ""] : [],
     types: [],
     fixed: input.literal === true,
@@ -1004,6 +1002,7 @@ export class CodeExplorationGate {
         const reason = await this.#fileReadBlock({
           ...request,
           filePath: path.resolve(request.cwd, match),
+          resolveFallbackVariants: false,
         });
         if (reason) return reason;
       }
@@ -1018,7 +1017,9 @@ export class CodeExplorationGate {
   }
 
   async #fileReadBlock(request: ReadRequest): Promise<string | undefined> {
-    const filePath = path.resolve(request.cwd, request.filePath);
+    const filePath = request.resolveFallbackVariants
+      ? (await resolveHostToolPathVariantsAsync(request.filePath, request.cwd)).path
+      : path.resolve(request.cwd, request.filePath);
     if (!isCodeKindFile(filePath)) return undefined;
     const relative = workspaceRelative(filePath, request.root);
     if (relative === undefined || this.#fallbackFiles.has(filePath)) return undefined;

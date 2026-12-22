@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { win32 } from "node:path";
@@ -253,19 +253,8 @@ function hostNormalizeWindowsShellPath(filePath: string): string {
   return `${match[1].toUpperCase()}:\\${suffix ?? ""}`;
 }
 
-interface HostNormalizeOptions {
-  normalizeUnicodeSpaces?: boolean;
-  stripAtPrefix?: boolean;
-}
-
-export function normalizeHostToolPath(input: string, options: HostNormalizeOptions = {}): string {
+export function normalizeHostToolPath(input: string): string {
   let normalized = input;
-  if (options.normalizeUnicodeSpaces) {
-    normalized = normalized.replace(HOST_UNICODE_SPACES, " ");
-  }
-  if (options.stripAtPrefix && normalized.startsWith("@")) {
-    normalized = normalized.slice(1);
-  }
   if (process.platform === "win32") {
     normalized = hostNormalizeWindowsShellPath(normalized);
   }
@@ -287,65 +276,87 @@ export function normalizeHostToolPath(input: string, options: HostNormalizeOptio
 }
 
 export function resolveHostToolPath(input: string, baseDir: string): string {
-  const normalized = normalizeHostToolPath(input, {
-    normalizeUnicodeSpaces: true,
-    stripAtPrefix: true,
-  });
+  const normalized = normalizeHostToolPath(input);
   const normalizedBaseDir = normalizeHostToolPath(baseDir);
   return path.isAbsolute(normalized)
     ? path.resolve(normalized)
     : path.resolve(normalizedBaseDir, normalized);
 }
 
+type HostPathSpellingVariant = "narrow-nbsp" | "nfd" | "curly-quote" | "nfd-curly-quote";
+
+type HostPathVariant =
+  | HostPathSpellingVariant
+  | "plain-space"
+  | `plain-space-${HostPathSpellingVariant}`;
+
 export interface HostPathVariantResolution {
   path: string;
-  variant?: "narrow-nbsp" | "nfd" | "curly-quote" | "nfd-curly-quote";
+  variant?: HostPathVariant;
   unresolved: boolean;
   triedVariants: string[];
 }
 
-type HostPathVariant = NonNullable<HostPathVariantResolution["variant"]>;
-
-interface HostPathVariantCandidate {
-  variant: HostPathVariant;
-  candidate: string;
+interface HostPathSpelling {
+  variant?: HostPathVariant;
+  spelling: string;
 }
 
-function hostPathVariantCandidates(resolvedPath: string): HostPathVariantCandidate[] {
-  const nfd = resolvedPath.normalize("NFD");
-  const candidates: HostPathVariantCandidate[] = [
+function hostSpellingVariants(spelling: string, prefix: "" | "plain-space"): HostPathSpelling[] {
+  const nfd = spelling.normalize("NFD");
+  const named = (variant: HostPathSpellingVariant): HostPathVariant =>
+    prefix === "" ? variant : `plain-space-${variant}`;
+  return [
+    { variant: prefix === "" ? undefined : prefix, spelling },
     {
-      variant: "narrow-nbsp",
-      candidate: resolvedPath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+      variant: named("narrow-nbsp"),
+      spelling: spelling.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
     },
-    { variant: "nfd", candidate: nfd },
-    {
-      variant: "curly-quote",
-      candidate: resolvedPath.replaceAll("'", RIGHT_SINGLE_QUOTE),
-    },
-    {
-      variant: "nfd-curly-quote",
-      candidate: nfd.replaceAll("'", RIGHT_SINGLE_QUOTE),
-    },
+    { variant: named("nfd"), spelling: nfd },
+    { variant: named("curly-quote"), spelling: spelling.replaceAll("'", RIGHT_SINGLE_QUOTE) },
+    { variant: named("nfd-curly-quote"), spelling: nfd.replaceAll("'", RIGHT_SINGLE_QUOTE) },
   ];
-  return candidates.filter(({ candidate }) => candidate !== resolvedPath);
 }
 
-export async function resolveHostPathVariantsAsync(
-  resolvedPath: string,
-  fileExists: (candidate: string) => Promise<boolean> = pathExists,
-): Promise<HostPathVariantResolution> {
-  if (await fileExists(resolvedPath)) {
-    return { path: resolvedPath, unresolved: false, triedVariants: [] };
+function hostPathSpellings(input: string): HostPathSpelling[] {
+  let varied = input;
+  if (input.startsWith("file://")) {
+    varied = normalizeHostToolPath(input);
+    if (varied === input) return [{ spelling: input }];
   }
+  return [
+    ...hostSpellingVariants(varied, ""),
+    ...hostSpellingVariants(varied.replace(HOST_UNICODE_SPACES, " "), "plain-space"),
+  ];
+}
 
+async function hostEntryExists(candidate: string): Promise<boolean> {
+  try {
+    await lstat(candidate);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ENOENT");
+  }
+}
+
+export async function resolveHostToolPathVariantsAsync(
+  input: string,
+  baseDir: string,
+  entryExists: (candidate: string) => Promise<boolean> = hostEntryExists,
+): Promise<HostPathVariantResolution> {
+  const written = resolveHostToolPath(input, baseDir);
   const triedVariants: string[] = [];
-  for (const { variant, candidate } of hostPathVariantCandidates(resolvedPath)) {
-    triedVariants.push(variant);
-    if (await fileExists(candidate)) {
-      return { path: candidate, variant, unresolved: false, triedVariants };
+  const seen = new Set<string>();
+  for (const { variant, spelling } of hostPathSpellings(input)) {
+    const candidate = variant === undefined ? written : resolveHostToolPath(spelling, baseDir);
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (variant !== undefined) triedVariants.push(variant);
+    if (await entryExists(candidate)) {
+      return variant === undefined
+        ? { path: candidate, unresolved: false, triedVariants }
+        : { path: candidate, variant, unresolved: false, triedVariants };
     }
   }
-
-  return { path: resolvedPath, unresolved: true, triedVariants };
+  return { path: written, unresolved: true, triedVariants };
 }

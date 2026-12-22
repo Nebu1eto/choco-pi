@@ -166,6 +166,7 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
         rows: [
           "hide-thinking",
           "mermaid-rendering",
+          "show-link-urls",
           "show-images",
           "image-width-cells",
           "auto-resize-images",

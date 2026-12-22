@@ -6,6 +6,7 @@ import type {
   CandidateRecord,
   EstimateSource,
   FrozenSnapshot,
+  PreparationBudget,
   PreparationRequest,
   PreparationRequestResult,
   PreparedCheckpoint,
@@ -343,21 +344,22 @@ async function runAttempt(context: AttemptContext, attempt: number): Promise<Att
   if (refuseWhileCooling(state, current)) return "stop";
   current.attempts = attempt;
   const limits = effectiveLimits(state);
+  const budget: PreparationBudget = {
+    maxInputTokens: limits.maxInputTokens,
+    maxOutputTokens: state.settings.maxOutputTokens,
+    maxResultBytes: state.settings.maxResultBytes,
+    maxAttempts: state.settings.maxAttempts,
+    deadlineMs,
+  };
   const result = await context.backend.prepare(snapshot, {
     signal: current.abort.signal,
     candidateId: current.id,
     customInstructions: current.customInstructions,
-    budget: {
-      maxInputTokens: limits.maxInputTokens,
-      maxOutputTokens: state.settings.maxOutputTokens,
-      maxResultBytes: state.settings.maxResultBytes,
-      maxAttempts: state.settings.maxAttempts,
-      deadlineMs,
-    },
+    budget,
   });
   if (!validate(state, current)) return "stop";
   if ("ok" in result) return retryAfterFailure(context, result, attempt);
-  await recordPreparedCheckpoint(context, result);
+  await recordPreparedCheckpoint(context, result, budget);
   return "stop";
 }
 
@@ -398,6 +400,7 @@ async function retryAfterFailure(
 function recordForCheckpoint(
   context: AttemptContext,
   checkpoint: PreparedCheckpoint,
+  budget: PreparationBudget,
 ):
   | { readonly record: CandidateRecord }
   | { readonly reason: ReasonCode; readonly detail?: string } {
@@ -411,17 +414,24 @@ function recordForCheckpoint(
   if (!record) return { reason: "malformed" };
   if (Buffer.byteLength(JSON.stringify(record), "utf8") > state.settings.maxResultBytes)
     return { reason: "oversized", detail: "result-bytes" };
-  if (checkpoint.usage.output > effectiveLimits(state).maxOutputTokens)
+  if (checkpoint.usage.output > outputAllowance(context, budget))
     return { reason: "oversized", detail: "output-over-budget" };
   return { record };
+}
+
+function outputAllowance(context: AttemptContext, budget: PreparationBudget): number {
+  const effective = effectiveLimits(context.state).maxOutputTokens;
+  const backend = context.backend.outputAllowance?.(context.snapshot, budget);
+  return backend === undefined ? effective : Math.max(effective, backend);
 }
 
 async function recordPreparedCheckpoint(
   context: AttemptContext,
   checkpoint: PreparedCheckpoint,
+  budget: PreparationBudget,
 ): Promise<void> {
   const { state, current } = context;
-  const checked = recordForCheckpoint(context, checkpoint);
+  const checked = recordForCheckpoint(context, checkpoint, budget);
   if ("reason" in checked) {
     failAndCool(state, current, checked.reason, checked.detail);
     return;

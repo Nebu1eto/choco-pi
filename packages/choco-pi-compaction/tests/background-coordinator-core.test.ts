@@ -544,6 +544,27 @@ for (const failure of ["oversized", "malformed", "unsupported", "no-legal-cut", 
   });
 }
 
+test("a checkpoint over the effective output limit is accepted only within the backend's output allowance", async () => {
+  const over = { ...buildCheckpoint("candidate-1"), usage: { input: 100, output: 50_000 } };
+  const rejected = fixture();
+  rejected.backend.result = over;
+  await rejected.coordinator.requestPreparation();
+  await rejected.coordinator.waitForPreparation();
+  assert.equal(rejected.coordinator.status().state, "failed");
+  assert.equal(rejected.coordinator.status().reason, "oversized");
+  assert.equal(rejected.sink.records.length, 0);
+  rejected.coordinator.dispose();
+
+  const allowed = fixture();
+  allowed.backend.result = over;
+  allowed.backend.outputAllowance = () => 64_000;
+  await allowed.coordinator.requestPreparation();
+  await allowed.coordinator.waitForPreparation();
+  assert.equal(allowed.coordinator.status().state, "ready");
+  assert.equal(allowed.sink.records.length, 1);
+  allowed.coordinator.dispose();
+});
+
 test("a legality refusal is diagnosable and does not cool the scope", async () => {
   const f = fixture();
   f.backend.legalityVerdict = { legal: false, reason: "no-legal-cut", detail: "no-retained-entry" };

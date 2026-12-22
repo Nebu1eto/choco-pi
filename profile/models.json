@@ -239,45 +239,7 @@
             "cacheWrite": 0
           }
         }
-      },
-      "models": [
-        {
-          "id": "gemini-helium",
-          "name": "Gemini Helium",
-          "api": "google-generative-ai",
-          "reasoning": true,
-          "input": ["text", "image"],
-          "cost": {
-            "input": 1.5,
-            "output": 7.5,
-            "cacheRead": 0.075,
-            "cacheWrite": 0
-          },
-          "contextWindow": 1048576,
-          "maxTokens": 65536,
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": "minimal",
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh",
-            "max": null
-          },
-          "inputLimits": {
-            "maxRequestBytes": 20971520,
-            "images": {
-              "maxPerRequest": 3600,
-              "resize": {
-                "maxWidth": 2000,
-                "maxHeight": 2000,
-                "maxBytes": 4718592,
-                "jpegQuality": 80
-              }
-            }
-          }
-        }
-      ]
+      }
     },
     "google-ai-ultra": {
       "modelOverrides": {

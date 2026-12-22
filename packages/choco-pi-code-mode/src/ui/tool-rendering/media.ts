@@ -53,9 +53,7 @@ function configuredImageWidthCells(cwd: string | undefined): number {
 
 function absoluteImagePath(path: string | undefined, cwd: string | undefined): string | undefined {
   if (!path) return undefined;
-  const rawPath = path.startsWith("@") ? path.slice(1) : path;
-  if (!rawPath) return undefined;
-  return isAbsolute(rawPath) ? rawPath : resolve(cwd ?? process.cwd(), rawPath);
+  return isAbsolute(path) ? path : resolve(cwd ?? process.cwd(), path);
 }
 
 function nativeImageOptions(maxWidthCells: number, filename: string | undefined): ImageOptions {

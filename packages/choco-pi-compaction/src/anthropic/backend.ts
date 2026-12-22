@@ -32,6 +32,7 @@ import type { LaneFailure, LaneStream } from "./lane-client.ts";
 import {
   buildLanePayload,
   instructionLength,
+  laneOutputTokens,
   MAX_COMPACTION_INSTRUCTIONS,
 } from "./lane-payload.ts";
 import { lazyModule } from "../lazy-module.ts";
@@ -246,6 +247,20 @@ class AnthropicNativeBackend implements Backend<AnthropicDetails> {
       : { legal: false, reason: resolution.reason, detail: resolution.code };
   }
 
+  outputAllowance(snapshot: FrozenSnapshot, budget: PreparationBudget): number {
+    const capture = this.captureFor(snapshot);
+    const model =
+      capture === undefined ? undefined : capturedModel(this.deps, snapshot.providerScope, capture);
+    if (capture === undefined || model === undefined) return budget.maxOutputTokens;
+    const cut = resolveEntryCut(capture, snapshot.cutEntryId);
+    return laneOutputTokens(
+      capture.body,
+      budget.maxOutputTokens,
+      model,
+      cut.ok ? cut.prefixLength : undefined,
+    );
+  }
+
   async prepare(
     snapshot: FrozenSnapshot,
     options: {
@@ -398,12 +413,6 @@ function capturedModel(
   return found;
 }
 
-function laneOutputLimit(model: Model<"anthropic-messages">, budget: PreparationBudget): number {
-  return model.maxTokens > 0
-    ? Math.min(budget.maxOutputTokens, model.maxTokens)
-    : budget.maxOutputTokens;
-}
-
 async function resolveLaneTarget(
   deps: AnthropicBackendDeps,
   found: Model<"anthropic-messages">,
@@ -474,7 +483,12 @@ export async function runNativeCompaction(
   if (found === undefined) return failed(prepareFailure("unsupported", false));
   const lane = buildLanePayload(capture.body, cut.prefixLength, {
     betas: capture.betas,
-    maxOutputTokens: laneOutputLimit(found, budget),
+    maxOutputTokens: laneOutputTokens(
+      capture.body,
+      budget.maxOutputTokens,
+      found,
+      cut.prefixLength,
+    ),
     instructions: request.instructions,
   });
   if (estimateTokens(JSON.stringify(lane.payload)) > budget.maxInputTokens) {

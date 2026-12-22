@@ -132,6 +132,7 @@ export const IMPORTABLE_SETTINGS = {
   markdown: obj({
     codeBlockIndent: opt(str()),
     mermaid: opt(oneOf(["off", "final", "streaming"])),
+    showLinkUrls: opt(bool()),
   }),
   warnings: obj({ anthropicExtraUsage: opt(bool()) }),
   codemode: obj({ mode: opt(oneOf(["on", "only"])), inlineBudget: opt(num({ minimum: 0 })) }),

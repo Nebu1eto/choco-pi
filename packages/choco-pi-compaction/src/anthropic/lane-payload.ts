@@ -1,6 +1,7 @@
-import { compile, obj, oneOf } from "@earendil-works/pi-schema";
+import { compile, obj, oneOf, str } from "@earendil-works/pi-schema";
 
 import { type JsonValue, isJsonRecord, isJsonValue } from "../background/contract.ts";
+import { type ModelBudget, summaryOutputTokens } from "../budget.ts";
 import type { RuntimeValue } from "../guards.ts";
 import type { WireBody } from "./capture.ts";
 import { COMPACT_BETA } from "./details.ts";
@@ -16,6 +17,8 @@ const REPLACED_KEYS: ReadonlySet<string> = new Set([
   "context_management",
 ]);
 const isForcedToolChoice = compile(obj({ type: oneOf(["any", "tool"]) }, { open: true })).check;
+const isHighEffortConfig = compile(obj({ effort: oneOf(["xhigh", "max"]) }, { open: true })).check;
+const isEffortConfig = compile(obj({ effort: str() }, { open: true })).check;
 
 interface LanePayloadOptions {
   readonly betas: readonly string[];
@@ -24,6 +27,24 @@ interface LanePayloadOptions {
 }
 
 export const MAX_COMPACTION_INSTRUCTIONS = 16_384;
+
+export function carriesHighEffort(body: WireBody, prefixLength?: number): boolean {
+  const end = Math.min(prefixLength ?? body.messages.length, body.messages.length);
+  for (let index = end - 1; index >= 0; index -= 1) {
+    const config = body.messages[index]?.output_config;
+    if (isEffortConfig(config)) return isHighEffortConfig(config);
+  }
+  return isHighEffortConfig(body.output_config);
+}
+
+export function laneOutputTokens(
+  body: WireBody,
+  requested: number,
+  model: Pick<ModelBudget, "maxTokens" | "reasoning">,
+  prefixLength?: number,
+): number {
+  return summaryOutputTokens(model, requested, carriesHighEffort(body, prefixLength));
+}
 
 export function instructionLength(text: string): number {
   return Array.from(text).length;

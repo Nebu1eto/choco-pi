@@ -51,7 +51,7 @@ test("failed results are returned without writing an output file", async () => {
   });
 });
 
-test("details.data is saved as pretty JSON and the notice is appended to the first text block", async () => {
+test("details.data is saved as pretty JSON at the path as written, leading @ included", async () => {
   await withWorkspace(async (cwd) => {
     const result = textResult("page", { data: { a: 1 }, successCategory: "completed" });
     const saved = await applyAgentBrowserOutputPath({
@@ -59,12 +59,12 @@ test("details.data is saved as pretty JSON and the notice is appended to the fir
       outputPath: "@nested/out.json",
       result,
     });
-    const written = await readFile(join(cwd, "nested/out.json"), "utf8");
+    const written = await readFile(join(cwd, "@nested/out.json"), "utf8");
     assert.equal(written, '{\n  "a": 1\n}\n');
     assert.deepEqual(saved.content, [
       {
         text:
-          "page\n\nOutput file: nested/out.json (" +
+          "page\n\nOutput file: @nested/out.json (" +
           String(Buffer.byteLength(written)) +
           " bytes from details.data).",
         type: "text",
@@ -73,9 +73,9 @@ test("details.data is saved as pretty JSON and the notice is appended to the fir
     assert.deepEqual(saved.details, {
       data: { a: 1 },
       outputFile: {
-        absolutePath: join(cwd, "nested/out.json"),
+        absolutePath: join(cwd, "@nested/out.json"),
         bytes: Buffer.byteLength(written),
-        path: "nested/out.json",
+        path: "@nested/out.json",
         source: "details.data",
         status: "saved",
       },

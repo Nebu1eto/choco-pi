@@ -8,8 +8,8 @@ allowBuilds:
   tree-sitter-bash: false
 
 overrides:
-  "@earendil-works/pi-ai": "~1.10.0"
-  "@earendil-works/pi-tui": "~1.10.0"
+  "@earendil-works/pi-ai": "~1.11.0"
+  "@earendil-works/pi-tui": "~1.11.0"
 
 minimumReleaseAgeExclude:
   - "@earendil-works/pi-*"

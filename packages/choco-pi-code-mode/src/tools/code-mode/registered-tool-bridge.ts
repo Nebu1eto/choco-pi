@@ -3,6 +3,7 @@ import type {
   ExtensionContext,
   ExtensionRunner,
   ToolDefinition,
+  ToolExposure,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
@@ -258,9 +259,7 @@ export function bridgedToolUsage(definition: UsageDefinition): string {
 }
 
 function computeBridgedToolUsage(definition: UsageDefinition): string {
-  const access = VALID_IDENTIFIER.test(definition.name)
-    ? "tools." + definition.name
-    : "tools[" + JSON.stringify(definition.name) + "]";
+  const access = codeModeToolAccess(definition.name);
   const parameters = isToolParameters(definition.parameters) ? definition.parameters : undefined;
   const names = parameters?.properties ? Object.keys(parameters.properties) : [];
   if (names.length === 0) return "await " + access + "()";
@@ -320,16 +319,31 @@ function wrapBridgedDefinition(
   };
 }
 
-interface BridgeEligibility {
+/** Format the `tools` member expression that reaches a tool inside an exec cell. */
+export function codeModeToolAccess(name: string): string {
+  return VALID_IDENTIFIER.test(name) ? "tools." + name : "tools[" + JSON.stringify(name) + "]";
+}
+
+/** Which registered Pi tools code mode bridges into exec cells. */
+export interface BridgeEligibility {
   readonly hasUI: boolean;
   readonly excludeEditWrite: boolean;
 }
 
 function isBridgeEligible(info: ToolCatalogEntry, eligibility: BridgeEligibility): boolean {
-  if (info.exposure === "hidden" || info.exposure === "model-only") return false;
-  if (BRIDGE_EXCLUDED_TOOLS.has(info.name)) return false;
-  if (eligibility.excludeEditWrite && EDIT_WRITE_TOOLS.has(info.name)) return false;
-  return eligibility.hasUI || !UI_TOOL_NAMES.has(info.name);
+  return isBridgeableTool(info.name, info.exposure, eligibility);
+}
+
+/** Whether code mode bridges a registered Pi tool with this name and exposure into exec cells. */
+export function isBridgeableTool(
+  name: string,
+  exposure: ToolExposure | undefined,
+  eligibility: BridgeEligibility,
+): boolean {
+  if (exposure === "hidden" || exposure === "model-only") return false;
+  if (BRIDGE_EXCLUDED_TOOLS.has(name)) return false;
+  if (eligibility.excludeEditWrite && EDIT_WRITE_TOOLS.has(name)) return false;
+  return eligibility.hasUI || !UI_TOOL_NAMES.has(name);
 }
 
 function serializableOutputSchema<T>(schema: T): (T & BoundaryValue) | undefined {

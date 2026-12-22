@@ -61,7 +61,7 @@ export function parseViewImageParams(params: BoundaryValue): ViewImageParams {
       throw new Error(`view_image.detail only supports \`original\`, got \`${rawDetail}\``);
     }
   }
-  return { path: params.path.startsWith("@") ? params.path.slice(1) : params.path };
+  return { path: params.path };
 }
 
 function prepareViewImageArguments(args: BoundaryValue): BoundaryValue {

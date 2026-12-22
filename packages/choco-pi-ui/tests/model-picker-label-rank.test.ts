@@ -38,6 +38,24 @@ test("search matches the label and demotes higher ranks among similar matches", 
   );
 });
 
+test("compact version queries rank the matching family ahead of sibling families", () => {
+  const claude = [
+    { provider: "anthropic", id: "claude-sonnet-5-5" },
+    { provider: "anthropic", id: "claude-sonnet-5-6" },
+    { provider: "anthropic", id: "claude-opus-5-5" },
+    { provider: "anthropic", id: "claude-opus-5-6" },
+  ];
+  const ranked = (query: string) => filterModelChoices(claude, query).map((choice) => choice.id);
+  assert.equal(ranked("opus56")[0], "claude-opus-5-6");
+  assert.deepEqual(ranked("opus55"), [
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+  ]);
+  assert.equal(ranked("sonnet55")[0], "claude-sonnet-5-5");
+});
+
 test("picker renders the label suffix, filters by label and selects the match", () => {
   const picked: string[] = [];
   const picker = modelPickerSubmenu({ choices, onPick: (value) => picked.push(value) })(

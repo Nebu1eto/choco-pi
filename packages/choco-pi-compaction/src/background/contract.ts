@@ -159,6 +159,7 @@ export interface Backend<Details = unknown> {
   capability(scope: ProviderScope): Promise<CapabilityVerdict>;
   isLegalCut(snapshot: FrozenSnapshot): LegalityVerdict;
   preflight?(scope: ProviderScope): LegalityVerdict | undefined;
+  outputAllowance?(snapshot: FrozenSnapshot, budget: PreparationBudget): number;
   prepare(
     snapshot: FrozenSnapshot,
     options: {

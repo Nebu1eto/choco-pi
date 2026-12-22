@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { AutocompleteProvider } from "@earendil-works/pi-tui";
+import { Editor, type AutocompleteProvider } from "@earendil-works/pi-tui";
+import { makeTui } from "../../../tests/helpers/host-fixtures.ts";
 import { fuzzyFileMentionsEnabled } from "../../../profile/extensions/prompt-editor.ts";
 import {
   applyFileMention,
@@ -120,8 +121,8 @@ test("provider owns @ mentions and delegates slash completion", async () => {
   const mention = await provider.getSuggestions(["see @conceptframe"], 0, 17, { signal });
   assert.equal(mention?.prefix, "@conceptframe");
   assert.deepEqual(
-    mention?.items.map((item) => item.value),
-    ["@concept.frame.ts"],
+    mention?.items.map((item) => [item.value, item.trigger]),
+    [["@concept.frame.ts", "@"]],
   );
 
   const slash = await provider.getSuggestions(["/"], 0, 1, { signal });
@@ -163,6 +164,7 @@ test("mention extraction and completion preserve surrounding multiline text", ()
   assert.deepEqual(extractFileMention(lines, 1, cursorCol), {
     prefix: "@srcconc",
     query: "srcconc",
+    quoted: false,
   });
   assert.deepEqual(applyFileMention(lines, 1, cursorCol, "@src/concept.ts", "@srcconc"), {
     lines: ["before", "open (@src/concept.ts ) after", "after"],
@@ -208,6 +210,7 @@ test("quoted @ mentions extract and complete whitespace paths", () => {
   assert.deepEqual(extractFileMention(lines, 0, cursorCol), {
     prefix: '@"docs/design n',
     query: "docs/design n",
+    quoted: true,
   });
   assert.equal(mentionValue("docs/design notes.md"), '@"docs/design notes.md"');
   const inserted = applyFileMention(
@@ -218,4 +221,86 @@ test("quoted @ mentions extract and complete whitespace paths", () => {
     '@"docs/design n',
   );
   assert.equal(inserted.lines[0], 'see @"docs/design notes.md"  done');
+});
+
+test("mention values protect command-like paths the way Pi file completion does", () => {
+  assert.equal(mentionValue("@types/node/index.d.ts"), "@@types/node/index.d.ts");
+  assert.equal(mentionValue("!date"), "@./!date");
+  assert.equal(mentionValue("/export"), '@"/export"');
+  assert.equal(mentionValue("src/a.ts", { quoted: true }), '@"src/a.ts"');
+  assert.equal(mentionValue("docs/설계，노트.md"), '@"docs/설계，노트.md"');
+});
+
+const EDITOR_THEME = {
+  borderColor: (text: string) => text,
+  selectList: {
+    selectedPrefix: (text: string) => text,
+    selectedText: (text: string) => text,
+    description: (text: string) => text,
+    scrollInfo: (text: string) => text,
+    noMatch: (text: string) => text,
+  },
+};
+
+async function acceptFirstMention(paths: string[], text: string, base?: AutocompleteProvider) {
+  const editor = new Editor(makeTui(), EDITOR_THEME);
+  editor.focused = true;
+  const cache = new IgnoreAwareFileCache("/repo", 1_000, () => Promise.resolve(paths));
+  editor.setAutocompleteProvider(
+    new FuzzyFileMentionProvider(base ?? slashOnlyBase(), cache, () => true),
+  );
+  editor.setText(text.slice(0, -1));
+  editor.handleInput(text.slice(-1));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(editor.isShowingAutocomplete(), true);
+  editor.handleInput("\r");
+  return editor.getText();
+}
+
+test("Pi Editor inserts fuzzy mentions as plain paths without the @ trigger", async () => {
+  assert.equal(
+    await acceptFirstMention(["concept.frame.ts"], "see @conceptframe"),
+    "see concept.frame.ts ",
+  );
+  assert.equal(
+    await acceptFirstMention(["@types/node/index.d.ts"], "see @typesnodeindex"),
+    "see @types/node/index.d.ts ",
+  );
+  assert.equal(
+    await acceptFirstMention(["docs/design notes.md"], "see @designnotes"),
+    'see "docs/design notes.md" ',
+  );
+  assert.equal(await acceptFirstMention(["!date"], "@date"), "./!date ");
+});
+
+test("fuzzy mentions drop paths Pi file completion already offers", async () => {
+  const base: AutocompleteProvider = {
+    getSuggestions: () =>
+      Promise.resolve({
+        prefix: "@notes",
+        items: [
+          { value: "@notes.md", label: "notes.md", description: "notes.md", trigger: "@" },
+          { value: "@./src/notes.ts", label: "notes.ts", trigger: "@" },
+          { value: "@notes-agent", label: "notes agent", description: "agent" },
+        ],
+      }),
+    applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+  };
+  const cache = new IgnoreAwareFileCache("/repo", 1_000, () =>
+    Promise.resolve(["notes.md", "src/notes.ts", "docs/notes-archive.md"]),
+  );
+  const provider = new FuzzyFileMentionProvider(base, cache, () => true);
+  const suggestions = await provider.getSuggestions(["@notes"], 0, 6, {
+    signal: new AbortController().signal,
+  });
+  assert.equal(suggestions?.prefix, "@notes");
+  assert.deepEqual(
+    suggestions?.items.map((item) => [item.value, item.trigger]),
+    [
+      ["@notes.md", "@"],
+      ["@./src/notes.ts", "@"],
+      ["@notes-agent", undefined],
+      ["@docs/notes-archive.md", "@"],
+    ],
+  );
 });

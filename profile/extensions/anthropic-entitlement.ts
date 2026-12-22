@@ -78,7 +78,24 @@ type ModelAllowance = <M extends { readonly id: string }>(
   credential: Credential | undefined,
 ) => readonly M[];
 
-function forwardGetter(wrapper: Provider, base: Provider, key: "baseUrl" | "headers"): void {
+type ForwardedProperty =
+  | "baseUrl"
+  | "headers"
+  | "refreshModelsAuth"
+  | "chatApis"
+  | "imageApis"
+  | "classifierApis";
+
+const FORWARDED_PROPERTIES: readonly ForwardedProperty[] = [
+  "baseUrl",
+  "headers",
+  "refreshModelsAuth",
+  "chatApis",
+  "imageApis",
+  "classifierApis",
+];
+
+function forwardGetter(wrapper: Provider, base: Provider, key: ForwardedProperty): void {
   if (!(key in base)) return;
   Object.defineProperty(wrapper, key, {
     get: () => base[key],
@@ -89,6 +106,9 @@ function forwardGetter(wrapper: Provider, base: Provider, key: "baseUrl" | "head
 
 function forwardOptionalMethods(wrapper: Provider, base: Provider, allow: ModelAllowance): void {
   if (base.getAllModels !== undefined) wrapper.getAllModels = base.getAllModels.bind(base);
+  if (base.getDefaultModelId !== undefined) {
+    wrapper.getDefaultModelId = base.getDefaultModelId.bind(base);
+  }
   if (base.refreshModels !== undefined) wrapper.refreshModels = base.refreshModels.bind(base);
   const baseFilterAll = base.filterAllModels?.bind(base);
   if (baseFilterAll !== undefined) {
@@ -119,8 +139,7 @@ function entitlementGatedProvider(base: Provider, allow: ModelAllowance): Provid
     filterModels: (models, credential) =>
       allow(baseFilter ? baseFilter(models, credential) : models, credential),
   };
-  forwardGetter(wrapper, base, "baseUrl");
-  forwardGetter(wrapper, base, "headers");
+  for (const key of FORWARDED_PROPERTIES) forwardGetter(wrapper, base, key);
   forwardOptionalMethods(wrapper, base, allow);
   Object.setPrototypeOf(wrapper, base);
   return wrapper;

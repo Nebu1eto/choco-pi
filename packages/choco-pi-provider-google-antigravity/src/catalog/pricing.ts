@@ -17,9 +17,9 @@ const GEMINI_3_1_PRO_COST: Readonly<ModelCost> = {
 };
 
 const GEMINI_3_8_FLASH_COST: Readonly<ModelCost> = {
-  input: 0.75,
-  output: 3.75,
-  cacheRead: 0.075,
+  input: 1.5,
+  output: 7.5,
+  cacheRead: 0.15,
   cacheWrite: 0,
 };
 
@@ -60,10 +60,10 @@ const GOOGLE_COSTS: ReadonlyMap<string, Readonly<ModelCost>> = new Map([
     "gemini-2.5-computer-use-preview-10-2025",
     { input: 1.25, output: 10, cacheRead: 0, cacheWrite: 0 },
   ],
-  ["gemini-flash-latest", { input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 }],
-  ["gemini-flash-lite-latest", GEMINI_3_1_FLASH_LITE_COST],
+  ["gemini-flash-latest", GEMINI_3_8_FLASH_COST],
+  ["gemini-flash-lite-latest", { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 }],
   ["gemini-pro-latest", GEMINI_3_1_PRO_COST],
-  ["gemini-robotics-er-2-preview", { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 }],
+  ["gemini-robotics-er-2-preview", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }],
   [
     "gemini-3.1-flash-image",
     { input: 0.5, output: 3, cacheRead: 0, cacheWrite: 0, imageOutput: 60 },
@@ -86,6 +86,8 @@ const CLAUDE_SONNET_4_COST: Readonly<ModelCost> = {
 };
 
 const ANTHROPIC_COSTS: ReadonlyMap<string, Readonly<ModelCost>> = new Map([
+  ["claude-opus-5-6", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }],
+  ["claude-sonnet-5-6", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }],
   ["claude-opus-5-5", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }],
   ["claude-sonnet-5-5", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }],
   [

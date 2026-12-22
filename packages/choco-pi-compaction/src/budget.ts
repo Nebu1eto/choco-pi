@@ -5,6 +5,8 @@ export const RESPONSE_MARGIN_TOKENS = 512;
 
 export const REASONING_SUMMARY_OUTPUT_TOKENS = 32_768;
 
+export const HIGH_EFFORT_SUMMARY_OUTPUT_TOKENS = 64_000;
+
 export interface ModelBudget {
   readonly contextWindow: number;
   readonly maxTokens: number;
@@ -38,7 +40,20 @@ export function resolveMaxTokens(model: ModelBudget, settings: CompactionSetting
   return model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
-function reasoningOutputCap(model: ModelBudget | undefined, base: number): number {
+export function summaryOutputTokens(
+  model: Pick<ModelBudget, "maxTokens" | "reasoning">,
+  requested: number,
+  highEffort: boolean,
+): number {
+  const reasoned = reasoningOutputCap(model, requested);
+  const floored = highEffort ? Math.max(reasoned, HIGH_EFFORT_SUMMARY_OUTPUT_TOKENS) : reasoned;
+  return model.maxTokens > 0 ? Math.min(floored, model.maxTokens) : floored;
+}
+
+function reasoningOutputCap(
+  model: Pick<ModelBudget, "reasoning"> | undefined,
+  base: number,
+): number {
   return model?.reasoning === true ? Math.max(base, REASONING_SUMMARY_OUTPUT_TOKENS) : base;
 }
 

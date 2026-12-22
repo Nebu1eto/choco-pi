@@ -39,6 +39,7 @@ const ADMITTED = [
   "claude-sonnet-5-5",
   "claude-haiku-5-5",
   "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-sonnet-6",
   "claude-haiku-6",
   "claude-fable-10",

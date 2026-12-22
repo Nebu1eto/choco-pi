@@ -33,10 +33,6 @@ export interface AgentBrowserOutputFileDetails {
   status: "failed" | "saved";
 }
 
-export function normalizeRequestedOutputPath(path: string): string {
-  return path.startsWith("@") ? path.slice(1) : path;
-}
-
 function getTextContent(result: AgentBrowserToolResult): string {
   return (
     result.content
@@ -72,9 +68,7 @@ export function getAgentBrowserOutputPathValidationError(
   outputPath: string | undefined,
   cwd: string,
 ): string | undefined {
-  return outputPath
-    ? getAgentBrowserStoragePathValidationError(normalizeRequestedOutputPath(outputPath), cwd)
-    : undefined;
+  return outputPath ? getAgentBrowserStoragePathValidationError(outputPath, cwd) : undefined;
 }
 
 interface OutputDestination {
@@ -138,9 +132,8 @@ function isFailedResult(result: AgentBrowserToolResult): boolean {
 }
 
 function resolveOutputDestination(cwd: string, outputPath: string): OutputDestination {
-  const requestedPath = normalizeRequestedOutputPath(outputPath);
-  const absolutePath = isAbsolute(requestedPath) ? requestedPath : resolve(cwd, requestedPath);
-  return { absolutePath, requestedPath };
+  const absolutePath = isAbsolute(outputPath) ? outputPath : resolve(cwd, outputPath);
+  return { absolutePath, requestedPath: outputPath };
 }
 
 function omitSuccessCategory(details: ResultDetailsRecord): ResultDetailsRecord {

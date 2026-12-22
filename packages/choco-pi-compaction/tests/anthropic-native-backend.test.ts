@@ -404,6 +404,130 @@ test("prepare: frozen prefix only, exact block, validated string firstKeptEntryI
   assert.deepEqual(keyPaths(result.details.block), keyPaths(BLOCK), "field order kept");
 });
 
+function effortSnapshot(effort: string): FrozenSnapshot {
+  const capture = syntheticCapture(entriesOf(TRANSCRIPT));
+  const body = parseWireBody(JSON.stringify({ ...capture.body, output_config: { effort } }));
+  assert.ok(body);
+  return snapshot({ backendCapture: { ...capture, bodyText: JSON.stringify(body), body } });
+}
+
+test("xhigh and max effort raise the lane max_tokens to 64,000, clamped to the model limit", async () => {
+  const cases = [
+    { effort: "xhigh", reasoning: true, maxTokens: 128_000, requested: 8_192, expected: 64_000 },
+    { effort: "max", reasoning: true, maxTokens: 128_000, requested: 8_192, expected: 64_000 },
+    { effort: "max", reasoning: true, maxTokens: 48_000, requested: 8_192, expected: 48_000 },
+    { effort: "xhigh", reasoning: true, maxTokens: 128_000, requested: 100_000, expected: 100_000 },
+    { effort: "high", reasoning: true, maxTokens: 128_000, requested: 8_192, expected: 32_768 },
+    { effort: "low", reasoning: false, maxTokens: 128_000, requested: 8_192, expected: 8_192 },
+  ];
+  for (const item of cases) {
+    const label = `${item.effort}/${item.maxTokens}/${item.requested}`;
+    const lane = recordingFetch(() => compactionResponse());
+    const model = { ...MODEL, reasoning: item.reasoning, maxTokens: item.maxTokens };
+    const backend = createAnthropicNativeBackend(
+      deps(lane.fetch, {
+        resolveModel: (scope) => (scope.model === MODEL.id ? model : undefined),
+      }),
+    );
+    const frozen = effortSnapshot(item.effort);
+    const allowed = budget({ maxOutputTokens: item.requested });
+    const result = await backend.prepare(frozen, {
+      signal: new AbortController().signal,
+      budget: allowed,
+      candidateId: "effort-candidate",
+    });
+    assert.ok(isPrepared(result), `${label}: ${JSON.stringify(result)}`);
+    assert.equal(lane.sent[0]?.body?.max_tokens, item.expected, label);
+    assert.deepEqual(lane.sent[0]?.body?.output_config, { effort: item.effort }, label);
+    assert.equal(backend.outputAllowance?.(frozen, allowed), item.expected, label);
+  }
+});
+
+function effortMarker(effort: string): JsonObject {
+  return { role: "system", content: [], output_config: { effort } };
+}
+
+function markedEffortSnapshot(
+  topEffort: string,
+  markers: { readonly prefix: readonly string[]; readonly suffix: readonly string[] },
+): FrozenSnapshot {
+  const entries = entriesOf(TRANSCRIPT);
+  const capture = syntheticCapture(entries);
+  const [first, second, ...rest] = capture.body.messages;
+  assert.ok(first && second && rest.length === 2);
+  const messages = [
+    first,
+    ...markers.prefix.map(effortMarker),
+    second,
+    rest[0],
+    ...markers.suffix.map(effortMarker),
+    rest[1],
+  ];
+  const body = parseWireBody(
+    JSON.stringify({ ...capture.body, output_config: { effort: topEffort }, messages }),
+  );
+  assert.ok(body);
+  const projection: ProjectedSessionEntry[] = entries.map((entry) => ({
+    sourceEntry: entry,
+    messages: entry.type === "message" ? [entry.message] : [],
+  }));
+  const backendCapture: WireCapture = {
+    ...capture,
+    bodyText: JSON.stringify(body),
+    body,
+    mapping: mapWireToEntries(body.messages, projection),
+  };
+  return snapshot({ backendCapture });
+}
+
+test("per-message effort markers inside the compaction prefix decide the lane max_tokens", async () => {
+  const cases = [
+    { label: "xhigh marker over low", top: "low", prefix: ["xhigh"], suffix: [], expected: 64_000 },
+    { label: "max marker over low", top: "low", prefix: ["max"], suffix: [], expected: 64_000 },
+    {
+      label: "later medium marker wins",
+      top: "low",
+      prefix: ["xhigh", "medium"],
+      suffix: [],
+      expected: 32_768,
+    },
+    {
+      label: "marker after the cut is ignored",
+      top: "low",
+      prefix: [],
+      suffix: ["xhigh"],
+      expected: 32_768,
+    },
+    {
+      label: "top-level xhigh without markers",
+      top: "xhigh",
+      prefix: [],
+      suffix: [],
+      expected: 64_000,
+    },
+  ];
+  for (const item of cases) {
+    const lane = recordingFetch(() => compactionResponse());
+    const model = { ...MODEL, reasoning: true, maxTokens: 128_000 };
+    const backend = createAnthropicNativeBackend(
+      deps(lane.fetch, {
+        resolveModel: (scope) => (scope.model === MODEL.id ? model : undefined),
+      }),
+    );
+    const frozen = markedEffortSnapshot(item.top, item);
+    const allowed = budget({ maxOutputTokens: 8_192 });
+    const result = await backend.prepare(frozen, {
+      signal: new AbortController().signal,
+      budget: allowed,
+      candidateId: "marker-candidate",
+    });
+    assert.ok(isPrepared(result), `${item.label}: ${JSON.stringify(result)}`);
+    assert.equal(result.details.wire.prefixLength, 2 + item.prefix.length, item.label);
+    assert.equal(lane.sent[0]?.body?.max_tokens, item.expected, item.label);
+    assert.equal(backend.outputAllowance?.(frozen, allowed), item.expected, item.label);
+  }
+});
+
 test("details persist exactly through JSON and the candidate record contract", async () => {
   const backend = createAnthropicNativeBackend(
     deps(recordingFetch(() => compactionResponse()).fetch),

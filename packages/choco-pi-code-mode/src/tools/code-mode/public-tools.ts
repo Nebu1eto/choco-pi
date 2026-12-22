@@ -16,6 +16,7 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "../../schema-bridge.ts";
 import { getExperimentalToolSampling } from "../tool-sampling.ts";
 import { computeHiddenDeclarations, reachesToolsFromSource } from "./codemode-catalog.ts";
+import { execDirectCallError } from "./direct-call-error.ts";
 import { DEFAULT_CODE_MODE_OUTPUT_TOKENS, MAX_CODE_MODE_OUTPUT_TOKENS } from "./host-protocol.ts";
 import { MAX_CODE_MODE_WAIT_MS } from "../exec/shell.ts";
 import { EXEC_DESCRIPTION, WAIT_DESCRIPTION } from "./custom-tool-prompt.ts";
@@ -177,6 +178,11 @@ function createExecTool(services: PublicToolServices): ToolDefinition<typeof EXE
       });
       return hidden.length > 0 ? { hiddenDeclarations: hidden } : undefined;
     },
+    directCallError: (toolName, loadout) =>
+      execDirectCallError(toolName, loadout, {
+        hasUI: getHasUI(),
+        cellTools: () => runtime.scopeTools(runtime.collectRenderTools()),
+      }),
     async execute(id, params, signal, onUpdate, ctx) {
       updateHasUI(ctx.hasUI);
       const owner = ctx.sessionManager.getSessionId();

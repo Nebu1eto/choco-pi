@@ -9,6 +9,7 @@ function hardBreakDiagram(lines: string[]): string {
 
 export function renderNarrowMermaid(markdown: string, context: MarkdownTransformContext): string {
   if (context.messageType !== "assistant") return markdown;
+  if (!/mermaid/i.test(markdown)) return markdown;
   return markdown.replace(MERMAID_FENCE, (fence, source: string) => {
     const original = render(source);
     if (original && original.width <= context.availableWidth)

@@ -7,7 +7,6 @@ import {
 } from "../orchestration/browser-run/artifact-paths.ts";
 import type { AgentBrowserToolResult } from "../orchestration/browser-run/index.ts";
 import { parseBatchCommandArgument, parseUserBatchStdin } from "../orchestration/batch-stdin.ts";
-import { normalizeRequestedOutputPath } from "../orchestration/output-file.ts";
 import { hasRuntimeType, isRecord, isRuntimeArray } from "../parsing.ts";
 import {
   assertRecordingDestinationsAvailable,
@@ -121,10 +120,7 @@ async function canonicalizeOutputPath(
   if (!options.outputPath) return {};
   let path: string;
   try {
-    path = await canonicalizeExplicitArtifactDestination(
-      options.cwd,
-      normalizeRequestedOutputPath(options.outputPath),
-    );
+    path = await canonicalizeExplicitArtifactDestination(options.cwd, options.outputPath);
   } catch (canonicalizationError) {
     return {
       error: describeCanonicalizationError(
@@ -271,10 +267,7 @@ export async function getRecordingDestinationPreflightError(options: {
       activeAbsolutePaths.add(destination.absolutePath);
   }
   const outputAbsolutePath = options.outputPath
-    ? await canonicalizeExplicitArtifactDestination(
-        options.cwd,
-        normalizeRequestedOutputPath(options.outputPath),
-      )
+    ? await canonicalizeExplicitArtifactDestination(options.cwd, options.outputPath)
     : undefined;
   const destinations: Array<{ absolutePath: string; path: string }> = [];
   for (const step of parsed.steps) {

@@ -197,6 +197,7 @@ export class FakeBackend implements Backend {
   legalityVerdict: LegalityVerdict = { legal: true };
   result: PreparedCheckpoint | PrepareFailure | undefined;
   controlled: boolean;
+  outputAllowance?: (snapshot: FrozenSnapshot, budget: PreparationBudget) => number;
   constructor(
     options: {
       id?: string;
