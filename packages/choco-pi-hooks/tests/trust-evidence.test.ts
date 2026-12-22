@@ -264,6 +264,43 @@ test("input rewritten by a PreToolUse hook keeps the worktree its own hook made"
   assert.equal(handedOver(), worktree);
 });
 
+async function gitWorktree(sandbox: TrustSandbox, location: string): Promise<string> {
+  const git = (...args: string[]) =>
+    run("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
+      cwd: sandbox.cwd,
+    });
+  await git("init", "-q");
+  await git("add", "-A");
+  await git("-c", "commit.gpgsign=false", "commit", "-qm", "init");
+  const worktree = path.join(sandbox.root, location);
+  await git("worktree", "add", "-q", "--detach", worktree);
+  return worktree;
+}
+
+async function firesAfterDecline(
+  sandbox: TrustSandbox,
+  cwd: string,
+  declined: string,
+): Promise<string[]> {
+  const child = await trustSession({
+    cwd,
+    mode: "print",
+    sessionId: "child",
+    parentSessionId: "root",
+  });
+  await child.start();
+  await child.toolCall();
+  assert.ok((await sandbox.ran()).includes("project"));
+  const other = await trustSession({ cwd: declined, sessionId: "other" });
+  await other.start();
+  await other.command("untrust");
+  await other.shutdown();
+  await sandbox.ran();
+  await child.toolCall();
+  await child.shutdown();
+  return sandbox.ran();
+}
+
 test("a saved refusal inside a trusted project wins for a subagent there", async (t) => {
   const { sandbox } = await trustedRoot(t);
   const vendor = await sandbox.folder("clone/vendor");
@@ -298,36 +335,39 @@ test("declining a nested folder in this process wins for a subagent there", asyn
 test("declining a folder in this process stops a subagent already running there", async (t) => {
   const { sandbox } = await trustedRoot(t);
   const vendor = await sandbox.folder("clone/vendor");
-  const child = await trustSession({
-    cwd: vendor,
-    mode: "print",
-    sessionId: "child",
-    parentSessionId: "root",
-  });
-  await child.start();
-  await child.toolCall();
-  assert.ok((await sandbox.ran()).includes("project"));
-  const nested = await trustSession({ cwd: vendor, sessionId: "nested" });
-  await nested.start();
-  await nested.command("untrust");
-  await sandbox.ran();
-  await child.toolCall();
-  assert.deepEqual(await sandbox.ran(), ["user"]);
+  assert.deepEqual(await firesAfterDecline(sandbox, vendor, vendor), ["user"]);
+});
+
+test("declining a folder above a running subagent stops its project hooks", async (t) => {
+  const { sandbox } = await trustedRoot(t);
+  const vendor = await sandbox.folder("clone/vendor");
+  const sub = await sandbox.folder("clone/vendor/sub");
+  assert.deepEqual(await firesAfterDecline(sandbox, sub, vendor), ["user"]);
+});
+
+test("declining a project folder stops a subagent running in its worktree copy", async (t) => {
+  const { sandbox } = await trustedRoot(t);
+  const vendor = await sandbox.folder("clone/vendor");
+  const worktree = await gitWorktree(sandbox, "worktree");
+  const copy = path.join(worktree, "vendor");
+  assert.deepEqual(await firesAfterDecline(sandbox, copy, vendor), ["user"]);
+});
+
+test("declining a folder leaves subagents in siblings and approved subfolders alone", async (t) => {
+  const { sandbox } = await trustedRoot(t);
+  const vendor = await sandbox.folder("clone/vendor");
+  const sibling = await sandbox.folder("clone/vendor-tools");
+  const approved = await sandbox.folder("clone/vendor/approved");
+  sandbox.store.set(approved, true);
+  assert.deepEqual(await firesAfterDecline(sandbox, sibling, vendor), BOTH);
+  assert.deepEqual(await firesAfterDecline(sandbox, approved, vendor), BOTH);
 });
 
 for (const location of ["worktree", "clone/worktree"])
   test(`refusals hold in the Git worktree ${location}`, async (t) => {
     const { sandbox } = await trustedRoot(t);
     const vendor = await sandbox.folder("clone/vendor");
-    const git = (...args: string[]) =>
-      run("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
-        cwd: sandbox.cwd,
-      });
-    await git("init", "-q");
-    await git("add", "-A");
-    await git("-c", "commit.gpgsign=false", "commit", "-qm", "init");
-    const worktree = path.join(sandbox.root, location);
-    await git("worktree", "add", "-q", "--detach", worktree);
+    const worktree = await gitWorktree(sandbox, location);
     const copy = path.join(worktree, "vendor");
     assert.deepEqual(await childFires(sandbox, copy), BOTH);
     sandbox.store.set(vendor, false);

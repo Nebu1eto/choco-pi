@@ -307,7 +307,11 @@ export class HooksRuntime {
   private dropRevokedProjectHooks(cwd: string): void {
     if (this.projectTrust.state !== "trusted") return;
     const root = this.identity && rootSession(this.identity.rootSessionId);
-    const revoked = trustRevoked(this.trustKey) || root?.projectTrust === "untrusted";
+    const scope = this.projectTrust.scope ?? {
+      project: this.trustKey,
+      directories: [this.trustKey],
+    };
+    const revoked = trustRevoked(scope) || root?.projectTrust === "untrusted";
     if (!revoked) return;
     this.projectTrust = { state: "untrusted", reason: "declined in this process" };
     this.applyHookSources(cwd);

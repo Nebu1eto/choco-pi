@@ -23,9 +23,15 @@ interface TrustMemory {
   readonly choices: Map<string, boolean>;
 }
 
+interface TrustScope {
+  project: string;
+  directories: string[];
+}
+
 export interface HookTrust {
   state: RootSession["projectTrust"];
   reason: string;
+  scope?: TrustScope;
 }
 
 export interface TrustRequest {
@@ -132,8 +138,10 @@ export function saveProjectTrust(cwd: string, allow: boolean): string | undefine
   }
 }
 
-export function trustRevoked(key: string): boolean {
-  return trustMemory().choices.get(key) === false;
+export function trustRevoked({ project, directories }: TrustScope): boolean {
+  return directories.some(
+    (directory) => nearestRefuses(project, directory, null) && isRefused(project, directory),
+  );
 }
 
 function isInside(directory: string, candidate: string): boolean {
@@ -189,20 +197,29 @@ async function projectLocations(
   return [candidate, ...(await Promise.all(originals.map(canonicalPath)))];
 }
 
-function refusedBelow(project: string, directory: string): boolean {
+function nearestRefuses(
+  project: string,
+  directory: string,
+  saved: ReturnType<ProjectTrustStore["getEntry"]>,
+): boolean {
   const { choices } = trustMemory();
+  let current = directory;
+  while (current === project || !isInside(current, project)) {
+    const choice = choices.get(current);
+    if (choice !== undefined) return !choice;
+    if (current === project) return false;
+    if (saved && path.relative(saved.path, current) === "") return !saved.decision;
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+  return false;
+}
+
+function isRefused(project: string, directory: string): boolean {
   try {
     const saved = new ProjectTrustStore(getAgentDir()).getEntry(directory);
-    let current = directory;
-    while (!isInside(current, project)) {
-      const choice = choices.get(current);
-      if (choice !== undefined) return !choice;
-      if (saved && path.relative(saved.path, current) === "") return !saved.decision;
-      const parent = path.dirname(current);
-      if (parent === current) return false;
-      current = parent;
-    }
-    return false;
+    return nearestRefuses(project, directory, saved);
   } catch {
     return true;
   }
@@ -221,11 +238,13 @@ export async function resolveSubagentTrust(
   const locations = await projectLocations(root, project, candidate);
   if (root.projectTrust !== "trusted")
     return untrusted("the main session does not trust this project");
-  if ([candidate, ...locations].some((directory) => refusedBelow(project, directory)))
+  const directories = [candidate, ...locations];
+  if (directories.some((directory) => isRefused(project, directory)))
     return untrusted("this folder was declined");
-  if (locations.length) return trusted("inherited from the main session");
+  const scope = { project, directories };
+  if (locations.length) return { ...trusted("inherited from the main session"), scope };
   const own = savedTrust(cwd) ?? defaultTrust(cwd);
-  return own ?? untrusted("outside the main session's project");
+  return own ? { ...own, scope } : untrusted("outside the main session's project");
 }
 
 export async function foreignHookFiles(cwd: string, files: string[]): Promise<string[]> {

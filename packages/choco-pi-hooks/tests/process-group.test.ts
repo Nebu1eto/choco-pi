@@ -88,15 +88,19 @@ async function endHost(
       resolve({ code, signal });
     });
   });
-  await Promise.race([once(host.stdout, "data"), exited]);
   let overdue = false;
   const limit = setTimeout(() => {
     overdue = true;
     host.kill("SIGKILL");
   }, HOST_LIMIT_MS);
-  if (ending !== "exit" && ending !== "idle") host.kill(ending);
-  const outcome = await exited;
-  clearTimeout(limit);
+  let outcome: HostExit;
+  try {
+    await Promise.race([once(host.stdout, "data"), exited]);
+    if (ending !== "exit" && ending !== "idle") host.kill(ending);
+    outcome = await exited;
+  } finally {
+    clearTimeout(limit);
+  }
   assert.equal(overdue, false, "the host did not end by itself");
   const names = companion.startsWith("lsp") ? ["hook", "lsp"] : ["hook"];
   const pids = await Promise.all(names.map((name) => recordedPid(t, path.join(directory, name))));

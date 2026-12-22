@@ -11,14 +11,14 @@ async function recorded(file: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
+const shellQuoted = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
 const sleeper = (name: string, streams = "") =>
   "trap '' TERM HUP INT; (exec sleep 300)" +
   streams +
-  " & echo $! > '" +
-  directory +
-  "/" +
-  name +
-  "'; trap - TERM HUP INT";
+  " & echo $! > " +
+  shellQuoted(directory + "/" + name) +
+  "; trap - TERM HUP INT";
 
 async function startHook(): Promise<void> {
   const command =
