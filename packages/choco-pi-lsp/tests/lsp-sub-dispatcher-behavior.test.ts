@@ -131,6 +131,7 @@ test("dispatch delta mode hides diagnostics already in the session baseline", as
   assert.equal(repeat.resolvedCount, 0);
   assert.equal(repeat.output, "");
   assert.equal(repeat.hasBlockers, false);
+  assert.equal(repeat.openBlockerCount, 1);
 });
 
 test("one relative path in two folders does not share a session baseline", async (t) => {

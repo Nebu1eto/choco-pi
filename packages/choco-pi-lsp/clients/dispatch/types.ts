@@ -56,6 +56,7 @@ export interface DispatchResult {
   blockerOutput: string;
   hasBlockers: boolean;
   languageServerUnanswered?: boolean;
+  openBlockerCount?: number;
 }
 
 export type RunnerMode = "all" | "fallback" | "first-success";

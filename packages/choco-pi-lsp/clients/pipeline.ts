@@ -889,6 +889,10 @@ function buildAllClearOutput(
   if (dispatchResult.languageServerUnanswered) {
     return `⚠ ${langLabel}: linters found nothing, but no language server checked this file · ${elapsed}ms`;
   }
+  const openBlockers = dispatchResult.openBlockerCount ?? 0;
+  if (openBlockers > 0) {
+    return `⚠ ${langLabel}: nothing new, but ${openBlockers} earlier issue(s) that must be fixed are still open · ${elapsed}ms`;
+  }
   const parts: string[] = [];
 
   if (kind) {

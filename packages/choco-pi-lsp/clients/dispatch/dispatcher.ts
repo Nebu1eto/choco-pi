@@ -863,10 +863,15 @@ function recordDispatchLatency(
   });
 }
 
+function countBlockers(diagnostics: readonly Diagnostic[]): number {
+  return diagnostics.filter((diagnostic) => diagnostic.semantic === "blocking").length;
+}
+
 interface VisibleDiagnostics {
   diagnostics: Diagnostic[];
   resolvedCount: number;
   baselineWarningCount: number;
+  openBlockerCount: number;
 }
 
 async function applySessionBaseline(
@@ -885,12 +890,14 @@ async function applySessionBaseline(
     applyOutputFilters(dedupedDiagnostics),
     ctx.deltaMode && previousBaseline ? applyOutputFilters(previousBaseline) : undefined,
   ]);
-  if (!filteredBaseline) return { diagnostics, resolvedCount: 0, baselineWarningCount };
+  if (!filteredBaseline)
+    return { diagnostics, resolvedCount: 0, baselineWarningCount, openBlockerCount: 0 };
   const filtered = filterDelta(diagnostics, filteredBaseline, (d) => d.id);
   return {
     diagnostics: promoteDeltaUnusedToBlockers(filtered.new),
     resolvedCount: filtered.fixed.length,
     baselineWarningCount,
+    openBlockerCount: countBlockers(diagnostics) - countBlockers(filtered.new),
   };
 }
 
@@ -954,6 +961,7 @@ export async function dispatchForFile(
     output,
     blockerOutput,
     hasBlockers: blockers.length > 0,
+    openBlockerCount: visible.openBlockerCount,
     languageServerUnanswered: merged.latencies.some((runner) => runner.unanswered === true),
   };
 }
