@@ -40,6 +40,7 @@ export const Coding = roamPlugin.remote("coding", {
     setEffort: method(obj({ level: str() })),
     stopWork: method(obj({ kind: oneOf("subagent", "shell"), id: str() })),
     trust: method(obj({})),
+    decide: method(obj({ id: str(), allow: bool() })),
     startNew: method(obj({})),
     handOff: method(obj({}), obj({ command: str() })),
     restart: method(obj({})),

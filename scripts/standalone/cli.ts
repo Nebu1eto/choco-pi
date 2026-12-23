@@ -880,6 +880,8 @@ Management commands:
                              (bun: uses a bun >= the pinned minimum or downloads the pinned Bun)
   self exec <cmd> [args...]  Run a command under the launcher environment
   self acp [args...]         Run the choco-pi ACP adapter under the launcher environment
+  self tool-host --group code|web
+                             Serve choco-pi's code or web tools over JSON lines (for Pi Roam)
   self roam install|status|remove [--pi NAME | --dir DIR] [--command FILE]
                              Add the optional choco-pi plugin to a running Pi Roam, show it, or
                              remove it; Pi Roam itself is never installed or started

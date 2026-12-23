@@ -22,6 +22,7 @@ import { refusal } from "./messages.ts";
 import { roamPlugin } from "./plugin.ts";
 
 const ROWS_PAGE = 60;
+const HANDED_OVER = "Pi Roam's agent proposed this task and the owner allowed it:\n\n";
 const DOCS_REFERENCE = /\s+See:\s+\/.*$/s;
 
 async function sessionFolder(session: SessionId, key: CallerKey, ctx: Ctx): Promise<string> {
@@ -157,6 +158,12 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
         setEffort: ({ level }) => act(linked().setEffort(level)),
         stopWork: ({ kind, id }) => act(linked().stopWork(kind, id)),
         trust: () => act(linked().trust()),
+        decide: async ({ id, allow }, ctx) => {
+          if (allow) await start(ctx);
+          const task = live().settleProposal(session, id, allow);
+          if (allow) await refusable(linked().send(HANDED_OVER + task, "after"));
+          return null;
+        },
         startNew: () => act(linked().startNew()),
         handOff: async () => ({ command: await refusable(linked().handOff()) }),
         stop: () => act(linked().stop()),

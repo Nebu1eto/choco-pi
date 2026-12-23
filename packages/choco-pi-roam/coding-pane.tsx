@@ -17,6 +17,7 @@ import { DialogCard } from "./dialog-card.tsx";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
 import { GoalLine, HandOffCard, ReportCard, WorkList } from "./session-cards.tsx";
+import { ProposalCard } from "./proposal-card.tsx";
 import { type SessionActions, SessionControls } from "./session-controls.tsx";
 import { TranscriptRows } from "./transcript-rows.tsx";
 
@@ -38,7 +39,7 @@ function HeldPane({ session }: { readonly session: SessionId }) {
     );
   if (hold.kind === "failed") return <ErrorLine text={hold.error} />;
   const { data, plain } = hold.held;
-  if (data.view.folder === null) return <Unstarted coding={plain} status={data.view.status} />;
+  if (data.view.folder === null) return <Unstarted coding={plain} view={data.view} />;
   return (
     <Pane
       coding={plain}
@@ -50,13 +51,7 @@ function HeldPane({ session }: { readonly session: SessionId }) {
   );
 }
 
-function Unstarted({
-  coding,
-  status,
-}: {
-  readonly coding: CodingAccess;
-  readonly status: CodingView["status"];
-}) {
+function Unstarted({ coding, view }: { readonly coding: CodingAccess; readonly view: CodingView }) {
   const { t } = useMessages(messages);
   const action = useAction(coding);
   return (
@@ -74,13 +69,14 @@ function Unstarted({
             <Button
               hierarchy="primary"
               onClick={() => void action.run((ctx) => coding.start({}, ctx))}
-              pending={action.pending || status.kind === "starting"}
+              pending={action.pending || view.status.kind === "starting"}
             >
               {t("start")}
             </Button>
           </EmptyState.Actions>
         </EmptyState.Body>
       </EmptyState.Root>
+      <ProposalCard coding={coding} proposal={view.proposal} />
       <ErrorLine text={action.error} />
     </div>
   );
@@ -120,6 +116,7 @@ function Pane({
       <div className={styles.dock}>
         <div className={styles.cards}>
           <Problems coding={coding} view={view} />
+          <ProposalCard coding={coding} proposal={view.proposal} />
           <Notices notices={view.notices} />
           {view.dialogs.map((dialog) => (
             <DialogCard coding={coding} dialog={dialog} key={dialog.id} />

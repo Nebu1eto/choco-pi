@@ -1,20 +1,19 @@
 import {
   arr,
   bool,
-  checkValue,
   lit,
   nullable,
   num,
   obj,
   oneOf,
   opt,
-  type Schema,
   type Static,
   str,
   union,
-  Validator,
+  type Validator,
 } from "@earendil-works/pi-roam/v1";
 import type { CodingGoal, CodingReport, CodingView, CodingWork } from "./coding-view.ts";
+import { validator } from "./validation.ts";
 
 const LOCK_STATUS_KEY = "choco-pi.session-lock";
 const PROGRESS_STATUS_KEY = "choco-pi.host-bridge";
@@ -24,10 +23,6 @@ const GOAL_ENTRY_TYPE = "choco-pi:host-bridge/goal";
 const SUBAGENT_ENTRY_TYPE = "choco-pi:host-bridge/subagent";
 const SHELL_ENTRY_TYPE = "choco-pi:host-bridge/shell";
 const open = { open: true } as const;
-
-function validator<S extends Schema>(schema: S): Validator<Static<S>> {
-  return new Validator<Static<S>>(schema, {}, (value) => checkValue(schema, value) === undefined);
-}
 
 function decode<T>(expected: Validator<T>, text: string): T | undefined {
   try {

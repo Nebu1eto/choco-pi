@@ -84,18 +84,19 @@ function PaneOpener({ session }: { readonly session: SessionId }) {
     setMade("");
     side.open(CodingPane);
   }, [side, made, session, setMade]);
-  if (side === undefined || hold.kind !== "ready" || hold.held.data.view.folder === null)
-    return null;
+  if (side === undefined || hold.kind !== "ready") return null;
+  const { folder, proposal } = hold.held.data.view;
+  if (folder === null && proposal === null) return null;
   return (
     <Button
       data-choco-pi-open=""
-      hierarchy="tertiary"
+      hierarchy={proposal === null ? "tertiary" : "primary"}
       iconStart={<CodeIcon />}
       onClick={() => {
         side.open(CodingPane);
       }}
     >
-      {t("title")}
+      {proposal === null ? t("title") : t("question")}
     </Button>
   );
 }

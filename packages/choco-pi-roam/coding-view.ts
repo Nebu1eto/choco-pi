@@ -109,6 +109,7 @@ export const CodingView = obj({
   goal: nullable(CodingGoal),
   context: nullable(obj({ tokens: num(), window: num() })),
   report: nullable(CodingReport),
+  proposal: nullable(obj({ id: str(), task: str() })),
   status: CodingStatus,
   interrupted: bool(),
   background: int(),

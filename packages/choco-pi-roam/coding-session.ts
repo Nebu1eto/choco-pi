@@ -150,6 +150,7 @@ export class CodingSession {
     return {
       folder: this.#link.folder,
       ...this.#facts.view,
+      proposal: null,
       model: this.#model,
       effort: this.#effort,
       compacting: this.#compacting,

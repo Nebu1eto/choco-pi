@@ -67,6 +67,28 @@ export const messages = roamPlugin.messages({
     goalActive: (objective: string) => `Goal: ${objective}`,
     goalPaused: (objective: string) => `Goal (paused): ${objective}`,
     stopWork: (label: string) => `Stop ${label}`,
+    proposal: "Pi Roam's agent wants to hand choco-pi this task",
+    allow: "Allow",
+    decline: "Decline",
+    approvalTitle: "Approve a command",
+    toolsTitle: "choco-pi",
+    toolsNote:
+      "What choco-pi adds to Pi Roam's own agent. All of it is off until you turn it on. The choco-pi pane does not need any of it.",
+    toolsHidden: "choco-pi adds nothing here.",
+    rulesLabel: "Working rules",
+    rulesLine: "Scope, approval, evidence and commit rules in the agent's instructions.",
+    guardLabel: "Ask before risky commands",
+    guardLine:
+      "Pushing, publishing, deploying and deleting for good wait for a person. It reads the command; it is not a sandbox.",
+    codeLabel: "Code tools",
+    codeLine: "Find symbols, references, structure and diagnostics on This device. They only read.",
+    webLabel: "Web tools",
+    webLine: "Search the web and read pages with your choco-pi settings.",
+    skillsLabel: "Skills",
+    skillsLine: "choco-pi's writing and commit skills.",
+    delegateLabel: "Hand work to choco-pi",
+    delegateLine:
+      "The agent may start choco-pi in this session's folder. A person approves each time.",
     untrustedTitle: "This folder isn't trusted",
     untrustedText:
       "choco-pi skips its project settings, extensions, MCP servers, linters and tests. Trust it only if you know its content: they can run commands.",

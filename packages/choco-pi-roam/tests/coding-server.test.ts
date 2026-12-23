@@ -5,10 +5,17 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
+import {
+  BACKGROUND_CONTEXT as context,
+  type Ctx,
+  type Reference,
+  type SessionId,
+  until,
+} from "@earendil-works/pi-roam/v1";
 import { ids, person, thingsStore, within } from "@earendil-works/pi-roam/v1/testing";
 import type { CodingView } from "../coding-view.ts";
 import { CodingStarts } from "../contract.ts";
+import { Delegation } from "../tools-contract.ts";
 import { asPerson, type RoamWorld, roamWorld } from "./roam-world.ts";
 
 const PACKAGE = fileURLToPath(new URL("..", import.meta.url));
@@ -160,4 +167,29 @@ test("only an owner makes a session that works in a chosen folder", async (t) =>
   const own = { ...w, session };
   await asPerson(own, w.owner, (coding, ctx) => coding.start({}, ctx));
   assert.equal((await viewWhen(own, ({ status }) => status.kind === "ready")).folder, folder);
+});
+
+test("a task from Pi Roam's agent reaches choco-pi only after an owner allows it", async (t) => {
+  const w = await world(t);
+  const asAgents = <T>(
+    session: SessionId,
+    use: (tasks: Reference<typeof Delegation>, ctx: Ctx) => Promise<T>,
+  ) =>
+    w.server.host.root(
+      async (ctx) => use(await ctx.get(Delegation, { session: w.session }), ctx),
+      context,
+      { principal: { kind: "worker", session } },
+    );
+  const other = ids.session("other");
+  await assert.rejects(asAgents(other, (tasks, ctx) => tasks.propose({ task: "talk" }, ctx)));
+  for (const allow of [false, true]) {
+    await asAgents(w.session, (tasks, ctx) => tasks.propose({ task: "talk" }, ctx));
+    const { proposal } = await viewWhen(w, (view) => view.proposal !== null);
+    assert.equal(proposal?.task, "talk");
+    assert.ok(!(await w.lines()).some((line) => line.startsWith("prompt")));
+    await asPerson(w, w.owner, (coding, ctx) => coding.decide({ id: proposal.id, allow }, ctx));
+    const { state } = await asAgents(w.session, (tasks, ctx) => tasks.progress({}, ctx));
+    assert.ok(allow ? state === "working" || state === "done" : state === "declined");
+  }
+  assert.ok((await w.lines()).some((line) => line.includes("the owner allowed it")));
 });

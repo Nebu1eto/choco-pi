@@ -15,7 +15,7 @@ async function isExecutable(file: string): Promise<boolean> {
   }
 }
 
-async function findLauncher(pluginFolder: string, searchPath: string): Promise<string> {
+export async function findLauncher(pluginFolder: string, searchPath: string): Promise<string> {
   const candidates = [
     path.resolve(pluginFolder, "..", "..", "bin"),
     ...searchPath.split(path.delimiter).filter(Boolean),

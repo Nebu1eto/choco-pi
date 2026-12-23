@@ -16,8 +16,10 @@ import { callerKey, ServerRuntime, SessionAccess, Things } from "@earendil-works
 import { controlPluginName } from "./built-ins.ts";
 import { NO_MENU, type CodingLink, CodingSession } from "./coding-session.ts";
 import type { CodingMenu, CodingView, TranscriptRow } from "./coding-view.ts";
-import { codingLaunch } from "./launcher.ts";
+import { codingLaunch, findLauncher } from "./launcher.ts";
 import { roamPlugin } from "./plugin.ts";
+import { Proposals } from "./proposals.ts";
+import type { DelegationState } from "./tools-contract.ts";
 import { roamVersionProblem } from "./roam-target.ts";
 import { CodingStore } from "./store.ts";
 
@@ -34,6 +36,7 @@ const UNLINKED: CodingView = {
   goal: null,
   context: null,
   report: null,
+  proposal: null,
   status: { kind: "stopped" },
   interrupted: false,
   background: 0,
@@ -80,8 +83,10 @@ export class CodingHost {
   readonly published: Writable<RunningHost>;
   readonly #store: Reference<typeof CodingStore>;
   readonly #things: Reference<typeof Things>;
-  readonly #pluginFolder: string;
+  readonly pluginFolder: string;
+  launcher: string | null = null;
   readonly #held = new Map<SessionId, Held>();
+  readonly #proposals = new Proposals();
   readonly #watchers = new Watchers();
   readonly #rowWatchers = new Watchers();
   #ctx: Ctx | undefined;
@@ -95,7 +100,7 @@ export class CodingHost {
   ) {
     this.#store = store;
     this.#things = things;
-    this.#pluginFolder = pluginFolder;
+    this.pluginFolder = pluginFolder;
     this.published = published;
   }
 
@@ -120,6 +125,7 @@ export class CodingHost {
       }
       after = page.next;
     } while (after !== undefined);
+    this.launcher = await findLauncher(this.pluginFolder, process.env.PATH ?? "").catch(() => null);
     if (!this.#ended) this.published.set({ kind: "live", host: this });
   }
 
@@ -130,7 +136,24 @@ export class CodingHost {
   }
 
   view(session: SessionId): CodingView {
-    return this.#held.get(session)?.coding.view ?? UNLINKED;
+    const view = this.#held.get(session)?.coding.view ?? UNLINKED;
+    return { ...view, proposal: this.#proposals.waiting(session) };
+  }
+
+  propose(session: SessionId, task: string): void {
+    this.#proposals.propose(session, task);
+    this.#watchers.tell(session);
+  }
+
+  settleProposal(session: SessionId, id: string, allow: boolean): string {
+    const rows = this.rows(session).length;
+    const task = this.#proposals.settle(session, id, allow ? rows : null);
+    this.#watchers.tell(session);
+    return task;
+  }
+
+  delegation(session: SessionId): DelegationState {
+    return this.#proposals.state(session, this.coding(session));
   }
 
   menu(session: SessionId): CodingMenu {
@@ -168,7 +191,7 @@ export class CodingHost {
     const coding = new CodingSession({
       link,
       idleMs: IDLE_MS,
-      launch: (current) => codingLaunch(this.#pluginFolder, current, process.env),
+      launch: (current) => codingLaunch(this.pluginFolder, current, process.env),
       save: (current) => this.#save(session, current),
       changed: () => {
         this.#changed(session);

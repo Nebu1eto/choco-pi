@@ -37,6 +37,25 @@ A folder choco-pi does not trust says so. **Trust and restart** applies to this 
 | `/login`, `/trust`, `/settings`, `/tree`, `/resume`    | Only in a terminal.                                                |
 | Images in messages, themes, footer, keyboard shortcuts | Not available.                                                     |
 
+## Pi Roam's own agent
+
+The plugin can also give Pi Roam's own agent some of choco-pi's rules and tools. Open **Settings**, **Agent tools**,
+**choco-pi**. Everything there is off until you turn it on, and the choco-pi pane needs none of it.
+
+| Switch                    | What it does                                                                            |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| Working rules             | Adds rules on scope, approval, evidence and commits to the agent's instructions.        |
+| Ask before risky commands | Pushing, publishing, deploying and deleting for good wait for a person.                 |
+| Code tools                | Finds symbols, references, structure and diagnostics on This device. They only read.    |
+| Web tools                 | Searches the web and reads pages with your choco-pi settings and logins.                |
+| Skills                    | choco-pi's writing and commit skills.                                                   |
+| Hand work to choco-pi     | The agent proposes a task. It starts only when an owner allows it in the choco-pi pane. |
+
+**Ask before risky commands** recognizes a command by its text. A script or an unusual spelling gets past it: it is a
+safety net, not a sandbox.
+
+Files Pi Roam's agent edits are not formatted or checked automatically, as choco-pi does for its own edits.
+
 ## Install
 
 Start your Pi, then run one of these:
@@ -74,6 +93,9 @@ Each Pi Roam session can have one choco-pi session, in the folder the Pi Roam se
 Pi Roam stores only the link: the session, its folder, the path of the choco-pi session file and whether a run was
 going on. The conversation stays in choco-pi's session file.
 
+The code and web tools run in `choco-pi self tool-host --group code|web`, a process per folder that speaks JSON lines
+and stops after 5 minutes without a call. The code group refuses operations that change files.
+
 The `choco-pi` next to the plugin's folder runs, else the first on the `PATH` of Pi Roam's server. It needs
 `choco-pi self setup`.
 
@@ -88,3 +110,7 @@ types, at the versions Pi Roam ships; the page uses Pi Roam's own copies.
 `coding-object.ts` what an owner's page may call. `transcript.ts` turns choco-pi's entries and events into the rows
 `coding-pane.tsx` draws. `tests/fake-choco-pi.ts` stands in for choco-pi in the tests;
 `tests/live/bridge.ts` runs the real one ([how](../../docs/verification-map.md#pi-roam-plugin)).
+
+`worker.ts` is what runs beside Pi Roam's agent: `command-gate.ts` holds risky commands (`guard-rules.ts` names them),
+`code-tools.ts` and `web-tools.ts` call the tool host, and `choco-tools.ts` has the skills and the handover.
+`tools-server.ts` serves their settings and approvals; `proposals.ts` holds tasks that wait for an owner.
