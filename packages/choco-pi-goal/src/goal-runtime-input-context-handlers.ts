@@ -82,6 +82,11 @@ function handleInput(deps: Deps, event: InputEvent, ctx: HandlerContext) {
   return routeExtensionContinuation(deps, continuationGoalId, ctx);
 }
 
+function mustKeepRunForWaitingWork(deps: Deps, ctx: HandlerContext): boolean {
+  if (deps.runtimeState.staleQueuedWorkGuard.lifecycleKind() !== "observingTurn") return false;
+  return deps.stateController.getGoal()?.status === "active" || ctx.hasPendingMessages();
+}
+
 function handleContext(
   deps: Deps,
   queuedGoalWorkMessageIdForRuntime: QueuedGoalWorkMessageIdResolver,
@@ -95,6 +100,9 @@ function handleContext(
     resolveActiveContinuationQueuedGoalWorkMessageId: extensionQueuedGoalWorkMessageId,
   });
 
+  if (mustKeepRunForWaitingWork(deps, ctx)) {
+    runtimeState.staleQueuedWorkGuard.noteRunnableWorkStarted();
+  }
   const contextAbortPlan = runtimeState.staleQueuedWorkGuard.planContextAbort(
     runtimeState.currentTurnIndex,
   );

@@ -103,6 +103,7 @@ function continuationGoalIdFromMessageContent(
 function staleGoalContinuationMessage(
   queuedGoalId: string,
   currentGoal: ThreadGoal | null,
+  endsTurn: boolean,
 ): string {
   const currentState = currentGoal
     ? `Current goal id: ${currentGoal.goalId}; current status: ${currentGoal.status}.`
@@ -111,7 +112,9 @@ function staleGoalContinuationMessage(
     "A queued hidden goal continuation was stale and has been cancelled before running.",
     `Queued goal id: ${queuedGoalId}.`,
     currentState,
-    "Ignore only this stale hidden bookkeeping message; do not perform work for the queued goal id above or mention this cancellation to the user.",
+    endsTurn
+      ? 'Nothing else was sent for this turn, and anything queued behind it arrives on its own. Do not work, call tools, or mention this cancellation to the user. Reply only with "Ready." and stop.'
+      : "Ignore only this stale hidden bookkeeping message; do not perform work for the queued goal id above or mention this cancellation to the user.",
   ].join("\n");
 }
 
@@ -215,8 +218,9 @@ function staleGoalContinuationContextMessage(
   message: QueuedGoalWorkSourceMessage,
   queuedGoalId: string,
   currentGoal: ThreadGoal | null,
+  endsTurn: boolean,
 ): StaleQueuedGoalCustomMessage | StaleQueuedGoalUserMessage {
-  const content = staleGoalContinuationMessage(queuedGoalId, currentGoal);
+  const content = staleGoalContinuationMessage(queuedGoalId, currentGoal, endsTurn);
   const staleDetails = {
     kind: "stale_continuation" as const,
     goalId: queuedGoalId,
@@ -243,12 +247,24 @@ function rewriteStaleQueuedGoalContextMessage(
   message: QueuedGoalContextCarrier,
   queuedGoalId: string,
   currentGoal: ThreadGoal | null,
+  endsTurn: boolean,
 ): StaleQueuedGoalCustomMessage | StaleQueuedGoalUserMessage | null {
   const source = toQueuedGoalWorkSource(message);
   if (!source) {
     return null;
   }
-  return staleGoalContinuationContextMessage(source, queuedGoalId, currentGoal);
+  return staleGoalContinuationContextMessage(source, queuedGoalId, currentGoal, endsTurn);
+}
+
+function staleOnlyTurnStart(
+  messages: readonly QueuedGoalContextInput[],
+  isStale: (message: QueuedGoalContextInput) => boolean,
+): number {
+  const start = messages.findLastIndex((message) => message.role === "assistant") + 1;
+  const staleOnly = messages
+    .slice(start)
+    .every((message) => message.role === "system" || isStale(message));
+  return staleOnly ? start : messages.length;
 }
 
 export function applyQueuedGoalProviderContextRewrites<TMessage extends QueuedGoalContextInput>(
@@ -262,13 +278,15 @@ export function applyQueuedGoalProviderContextRewrites<TMessage extends QueuedGo
   },
 ): QueuedGoalRewriteResult<TMessage> {
   let changed = false;
-  let nextMessages: TMessage[] = messages.map((message) => {
+  const staleGoalId = (message: QueuedGoalContextInput): string | null => {
     const queuedGoalId = options.resolveStaleQueuedGoalWorkMessageId(message);
+    const isActive = options.goal?.goalId === queuedGoalId && options.goal?.status === "active";
+    return isActive ? null : queuedGoalId;
+  };
+  const quietFrom = staleOnlyTurnStart(messages, (message) => staleGoalId(message) !== null);
+  let nextMessages: TMessage[] = messages.map((message, index) => {
+    const queuedGoalId = staleGoalId(message);
     if (queuedGoalId === null) {
-      return message;
-    }
-
-    if (options.goal?.goalId === queuedGoalId && options.goal.status === "active") {
       return message;
     }
 
@@ -277,7 +295,12 @@ export function applyQueuedGoalProviderContextRewrites<TMessage extends QueuedGo
       return message;
     }
 
-    const rewritten = rewriteStaleQueuedGoalContextMessage(carrier, queuedGoalId, options.goal);
+    const rewritten = rewriteStaleQueuedGoalContextMessage(
+      carrier,
+      queuedGoalId,
+      options.goal,
+      index >= quietFrom,
+    );
     if (!rewritten) {
       return message;
     }
