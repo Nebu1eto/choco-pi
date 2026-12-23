@@ -386,6 +386,13 @@ function foregroundStatus(
   return "success";
 }
 
+function backgroundSucceeded(event: HookEventName, raw: RawExecution): boolean {
+  if (raw.cancelled) return false;
+  const { output, validationError } = parseAsyncOutput(raw.stdout);
+  const outcome = { exitCode: raw.exitCode, stderr: raw.stderr, output };
+  return foregroundStatus(event, raw, outcome, validationError) === "success";
+}
+
 function foregroundInvocation(
   input: HookInput,
   source: HookSource,
@@ -520,15 +527,8 @@ export class HookEngine {
     timeout: number | undefined,
     order: CompletionOrder,
   ): HookInvocationResult {
-    const { source, key } = job;
-    this.#onceRunning.delete(key);
-    const cancel = this.#backgroundCancel.signal;
-    const pending = executeHandler(handler, input, this.backends, timeout, cancel).then(
-      async (raw) => {
-        if (cancel.aborted) return;
-        await this.#deliverAsyncResult(input, source, handler, raw);
-      },
-    );
+    const { source } = job;
+    const pending = this.#runBackgroundJob(job, handler, input, timeout);
     this.#background.add(pending);
     void pending.finally(() => this.#background.delete(pending));
     return {
@@ -539,6 +539,29 @@ export class HookEngine {
     } satisfies HookInvocationResult;
   }
 
+  async #runBackgroundJob(
+    job: HookJob,
+    handler: CommandHandler,
+    input: HookInput,
+    timeout: number | undefined,
+  ): Promise<void> {
+    const cancel = this.#backgroundCancel.signal;
+    let succeeded = false;
+    let raw: RawExecution;
+    try {
+      raw = await executeHandler(handler, input, this.backends, timeout, cancel);
+      succeeded = backgroundSucceeded(input.hook_event_name, raw);
+    } finally {
+      this.#settleOnce(job, succeeded);
+    }
+    if (!cancel.aborted) await this.#deliverAsyncResult(input, job.source, handler, raw);
+  }
+
+  #settleOnce({ source, handler, key }: HookJob, succeeded: boolean): void {
+    this.#onceRunning.delete(key);
+    if (succeeded && source.kind === "skill" && handler.once === true) this.#once.add(key);
+  }
+
   async #runForegroundJob(
     job: HookJob,
     input: HookInput,
@@ -546,18 +569,16 @@ export class HookEngine {
     order: CompletionOrder,
     signal: AbortSignal | undefined,
   ): Promise<HookInvocationResult> {
-    const { source, handler, key } = job;
+    const { source, handler } = job;
     let executed: RawExecution;
     try {
       executed = await executeHandler(handler, input, this.backends, timeout, signal);
     } catch (error) {
-      this.#onceRunning.delete(key);
+      this.#settleOnce(job, false);
       throw error;
     }
     const invocation = foregroundInvocation(input, source, handler, executed);
-    this.#onceRunning.delete(key);
-    if (invocation.status === "success" && source.kind === "skill" && handler.once === true)
-      this.#once.add(key);
+    this.#settleOnce(job, invocation.status === "success");
     return { ...invocation, completionOrder: order.next++ } satisfies HookInvocationResult;
   }
 
