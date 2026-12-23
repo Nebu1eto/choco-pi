@@ -96,7 +96,7 @@ The adapter starts Pi in RPC mode with this environment. [Zed command parity](ze
 
 ## Formal model and drift check
 
-`formal/tla/subagent-run` models the subagent run lifecycle in `AgentManager` and is checked with TLC through the `formal-verify` skill's wrapper. `formal/property/*` record which code the property tests `tests/prop-*.test.ts` cover. The first check applies when you change code a model covers; the second tells you whether you did.
+`formal/tla/subagent-run` models the subagent run lifecycle in `AgentManager` and is checked with [TLA-ts](https://tla-ts.com), a TypeScript port of the TLC model checker, through the `formal-verify` skill's wrapper. `formal/property/*` record which code the property tests `tests/prop-*.test.ts` cover. The first check applies when you change code a model covers; the second tells you whether you did.
 
 ```sh
 node profile/skills/formal-verify/scripts/drift.ts affected --base <review base>
@@ -105,14 +105,21 @@ node profile/skills/formal-verify/scripts/drift.ts check
 
 `affected` exits 3 when the changed files are covered, and `check` exits 3 when any covered entry changed since its record. Either way, re-run the artifact the record's `command` names, and only after it passes record the new hashes with `drift.ts update --file <coverage.json>`. The drift check compares text, so a pass says nothing about behaviour. A change that touches neither covered code nor `formal/` needs no model check; when one is needed, `check-all.ts --only <name>` runs the one model the record names instead of all of them.
 
-The model check needs Java 11 or newer and the pinned TLA+ tools, downloaded once and never by the checker itself:
+The model check needs only `pnpm install`, which installs the `tla` version pinned in `package.json`:
+
+```sh
+node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run
+```
+
+After changing that version, repeat the base model with real TLC and compare the verdicts and the number of distinct states. That needs Java 11 or newer and the pinned TLA+ tools, downloaded once into `formal/.tools/`, which Git ignores:
 
 ```sh
 node profile/skills/formal-verify/scripts/tlc-setup.ts --dir formal/.tools
-node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --tools-dir formal/.tools
+node profile/skills/formal-verify/scripts/tlc.ts check --checker tlc --tools-dir formal/.tools \
+  --spec formal/tla/subagent-run/SubagentRun.tla --config formal/tla/subagent-run/SubagentRun.cfg
 ```
 
-`formal/.tools/` is ignored by Git. `check-all.ts` runs the base model and every mutation and exits 0 only when each expectation holds. A pass covers the model within its bounds, not the code. `pnpm test` does not run `tests/formal/tlc-run.test.ts`, and under `pnpm test --formal` that file skips its real-TLC cases when the jar or Java is missing, so a green test run does not prove the model was checked.
+`check-all.ts` runs the base model and every mutation and exits 0 only when each expectation holds. A pass covers the model within its bounds, not the code. `pnpm test` does not run `tests/formal/tlc-run.test.ts`, and under `pnpm test --formal` that file skips its real-TLC cases when the jar or Java is missing, so a green test run does not prove the model was checked.
 
 ## Pi Roam plugin
 

@@ -1,10 +1,11 @@
 {
   "schema": 1,
   "name": "subagent-run",
+  "checker": "tla-ts",
   "spec": "SubagentRun.tla",
   "config": "SubagentRun.cfg",
   "expect": "pass",
-  "bounds": { "maxStates": 2000000, "timeoutMs": 180000 },
+  "bounds": { "maxStates": 2000000, "timeoutMs": 900000 },
   "mutations": [
     {
       "name": "no-caller-recheck",

@@ -74,9 +74,9 @@ Hops with no state change between them (for example the two returns of a non-lim
 
 The `/stop` latch (`isAdmissionOpen`, `requireAdmissionOpen`, `refuseClosedStart`), suspend, dispose, revival and the journal, run budgets (`forcedStatus`), parent abort signals, nested children and `abortOwnedChildren`, workflow and `/btw` records (`canParkForReset` is taken as true), steering, `drainQueue`'s provider-block, repark and start-throws branches, `cancelUsageLimitWaits`, active result reads, and what `recordRunVerdict` does (only its await is modelled). Each await is treated as a point where any other action may run, which admits interleavings the event loop makes rare (a user stop is a macrotask). It never admits fewer.
 
-What a verdict record contains is not modelled: a stop that lands while `recordVerdict` writes (the record is rewritten as `missing`) is checked by `packages/choco-pi-subagents/tests/verdict-record-stop.test.ts`, not by TLC. The model covers only when publication happens relative to the recording.
+What a verdict record contains is not modelled: a stop that lands while `recordVerdict` writes (the record is rewritten as `missing`) is checked by `packages/choco-pi-subagents/tests/verdict-record-stop.test.ts`, not by this model. The model covers only when publication happens relative to the recording.
 
-The publication change for stopped post-reset continuations also reaches `cancelUsageLimitWaits`, `refuseClosedStart`, `drainQueue`'s start-throws branch and `startRevivedContinuation`'s start failure. The model covers only the `stopRecord` path; the others follow the same rule (the finalizer publishes after the cleanup) and are covered by the package tests, not by TLC.
+The publication change for stopped post-reset continuations also reaches `cancelUsageLimitWaits`, `refuseClosedStart`, `drainQueue`'s start-throws branch and `startRevivedContinuation`'s start failure. The model covers only the `stopRecord` path; the others follow the same rule (the finalizer publishes after the cleanup) and are covered by the package tests, not by this model.
 
 ## Bounds
 
@@ -92,7 +92,7 @@ Reply waits (`ReplyWait`, `ReplySettle`) are taken only by `a2`, the background 
 
 Not covered by these bounds: three or more agents, nested agents, more than one parked record waiting on the same provider.
 
-Size: 20 actions, 8 variables, 299,234 distinct states (230,522 before reply waits; `parked-publish-before-cleanup` now reaches 1,973,726 of the 2,000,000 bound), depth 54, about 11 s on one TLC worker. (Down from 299,537 when a stopped queued verdict-role run began to notify: its ghost notification count now matches states reached by other paths, so TLC merges them.)
+Size: 20 actions, 8 variables, 299,234 distinct states (230,522 before reply waits; `parked-publish-before-cleanup` now reaches 1,973,726 of the 2,000,000 bound), depth 54. (Down from 299,537 when a stopped queued verdict-role run began to notify: its ghost notification count now matches states reached by other paths, so the checker merges them.)
 
 ## Environment assumptions
 
@@ -131,16 +131,19 @@ Several break more than one invariant, because a stale publication is also a wri
 
 ## Running
 
-From the repository root, after `node profile/skills/formal-verify/scripts/tlc-setup.ts --dir formal/.tools`:
+The model is checked with TLA-ts (`"checker": "tla-ts"` in `check.json`), the `tla` package pinned in the root `package.json`. It needs no Java. From the repository root, after `pnpm install`:
 
 ```sh
 # base model and every mutation, against check.json
-node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --tools-dir formal/.tools --jobs 2
+node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --jobs 2
 
 # one config
-node profile/skills/formal-verify/scripts/tlc.ts check --spec formal/tla/subagent-run/SubagentRun.tla \
-  --config formal/tla/subagent-run/mutations/no-caller-recheck.cfg --tools-dir formal/.tools \
+node profile/skills/formal-verify/scripts/tlc.ts check --checker tla-ts \
+  --spec formal/tla/subagent-run/SubagentRun.tla \
+  --config formal/tla/subagent-run/mutations/no-caller-recheck.cfg \
   --max-states 2000000 --timeout-ms 180000
 ```
 
-The full set takes about 95 s with the defaults (2 jobs of 2 workers) on a 14-core machine. The replay tests run under `node --test` like any package test; `model-replay-settle-hops.test.ts` pins how many microtask turns a non-verdict run's settle takes.
+The full set took 8 minutes with the defaults (2 jobs of 2 workers) on a busy 14-core machine. `parked-publish-before-cleanup` alone needs 4 to 5 minutes there with TLA-ts or TLC, which is why `check.json` allows 15 minutes per run.
+
+When the model moved from TLC 2.19 to TLA-ts 0.0.24, both checkers ran the base model and every mutation. All 13 runs agreed on the verdict, the violated invariants and the number of distinct states. Repeat that comparison before you change the `tla` version: `tlc.ts check --checker tlc` runs one config with TLC, after `tlc-setup.ts` has downloaded it. The replay tests run under `node --test` like any package test; `model-replay-settle-hops.test.ts` pins how many microtask turns a non-verdict run's settle takes.

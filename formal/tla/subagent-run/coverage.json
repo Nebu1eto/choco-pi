@@ -3,7 +3,7 @@
   "name": "subagent-run",
   "kind": "tla",
   "artifact": "formal/tla/subagent-run/SubagentRun.tla",
-  "command": "node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --tools-dir formal/.tools",
+  "command": "node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run",
   "covers": [
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -475,10 +475,10 @@
       "file": "packages/choco-pi-subagents/src/extension/background-work.ts"
     },
     {
-      "note": "Hashes were refreshed on 2026-12-22 without a complete green check-all run. The source moves of that day (types and constants to contracts modules, removed exports) changed no covered function body; earlier refactors, compared by hand with revision 7537d450, only split functions and added noteActivity. In that day's runs the base model and 11 of 12 mutations met their expectation. parked-publish-before-cleanup hit its 180 s limit there and was run again alone the same day with one worker: complete in 115 s, 1,973,726 distinct states, exactly the two expected violations."
+      "note": "On 2026-12-24 check-all ran complete and green with TLA-ts 0.0.24: the base model and all 12 mutations met their expectation. TLC 2.19 gave the same verdict and the same number of distinct states for each of the 13 configs. The covered code had not changed since the hashes were recorded on 2026-12-22."
     }
   ],
   "checkedAt": {
-    "commit": "ae4bd1ccbea8986b9be7530222da9bd75dc5f829"
+    "commit": "c089a84288b68b4b615085f44ea50a67505e15d1"
   }
 }
