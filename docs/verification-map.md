@@ -126,6 +126,13 @@ node tests/live/roam-e2e.ts stop
 node tests/live/roam-e2e.ts delete    # stop it and delete everything, logins included
 ```
 
+`tests/live/bridge.ts` in the package drives the real choco-pi through a real Pi Roam server in that environment. Without arguments it uses a scripted local model and needs no login. With a provider and a model it adds the checks only a real model can pass:
+
+```sh
+node packages/choco-pi-roam/tests/live/bridge.ts
+node packages/choco-pi-roam/tests/live/bridge.ts anthropic <model>
+```
+
 - The profile installer links single files, such as `models.json`, into the checkout. `create` replaces those links with copies, because writing through one changes the tracked file.
 - Real-model checks need a person to sign in. Never copy `auth.json` into this environment: two copies of one OAuth login can sign each other out.
 - `pi-roam stop` leaves terminals running by design. End them in Pi Roam before `stop`.
