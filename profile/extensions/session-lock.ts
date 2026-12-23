@@ -11,6 +11,7 @@ import { piAgentDir } from "./lib/pi-paths.ts";
 const SESSION_LOCK_STATUS_KEY = "choco-pi.session-lock";
 const ROAM = "roam";
 
+type Outcome = SessionClaimResult | { readonly kind: "unknown"; readonly message: string };
 type Claimed = Extract<SessionClaimResult, { kind: "claimed" }>;
 
 function heldMessage(holder: SessionHolder): string {
@@ -18,8 +19,7 @@ function heldMessage(holder: SessionHolder): string {
   return `This session is open ${where} (process ${holder.pid}). Close it there first.`;
 }
 
-function refuse(ctx: ExtensionContext, holder: SessionHolder): void {
-  const message = heldMessage(holder);
+function refuse(ctx: ExtensionContext, message: string, holder: SessionHolder | null): void {
   if (ctx.mode === "rpc") {
     ctx.ui.setStatus(SESSION_LOCK_STATUS_KEY, JSON.stringify({ schema: 1, holder, message }));
   } else {
@@ -36,13 +36,21 @@ export default function sessionLock(pi: ExtensionAPI): void {
   let claimed: Claimed | undefined;
   let refused = false;
 
-  const claim = (sessionFile: string): Promise<SessionClaimResult> =>
-    claimSession({
-      directory: path.join(piAgentDir(), "choco-pi", "session-locks"),
-      sessionFile,
-      host,
-      excludes: (holder) => host === ROAM || holder.host === ROAM,
-    });
+  const claim = async (sessionFile: string): Promise<Outcome> => {
+    const directory = path.join(piAgentDir(), "choco-pi", "session-locks");
+    try {
+      return await claimSession({
+        directory,
+        sessionFile,
+        host,
+        excludes: (holder) => host === ROAM || holder.host === ROAM,
+      });
+    } catch (cause) {
+      const why = cause instanceof Error ? cause.message : String(cause);
+      const message = `choco-pi could not check whether this session is open elsewhere, so it did not open it: ${why}. Try again; if it stays, check that you can write to ${directory}.`;
+      return { kind: "unknown", message };
+    }
+  };
 
   const release = async (): Promise<void> => {
     const current = claimed;
@@ -60,7 +68,8 @@ export default function sessionLock(pi: ExtensionAPI): void {
       return;
     }
     refused = true;
-    refuse(ctx, result.holder);
+    if (result.kind === "held") refuse(ctx, heldMessage(result.holder), result.holder);
+    else refuse(ctx, result.message, null);
   });
   pi.on("session_before_switch", async (event, ctx) => {
     if (event.targetSessionFile === undefined) return undefined;
@@ -69,7 +78,7 @@ export default function sessionLock(pi: ExtensionAPI): void {
       await result.release();
       return undefined;
     }
-    ctx.ui.notify(heldMessage(result.holder), "warning");
+    ctx.ui.notify(result.kind === "held" ? heldMessage(result.holder) : result.message, "warning");
     return { cancel: true };
   });
   pi.on("input", () => (refused ? { action: "handled" } : { action: "continue" }));

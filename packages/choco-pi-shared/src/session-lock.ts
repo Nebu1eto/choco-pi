@@ -36,7 +36,7 @@ export type SessionClaimResult =
 const MUTEX_OPTIONS = {
   realpath: false,
   stale: 10_000,
-  retries: { retries: 40, minTimeout: 20, maxTimeout: 250 },
+  retries: { retries: 70, minTimeout: 20, maxTimeout: 250 },
 };
 
 function isRunning(pid: number): boolean {
@@ -48,7 +48,21 @@ function isRunning(pid: number): boolean {
   }
 }
 
+async function linuxStartTime(pid: number): Promise<string | null> {
+  try {
+    const [stat, boot] = await Promise.all([
+      readFile(`/proc/${pid}/stat`, "utf8"),
+      readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+    ]);
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return ticks === undefined ? null : `${boot.trim()} ${ticks}`;
+  } catch {
+    return null;
+  }
+}
+
 async function startTime(pid: number): Promise<string | null> {
+  if (process.platform === "linux") return linuxStartTime(pid);
   try {
     const { stdout } = await runFile("ps", ["-o", "lstart=", "-p", String(pid)], {
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
@@ -88,12 +102,12 @@ async function liveHolders(directory: string): Promise<SessionHolder[]> {
 }
 
 async function sessionKey(sessionFile: string): Promise<string> {
-  const folder = await realpath(path.dirname(sessionFile)).catch(() =>
-    path.resolve(path.dirname(sessionFile)),
-  );
-  return createHash("sha256")
-    .update(path.join(folder, path.basename(sessionFile)))
-    .digest("hex");
+  const inFolder = async (): Promise<string> => {
+    const folder = path.dirname(path.resolve(sessionFile));
+    return path.join(await realpath(folder).catch(() => folder), path.basename(sessionFile));
+  };
+  const file = await realpath(sessionFile).catch(inFolder);
+  return createHash("sha256").update(file).digest("hex");
 }
 
 async function exclusively<T>(directory: string, work: () => Promise<T>): Promise<T> {
@@ -108,7 +122,8 @@ async function exclusively<T>(directory: string, work: () => Promise<T>): Promis
 
 /**
  * Claims a session file for a process. Several processes may hold one session unless `excludes` refuses a live holder;
- * holders whose process ended are dropped, also after a crash.
+ * holders whose process ended are dropped, also after a crash. A process that claims a session it already holds keeps
+ * its first claim: releasing the second changes nothing.
  */
 export async function claimSession(claim: SessionClaim): Promise<SessionClaimResult> {
   const pid = claim.pid ?? process.pid;
@@ -120,15 +135,15 @@ export async function claimSession(claim: SessionClaim): Promise<SessionClaimRes
     started: await startTime(pid),
     host: claim.host,
   };
-  const other = await exclusively(claim.directory, async () => {
+  const { refused, isHeldAlready } = await exclusively(claim.directory, async () => {
     await mkdir(holders, { recursive: true, mode: 0o700 });
-    const refused = (await liveHolders(holders)).find(
-      (one) => one.pid !== pid && claim.excludes(one),
-    );
-    if (refused === undefined) await writeFile(own, JSON.stringify(holder), { mode: 0o600 });
-    return refused;
+    const live = await liveHolders(holders);
+    const other = live.find((one) => one.pid !== pid && claim.excludes(one));
+    if (other === undefined) await writeFile(own, JSON.stringify(holder), { mode: 0o600 });
+    return { refused: other, isHeldAlready: live.some((one) => one.pid === pid) };
   });
-  if (other !== undefined) return { kind: "held", holder: other };
+  if (refused !== undefined) return { kind: "held", holder: refused };
+  if (isHeldAlready) return { kind: "claimed", release: () => Promise.resolve() };
   return {
     kind: "claimed",
     release: () =>
