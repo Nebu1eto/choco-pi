@@ -224,7 +224,8 @@ function estimateMarker(thin: boolean, narrow: boolean, low: string): string {
 
 function speedFigures(row: SpeedRow, low: string, narrow: boolean): SpeedFigures {
   const thin = row.calls < MIN_CONFIDENT_SAMPLES;
-  if (row.timedCalls > 0)
+  const isMeasured = row.generationTokPerSec !== undefined || row.estimate === undefined;
+  if (row.timedCalls > 0 && isMeasured)
     return {
       gen: row.generationTokPerSec,
       ttft: row.ttftMedianMs,

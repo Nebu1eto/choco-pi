@@ -117,7 +117,7 @@ This page describes what choco-pi adds to Pi, grouped by area. [Common commands]
     - **Summary**: totals, and a token chart per day (per hour for the last 24 hours) fitted to the section.
     - **By Model** and **By Feature**: as many top rows as fit. By Feature covers MCP servers, code mode, subagents, built-in tools, browser, web, and compaction.
     - **Context & Compaction**: context sizes, and compactions by method and trigger, and by provider.
-    - **Throughput**: tok/s (generation speed: output tokens over the request time after the first token) and time to first token for each model, with a chart of the busiest models' tok/s per day.
+    - **Throughput**: tok/s (generation speed: output tokens over the request time after the first token) and time to first token for each model, with a chart of the busiest models' tok/s per day. It covers subagents' calls and leaves out failed and stopped ones. A reply that arrives all at once has no measurable speed, so it stays out of tok/s and is listed below the table; when most of a model's replies are like that, its tok/s is estimated instead.
   - **Details.** Ctrl+O expands every row with details and throughput by provider.
   - **Caching.** A scan of the logs, and every period and scope computed from it, is reused for five minutes; Ctrl+O and section changes never scan again.
   - **Older sessions.** This profile records time to first token for each response. For older sessions, both tok/s and time to first token are fitted from request duration against output and marked est.

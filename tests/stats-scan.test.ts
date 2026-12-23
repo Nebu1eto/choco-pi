@@ -13,7 +13,7 @@ import {
   FEATURE_TOOL_INTERNAL,
 } from "../profile/extensions/lib/stats/features.ts";
 import {
-  billedRecords,
+  statsRecords,
   FAST_MODE_ENTRY_TYPE,
   scanSessions,
   SUBAGENT_MARKER_TYPE,
@@ -215,9 +215,9 @@ async function writeRewindForkAndChild(project: string): Promise<string> {
   return parentFile;
 }
 
-type BilledRecord = ReturnType<typeof billedRecords>[number];
+type StatsRecord = ReturnType<typeof statsRecords>[number];
 
-function assertCallFeatures(byId: Map<string | undefined, BilledRecord>): void {
+function assertCallFeatures(byId: Map<string | undefined, StatsRecord>): void {
   assert.equal(byId.get("a1")?.feature, FEATURE_CONVERSATION);
   assert.equal(byId.get("a2")?.feature, "built-in tools");
   assert.equal(
@@ -253,7 +253,7 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
       ["parent", "child", "fork"],
       "sessions are ordered by header timestamp so parents precede forks",
     );
-    const all = dedupeRecords(billedRecords(scanned.sessions));
+    const all = dedupeRecords(statsRecords(scanned.sessions));
     assert.equal(all.duplicates, 2, "a1 and a2 copied into the fork are skipped");
     const keys = all.records.map((record) => record.key.split("|")[0]);
     assert.deepEqual(keys, ["a1", "a2", "a3", "c1", "b1", "w1", "t2", "a4", "a6", "a7", "a5"]);
@@ -288,15 +288,21 @@ function subagentMarker(
   };
 }
 
-function subagentUsageReport(id: string, offsetMs: number, note: string, cost: number) {
+function subagentUsageReport(
+  id: string,
+  offsetMs: number,
+  note: string,
+  cost: number,
+  [provider, model] = ["anthropic", "claude-opus-5-5"],
+) {
   return {
     type: "usage",
     id,
     parentId: "ra1",
     timestamp: iso(offsetMs),
     kind: "subagent",
-    provider: "openai",
-    model: "gpt-5.6-sol",
+    provider,
+    model,
     note,
     usage: usage(10, 5, 0, 0, cost),
   };
@@ -311,7 +317,7 @@ async function writeReportedSubagentTree(project: string): Promise<void> {
       user("ru1", null, 1000),
       assistant("ra1", "ru1", 2000),
       subagentUsageReport("s1", 9000, "persisted", 0.3),
-      subagentUsageReport("s2", 9100, "in-memory", 0.2),
+      subagentUsageReport("s2", 9100, "in-memory", 0.2, ["openai", "gpt-5.6-sol"]),
       subagentUsageReport("s3", 9200, "nested", 0.1),
       subagentUsageReport("s4", 9300, "under-in-memory", 0.05),
     ]),
@@ -367,12 +373,19 @@ test("bills subagent runs from the root's usage entries instead of the child ses
     await writeLegacySubagentPair(project);
 
     const scanned = await scanSessions([root], new Map());
-    const billed = dedupeRecords(billedRecords([...scanned.sessions].reverse())).records;
+    const { records } = dedupeRecords(statsRecords([...scanned.sessions].reverse()));
+    const billed = records.filter((record) => record.countsOnly !== "call");
     const ids = billed.map((record) => record.key.split("|")[0]).sort();
     assert.deepEqual(
       ids,
       ["ct1", "da1", "la1", "ra1", "s1", "s2", "s3", "s4"],
       "reported descendants, even under an in-memory parent, lose their assistant calls; a legacy child keeps them",
+    );
+    const counted = records.filter((record) => record.countsOnly !== "usage");
+    assert.deepEqual(
+      counted.map((record) => record.key.split("|")[0]).sort(),
+      ["ca1", "ct1", "da1", "ga1", "la1", "oa1", "ra1", "s2"],
+      "a report gives way to its calls in the count, unless none of them were logged",
     );
     const cost = billed.reduce((sum, record) => sum + record.cost.total, 0);
     assert.equal(cost.toFixed(2), "2.17", "the in-memory child's run is billed once, via s2");

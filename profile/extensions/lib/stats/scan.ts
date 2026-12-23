@@ -720,7 +720,30 @@ export async function scanSessions(
   return { sessions, files: files.length };
 }
 
-export function billedRecords(sessions: readonly SessionScan[]): CallRecord[] {
+function itemizedReports(
+  sessions: readonly SessionScan[],
+  reporterOf: (scan: SessionScan) => SessionScan | undefined,
+): ReadonlySet<string> {
+  const modelOf = (record: CallRecord): string => `${record.provider}/${record.model}`;
+  const modelsByReporter = new Map<SessionScan, Set<string>>();
+  for (const scan of sessions) {
+    const reporter = reporterOf(scan);
+    if (reporter === undefined) continue;
+    const models = modelsByReporter.get(reporter) ?? new Set<string>();
+    for (const record of scan.records)
+      if (record.kind === "assistant" && !record.failed) models.add(modelOf(record));
+    modelsByReporter.set(reporter, models);
+  }
+  const keys = new Set<string>();
+  for (const [reporter, models] of modelsByReporter)
+    for (const record of reporter.records) {
+      const isReport = record.kind === "usage" && record.feature === FEATURE_SUBAGENTS;
+      if (isReport && models.has(modelOf(record))) keys.add(record.key);
+    }
+  return keys;
+}
+
+export function statsRecords(sessions: readonly SessionScan[]): CallRecord[] {
   const byId = new Map<string, SessionScan[]>();
   const byPath = new Map<string, SessionScan>();
   for (const scan of sessions) {
@@ -736,26 +759,34 @@ export function billedRecords(sessions: readonly SessionScan[]): CallRecord[] {
     if (byHeader !== undefined && !parents.includes(byHeader)) parents.push(byHeader);
     return parents;
   };
-  const reported = new Map<SessionScan, boolean>();
-  const isReported = (scan: SessionScan): boolean => {
-    const known = reported.get(scan);
-    if (known !== undefined) return known;
-    reported.set(scan, false);
+  const reporters = new Map<SessionScan, SessionScan | undefined>();
+  const reporterOf = (scan: SessionScan): SessionScan | undefined => {
+    if (reporters.has(scan)) return reporters.get(scan);
+    reporters.set(scan, undefined);
     const roots = scan.rootSessionId === undefined ? undefined : byId.get(scan.rootSessionId);
-    const result =
+    const reporter =
       roots === undefined
-        ? parentsOf(scan).some(
-            (parent) => parent.reportsSubagentUsage || (parent.isSubagent && isReported(parent)),
-          )
-        : roots.some((root) => root.reportsSubagentUsage);
-    reported.set(scan, result);
-    return result;
+        ? parentsOf(scan)
+            .map((parent) => {
+              if (parent.reportsSubagentUsage) return parent;
+              return parent.isSubagent ? reporterOf(parent) : undefined;
+            })
+            .find((found) => found !== undefined)
+        : roots.find((root) => root.reportsSubagentUsage);
+    reporters.set(scan, reporter);
+    return reporter;
   };
+  const reporterOfCalls = (scan: SessionScan): SessionScan | undefined =>
+    scan.isSubagent ? reporterOf(scan) : undefined;
+  const itemized = itemizedReports(sessions, reporterOfCalls);
   const records: CallRecord[] = [];
   for (const scan of sessions) {
-    const dropAssistant = scan.isSubagent && isReported(scan);
+    const isReported = reporterOfCalls(scan) !== undefined;
     for (const record of scan.records) {
-      if (!dropAssistant || record.kind !== "assistant") records.push(record);
+      if (itemized.has(record.key)) records.push({ ...record, countsOnly: "usage" });
+      else if (isReported && record.kind === "assistant")
+        records.push({ ...record, countsOnly: "call" });
+      else records.push(record);
     }
   }
   return records;

@@ -25,7 +25,7 @@ import {
 } from "./format.ts";
 import type { ModelNameLookup } from "./names.ts";
 import type { CallRecord } from "./records.ts";
-import { billedRecords, scanSessions, type ScanCache, type ScanResult } from "./scan.ts";
+import { scanSessions, statsRecords, type ScanCache, type ScanResult } from "./scan.ts";
 
 type StatsView = {
   period: Period;
@@ -157,7 +157,7 @@ function liveEntry(cache: StatsCache, key: string): ScanEntry | undefined {
 
 async function readScan(cache: StatsCache, roots: readonly string[]): Promise<ScanData> {
   const scanned = await cache.scan(roots);
-  const all = dedupeRecords(billedRecords(scanned.sessions));
+  const all = dedupeRecords(statsRecords(scanned.sessions));
   return {
     records: all.records,
     compactions: scanned.sessions.flatMap((session) => session.compactions),
@@ -165,7 +165,7 @@ async function readScan(cache: StatsCache, roots: readonly string[]): Promise<Sc
     scan: {
       sessions: scanned.sessions.length,
       files: scanned.files,
-      calls: all.records.length,
+      calls: all.records.filter((record) => record.countsOnly !== "usage").length,
       duplicates: all.duplicates,
     },
   };

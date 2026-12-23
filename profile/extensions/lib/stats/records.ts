@@ -39,6 +39,7 @@ export type CallRecord = {
   feature: string;
   isSubagent: boolean;
   failed: boolean;
+  countsOnly?: "call" | "usage";
 };
 
 export function totalTokens(tokens: CallTokens): number {

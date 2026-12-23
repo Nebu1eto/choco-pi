@@ -283,6 +283,56 @@ test("speed rows weight tok/s by tokens, use TTFT only where recorded, and skip 
   );
 });
 
+test("a reported subagent run is charged once, and its own calls are counted and timed", () => {
+  const tokens = { input: 0, output: 200, cacheRead: 0, cacheWrite: 0 };
+  const own = { isSubagent: true, tokens, durationMs: 2100, ttftMs: 100 };
+  const report = aggregateStats([
+    record({ ...own, key: "a", countsOnly: "call" }),
+    record({ ...own, key: "b", countsOnly: "call" }),
+    record({
+      key: "report",
+      kind: "usage",
+      isSubagent: true,
+      tokens: { ...tokens, output: 400 },
+      countsOnly: "usage",
+    }),
+  ]);
+  assert.equal(report.calls, 2);
+  assert.equal(report.tokens.output, 400);
+  assert.deepEqual(
+    [report.byModel, report.byFeature, report.byDay].map((rows) => rows.map(({ calls }) => calls)),
+    [[2], [2], [2]],
+  );
+  assert.equal(report.context.calls, 0);
+  assert.equal(report.speed.byModel[0]?.generationTokPerSec, 100);
+});
+
+test("failed calls and replies that arrive all at once stay out of tok/s", () => {
+  const steady = { tokens: { input: 1, output: 200, cacheRead: 0, cacheWrite: 0 } };
+  const measured = [
+    record({ ...steady, key: "a", durationMs: 2100, ttftMs: 100 }),
+    record({ ...steady, key: "hung", durationMs: 3_600_000, ttftMs: 100, stopReason: "error" }),
+    record({ ...steady, key: "burst", durationMs: 5000, ttftMs: 4990 }),
+  ];
+  const [row] = aggregateStats(measured).speed.byModel;
+  assert.equal(row?.generationTokPerSec, 100);
+  assert.deepEqual([row?.calls, row?.burstCalls], [2, 1]);
+
+  const bursts = Array.from({ length: 6 }, (_, index) => {
+    const output = 100 * (index + 1);
+    const durationMs = 1000 + output * 10;
+    return record({
+      key: `burst${index}`,
+      tokens: { ...steady.tokens, output },
+      durationMs,
+      ttftMs: durationMs - 5,
+    });
+  });
+  const [mostlyBurst] = aggregateStats([...bursts, measured[0]]).speed.byModel;
+  assert.equal(mostlyBurst?.generationTokPerSec, undefined, "one steady reply speaks for nobody");
+  assert.ok(Math.abs((mostlyBurst?.estimate?.tokPerSec ?? 0) - 100) < 1);
+});
+
 test("speed rows split a model by Fast state, carry estimates, and keep Fast rows first", () => {
   const prices = (provider: string, model: string) =>
     provider === "openai-codex" && model === "gpt-6-astra"

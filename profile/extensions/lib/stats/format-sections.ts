@@ -1,6 +1,6 @@
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatCost, formatTokens } from "../session-usage.ts";
-import type { DayBucket } from "./aggregate.ts";
+import type { DayBucket, SpeedRow } from "./aggregate.ts";
 import { FEATURE_CODE_MODE } from "./features.ts";
 import {
   levelRows,
@@ -26,6 +26,7 @@ import {
   STATS_SECTION_ROWS,
   type SectionContext,
   type StatsSection,
+  withoutSuffix,
 } from "./format-layout.ts";
 import { breakdownRows, LOW_SAMPLE_LONG, LOW_SAMPLE_SHORT, speedTable } from "./format-tables.ts";
 import { providerDisplayName } from "./names.ts";
@@ -400,6 +401,24 @@ function speedLegend(
   return legend;
 }
 
+function burstLines(rows: readonly SpeedRow[], ctx: SectionContext): string[] {
+  const { layout, p, names, providerSuffix } = ctx;
+  const skipped = new Map<string, number>();
+  for (const { model, burstCalls } of rows)
+    if (burstCalls > 0) skipped.set(model, (skipped.get(model) ?? 0) + burstCalls);
+  if (skipped.size === 0) return [];
+  const items = [...skipped].map(([model, calls]) => {
+    const shown = count(calls);
+    const named = rowLabel(model, names, true);
+    const label = providerSuffix ? named : withoutSuffix(named);
+    return `${fit(label, Math.min(visibleWidth(label), layout.width - shown.length - 3))} ${shown}`;
+  });
+  const lead = layout.compact
+    ? "sent at once, not in tok/s"
+    : "calls left out of tok/s, reply arrived all at once";
+  return packedDim([lead, ...items], layout, p);
+}
+
 function throughputLines(ctx: SectionContext): string[] {
   const { report, options, layout, p, names, providerSuffix, modelColours } = ctx;
   const { heading, dim } = p;
@@ -423,6 +442,7 @@ function throughputLines(ctx: SectionContext): string[] {
   if (hiddenSpeed > 0) lines.push(dim(`  ${count(hiddenSpeed)} more · Ctrl+O shows all`));
   const legend = speedLegend(table, layout);
   if (legend.length > 0) lines.push(...packedDim(legend, layout, p));
+  lines.push(...burstLines(speedRows, ctx));
   if (options.expanded) {
     lines.push("");
     lines.push(p.text("  By provider"));

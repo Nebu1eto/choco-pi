@@ -9,6 +9,7 @@ import {
 } from "./compaction.ts";
 import {
   estimateSpeed,
+  MIN_CONFIDENT_SAMPLES,
   MIN_ESTIMATE_SAMPLES,
   type SpeedEstimate,
   type SpeedSample,
@@ -169,6 +170,7 @@ export type SpeedRow = {
   calls: number;
   outputTokens: number;
   timedCalls: number;
+  burstCalls: number;
   generationTokPerSec: number | undefined;
   ttftMedianMs: number | undefined;
   ttftP90Ms: number | undefined;
@@ -259,6 +261,7 @@ type SpeedAccumulator = {
   calls: number;
   outputTokens: number;
   timedCalls: number;
+  burstCalls: number;
   timedOutputTokens: number;
   generationMs: number;
   ttfts: number[];
@@ -277,25 +280,47 @@ function newSpeed(model: string, fast: FastState | undefined): SpeedAccumulator 
     calls: 0,
     outputTokens: 0,
     timedCalls: 0,
+    burstCalls: 0,
     timedOutputTokens: 0,
     generationMs: 0,
     ttfts: [],
   };
 }
 
+const BURST_SHARE = 0.05;
+const BURST_TOKENS_PER_MS = 0.5;
+
+function arrivedAtOnce(outputTokens: number, generationMs: number, durationMs: number): boolean {
+  return (
+    generationMs < BURST_SHARE * durationMs && outputTokens > BURST_TOKENS_PER_MS * generationMs
+  );
+}
+
+function measuredTokPerSec(speed: SpeedAccumulator): number | undefined {
+  const measured = speed.timedCalls - speed.burstCalls;
+  const isRepresentative = measured >= speed.burstCalls || measured >= MIN_CONFIDENT_SAMPLES;
+  if (!isRepresentative || speed.generationMs <= 0) return undefined;
+  return speed.timedOutputTokens / (speed.generationMs / 1000);
+}
+
 function addSpeed(into: SpeedAccumulator, record: CallRecord): void {
   const duration = record.durationMs;
   if (duration === undefined || duration <= 0 || record.tokens.output <= 0) return;
+  if (record.stopReason === "error" || record.stopReason === "aborted") return;
   into.calls += 1;
   into.outputTokens += record.tokens.output;
-  if (!record.failed && record.stopReason !== "error" && record.stopReason !== "aborted")
-    into.samples.push({ output: record.tokens.output, durationMs: duration });
+  into.samples.push({ output: record.tokens.output, durationMs: duration });
   const ttft = record.ttftMs;
   if (ttft === undefined || ttft < 0 || ttft >= duration) return;
   into.timedCalls += 1;
-  into.timedOutputTokens += record.tokens.output;
-  into.generationMs += duration - ttft;
   into.ttfts.push(ttft);
+  const generationMs = duration - ttft;
+  if (arrivedAtOnce(record.tokens.output, generationMs, duration)) {
+    into.burstCalls += 1;
+    return;
+  }
+  into.timedOutputTokens += record.tokens.output;
+  into.generationMs += generationMs;
 }
 
 function finishSpeed(key: string, speed: SpeedAccumulator): SpeedRow {
@@ -307,8 +332,8 @@ function finishSpeed(key: string, speed: SpeedAccumulator): SpeedRow {
     calls: speed.calls,
     outputTokens: speed.outputTokens,
     timedCalls: speed.timedCalls,
-    generationTokPerSec:
-      speed.generationMs > 0 ? speed.timedOutputTokens / (speed.generationMs / 1000) : undefined,
+    burstCalls: speed.burstCalls,
+    generationTokPerSec: measuredTokPerSec(speed),
     ttftMedianMs: percentile(sorted, 0.5),
     ttftP90Ms: percentile(sorted, 0.9),
     estimate: estimateSpeed(speed.samples),
@@ -319,22 +344,22 @@ const TREND_FIT_POINTS = 150;
 
 export function bucketTokPerSec(speed: SpeedAccumulator | undefined): number | undefined {
   if (speed === undefined) return undefined;
-  if (speed.generationMs > 0) return speed.timedOutputTokens / (speed.generationMs / 1000);
+  const measured = measuredTokPerSec(speed);
+  if (measured !== undefined) return measured;
   if (speed.samples.length < MIN_ESTIMATE_SAMPLES) return undefined;
   return estimateSpeed(speed.samples, TREND_FIT_POINTS)?.tokPerSec;
 }
 
-type BreakdownAccumulator = { calls: number; tokens: CallTokens; cost: number };
+type Charge = { calls: number; tokens: CallTokens; cost: number };
 
 function accumulate(
-  map: Map<string, BreakdownAccumulator>,
+  map: Map<string, Charge>,
   key: string,
-  tokens: CallTokens,
-  cost: number,
+  { calls, tokens, cost }: Charge,
   weight = 1,
 ): void {
   const entry = map.get(key) ?? { calls: 0, tokens: emptyTokens(), cost: 0 };
-  entry.calls += weight;
+  entry.calls += calls * weight;
   addTokens(entry.tokens, scaleTokens(tokens, weight));
   entry.cost += cost * weight;
   map.set(key, entry);
@@ -350,7 +375,7 @@ function scaleTokens(tokens: CallTokens, weight: number): CallTokens {
   };
 }
 
-function toBreakdown(map: Map<string, BreakdownAccumulator>, allTokens: number): Breakdown[] {
+function toBreakdown(map: Map<string, Charge>, allTokens: number): Breakdown[] {
   return [...map]
     .map(([key, entry]) => ({
       key,
@@ -394,7 +419,9 @@ type CompactionSummary = {
 
 export function contextStats(records: readonly CallRecord[]): ContextStats {
   const sizes = records
-    .filter((record) => record.kind === "assistant" && !record.failed)
+    .filter(
+      (record) => record.kind === "assistant" && !record.failed && record.countsOnly !== "call",
+    )
     .map((record) => record.tokens.input + record.tokens.cacheRead + record.tokens.cacheWrite)
     .sort((a, b) => a - b);
   return {
@@ -507,9 +534,9 @@ type StatsAccumulator = {
   unit: BucketUnit;
   tokens: CallTokens;
   sessions: Set<string>;
-  byModel: Map<string, BreakdownAccumulator>;
-  byFeature: Map<string, BreakdownAccumulator>;
-  byCodeMode: Map<string, BreakdownAccumulator>;
+  byModel: Map<string, Charge>;
+  byFeature: Map<string, Charge>;
+  byCodeMode: Map<string, Charge>;
   byDay: Map<string, DayBucket>;
   timelineTotals: Map<string, DayBucket>;
   timelineByModel: Map<string, Map<string, number>>;
@@ -583,33 +610,31 @@ function resolveCallCost(
 function addToBucket(
   buckets: Map<string, DayBucket>,
   key: string,
-  tokens: number,
-  cost: number,
+  { calls, tokens, cost }: Charge,
 ): void {
   const bucket = buckets.get(key) ?? { day: key, tokens: 0, cost: 0, calls: 0 };
-  bucket.tokens += tokens;
+  bucket.tokens += totalTokens(tokens);
   bucket.cost += cost;
-  bucket.calls += 1;
+  bucket.calls += calls;
   buckets.set(key, bucket);
 }
 
-function addBreakdowns(acc: StatsAccumulator, record: CallRecord, cost: number): void {
-  accumulate(acc.byModel, modelKey(record), record.tokens, cost);
+function addBreakdowns(acc: StatsAccumulator, record: CallRecord, charge: Charge): void {
+  accumulate(acc.byModel, modelKey(record), charge);
   const feature = featureOf(record);
-  accumulate(acc.byFeature, feature, record.tokens, cost);
+  accumulate(acc.byFeature, feature, charge);
   if (feature !== FEATURE_CODE_MODE) return;
   for (const [bucket, weight] of codeModeSplit(record.nestedCalls))
-    accumulate(acc.byCodeMode, bucket, record.tokens, cost, weight);
+    accumulate(acc.byCodeMode, bucket, charge, weight);
 }
 
-function addTimeline(acc: StatsAccumulator, record: CallRecord, cost: number): string {
-  const total = totalTokens(record.tokens);
+function addTimeline(acc: StatsAccumulator, record: CallRecord, charge: Charge): string {
   const day = dayKey(record.at);
-  addToBucket(acc.byDay, day, total, cost);
+  addToBucket(acc.byDay, day, charge);
   const slot = acc.unit === "day" ? day : bucketKey(acc.unit, record.at);
-  addToBucket(acc.timelineTotals, slot, total, cost);
+  addToBucket(acc.timelineTotals, slot, charge);
   const series = acc.timelineByModel.get(modelKey(record)) ?? new Map<string, number>();
-  series.set(slot, (series.get(slot) ?? 0) + total);
+  series.set(slot, (series.get(slot) ?? 0) + totalTokens(charge.tokens));
   acc.timelineByModel.set(modelKey(record), series);
   return slot;
 }
@@ -640,17 +665,21 @@ function addRecord(
   record: CallRecord,
   priceLookup: PriceLookup | undefined,
 ): void {
-  acc.sessions.add(record.sessionId);
+  const isBilled = record.countsOnly !== "call";
+  if (isBilled) acc.sessions.add(record.sessionId);
   if (record.failed) {
     acc.failedCalls += 1;
     return;
   }
-  acc.calls += 1;
+  const calls = record.countsOnly === "usage" ? 0 : 1;
+  acc.calls += calls;
   const fast = fastStateOf(record, priceLookup);
-  const cost = resolveCallCost(acc, record, fast, priceLookup);
-  addTokens(acc.tokens, record.tokens);
-  addBreakdowns(acc, record, cost);
-  const slot = addTimeline(acc, record, cost);
+  const charge = isBilled
+    ? { calls, tokens: record.tokens, cost: resolveCallCost(acc, record, fast, priceLookup) }
+    : { calls, tokens: emptyTokens(), cost: 0 };
+  addTokens(acc.tokens, charge.tokens);
+  addBreakdowns(acc, record, charge);
+  const slot = addTimeline(acc, record, charge);
   if (record.kind === "assistant") addAssistantSpeed(acc, record, slot, fast);
   if (acc.firstAt === undefined || record.at < acc.firstAt) acc.firstAt = record.at;
   if (acc.lastAt === undefined || record.at > acc.lastAt) acc.lastAt = record.at;
