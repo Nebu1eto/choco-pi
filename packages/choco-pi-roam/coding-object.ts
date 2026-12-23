@@ -1,18 +1,27 @@
 import {
   type CallerKey,
+  type Context,
   type Ctx,
   type FacetHost,
+  ordered,
   type PiRoamPrincipal,
-  type SessionId,
+  type RegistryValue,
+  SessionId,
+  sortedSplices,
   until,
 } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { admitOwner, callerKey, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentKind } from "@earendil-works/pi-roam/v1/sessions";
-import { type CodingHost, RunningCodingHost } from "./coding-host.ts";
+import { type CodingHost, RunningCodingHost, type RunningHost } from "./coding-host.ts";
 import type { CodingSession } from "./coding-session.ts";
+import { TranscriptRow } from "./coding-view.ts";
 import { Coding } from "./contract.ts";
 import { refusal } from "./messages.ts";
+import { roamPlugin } from "./plugin.ts";
+
+const ROWS_PAGE = 60;
+const DOCS_REFERENCE = /\s+See:\s+\/.*$/s;
 
 async function sessionFolder(session: SessionId, key: CallerKey, ctx: Ctx): Promise<string> {
   const access = await ctx.get(SessionAccess, { session, callerKey: key });
@@ -43,15 +52,54 @@ async function sessionFolder(session: SessionId, key: CallerKey, ctx: Ctx): Prom
   }
 }
 
+async function liveHost(
+  running: RegistryValue<RunningHost>,
+  context: Context,
+): Promise<CodingHost> {
+  const current = await until(running, (value) => value.kind === "live", context);
+  if (current.kind === "live") return current.host;
+  throw refusal("the plugin is starting");
+}
+
 async function refusable<T>(work: Promise<T>): Promise<T> {
   try {
     return await work;
   } catch (cause) {
-    throw refusal(cause instanceof Error ? cause.message : String(cause));
+    const why = cause instanceof Error ? cause.message : String(cause);
+    throw refusal(why.replace(DOCS_REFERENCE, ""));
   }
 }
 
+const NewestFirst = ordered(TranscriptRow, { key: ["at"], direction: "desc" });
+const CodingRows = roamPlugin.local("rows", {
+  version: 1,
+  params: { session: SessionId },
+  members: { newestFirst: NewestFirst },
+});
+
+function serveRows(host: FacetHost<PiRoamPrincipal>): void {
+  host.serve(CodingRows, ({ session }, self) => {
+    const running = self.registry(RunningCodingHost);
+    return {
+      newestFirst: self.ordered(async (observer, ctx) => {
+        const coding = await liveHost(running, ctx);
+        const read = (): TranscriptRow[] => [...coding.rows(session)].reverse();
+        let shown = read();
+        const detach = coding.watchRows(session, () => {
+          const next = read();
+          const ops = sortedSplices(shown, next, NewestFirst);
+          shown = next;
+          if (ops.length > 0)
+            observer.advance({ kind: "value", value: next, ops, retired: false }, ctx);
+        });
+        return { value: shown, detach };
+      }),
+    };
+  });
+}
+
 export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
+  serveRows(host);
   host.serve(
     Coding,
     ({ session }, principal, _admitted, self) => {
@@ -73,11 +121,17 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
         await refusable(coding.start());
         return null;
       };
+      const rows = self.list("rows", self.get(CodingRows, { session }).newestFirst, {
+        first: ROWS_PAGE,
+      });
       return {
+        rows: rows.value,
+        more: async (_args, ctx) => {
+          await rows.more(ctx);
+          return null;
+        },
         view: self.follow(async (observer, ctx) => {
-          const current = await until(running, (value) => value.kind === "live", ctx);
-          if (current.kind !== "live") throw refusal("the plugin is starting");
-          const { host: codingHost } = current;
+          const codingHost = await liveHost(running, ctx);
           const detach = codingHost.watch(session, () => {
             const value = codingHost.view(session);
             observer.advance({ kind: "value", value, ops: [["r", value]], retired: false }, ctx);

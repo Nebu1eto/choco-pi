@@ -32,6 +32,9 @@ export async function codingLaunch(
   { folder, sessionFile }: CodingLink,
   environment: NodeJS.ProcessEnv,
 ): Promise<RpcLaunch> {
+  await access(folder).catch((cause: unknown) => {
+    throw new Error(`the session's folder is gone: ${folder}`, { cause });
+  });
   const command = await findLauncher(pluginFolder, environment.PATH ?? "");
   const own = Object.entries(environment).filter(([name]) => !FOREIGN_VARIABLES.test(name));
   const env = { ...Object.fromEntries(own), CHOCO_PI_HOST: "roam" };

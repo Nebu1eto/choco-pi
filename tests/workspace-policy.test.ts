@@ -436,7 +436,13 @@ test("the Pi Roam plugin stays optional and follows the supported Pi range", asy
   const name = "@earendil-works/pi-roam";
   assert.equal(ROAM_RANGE, PI_SDK_RANGE);
   assert.deepEqual(manifest.peerDependencies, { [name]: PI_SDK_RANGE });
-  assert.deepEqual(manifest.devDependencies, { [name]: PI_SDK_RANGE });
+  const { [name]: roam, ...pageLibraries } = manifest.devDependencies ?? {};
+  assert.equal(roam, PI_SDK_RANGE);
+  const shipped = await readDependencyManifest(
+    `packages/choco-pi-roam/node_modules/${name}/package.json`,
+  );
+  for (const [library, version] of Object.entries(pageLibraries))
+    assert.equal(version, shipped.dependencies?.[library], `${library} as Pi Roam ships it`);
   assert.deepEqual(manifest.peerDependenciesMeta, { [name]: { optional: true } });
   assert.equal(manifest.dependencies, undefined);
   assert.equal(manifest.optionalDependencies, undefined);

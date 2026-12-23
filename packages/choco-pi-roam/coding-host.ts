@@ -15,7 +15,7 @@ import {
 import { callerKey, ServerRuntime, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
 import { controlPluginName } from "./built-ins.ts";
 import { type CodingLink, CodingSession } from "./coding-session.ts";
-import type { CodingView } from "./coding-view.ts";
+import type { CodingView, TranscriptRow } from "./coding-view.ts";
 import { codingLaunch } from "./launcher.ts";
 import { roamPlugin } from "./plugin.ts";
 import { roamVersionProblem } from "./roam-target.ts";
@@ -26,6 +26,8 @@ const LINKS_PAGE = 200;
 const CLOSE_MS = 30_000;
 const UNLINKED: CodingView = {
   folder: null,
+  model: null,
+  compacting: false,
   status: { kind: "stopped" },
   interrupted: false,
   background: 0,
@@ -34,7 +36,7 @@ const UNLINKED: CodingView = {
   notices: [],
 };
 
-type RunningHost =
+export type RunningHost =
   | { readonly kind: "live"; readonly host: CodingHost }
   | { readonly kind: "restarting" };
 type Held = { readonly coding: CodingSession; archiveWatch: AbortController | undefined };
@@ -50,13 +52,32 @@ function usesProcess({ status }: CodingView): boolean {
   return status.kind !== "stopped" && status.kind !== "refused" && status.kind !== "failed";
 }
 
+class Watchers {
+  readonly #bySession = new Map<SessionId, Set<() => void>>();
+
+  add(session: SessionId, changed: () => void): () => void {
+    const watchers = this.#bySession.get(session) ?? new Set();
+    this.#bySession.set(session, watchers);
+    watchers.add(changed);
+    return () => {
+      watchers.delete(changed);
+      if (watchers.size === 0) this.#bySession.delete(session);
+    };
+  }
+
+  tell(session: SessionId): void {
+    for (const changed of this.#bySession.get(session) ?? []) changed();
+  }
+}
+
 export class CodingHost {
   readonly published: Writable<RunningHost>;
   readonly #store: Reference<typeof CodingStore>;
   readonly #things: Reference<typeof Things>;
   readonly #pluginFolder: string;
   readonly #held = new Map<SessionId, Held>();
-  readonly #watchers = new Map<SessionId, Set<() => void>>();
+  readonly #watchers = new Watchers();
+  readonly #rowWatchers = new Watchers();
   #ctx: Ctx | undefined;
   #ended = false;
 
@@ -107,13 +128,21 @@ export class CodingHost {
   }
 
   watch(session: SessionId, changed: () => void): () => void {
-    const watchers = this.#watchers.get(session) ?? new Set();
-    this.#watchers.set(session, watchers);
-    watchers.add(changed);
-    return () => {
-      watchers.delete(changed);
-      if (watchers.size === 0) this.#watchers.delete(session);
-    };
+    return this.#watchers.add(session, changed);
+  }
+
+  rows(session: SessionId): readonly TranscriptRow[] {
+    return this.#held.get(session)?.coding.rows ?? [];
+  }
+
+  watchRows(session: SessionId, changed: () => void): () => void {
+    const stop = this.#rowWatchers.add(session, changed);
+    this.coding(session)
+      ?.readHistory()
+      .catch((cause: unknown) => {
+        this.#report(cause instanceof Error ? cause : new Error(String(cause)));
+      });
+    return stop;
   }
 
   coding(session: SessionId): CodingSession | undefined {
@@ -133,6 +162,9 @@ export class CodingHost {
       save: (current) => this.#save(session, current),
       changed: () => {
         this.#changed(session);
+      },
+      transcribed: () => {
+        this.#rowWatchers.tell(session);
       },
       failed: (error) => {
         this.#report(error);
@@ -162,7 +194,7 @@ export class CodingHost {
       held.archiveWatch?.abort();
       held.archiveWatch = undefined;
     }
-    for (const changed of this.#watchers.get(session) ?? []) changed();
+    this.#watchers.tell(session);
   }
 
   async #endWithSession(

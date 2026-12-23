@@ -3,6 +3,7 @@ import {
   bool,
   checkValue,
   lit,
+  nullable,
   num,
   obj,
   oneOf,
@@ -57,17 +58,109 @@ const Inbound = union([
   ),
   obj({ ...request, method: lit("setStatus"), statusKey: str(), statusText: opt(str()) }, open),
 ]);
+const Block = obj(
+  {
+    type: str(),
+    text: opt(str()),
+    thinking: opt(str()),
+    id: opt(str()),
+    name: opt(str()),
+    arguments: opt(obj({}, open)),
+  },
+  open,
+);
+export type RpcBlock = Static<typeof Block>;
+const Content = union([str(), arr(Block)]);
+const Message = obj(
+  {
+    role: str(),
+    content: opt(Content),
+    toolCallId: opt(str()),
+    isError: opt(bool()),
+    stopReason: opt(str()),
+    errorMessage: opt(str()),
+    display: opt(bool()),
+  },
+  open,
+);
+export type RpcMessage = Static<typeof Message>;
+const Result = obj({ content: opt(Content) }, open);
+const TranscriptInbound = union([
+  obj({ type: lit("message_start"), message: Message }, open),
+  obj({ type: lit("message_end"), message: Message }, open),
+  obj(
+    {
+      type: lit("message_update"),
+      assistantMessageEvent: obj(
+        {
+          type: str(),
+          contentIndex: opt(num()),
+          delta: opt(str()),
+          id: opt(str()),
+          toolName: opt(str()),
+        },
+        open,
+      ),
+    },
+    open,
+  ),
+  obj({ type: lit("tool_execution_update"), toolCallId: str(), partialResult: Result }, open),
+  obj(
+    { type: lit("tool_execution_end"), toolCallId: str(), result: Result, isError: bool() },
+    open,
+  ),
+  obj({ type: lit("compaction_start") }, open),
+  obj({ type: lit("compaction_end"), errorMessage: opt(str()) }, open),
+]);
+export type TranscriptEvent = Static<typeof TranscriptInbound>;
+
+const Entry = validator(
+  obj(
+    {
+      type: str(),
+      id: str(),
+      parentId: nullable(str()),
+      message: opt(Message),
+      content: opt(Content),
+      display: opt(bool()),
+    },
+    open,
+  ),
+);
+export type RpcEntry = typeof Entry extends Validator<infer T> ? T : never;
+
+const typed = validator(obj({ type: str() }, open));
 const inbound = validator(Inbound);
+const transcriptInbound = validator(TranscriptInbound);
+const TRANSCRIPT_TYPES = /^(message_|tool_execution_|compaction_)/;
 
 export type RpcResponse = Static<typeof Response>;
-export type RpcEvent = Exclude<Static<typeof Inbound>, { type: "response" }>;
+export type RpcEvent = Exclude<Static<typeof Inbound>, { type: "response" }> | TranscriptEvent;
+
+export function isTranscriptEvent(event: RpcEvent): event is TranscriptEvent {
+  return TRANSCRIPT_TYPES.test(event.type);
+}
 
 export function parseInbound(line: string): RpcResponse | RpcEvent | undefined {
-  return decode(inbound, line);
+  const record = decode(typed, line);
+  if (record === undefined) return undefined;
+  if (!TRANSCRIPT_TYPES.test(record.type)) return inbound.check(record) ? record : undefined;
+  return transcriptInbound.check(record) ? record : undefined;
+}
+
+export function parseEntries(sessionFile: string): RpcEntry[] {
+  return sessionFile.split("\n").flatMap((line) => decode(Entry, line) ?? []);
+}
+
+export function argumentText(input: RpcBlock["arguments"], field: string): string | undefined {
+  const named = validator(obj({ [field]: str() }, open));
+  return named.check(input) ? input[field] : undefined;
 }
 
 export type RpcCommand =
   | { readonly type: "get_state" }
+  | { readonly type: "get_entries" }
+  | { readonly type: "get_available_models" }
   | { readonly type: "clear_queue" }
   | { readonly type: "abort" }
   | {
@@ -83,7 +176,18 @@ export type RpcUiResponse = { readonly type: "extension_ui_response"; readonly i
 );
 
 export type RpcAnswer<T> = Validator<{ data: T }>;
-export const StateAnswer = validator(obj({ data: obj({ sessionFile: opt(str()) }, open) }, open));
+const Model = obj({ provider: str(), id: str(), name: opt(str()) }, open);
+export const StateAnswer = validator(
+  obj({ data: obj({ sessionFile: opt(str()), model: opt(nullable(Model)) }, open) }, open),
+);
+export const ModelsAnswer = validator(obj({ data: obj({ models: arr(Model) }, open) }, open));
+export const EntriesAnswer = validator(
+  obj({ data: obj({ entries: arr(obj({}, open)), leafId: nullable(str()) }, open) }, open),
+);
+
+export function knownEntries(entries: readonly object[]): RpcEntry[] {
+  return entries.filter((entry) => Entry.check(entry));
+}
 export const PromptAnswer = validator(
   obj({ data: obj({ disposition: oneOf("started", "queued", "handled") }, open) }, open),
 );

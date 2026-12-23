@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
 import { ids, person, thingsStore, within } from "@earendil-works/pi-roam/v1/testing";
 import type { CodingView } from "../coding-view.ts";
+import { CodingStarts } from "../contract.ts";
 import { asPerson, type RoamWorld, roamWorld } from "./roam-world.ts";
 
 const PACKAGE = fileURLToPath(new URL("..", import.meta.url));
@@ -120,4 +121,43 @@ test("archiving the session ends its process", async (t) => {
   for (let tries = 0; tries < 200 && (await w.lines()).length < 2; tries += 1) await delay(50);
   assert.deepEqual(await w.lines(), ["start --mode rpc", "exit"]);
   assert.deepEqual(w.server.errors, []);
+});
+
+test("an owner's page follows the conversation, newest message first", async (t) => {
+  const w = await world(t);
+  const rows = await asPerson(w, w.owner, async (coding, ctx) => {
+    await coding.start({}, ctx);
+    await coding.send({ text: "talk", timing: "now" }, ctx);
+    const list = await until(
+      coding.rows,
+      (value) => value !== undefined && value.rows.length > 1,
+      within("the transcript", ctx),
+    );
+    return list?.rows.map(({ kind, text }) => [kind, text]);
+  });
+  assert.deepEqual(rows, [
+    ["answer", "Hi."],
+    ["user", "talk"],
+  ]);
+});
+
+test("only an owner makes a session that works in a chosen folder", async (t) => {
+  const w = await world(t);
+  const ann = await person(w.server, { name: "Ann", in: [w.project] }, context);
+  const folder = path.dirname(path.dirname(w.plugin));
+  const make = (principal: typeof ann) =>
+    w.server.host.root(
+      async (ctx) => {
+        const starts = await ctx.get(CodingStarts, {});
+        await until(starts.device, (machine) => machine !== null, within("This device", ctx));
+        return starts.make({ place: w.project, folder }, ctx);
+      },
+      context,
+      { principal },
+    );
+  await assert.rejects(make(ann));
+  const { session } = await make(w.owner);
+  const own = { ...w, session };
+  await asPerson(own, w.owner, (coding, ctx) => coding.start({}, ctx));
+  assert.equal((await viewWhen(own, ({ status }) => status.kind === "ready")).folder, folder);
 });

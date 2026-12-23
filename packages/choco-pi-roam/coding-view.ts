@@ -47,8 +47,28 @@ export type CodingNotice = Static<typeof CodingNotice>;
 export const CodingQueue = obj({ steering: arr(str()), followUp: arr(str()) });
 export type CodingQueue = Static<typeof CodingQueue>;
 
+export const ToolCall = obj({
+  name: str(),
+  summary: str(),
+  input: str(),
+  output: str(),
+  state: oneOf("running", "done", "failed"),
+});
+export type ToolCall = Static<typeof ToolCall>;
+
+export const TranscriptRow = obj({
+  at: int(),
+  kind: oneOf("user", "answer", "thinking", "tool", "note", "problem"),
+  text: str(),
+  tool: nullable(ToolCall),
+  live: bool(),
+});
+export type TranscriptRow = Static<typeof TranscriptRow>;
+
 export const CodingView = obj({
   folder: nullable(str()),
+  model: nullable(str()),
+  compacting: bool(),
   status: CodingStatus,
   interrupted: bool(),
   background: int(),

@@ -1,8 +1,18 @@
 # choco-pi
 
 Runs choco-pi coding sessions in Pi Roam. The plugin is optional and in development: it is not part of the choco-pi
-profile, and nothing installs it for you. The server side works; it has no pane yet, so there is nothing to use on the
-page.
+profile, and nothing installs it for you.
+
+## Use
+
+Under a new session's composer, press **Code with choco-pi** and pick a folder. Pi Roam makes a session there and opens
+the choco-pi pane beside its chat. In any other session, open the pane from **+**. Only owners see it work.
+
+You do not need a model login in Pi Roam for this: choco-pi uses its own. If the pane says choco-pi has no model, run
+`choco-pi` in a terminal on that machine, use `/login`, and press **Restart** in the pane.
+
+While choco-pi works, Enter sends a message it takes up right away, and **Send when it finishes** queues it. **Stop**
+puts queued messages back into the field.
 
 ## Install
 
@@ -19,6 +29,9 @@ pi-roam plugin install <checkout>/packages/choco-pi-roam
 
 Pi and Pi Roam share one version, and minor releases can break plugins. The plugin supports the same range as
 choco-pi's Pi and refuses to load on any other Pi Roam; the reason is in Pi Roam's server log (`pi-roam paths` names it).
+
+Pi Roam 1.11.0 installs `marked-cjk-friendly` 0.1.4, which makes Elanor's Markdown show `**bold**` with its asterisks,
+here and in Pi Roam's own chat. 0.1.3 does not.
 
 ## How it works
 
@@ -45,8 +58,10 @@ The `choco-pi` next to the plugin's folder runs, else the first on the `PATH` of
 
 The package has no runtime dependencies: Pi Roam refuses imports of workspace packages, which live outside
 `node_modules`. `@earendil-works/pi-roam` is a development dependency for its types and tests, and an optional peer.
-Both are needed: with the optional peer alone, pnpm installs Pi Roam for every user.
+Both are needed: with the optional peer alone, pnpm installs Pi Roam for every user. React and Elanor are there for their
+types, at the versions Pi Roam ships; the page uses Pi Roam's own copies.
 
 `rpc-process.ts` owns one process, `coding-session.ts` one session's state, `coding-host.ts` every session of a Pi, and
-`coding-object.ts` what an owner's page may call. `tests/fake-choco-pi.ts` stands in for choco-pi in the tests;
+`coding-object.ts` what an owner's page may call. `transcript.ts` turns choco-pi's entries and events into the rows
+`coding-pane.tsx` draws. `tests/fake-choco-pi.ts` stands in for choco-pi in the tests;
 `tests/live/bridge.ts` runs the real one ([how](../../docs/verification-map.md#pi-roam-plugin)).

@@ -610,9 +610,21 @@ importers:
 
   packages/choco-pi-roam:
     devDependencies:
+      '@earendil-works/elanor-markdown':
+        specifier: 0.3.0
+        version: 0.3.0(@earendil-works/elanor-react@0.3.0(@earendil-works/design-tokens@0.2.3)(@types/react@19.2.14)(react-dom@19.3.0(react@19.3.0))(react@19.3.0))(marked@18.3.0)(react@19.3.0)
+      '@earendil-works/elanor-react':
+        specifier: 0.3.0
+        version: 0.3.0(@earendil-works/design-tokens@0.2.3)(@types/react@19.2.14)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@earendil-works/pi-roam':
         specifier: ~1.11.0
         version: 1.11.0(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(zod@4.6.7)
+      '@types/react':
+        specifier: 19.2.14
+        version: 19.2.14
+      react:
+        specifier: 19.3.0
+        version: 19.3.0
 
   packages/choco-pi-shared:
     dependencies:

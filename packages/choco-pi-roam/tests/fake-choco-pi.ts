@@ -43,6 +43,16 @@ async function prompt(id: string, message = "", streamingBehavior?: string): Pro
     success: true,
     data: { disposition },
   };
+  if (message === "talk") {
+    say(answer);
+    say({ type: "agent_start" });
+    say({ type: "message_start", message: { role: "user", content: "talk" } });
+    const reply = { role: "assistant", content: [{ type: "text", text: "Hi." }] };
+    say({ type: "message_start", message: { role: "assistant", content: [] } });
+    say({ type: "message_end", message: reply });
+    say({ type: "agent_settled" });
+    return;
+  }
   if (message === "start late") {
     say(answer);
     await delay(150);
@@ -86,6 +96,16 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   else if (type === "extension_ui_response") await note(`answer ${String(command.confirmed)}`);
   else if (type === "get_state")
     say({ type: "response", id, command: type, success: true, data: { sessionFile } });
+  else if (type === "get_available_models")
+    say({ type: "response", id, command: type, success: true, data: { models: [] } });
+  else if (type === "get_entries")
+    say({
+      type: "response",
+      id,
+      command: type,
+      success: true,
+      data: { entries: [], leafId: null },
+    });
   else if (type === "clear_queue")
     say({ type: "response", id, success: true, data: { steering: ["later"], followUp: [] } });
   else {

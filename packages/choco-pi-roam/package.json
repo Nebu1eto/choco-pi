@@ -9,7 +9,11 @@
   "license": "MIT",
   "type": "module",
   "devDependencies": {
-    "@earendil-works/pi-roam": "~1.11.0"
+    "@earendil-works/elanor-markdown": "0.3.0",
+    "@earendil-works/elanor-react": "0.3.0",
+    "@earendil-works/pi-roam": "~1.11.0",
+    "@types/react": "19.2.14",
+    "react": "19.3.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-roam": "~1.11.0"

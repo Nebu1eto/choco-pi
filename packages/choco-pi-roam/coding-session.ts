@@ -1,4 +1,4 @@
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import type {
   CodingDialog,
   CodingNotice,
@@ -7,19 +7,28 @@ import type {
   CodingView,
   DialogAnswer,
   MessageTiming,
+  TranscriptRow,
 } from "./coding-view.ts";
 import { type RpcExit, type RpcLaunch, RpcProcess } from "./rpc-process.ts";
 import {
+  EntriesAnswer,
   extensionStatus,
+  isTranscriptEvent,
+  knownEntries,
+  ModelsAnswer,
+  parseEntries,
   PromptAnswer,
   QueueAnswer,
   type RpcCommand,
   type RpcEvent,
   type RpcUiResponse,
   StateAnswer,
+  type TranscriptEvent,
 } from "./rpc-protocol.ts";
+import { Transcript } from "./transcript.ts";
 
 const NOTICES_KEPT = 20;
+const STREAM_MS = 100;
 const NO_QUEUE: CodingQueue = { steering: [], followUp: [] };
 
 export type CodingLink = {
@@ -35,10 +44,12 @@ export type CodingSessionOptions = {
   launch(link: CodingLink): Promise<RpcLaunch>;
   save(link: CodingLink): Promise<void>;
   changed(): void;
+  transcribed(): void;
   failed(error: Error): void;
 };
 
 type UiRequest = Extract<RpcEvent, { type: "extension_ui_request" }>;
+type SessionEvent = Exclude<RpcEvent, TranscriptEvent>;
 type DialogRequest = Exclude<UiRequest, { method: "notify" | "setStatus" }>;
 
 function dialogOf(request: DialogRequest): CodingDialog {
@@ -85,6 +96,10 @@ export class CodingSession {
   #status: CodingStatus = { kind: "stopped" };
   #process: RpcProcess | undefined;
   #refusal: string | undefined;
+  readonly #transcript = new Transcript();
+  #streamed: NodeJS.Timeout | undefined;
+  #model: string | null = null;
+  #compacting = false;
   #background = 0;
   #queue = NO_QUEUE;
   #dialogs: readonly CodingDialog[] = [];
@@ -105,6 +120,8 @@ export class CodingSession {
   get view(): CodingView {
     return {
       folder: this.#link.folder,
+      model: this.#model,
+      compacting: this.#compacting,
       status: this.#status,
       interrupted: this.#link.running && this.#status.kind !== "running",
       background: this.#background,
@@ -112,6 +129,20 @@ export class CodingSession {
       dialogs: [...this.#dialogs],
       notices: [...this.#notices],
     };
+  }
+
+  get rows(): readonly TranscriptRow[] {
+    return this.#transcript.rows;
+  }
+
+  async readHistory(): Promise<void> {
+    const { sessionFile, hasHistory } = this.#link;
+    if (sessionFile === null || !hasHistory || this.#transcript.rows.length > 0) return;
+    const text = await readFile(sessionFile, "utf8").catch(() => "");
+    if (this.#process !== undefined || this.#transcript.rows.length > 0) return;
+    const entries = parseEntries(text);
+    this.#transcript.load(entries, entries.at(-1)?.id ?? null);
+    this.#options.transcribed();
   }
 
   start(): Promise<void> {
@@ -206,6 +237,14 @@ export class CodingSession {
     const state = await process.request({ type: "get_state" }, StateAnswer);
     if (this.#refusal !== undefined) throw new Error(this.#refusal);
     if (state.sessionFile === undefined) throw new Error("choco-pi did not name its session file");
+    const { models } = await process.request({ type: "get_available_models" }, ModelsAnswer);
+    const usable = models.find(
+      ({ provider, id }) => provider === state.model?.provider && id === state.model.id,
+    );
+    this.#model = usable === undefined ? null : (usable.name ?? usable.id);
+    const { entries, leafId } = await process.request({ type: "get_entries" }, EntriesAnswer);
+    this.#transcript.load(knownEntries(entries), leafId);
+    this.#options.transcribed();
     await this.#save({ sessionFile: state.sessionFile });
     if (this.#status.kind === "starting") this.#set({ kind: "ready" });
   }
@@ -229,6 +268,9 @@ export class CodingSession {
     const stopping = this.#status.kind === "stopping";
     this.#process = undefined;
     this.#background = 0;
+    this.#compacting = false;
+    this.#transcript.settle();
+    this.#transcribed();
     this.#queue = NO_QUEUE;
     for (const { id } of this.#dialogs) this.#forget(id);
     if (this.#refusal !== undefined) this.#set({ kind: "refused", why: this.#refusal });
@@ -238,10 +280,36 @@ export class CodingSession {
   }
 
   #event(event: RpcEvent): void {
+    if (isTranscriptEvent(event)) this.#transcribe(event);
+    else this.#sessionEvent(event);
+  }
+
+  #transcribe(event: TranscriptEvent): void {
+    this.#transcript.apply(event);
+    if (event.type === "compaction_start" || event.type === "compaction_end") {
+      this.#compacting = event.type === "compaction_start";
+      this.#tell();
+    }
+    if (event.type === "message_update" || event.type === "tool_execution_update")
+      this.#streamed ??= setTimeout(() => {
+        this.#transcribed();
+      }, STREAM_MS);
+    else this.#transcribed();
+  }
+
+  #transcribed(): void {
+    clearTimeout(this.#streamed);
+    this.#streamed = undefined;
+    this.#options.transcribed();
+  }
+
+  #sessionEvent(event: SessionEvent): void {
     if (event.type === "agent_start") {
       this.#runs();
     } else if (event.type === "agent_settled") {
       this.#settled += 1;
+      this.#transcript.settle();
+      this.#transcribed();
       if (this.#status.kind !== "stopping") this.#keep({ running: false });
       this.#progress({ kind: "ready" });
     } else if (event.type === "queue_update") {

@@ -40,6 +40,7 @@ async function fixture(
       return Promise.resolve();
     },
     changed: () => undefined,
+    transcribed: () => undefined,
     failed: (error) => {
       throw error;
     },
@@ -62,7 +63,7 @@ async function fixture(
 test("a run marks its link as running until it settles", async (t) => {
   const { session, saved, reaches, sessionFile } = await fixture(t);
   await session.send("hello", "now");
-  await reaches(({ status }) => status.kind === "ready");
+  await reaches(({ status }) => status.kind === "ready" && saved.length === 3);
   assert.deepEqual(
     saved.map(({ running, hasHistory }) => [running, hasHistory]),
     [
