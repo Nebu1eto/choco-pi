@@ -54,6 +54,10 @@ to drain and then settles the active prompt, so an unresponsive client cannot
 leave the turn hanging. The next prompt resumes the stored session in a new Pi
 child, whether the old one was closed as idle or crashed.
 
+A prompt sent while Pi runs on its own, such as a goal continuation, is queued
+and starts when that run ends; cancelling clears it. Extension commands run at
+once. If Pi refuses a prompt, the adapter shows the reason in the conversation.
+
 ## Command reference
 
 All commands run through `node packages/choco-pi-acp/bin/choco-pi-acp.ts`.

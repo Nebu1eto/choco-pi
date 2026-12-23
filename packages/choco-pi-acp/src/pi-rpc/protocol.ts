@@ -465,14 +465,20 @@ type PiResponseEvent = {
   error?: string;
 };
 
-export type PiLifecycleEvent = {
-  type:
-    | "auto_retry_end"
-    | "auto_compaction_start"
-    | "auto_compaction_end"
-    | "agent_start"
-    | "turn_end"
-    | "agent_settled";
+export type PiLifecycleEvent =
+  | {
+      type:
+        | "auto_retry_end"
+        | "auto_compaction_start"
+        | "auto_compaction_end"
+        | "agent_start"
+        | "turn_end";
+    }
+  | PiAgentSettledEvent;
+
+type PiAgentSettledEvent = {
+  type: "agent_settled";
+  aborted?: boolean;
 };
 
 type PiUnknownEvent = {
@@ -491,7 +497,13 @@ export type PiRpcEvent =
   | PiAgentEndEvent
   | PiResponseEvent
   | PiLifecycleEvent
+  | PiQueueUpdateEvent
   | PiUnknownEvent;
+
+type PiQueueUpdateEvent = {
+  type: "queue_update";
+  followUp: string[];
+};
 
 const LIFECYCLE_EVENT_TYPES = [
   "auto_retry_end",
@@ -499,7 +511,6 @@ const LIFECYCLE_EVENT_TYPES = [
   "auto_compaction_end",
   "agent_start",
   "turn_end",
-  "agent_settled",
 ] as const;
 
 function decodeLifecycleEvent(eventType: string): PiLifecycleEvent | undefined {
@@ -593,7 +604,18 @@ const PI_RPC_EVENT_DECODERS: ReadonlyMap<string, (value: BoundaryValue) => PiRpc
   ["extension_ui_request", decodeExtensionUiRequest],
   ["auto_retry_start", decodeAutoRetryStart],
   ["agent_end", (value) => ({ type: "agent_end", willRetry: booleanField(value, "willRetry") })],
+  [
+    "agent_settled",
+    (value) => ({ type: "agent_settled", aborted: booleanField(value, "aborted") }),
+  ],
   ["response", decodeResponseEvent],
+  [
+    "queue_update",
+    (value) => ({
+      type: "queue_update",
+      followUp: (arrayField(value, "followUp") ?? []).filter(isString),
+    }),
+  ],
 ]);
 
 export function decodePiRpcEvent(value: BoundaryValue): PiRpcEvent {

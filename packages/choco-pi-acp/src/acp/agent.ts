@@ -143,9 +143,11 @@ function promptFileCommandData(fileCommands: FileSlashCommand[]): BoundaryValue 
   };
 }
 
-function promptStopReason(result: SessionStopReason, session: PiAcpSession): StopReason {
+type PromptCancellation = { cancelled: boolean };
+
+function promptStopReason(result: SessionStopReason, cancellation: PromptCancellation): StopReason {
   if (result !== "error") return result;
-  return session.wasCancelRequested() ? "cancelled" : "end_turn";
+  return cancellation.cancelled ? "cancelled" : "end_turn";
 }
 
 const pkg: PackageIdentity = { name: packageJson.name, version: packageJson.version };
@@ -156,6 +158,7 @@ export class PiAcpAgent {
   private readonly store: SessionStoreLike = new SessionStore();
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>();
   private readonly commandCatalogs = new SessionCommandCatalogs();
+  private readonly promptCancellations = new Map<string, Set<PromptCancellation>>();
   private readonly piCommand?: string;
   private generation = 0;
   private active = true;
@@ -499,16 +502,36 @@ export class PiAcpAgent {
   async prompt(params: PromptRequest): Promise<PromptResponse> {
     const generation = this.generation;
     this.assertCurrent(generation);
+    const cancellation: PromptCancellation = { cancelled: false };
+    const requestedId = params.sessionId;
+    const cancellations = this.promptCancellations;
+    const active = cancellations.get(requestedId) ?? new Set<PromptCancellation>();
+    active.add(cancellation);
+    cancellations.set(requestedId, active);
+    try {
+      return await this.promptSession(params, generation, cancellation);
+    } finally {
+      active.delete(cancellation);
+      if (active.size === 0) cancellations.delete(requestedId);
+    }
+  }
+
+  private async promptSession(
+    params: PromptRequest,
+    generation: number,
+    cancellation: PromptCancellation,
+  ): Promise<PromptResponse> {
     const existing = this.sessions.maybeGet(params.sessionId);
     existing?.activate?.();
     const session = await this.restoreSession(params.sessionId);
     this.assertCurrent(generation);
+    if (cancellation.cancelled) return { stopReason: "cancelled" };
 
     session.activate?.();
     const sessionId = session.sessionId;
     const sessions = this.sessions;
     try {
-      return await this.promptActive(params, session, generation);
+      return await this.promptActive(params, session, generation, cancellation);
     } finally {
       if (
         this.active &&
@@ -524,6 +547,7 @@ export class PiAcpAgent {
     params: PromptRequest,
     session: PiAcpSession,
     generation: number,
+    cancellation: PromptCancellation,
   ): Promise<PromptResponse> {
     session.beginClientPrompt?.();
     const { message, images } = promptToPiMessage(
@@ -540,23 +564,26 @@ export class PiAcpAgent {
     }
 
     if (invocation) {
-      const handled = await this.runSlashInvocation(session, invocation, generation);
+      const handled = await this.runSlashInvocation(session, invocation, generation, cancellation);
       if (handled) return handled;
     }
+    if (cancellation.cancelled) return { stopReason: "cancelled" };
 
     const result = await session.prompt(message, images);
-    return { stopReason: promptStopReason(result, session) };
+    return { stopReason: promptStopReason(result, cancellation) };
   }
 
   private async runSlashInvocation(
     session: PiAcpSession,
     invocation: SlashInvocation,
     generation: number,
+    cancellation: PromptCancellation,
   ): Promise<PromptResponse | undefined> {
     const ownedCatalog = this.commandCatalogs.get(session.sessionId);
     if (ownedCatalog?.proc !== session.proc) {
       await this.publishCommandCatalog(session);
       this.assertCurrent(generation);
+      if (cancellation.cancelled) return { stopReason: "cancelled" };
     }
 
     const command = this.commandCatalogs.entry(session.sessionId, session.proc, invocation.name);
@@ -568,7 +595,7 @@ export class PiAcpAgent {
     }
 
     if (command.source === "extension") {
-      return this.runExtensionCommand(session, invocation, generation);
+      return this.runExtensionCommand(session, invocation, generation, cancellation);
     }
     if (command.source !== "builtin") return undefined;
     return runBuiltinCommand(session, invocation, {
@@ -583,6 +610,7 @@ export class PiAcpAgent {
     session: PiAcpSession,
     invocation: SlashInvocation,
     generation: number,
+    cancellation: PromptCancellation,
   ): Promise<PromptResponse> {
     const sessionId = session.sessionId;
     const proc = session.proc;
@@ -596,10 +624,13 @@ export class PiAcpAgent {
       this.assertCurrent(generation);
     }
 
-    return { stopReason: "end_turn" };
+    return { stopReason: cancellation.cancelled ? "cancelled" : "end_turn" };
   }
 
   async cancel(params: CancelNotification): Promise<void> {
+    for (const prompt of this.promptCancellations.get(params.sessionId) ?? []) {
+      prompt.cancelled = true;
+    }
     const session = this.sessions.maybeGet(params.sessionId);
     if (!session) return;
     await session.cancel();

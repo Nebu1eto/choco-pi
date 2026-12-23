@@ -1,5 +1,5 @@
 import type { BoundaryValue } from "../boundary.ts";
-import type { PiPromptImage } from "../pi-rpc/protocol.ts";
+import type { PiPromptDisposition, PiPromptImage } from "../pi-rpc/protocol.ts";
 import type { StopReason } from "./session.ts";
 
 export type PendingTurn = {
@@ -7,6 +7,9 @@ export type PendingTurn = {
   reject: (error: BoundaryValue) => void;
   settling: boolean;
   acknowledged: boolean;
+  disposition?: PiPromptDisposition;
+  queuedText?: string;
+  preflightAbort?: Promise<void>;
 };
 
 export type QueuedTurn = {

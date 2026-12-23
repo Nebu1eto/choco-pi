@@ -18,7 +18,7 @@ import {
 } from "../translate/tool-presentation.ts";
 import { TextBoundary } from "./text-boundary.ts";
 import { BackgroundWork } from "./background-work.ts";
-import { promiseFrom } from "../boundary.ts";
+import { errorMessage, promiseFrom } from "../boundary.ts";
 import {
   type PendingExtensionUi,
   BoundedRequestIdTombstones,
@@ -31,6 +31,7 @@ import type {
   PiAutoRetryStartEvent,
   PiExtensionUiRequestEvent,
   PiLifecycleEvent,
+  PiPromptDisposition,
   PiToolArguments,
   PiToolExecutionEndEvent,
   PiToolExecutionStartEvent,
@@ -77,6 +78,7 @@ export type StopReason = "end_turn" | "cancelled" | "error";
 
 const MAX_QUEUED_TURNS = 64;
 const PI_EXIT_EMIT_DRAIN_MS = 100;
+const ABORT_ANSWER_HOLD_MS = 10_000;
 
 export class PiAcpSession {
   readonly sessionId: string;
@@ -124,6 +126,8 @@ export class PiAcpSession {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private idleGeneration = 0;
   private agentRunning = false;
+  private unansweredAborts = 0;
+  private piFollowUps: string[] = [];
   private clientPrompts = 0;
   private readonly backgroundWork = new BackgroundWork();
 
@@ -263,7 +267,7 @@ export class PiAcpSession {
         return;
       }
 
-      if (this.pendingTurn) {
+      if (this.pendingTurn || this.agentRunning || this.unansweredAborts > 0) {
         if (this.turnQueue.length >= MAX_QUEUED_TURNS) {
           reject(
             new Error(
@@ -273,6 +277,7 @@ export class PiAcpSession {
           return;
         }
         this.turnQueue.push(queued);
+        if (!this.pendingTurn) this.cancelRequested = false;
 
         this.emit({
           sessionUpdate: "agent_message_chunk",
@@ -313,11 +318,29 @@ export class PiAcpSession {
       });
     }
 
-    await this.proc.abort?.();
+    const turn = this.pendingTurn;
+    const abort = this.sendAbort();
+    if (turn && !turn.acknowledged) turn.preflightAbort = abort.catch(() => {});
+    await abort;
   }
 
-  wasCancelRequested(): boolean {
-    return this.cancelRequested;
+  private async sendAbort(): Promise<void> {
+    let holding = true;
+    this.unansweredAborts += 1;
+    const release = (): void => {
+      if (!holding) return;
+      holding = false;
+      clearTimeout(timer);
+      this.unansweredAborts -= 1;
+      this.startNextQueuedTurn();
+    };
+    const timer = setTimeout(release, ABORT_ANSWER_HOLD_MS);
+    timer.unref?.();
+    try {
+      await this.proc.abort?.();
+    } finally {
+      release();
+    }
   }
 
   beginClientPrompt(): void {
@@ -422,13 +445,8 @@ export class PiAcpSession {
 
   private settlePendingTurn(
     settlement: TurnSettlement,
-    options: { startNext?: boolean; queuedSettlement?: TurnSettlement } = {},
+    options: { startNext?: boolean } = {},
   ): void {
-    if (options.queuedSettlement) {
-      const queued = this.turnQueue.splice(0, this.turnQueue.length);
-      for (const turn of queued) settleTurn(turn, options.queuedSettlement);
-    }
-
     const pending = this.pendingTurn;
     if (!pending || pending.settling) return;
     pending.settling = true;
@@ -437,29 +455,25 @@ export class PiAcpSession {
       this.pendingTurn = null;
       settleTurn(pending, settlement);
 
-      if (options.startNext) {
-        const next = this.turnQueue.shift();
-        if (next) {
-          this.emit({
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: `Starting queued message. (${this.turnQueue.length} remaining)`,
-            },
-          });
-          this.startTurn(next);
-          return;
-        }
-      }
+      if (options.startNext && this.startNextQueuedTurn()) return;
 
       this.emit({
         sessionUpdate: "session_info_update",
         _meta: {
-          piAcp: { queueDepth: this.turnQueue.length, running: false },
+          piAcp: { queueDepth: this.turnQueue.length, running: this.turnQueue.length > 0 },
         },
       });
       this.releaseIfSettled();
     });
+  }
+
+  private startNextQueuedTurn(): boolean {
+    if (this.pendingTurn || this.agentRunning || this.unansweredAborts > 0) return false;
+    const next = this.turnQueue.shift();
+    if (!next) return false;
+    this.emitAgentNotice(`Starting queued message. (${this.turnQueue.length} remaining)`);
+    this.startTurn(next);
+    return true;
   }
 
   private handlePiExit(exit: PiRpcExit): void {
@@ -468,23 +482,31 @@ export class PiAcpSession {
     this.unsubscribeProcExit = () => {};
     unsubscribe();
 
-    this.turnQueueClosedError = new Error(
-      `pi process exited (code=${exit.code}, signal=${exit.signal})`,
-    );
+    const exited = new Error(`pi process exited (code=${exit.code}, signal=${exit.signal})`);
+    this.turnQueueClosedError = exited;
     const reason: StopReason = this.cancelRequested ? "cancelled" : "error";
-    const settlement: TurnSettlement = { type: "resolve", reason };
     const drain = this.emitDrain;
     const emits = this.lastEmit;
     const timer = setTimeout(() => {
       drain.abandoned = true;
       drain.release.resolve();
     }, PI_EXIT_EMIT_DRAIN_MS);
-    void emits.then(() => {
+    this.settlePendingTurn({ type: "resolve", reason });
+    const queuedSettled = this.failQueuedTurns(exited);
+    void Promise.all([emits, queuedSettled]).then(() => {
       clearTimeout(timer);
     });
-    this.settlePendingTurn(settlement, { queuedSettlement: settlement });
     void this.closeExtensionUi();
     this.onExit?.(this);
+  }
+
+  private async failQueuedTurns(exited: Error): Promise<void> {
+    const queued = this.turnQueue.splice(0, this.turnQueue.length);
+    if (queued.length === 0) return;
+    await this.flushEmits();
+    this.emitAgentNotice(`${exited.message}. Queued prompts were not sent.`);
+    await this.flushEmits();
+    for (const turn of queued) settleTurn(turn, { type: "resolve", reason: "error" });
   }
 
   private startTurn(t: QueuedTurn): void {
@@ -497,8 +519,11 @@ export class PiAcpSession {
     };
     this.pendingTurn = turn;
     const ownsTurn = (): boolean => this.pendingTurn === turn && !turn.settling;
-    const acknowledge = (): void => {
+    const acknowledge = (disposition?: PiPromptDisposition): void => {
       turn.acknowledged = true;
+      if (!disposition || turn.disposition) return;
+      turn.disposition = disposition;
+      if (disposition === "queued") turn.queuedText = this.piFollowUps.at(-1);
     };
 
     this.emit({
@@ -508,7 +533,12 @@ export class PiAcpSession {
 
     this.proc.prompt(t.message, t.images, { onResponseFrame: acknowledge }).then(
       (disposition) => {
-        acknowledge();
+        acknowledge(disposition);
+        if (disposition === "started") {
+          void turn.preflightAbort?.then(() => {
+            if (ownsTurn()) this.abortCancelledRun();
+          });
+        }
         if (disposition !== "handled" || !ownsTurn()) return;
         const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
         this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
@@ -516,15 +546,16 @@ export class PiAcpSession {
       (cause: unknown) => {
         acknowledge();
         if (!ownsTurn()) return;
-        const authErr = maybeAuthRequiredError(cause);
+        const authErr = this.cancelRequested ? null : maybeAuthRequiredError(cause);
         let settlement: TurnSettlement;
         if (authErr) {
           settlement = { type: "reject", error: authErr };
         } else {
           const reason: StopReason = this.cancelRequested ? "cancelled" : "error";
+          if (reason === "error") this.emitAgentNotice(errorMessage(cause));
           settlement = { type: "resolve", reason };
         }
-        this.settlePendingTurn(settlement, { queuedSettlement: settlement });
+        this.settlePendingTurn(settlement, { startNext: true });
       },
     );
   }
@@ -647,6 +678,10 @@ export class PiAcpSession {
         }
         return;
       case "agent_end":
+        return;
+      case "queue_update":
+        this.handleQueueUpdate(ev.followUp);
+        return;
       case "response":
         return;
       default:
@@ -669,7 +704,8 @@ export class PiAcpSession {
         return;
       case "agent_settled":
         this.agentRunning = false;
-        this.handleAgentSettled();
+        this.handleAgentSettled(ev.aborted === true);
+        this.startNextQueuedTurn();
         this.releaseIfSettled();
         return;
       case "agent_start":
@@ -702,10 +738,32 @@ export class PiAcpSession {
     });
   }
 
-  private handleAgentSettled(): void {
-    if (this.pendingTurn && !this.pendingTurn.acknowledged) return;
+  private handleAgentSettled(aborted: boolean): void {
+    const turn = this.pendingTurn;
+    if (turn && !turn.acknowledged) return;
+    if (aborted && turn && !turn.settling && this.isStillQueuedInPi(turn)) {
+      this.emitAgentNotice(
+        "Pi stopped before reading your message. The message is still in Pi's queue, and Pi will read it during its next run.",
+      );
+    }
     const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
     this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
+  }
+
+  private handleQueueUpdate(followUps: string[]): void {
+    const text = this.pendingTurn?.settling === false ? this.pendingTurn.queuedText : undefined;
+    const wasQueued = text !== undefined && this.piFollowUps.includes(text);
+    this.piFollowUps = followUps;
+    if (this.cancelRequested && wasQueued && !followUps.includes(text)) this.abortCancelledRun();
+  }
+
+  private abortCancelledRun(): void {
+    void this.sendAbort().catch(() => {});
+  }
+
+  private isStillQueuedInPi(turn: PendingTurn): boolean {
+    if (turn.disposition !== "queued") return false;
+    return turn.queuedText === undefined || this.piFollowUps.includes(turn.queuedText);
   }
 
   private trackBackgroundWork(ev: PiRpcEvent): void {

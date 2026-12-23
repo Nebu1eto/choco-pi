@@ -60,7 +60,13 @@ function stripAnsi(s: string): string {
 }
 
 type PiRpcCommand =
-  | { type: "prompt"; id?: string; message: string; images?: PiPromptImage[] }
+  | {
+      type: "prompt";
+      id?: string;
+      message: string;
+      images?: PiPromptImage[];
+      streamingBehavior: "followUp";
+    }
   | { type: "abort"; id?: string }
   | { type: "get_state"; id?: string }
   | { type: "get_available_models"; id?: string }
@@ -134,11 +140,11 @@ export class PiRpcStaleContextError extends Error {
 type PendingRequest = {
   resolve: (value: PiRpcResponse) => void;
   reject: (error: BoundaryValue) => void;
-  onResponseFrame?: () => void;
+  onResponseFrame?: (response: PiRpcResponse) => void;
 };
 
 export type PiPromptHooks = {
-  onResponseFrame?: () => void;
+  onResponseFrame?: (disposition?: PiPromptDisposition) => void;
 };
 
 function failureText(response: PiRpcResponse): string {
@@ -206,7 +212,7 @@ export class PiRpcProcess {
           const pending = this.pending.get(id);
           if (pending) {
             this.pending.delete(id);
-            pending.onResponseFrame?.();
+            pending.onResponseFrame?.(response);
             pending.resolve(response);
             return;
           }
@@ -413,7 +419,13 @@ export class PiRpcProcess {
     images: PiPromptImage[] = [],
     hooks: PiPromptHooks = {},
   ): Promise<PiPromptDisposition> {
-    const res = await this.request({ type: "prompt", message, images }, hooks.onResponseFrame);
+    const res = await this.request(
+      { type: "prompt", message, images, streamingBehavior: "followUp" },
+      (response) => {
+        const accepted = response.success ? decodePiPromptDisposition(response.data) : undefined;
+        if (accepted) hooks.onResponseFrame?.(accepted);
+      },
+    );
     if (!res.success) throw new Error(`pi prompt failed: ${failureText(res)}`);
     const disposition = decodePiPromptDisposition(res.data);
     if (disposition === undefined) {
@@ -505,7 +517,10 @@ export class PiRpcProcess {
     await this.writeLine(`${JSON.stringify({ type: "extension_ui_response", ...response })}\n`);
   }
 
-  private request(cmd: PiRpcCommand, onResponseFrame?: () => void): Promise<PiRpcResponse> {
+  private request(
+    cmd: PiRpcCommand,
+    onResponseFrame?: (response: PiRpcResponse) => void,
+  ): Promise<PiRpcResponse> {
     const generation = this.generation;
     this.assertCurrent(generation);
     const id = crypto.randomUUID();
