@@ -14,6 +14,7 @@ import {
 } from "../prompt/build-system-prompt.ts";
 import {
   cleanupOpenAICodexTransportSession,
+  resetIdleOpenAICodexTransportSession,
   resetOpenAICodexTransportSession,
 } from "../providers/openai-codex/transport-cleanup.ts";
 import { createCodexTurnState } from "../providers/openai-codex/turn-state.ts";
@@ -57,6 +58,7 @@ export interface CodexExtensionRuntime {
   cancelCacheKeepalive(): void;
   captureCacheKeepaliveRequest(payload: ResponsesBody): void;
   resetTransport(sessionId: string): void;
+  resetTransportForModelSelect(sessionId: string): void;
   resetTransportAfterCompaction(sessionId: string): void;
   shutdownTransport(sessionId: string): void;
   waitForPrewarm(ctx: CodexContext, systemPrompt: string): Promise<CodexPrewarmResult> | undefined;
@@ -145,6 +147,11 @@ export function createCodexExtensionRuntime(
       prewarm.reset(sessionId);
       state.codexTurnState.reset();
       resetOpenAICodexTransportSession(sessionId);
+    },
+    resetTransportForModelSelect(sessionId) {
+      prewarm.reset(sessionId);
+      state.codexTurnState.reset();
+      resetIdleOpenAICodexTransportSession(sessionId);
     },
     resetTransportAfterCompaction(sessionId) {
       runtime.resetTransport(sessionId);

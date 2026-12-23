@@ -398,7 +398,7 @@ async function handleModelSelect(events: CodexEventsContext, ctx: ExtensionConte
   const { extractPiPromptSkills } = await loadPromptBuilder();
   if (!background.isGenerationCurrent(ownerGeneration)) return;
   events.ui.invalidateUsageStatus();
-  runtime.resetTransport(sessionId);
+  runtime.resetTransportForModelSelect(sessionId);
   state.cwd = ctx.cwd;
   state.activeProviderSystemPrompt = undefined;
   state.voiceSystemPromptOverride = undefined;

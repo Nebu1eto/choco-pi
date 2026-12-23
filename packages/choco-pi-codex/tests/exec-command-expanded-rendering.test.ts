@@ -51,6 +51,7 @@ function createRenderingRuntime(): CodexExtensionRuntime {
     cancelCacheKeepalive: unexpectedRuntimeAccess,
     captureCacheKeepaliveRequest: unexpectedRuntimeAccess,
     resetTransport: unexpectedRuntimeAccess,
+    resetTransportForModelSelect: unexpectedRuntimeAccess,
     resetTransportAfterCompaction: unexpectedRuntimeAccess,
     shutdownTransport: unexpectedRuntimeAccess,
     waitForPrewarm: unexpectedRuntimeAccess,
