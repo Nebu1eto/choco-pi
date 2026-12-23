@@ -12,6 +12,7 @@ const DEFAULT_WORD_INDEX_MAX_WARM_ROOTS = 8;
 interface WarmWordIndexEntry {
   index: WordIndex;
   refreshing: Promise<void> | undefined;
+  queuedRefresh: Promise<void> | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
   leases: number;
   lastUsedAt: number;
@@ -98,6 +99,7 @@ function installWarmWordIndex(key: string, index: WordIndex): WarmWordIndexEntry
   const entry: WarmWordIndexEntry = {
     index,
     refreshing: undefined,
+    queuedRefresh: undefined,
     timer: undefined,
     leases: 0,
     lastUsedAt: Date.now(),
@@ -116,16 +118,34 @@ async function refreshWarmWordIndex(key: string, entry: WarmWordIndexEntry): Pro
   entry.index = await buildWordIndexAsync(docs);
 }
 
+function startRefresh(key: string, entry: WarmWordIndexEntry): Promise<void> {
+  const refreshing = refreshWarmWordIndex(key, entry).finally(() => {
+    entry.refreshing = undefined;
+  });
+  entry.refreshing = refreshing;
+  return refreshing;
+}
+
+function refreshStartingAfterNow(key: string, entry: WarmWordIndexEntry): Promise<void> {
+  if (entry.queuedRefresh) return entry.queuedRefresh;
+  if (!entry.refreshing) return startRefresh(key, entry);
+  const queued = entry.refreshing
+    .catch(() => undefined)
+    .then(() => {
+      entry.queuedRefresh = undefined;
+      return startRefresh(key, entry);
+    });
+  entry.queuedRefresh = queued;
+  return queued;
+}
+
 async function leaseCurrentWordIndex(
   key: string,
   entry: WarmWordIndexEntry,
 ): Promise<WarmWordIndexLease> {
   const held = leaseWarmWordIndex(key, entry);
-  entry.refreshing ??= refreshWarmWordIndex(key, entry).finally(() => {
-    entry.refreshing = undefined;
-  });
   try {
-    await entry.refreshing;
+    await refreshStartingAfterNow(key, entry);
   } catch (cause) {
     held.release();
     throw cause;

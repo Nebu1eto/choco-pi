@@ -11,21 +11,32 @@ import { runReadOnlyServerCommand } from "./commands.ts";
 import { clearDiagnosticsForPath } from "./diagnostics-store.ts";
 import { isClientAlive } from "./process.ts";
 import { safeSendNotification } from "./transport.ts";
-import type { LSPClientState } from "./types.ts";
+import type { IssuedContent, LSPClientState } from "./types.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
-function recordSentContent(
+function recordIssuedContent(
   state: LSPClientState,
   normalizedPath: string,
   version: number,
   content: string,
-): void {
-  state.documentContentHashes.set(normalizedPath, {
+  method: "textDocument/didOpen" | "textDocument/didChange",
+): IssuedContent {
+  const previous =
+    method === "textDocument/didOpen" ? undefined : state.documentContentHashes.get(normalizedPath);
+  const issued: IssuedContent = {
     version,
     hash: hashDiagnosticContent(content),
+    opening: previous?.opening ?? Symbol("opening"),
+    textLineage: previous?.text === undefined ? Symbol("text lineage") : previous.textLineage,
     ...(state.syncKind === TEXT_DOCUMENT_SYNC_KIND_INCREMENTAL && {
       text: content,
     }),
-  });
+  };
+  state.documentContentHashes.set(normalizedPath, issued);
+  return issued;
+}
+
+function logDocumentSend(normalizedPath: string, version: number, content: string): void {
   let newlineCount = 0;
   for (let i = 0; i < content.length; i++) {
     if (content.charCodeAt(i) === 10) newlineCount++;
@@ -110,10 +121,17 @@ function snapshotDocument(
   return { filePath, normalizedPath, uri, content };
 }
 
-function markDocumentOpened(state: LSPClientState, normalizedPath: string, version: number): void {
+function markDocumentOpened(
+  state: LSPClientState,
+  { uri, normalizedPath }: DocumentSnapshot,
+  version: number,
+): void {
   state.documentVersions.set(normalizedPath, version);
   state.documentOpenedAt.set(normalizedPath, Date.now());
   state.diagnosticPublicationCounts.set(normalizedPath, 0);
+  state.openDocuments.add(normalizedPath);
+  state.closedDocuments?.delete(normalizedPath);
+  state.openDocumentUris?.set(normalizedPath, uri);
 }
 
 function nextDocumentVersion(state: LSPClientState, normalizedPath: string): number {
@@ -122,30 +140,69 @@ function nextDocumentVersion(state: LSPClientState, normalizedPath: string): num
   return version;
 }
 
-async function sendDidOpen(
+function sendDidOpen(
   state: LSPClientState,
   document: DocumentSnapshot,
   languageId: string,
   version: number,
 ): Promise<void> {
-  const { uri, normalizedPath, content } = document;
-  const openSent = await safeSendNotification(state.connection, "textDocument/didOpen", {
+  const { uri, content } = document;
+  markDocumentOpened(state, document, version);
+  return deliverContent(state, document, version, "textDocument/didOpen", {
     textDocument: { uri, languageId, version, text: content },
   });
-  if (openSent) recordSentContent(state, normalizedPath, version, content);
 }
 
-async function sendDidChange(
-  state: LSPClientState,
-  document: DocumentSnapshot,
-  version: number,
-): Promise<void> {
+function sendDidChange(state: LSPClientState, document: DocumentSnapshot): Promise<void> {
   const { uri, normalizedPath, content } = document;
-  const changeSent = await safeSendNotification(state.connection, "textDocument/didChange", {
+  const version = nextDocumentVersion(state, normalizedPath);
+  return deliverContent(state, document, version, "textDocument/didChange", {
     textDocument: { uri, version },
     contentChanges: buildContentChanges(state, normalizedPath, content),
   });
-  if (changeSent) recordSentContent(state, normalizedPath, version, content);
+}
+
+async function deliverContent(
+  state: LSPClientState,
+  document: DocumentSnapshot,
+  version: number,
+  method: "textDocument/didOpen" | "textDocument/didChange",
+  params: RuntimeValue,
+): Promise<void> {
+  const { normalizedPath, content } = document;
+  const issued = recordIssuedContent(state, normalizedPath, version, content, method);
+  let delivered = false;
+  try {
+    delivered = await safeSendNotification(state.connection, method, params);
+  } finally {
+    if (!delivered) forgetUndeliveredContent(state, normalizedPath, method, issued);
+  }
+  if (delivered) logDocumentSend(normalizedPath, version, content);
+}
+
+function forgetUndeliveredContent(
+  state: LSPClientState,
+  normalizedPath: string,
+  method: "textDocument/didOpen" | "textDocument/didChange",
+  undelivered: IssuedContent,
+): void {
+  const current = state.documentContentHashes.get(normalizedPath);
+  if (method === "textDocument/didOpen" && current?.opening === undelivered.opening) {
+    state.openDocuments.delete(normalizedPath);
+    state.documentContentHashes.delete(normalizedPath);
+  } else if (current?.textLineage === undelivered.textLineage) {
+    state.documentContentHashes.delete(normalizedPath);
+  }
+}
+
+async function sendDidClose(
+  state: LSPClientState,
+  { uri, normalizedPath }: Pick<DocumentSnapshot, "uri" | "normalizedPath">,
+): Promise<void> {
+  state.openDocuments.delete(normalizedPath);
+  await safeSendNotification(state.connection, "textDocument/didClose", {
+    textDocument: { uri },
+  });
 }
 
 export async function handleNotifyOpen(
@@ -158,8 +215,7 @@ export async function handleNotifyOpen(
 ): Promise<void> {
   if (!isClientAlive(state)) return;
   const document = snapshotDocument(state, filePath, content);
-  const { normalizedPath } = document;
-  if (state.openDocuments.has(normalizedPath) || state.pendingOpens.has(normalizedPath)) {
+  if (state.openDocuments.has(document.normalizedPath)) {
     await resyncOpenDocument(state, document, languageId, preserveDiagnostics);
     return;
   }
@@ -172,34 +228,18 @@ async function resyncOpenDocument(
   languageId: string,
   preserveDiagnostics: boolean,
 ): Promise<void> {
-  const version = nextDocumentVersion(state, document.normalizedPath);
   if (!preserveDiagnostics) {
     clearDiagnosticsForPath(state, document.normalizedPath);
   }
   if (getStrategy(state.serverId, state.launchVariant).reopenOnResync) {
-    await reopenDocument(state, document, languageId, version);
+    const version = nextDocumentVersion(state, document.normalizedPath);
+    await Promise.all([
+      sendDidClose(state, document),
+      sendDidOpen(state, document, languageId, version),
+    ]);
     return;
   }
-  await sendDidChange(state, document, version);
-}
-
-async function reopenDocument(
-  state: LSPClientState,
-  document: DocumentSnapshot,
-  languageId: string,
-  version: number,
-): Promise<void> {
-  const { uri, normalizedPath } = document;
-  await safeSendNotification(state.connection, "textDocument/didClose", {
-    textDocument: { uri },
-  });
-  state.openDocuments.delete(normalizedPath);
-  state.openDocumentUris?.delete(normalizedPath);
-  markDocumentOpened(state, normalizedPath, version);
-  if (!isClientAlive(state)) return;
-  await sendDidOpen(state, document, languageId, version);
-  state.openDocuments.add(normalizedPath);
-  state.openDocumentUris?.set(normalizedPath, uri);
+  await sendDidChange(state, document);
 }
 
 async function openNewDocument(
@@ -209,17 +249,11 @@ async function openNewDocument(
   silent: boolean,
 ): Promise<void> {
   const { filePath, normalizedPath, uri } = document;
-  state.pendingOpens.add(normalizedPath);
-  markDocumentOpened(state, normalizedPath, 0);
   clearDiagnosticsForPath(state, normalizedPath);
-  if (!silent) await announceOpenedFile(state, filePath, uri);
-  if (!isClientAlive(state)) return;
   await sendDidOpen(state, document, languageId, 0);
-  state.pendingOpens.delete(normalizedPath);
-  state.openDocuments.add(normalizedPath);
-  state.closedDocuments?.delete(normalizedPath);
-  state.openDocumentUris?.set(normalizedPath, uri);
+  if (!isClientAlive(state)) return;
   probeProjectIdentity(state, filePath, normalizedPath);
+  if (!silent) await announceOpenedFile(state, filePath, uri);
 }
 
 async function announceOpenedFile(
@@ -233,6 +267,7 @@ async function announceOpenedFile(
   } catch {
     fileExists = false;
   }
+  if (!isClientAlive(state)) return;
   state.watchQueue.enqueue(uri, fileExists ? 2 : 1);
 }
 
@@ -261,42 +296,20 @@ export async function handleNotifyChange(
 ): Promise<void> {
   if (!isClientAlive(state)) return;
   const document = snapshotDocument(state, filePath, content);
-  const { normalizedPath } = document;
-  if (!state.openDocuments.has(normalizedPath)) {
-    await openAsPlaintext(state, document);
+  if (!state.openDocuments.has(document.normalizedPath)) {
+    await sendDidOpen(state, document, "plaintext", 0);
     return;
   }
-  const version = nextDocumentVersion(state, normalizedPath);
-  clearDiagnosticsForPath(state, normalizedPath);
-  await sendDidChange(state, document, version);
-}
-
-async function openAsPlaintext(state: LSPClientState, document: DocumentSnapshot): Promise<void> {
-  const { uri, normalizedPath, content } = document;
-  const fallbackOpenSent = await safeSendNotification(state.connection, "textDocument/didOpen", {
-    textDocument: {
-      uri,
-      languageId: "plaintext",
-      version: 0,
-      text: content,
-    },
-  });
-  markDocumentOpened(state, normalizedPath, 0);
-  if (fallbackOpenSent) recordSentContent(state, normalizedPath, 0, content);
-  state.openDocuments.add(normalizedPath);
-  state.openDocumentUris?.set(normalizedPath, uri);
+  clearDiagnosticsForPath(state, document.normalizedPath);
+  await sendDidChange(state, document);
 }
 
 export async function closeDocument(state: LSPClientState, filePath: string): Promise<void> {
   if (!isClientAlive(state)) return;
   const normalizedPath = normalizeFilePath(filePath);
   if (!state.openDocuments.has(normalizedPath)) return;
-  await safeSendNotification(state.connection, "textDocument/didClose", {
-    textDocument: {
-      uri: state.openDocumentUris?.get(normalizedPath) ?? pathToFileURL(filePath).href,
-    },
-  });
-  state.openDocuments.delete(normalizedPath);
+  const uri = state.openDocumentUris?.get(normalizedPath) ?? pathToFileURL(filePath).href;
+  const closing = sendDidClose(state, { uri, normalizedPath });
   state.closedDocuments?.add(normalizedPath);
   state.openDocumentUris?.delete(normalizedPath);
   state.documentVersions.delete(normalizedPath);
@@ -304,4 +317,5 @@ export async function closeDocument(state: LSPClientState, filePath: string): Pr
   state.diagnosticPublicationCounts.delete(normalizedPath);
   state.projectIdentityProbedFiles?.delete(normalizedPath);
   clearDiagnosticsForPath(state, normalizedPath);
+  await closing;
 }

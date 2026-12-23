@@ -224,7 +224,6 @@ function markShutdownRequested(state: LSPClientState): void {
     clearTimeout(timer);
   }
   state.pendingDiagnostics.clear();
-  state.pendingOpens.clear();
   state.openDocuments.clear();
   state.openDocumentUris?.clear();
   state.projectIdentityProbedFiles?.clear();

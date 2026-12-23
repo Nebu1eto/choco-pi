@@ -195,7 +195,6 @@ function createClientState(init: ClientStateInit): LSPClientState {
     openDocuments: new Set(),
     closedDocuments: new Set(),
     openDocumentUris: new Map(),
-    pendingOpens: new Set(),
     projectIdentityProbedFiles: new Set(),
     workspaceDiagnosticsSupport: detectWorkspaceDiagnosticsSupport(undefined),
     operationSupport: detectOperationSupport(undefined),

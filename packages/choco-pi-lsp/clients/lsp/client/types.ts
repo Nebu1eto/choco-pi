@@ -259,6 +259,14 @@ export interface DynamicRegistration {
   readonly commands?: readonly string[];
 }
 
+export interface IssuedContent {
+  readonly version: number;
+  readonly hash: string;
+  readonly text?: string;
+  readonly opening: symbol;
+  readonly textLineage: symbol;
+}
+
 export interface LSPClientState {
   isConnected: boolean;
   isDestroyed: boolean;
@@ -280,7 +288,7 @@ export interface LSPClientState {
   readonly diagnosticsVersionsByPath: Map<string, number>;
   readonly documentVersions: Map<string, number>;
   readonly diagnosticDocVersions: Map<string, number>;
-  readonly documentContentHashes: Map<string, { version: number; hash: string; text?: string }>;
+  readonly documentContentHashes: Map<string, IssuedContent>;
   readonly diagnosticBindings: Map<string, StoredDiagnosticBinding>;
   readonly pullResultIds: Map<string, string>;
   documentPullDiagnosticsBySource?: Map<string, Map<string, LSPDiagnostic[]>>;
@@ -298,7 +306,6 @@ export interface LSPClientState {
   readonly openDocuments: Set<string>;
   readonly closedDocuments?: Set<string>;
   readonly openDocumentUris?: Map<string, string>;
-  readonly pendingOpens: Set<string>;
   projectIdentityProbedFiles?: Set<string>;
   workspaceDiagnosticsSupport: LSPWorkspaceDiagnosticsSupport;
   operationSupport: LSPOperationSupport;

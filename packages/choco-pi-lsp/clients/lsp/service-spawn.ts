@@ -202,7 +202,7 @@ async function retireExitedClient(
   try {
     await existing.shutdown();
   } catch {}
-  forgetClient(core, key);
+  if (core.state.clients.get(key) === existing) forgetClient(core, key);
   if (wasIntentional) return;
 
   tripWindowedBreaker(core, target, exit);
@@ -319,7 +319,13 @@ function startSpawn(
   return withClientSpawnGate(core, async () => {
     const raced = core.state.inFlight.get(key);
     if (raced) return { promise: raced };
+    const current = core.state.clients.get(key);
+    if (current?.isAlive()) {
+      return { promise: Promise.resolve(reuseLiveClient(core, target, current)) };
+    }
+    if (current) await retireExitedClient(core, target, current);
     if (checkDestroyed(core)) return undefined;
+    if (isInBreakerCooldown(core, target)) return undefined;
     if (!(await makeCapacityForClient(core, key))) return undefined;
     const promise = spawnClient(core, server, root, key, filePath, allowInstall);
     core.state.inFlight.set(key, promise);
