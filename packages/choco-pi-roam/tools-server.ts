@@ -15,6 +15,7 @@ import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
 import { type CodingHost, RunningCodingHost, type RunningHost } from "./coding-host.ts";
 import { refusal } from "./messages.ts";
 import { roamPlugin } from "./plugin.ts";
+import { thisDevice } from "./this-device.ts";
 import {
   ALL_OFF,
   ChocoToolsKind,
@@ -53,6 +54,7 @@ export function serveTools(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): v
       const running = own.registry(RunningCodingHost);
       return {
         command: own.derive([running], ([now]) => (now.kind === "live" ? now.host.launcher : null)),
+        device: thisDevice(own),
         skill: async ({ name }) => ({ text: await readSkill(live(running).pluginFolder, name) }),
       };
     },

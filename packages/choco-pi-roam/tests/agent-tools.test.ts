@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -36,6 +35,15 @@ import {
   within,
 } from "@earendil-works/pi-roam/v1/testing";
 import { ALL_OFF, ChocoToolsKind, type ToolSwitch } from "../tools-contract.ts";
+
+async function exists(file: string): Promise<boolean> {
+  try {
+    await access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const PACKAGE = fileURLToPath(new URL("..", import.meta.url));
 
@@ -143,7 +151,7 @@ async function agentCalling(
 test("nothing changes for Pi Roam's agent until a switch is on", async (t) => {
   const agent = await agentCalling(t, [], "bash", { command: "rm -rf build" });
   await agent.send();
-  assert.equal(existsSync(path.join(agent.folder, "build")), false);
+  assert.equal(await exists(path.join(agent.folder, "build")), false);
   assert.equal(await agent.questions(), 0);
 });
 
@@ -153,7 +161,7 @@ test("a risky command waits for a person, and runs only after a yes", async (t) 
     const answered = agent.send();
     await agent.settle(allow);
     const conversation = await answered;
-    assert.equal(existsSync(path.join(agent.folder, "build")), !allow);
+    assert.equal(await exists(path.join(agent.folder, "build")), !allow);
     assert.equal(conversation.includes("declined to run this command"), !allow);
   }
 });

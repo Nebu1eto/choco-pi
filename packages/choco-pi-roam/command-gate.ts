@@ -1,4 +1,4 @@
-import { arr, lit, obj, type RequestId, str } from "@earendil-works/pi-roam/v1";
+import { arr, lit, obj, opt, type RequestId, str } from "@earendil-works/pi-roam/v1";
 import {
   hook,
   RequestSettled,
@@ -13,12 +13,14 @@ import { COMMAND_MAX, CommandApproval } from "./tools-contract.ts";
 import { validator } from "./validation.ts";
 
 const SHELL_TOOL = "bash";
-const TERMINAL_TOOL = "pi__terminals__tools__send";
+const TERMINAL_OPEN_TOOL = "pi__terminals__tools__open";
+const TERMINAL_SEND_TOOL = "pi__terminals__tools__send";
 const ASKED = roamPlugin.id("asked");
 
 type Asked = { readonly request: RequestId; readonly command: string };
 
 const Shell = validator(obj({ command: str() }, { open: true }));
+const Opened = validator(obj({ command: opt(str()) }, { open: true }));
 const Terminal = validator(obj({ keys: arr(str()) }, { open: true }));
 const Yes = validator(obj({ allow: lit(true) }, { open: true }));
 
@@ -26,7 +28,8 @@ type BeforeTool = NonNullable<Parameters<typeof hook<typeof ToolTask>>[1]["befor
 
 function commandOf({ name, arguments: input }: Parameters<BeforeTool>[0]): string | undefined {
   if (name === SHELL_TOOL) return Shell.check(input) ? input.command : "";
-  if (name === TERMINAL_TOOL) return Terminal.check(input) ? input.keys.join(" ") : "";
+  if (name === TERMINAL_OPEN_TOOL) return Opened.check(input) ? input.command : "";
+  if (name === TERMINAL_SEND_TOOL) return Terminal.check(input) ? input.keys.join(" ") : "";
   return undefined;
 }
 

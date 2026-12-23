@@ -20,7 +20,7 @@ export type RoamOptions = {
 };
 
 const checkSources = compile(
-  obj({ sources: arr(obj({ label: str() }, { open: true })) }, { open: true }),
+  obj({ sources: arr(obj({ source: str() }, { open: true })) }, { open: true }),
 ).check;
 
 async function isExecutable(file: string): Promise<boolean> {
@@ -71,7 +71,7 @@ function runRoam(roam: string, args: readonly string[]): Promise<void> {
   });
 }
 
-function sourceLabels(output: string): string[] {
+function sourceKeys(output: string): string[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(output);
@@ -79,14 +79,14 @@ function sourceLabels(output: string): string[] {
     throw new Error("pi-roam plugin sources --json printed no JSON", { cause: error });
   }
   if (!checkSources(parsed)) throw new Error("pi-roam plugin sources --json has an unknown shape");
-  return parsed.sources.map(({ label }) => label);
+  return parsed.sources.map((listed) => listed.source);
 }
 
 async function isInstalled(roam: string, pi: readonly string[], source: string): Promise<boolean> {
   const { stdout } = await runFile(roam, [...pi, "plugin", "sources", "--json"], {
     timeout: 90_000,
   });
-  return sourceLabels(stdout).includes(source);
+  return sourceKeys(stdout).includes(`dir:${source}`);
 }
 
 export async function roamCommand(options: RoamOptions): Promise<void> {

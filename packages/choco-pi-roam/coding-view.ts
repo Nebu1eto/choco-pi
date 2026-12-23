@@ -101,6 +101,7 @@ export type CodingMenu = Static<typeof CodingMenu>;
 
 export const CodingView = obj({
   folder: nullable(str()),
+  conversation: nullable(str()),
   model: nullable(CodingModel),
   effort: str(),
   compacting: bool(),
@@ -114,6 +115,7 @@ export const CodingView = obj({
   interrupted: bool(),
   background: int(),
   queue: CodingQueue,
+  unsent: arr(str()),
   dialogs: arr(CodingDialog),
   notices: arr(CodingNotice),
 });

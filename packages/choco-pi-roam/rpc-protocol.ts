@@ -13,7 +13,7 @@ import {
   type Validator,
 } from "@earendil-works/pi-roam/v1";
 import type { CodingGoal, CodingReport, CodingView, CodingWork } from "./coding-view.ts";
-import { validator } from "./validation.ts";
+import { decode, validator } from "./validation.ts";
 
 const LOCK_STATUS_KEY = "choco-pi.session-lock";
 const PROGRESS_STATUS_KEY = "choco-pi.host-bridge";
@@ -23,15 +23,6 @@ const GOAL_ENTRY_TYPE = "choco-pi:host-bridge/goal";
 const SUBAGENT_ENTRY_TYPE = "choco-pi:host-bridge/subagent";
 const SHELL_ENTRY_TYPE = "choco-pi:host-bridge/shell";
 const open = { open: true } as const;
-
-function decode<T>(expected: Validator<T>, text: string): T | undefined {
-  try {
-    const value: unknown = JSON.parse(text);
-    return expected.check(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 const Response = obj(
   { type: lit("response"), id: str(), success: bool(), error: opt(str()) },
@@ -133,6 +124,13 @@ const Entry = validator(
   ),
 );
 export type RpcEntry = typeof Entry extends Validator<infer T> ? T : never;
+const EntryLinkSchema = obj({ id: str(), parentId: nullable(str()) }, open);
+const EntryLink = validator(EntryLinkSchema);
+
+function entryOf(link: Static<typeof EntryLinkSchema>): RpcEntry {
+  if (Entry.check(link)) return link;
+  return { type: "unreadable", id: link.id, parentId: link.parentId };
+}
 
 const typed = validator(obj({ type: str() }, open));
 const inbound = validator(Inbound);
@@ -154,7 +152,10 @@ export function parseInbound(line: string): RpcResponse | RpcEvent | undefined {
 }
 
 export function parseEntries(sessionFile: string): RpcEntry[] {
-  return sessionFile.split("\n").flatMap((line) => decode(Entry, line) ?? []);
+  return sessionFile.split("\n").flatMap((line) => {
+    const link = decode(EntryLink, line);
+    return link === undefined ? [] : [entryOf(link)];
+  });
 }
 
 export function argumentText(input: RpcBlock["arguments"], field: string): string | undefined {
@@ -206,7 +207,7 @@ export const EntriesAnswer = validator(
 );
 
 export function knownEntries(entries: readonly object[]): RpcEntry[] {
-  return entries.filter((entry) => Entry.check(entry));
+  return entries.filter((entry) => EntryLink.check(entry)).map(entryOf);
 }
 export const PromptAnswer = validator(
   obj({ data: obj({ disposition: oneOf("started", "queued", "handled") }, open) }, open),

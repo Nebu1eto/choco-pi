@@ -1,7 +1,5 @@
 import {
-  type CallerKey,
   type Context,
-  type Ctx,
   type FacetHost,
   type FollowObserver,
   ordered,
@@ -11,48 +9,16 @@ import {
   sortedSplices,
   until,
 } from "@earendil-works/pi-roam/v1";
-import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { admitOwner, callerKey, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
-import { AgentKind } from "@earendil-works/pi-roam/v1/sessions";
+import { admitOwner } from "@earendil-works/pi-roam/v1/server";
 import { type CodingHost, RunningCodingHost, type RunningHost } from "./coding-host.ts";
-import type { CodingSession } from "./coding-session.ts";
 import { type CodingMenu, type CodingView, TranscriptRow } from "./coding-view.ts";
 import { Coding } from "./contract.ts";
-import { refusal } from "./messages.ts";
+import { refusable, refusal } from "./messages.ts";
+import { placedSession } from "./placed-session.ts";
 import { roamPlugin } from "./plugin.ts";
-import { HANDED_OVER } from "./proposals.ts";
+import { handover } from "./proposals.ts";
 
 const ROWS_PAGE = 60;
-const DOCS_REFERENCE = /\s+See:\s+\/.*$/s;
-
-async function sessionFolder(session: SessionId, key: CallerKey, ctx: Ctx): Promise<string> {
-  const access = await ctx.get(SessionAccess, { session, callerKey: key });
-  const things = await ctx.get(Things, {});
-  try {
-    const answer = await until(access.answer, (value) => value !== undefined, ctx);
-    if (answer === null) throw refusal("this session is archived or gone");
-    const agent = await ctx.get(AgentKind.contract, {
-      workspace: session,
-      thing: answer.agentThing,
-    });
-    try {
-      const location = await until(agent.location, (value) => value !== undefined, ctx);
-      if (location === null) throw refusal("this session works in no folder");
-      const machine = await things.answerOf(
-        { workspace: session, thing: location.machine, callerKey: key },
-        ctx,
-      );
-      if (machine?.kind !== ThisDevice.name)
-        throw refusal("this session works on another machine; only This device is supported");
-      return location.folder;
-    } finally {
-      agent.release();
-    }
-  } finally {
-    access.release();
-    things.release();
-  }
-}
 
 async function liveHost(
   running: RegistryValue<RunningHost>,
@@ -61,15 +27,6 @@ async function liveHost(
   const current = await until(running, (value) => value.kind === "live", context);
   if (current.kind === "live") return current.host;
   throw refusal("the plugin is starting");
-}
-
-async function refusable<T>(work: Promise<T>): Promise<T> {
-  try {
-    return await work;
-  } catch (cause) {
-    const why = cause instanceof Error ? cause.message : String(cause);
-    throw refusal(why.replace(DOCS_REFERENCE, ""));
-  }
 }
 
 const NewestFirst = ordered(TranscriptRow, { key: ["at"], direction: "desc" });
@@ -110,19 +67,7 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
         if (running.value.kind === "live") return running.value.host;
         throw refusal("the plugin is starting; try again");
       };
-      const linked = (): CodingSession => {
-        const coding = live().coding(session);
-        if (coding === undefined) throw refusal("not started in this session yet");
-        return coding;
-      };
-      const start = async (ctx: Ctx): Promise<null> => {
-        const current = live();
-        const coding =
-          current.coding(session) ??
-          current.link(session, await sessionFolder(session, callerKey(principal), ctx));
-        await refusable(coding.start());
-        return null;
-      };
+      const { linked, placed, start, startNew } = placedSession(session, principal, live);
       const rows = self.list("rows", self.get(CodingRows, { session }).newestFirst, {
         first: ROWS_PAGE,
       });
@@ -151,25 +96,26 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
         view: followed((codingHost) => codingHost.view(session)),
         menu: followed((codingHost) => codingHost.menu(session)),
         start: (_args, ctx) => start(ctx),
-        send: ({ text, timing }) => act(linked().send(text, timing)),
+        send: async ({ text, timing }, ctx) => act((await placed(ctx)).send(text, timing)),
         interrupt: () => refusable(linked().interrupt()),
+        takeUnsent: () => Promise.resolve([...linked().takeUnsent()]),
         answer: ({ dialog, answer }) => Promise.resolve(linked().answer(dialog, answer)),
-        setModel: ({ provider, id }) => act(linked().setModel(provider, id)),
-        setEffort: ({ level }) => act(linked().setEffort(level)),
+        setModel: async ({ provider, id }, ctx) => act((await placed(ctx)).setModel(provider, id)),
+        setEffort: async ({ level }, ctx) => act((await placed(ctx)).setEffort(level)),
         stopWork: ({ kind, id }) => act(linked().stopWork(kind, id)),
-        trust: () => act(linked().trust()),
+        trust: async (_args, ctx) => act((await placed(ctx)).trust()),
         decide: async ({ id, allow }, ctx) => {
           if (allow) await start(ctx);
           const task = live().settleProposal(session, id, allow);
           if (!allow) return null;
-          const sent = linked().send(HANDED_OVER + task, "after");
+          const sent = linked().send(handover(id, task), "after");
           await refusable(live().trackHandover(session, id, sent));
           return null;
         },
-        startNew: () => act(linked().startNew()),
+        startNew: (_args, ctx) => startNew(ctx),
         handOff: async () => ({ command: await refusable(linked().handOff()) }),
         stop: () => act(linked().stop()),
-        restart: () => act(linked().restart()),
+        restart: async (_args, ctx) => act((await placed(ctx)).restart()),
       };
     },
     { admit: admitOwner },

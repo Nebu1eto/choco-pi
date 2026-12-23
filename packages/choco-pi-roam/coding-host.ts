@@ -27,7 +27,9 @@ const IDLE_MS = 10 * 60_000;
 const LINKS_PAGE = 200;
 const CLOSE_MS = 30_000;
 const UNLINKED: CodingView = {
+  unsent: [],
   folder: null,
+  conversation: null,
   model: null,
   effort: "",
   compacting: false,
@@ -146,8 +148,7 @@ export class CodingHost {
   }
 
   settleProposal(session: SessionId, id: string, allow: boolean): string {
-    const rows = this.rows(session).length;
-    const task = this.#proposals.settle(session, id, allow ? rows : null);
+    const task = this.#proposals.settle(session, id, allow);
     this.#watchers.tell(session);
     return task;
   }

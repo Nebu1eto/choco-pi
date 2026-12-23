@@ -42,6 +42,8 @@ export const messages = roamPlugin.messages({
       "Sign in on this machine: run choco-pi in a terminal, use /login there, then restart choco-pi here.",
     queuedNow: "Goes in next",
     queuedAfter: "Goes in after this run",
+    unsent: "Not sent, because choco-pi stopped",
+    putBack: "Put back",
     yes: "Yes",
     no: "No",
     cancel: "Cancel",
@@ -98,4 +100,15 @@ export const messages = roamPlugin.messages({
 
 export function refusal(why: string): ChordError {
   return invalid("args", `choco-pi: ${why}`, { message: messages.message("refused", why) });
+}
+
+const DOCS_REFERENCE = /\s+See:\s+\/.*$/s;
+
+export async function refusable<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (cause) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    throw refusal(why.replace(DOCS_REFERENCE, ""));
+  }
 }

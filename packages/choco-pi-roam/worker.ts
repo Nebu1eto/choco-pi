@@ -47,6 +47,9 @@ function toolHosts(self: StoreSelf<PiRoamPrincipal>): (group: Group) => CallTool
     const location = await open?.location(conversationKey(conversation), context);
     if (open === undefined || location === undefined)
       throw new Error("the conversation works in no folder");
+    const device = await until(launcher.device, (value) => value != null, context);
+    if (location.machine !== device)
+      throw new Error("choco-pi's tools work only where the session works on This device");
     const key = JSON.stringify([group, location.machine, location.folder]);
     const client =
       clients.get(key) ??

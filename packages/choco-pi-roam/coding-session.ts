@@ -37,6 +37,7 @@ import { Transcript } from "./transcript.ts";
 
 const NOTICES_KEPT = 20;
 const STREAM_MS = 100;
+const START_MS = 120_000;
 const NO_QUEUE: CodingQueue = { steering: [], followUp: [] };
 export const NO_MENU: CodingMenu = { models: [], efforts: [], commands: [] };
 const BUILTIN_COMMAND = /^\/(compact|name)(?:\s+(.*))?$/s;
@@ -131,6 +132,7 @@ export class CodingSession {
   #reported = false;
   #compacting = false;
   #queue = NO_QUEUE;
+  #unsent: readonly string[] = [];
   #dialogs: readonly CodingDialog[] = [];
   #notices: readonly CodingNotice[] = [];
   #nextNotice = 1;
@@ -149,6 +151,7 @@ export class CodingSession {
   get view(): CodingView {
     return {
       folder: this.#link.folder,
+      conversation: this.#link.sessionFile,
       ...this.#facts.view,
       proposal: null,
       model: this.#model,
@@ -158,6 +161,7 @@ export class CodingSession {
       interrupted: this.#link.running && this.#status.kind !== "running",
       background: this.#facts.working,
       queue: this.#queue,
+      unsent: [...this.#unsent],
       dialogs: [...this.#dialogs],
       notices: [...this.#notices],
     };
@@ -186,10 +190,12 @@ export class CodingSession {
   }
 
   stop(): Promise<void> {
+    this.#cancelStart();
     return this.#inTurn(() => this.#stop());
   }
 
   restart(): Promise<void> {
+    this.#cancelStart();
     return this.#inTurn(async () => {
       await this.#stop();
       await this.#start();
@@ -215,11 +221,13 @@ export class CodingSession {
   }
 
   async setModel(provider: string, modelId: string): Promise<void> {
+    await this.start();
     await this.#running().send({ type: "set_model", provider, modelId });
     await this.#refresh();
   }
 
   async setEffort(level: string): Promise<void> {
+    await this.start();
     await this.#running().send({ type: "set_thinking_level", level });
     await this.#refresh();
   }
@@ -234,10 +242,12 @@ export class CodingSession {
     await this.restart();
   }
 
-  startNew(): Promise<void> {
+  startNew(folder = this.#link.folder): Promise<void> {
+    this.#cancelStart();
     return this.#inTurn(async () => {
       await this.#stop();
-      await this.#save({ sessionFile: null, hasHistory: false, running: false });
+      const trusted = this.#link.trusted && folder === this.#link.folder;
+      await this.#save({ folder, trusted, sessionFile: null, hasHistory: false, running: false });
       this.#load([], null);
       await this.#start();
     });
@@ -324,7 +334,10 @@ export class CodingSession {
   async interrupt(): Promise<CodingQueue> {
     const process = this.#running();
     const { steering, followUp } = await process.request({ type: "clear_queue" }, QueueAnswer);
-    await process.send({ type: "abort" });
+    await process.send({ type: "abort" }).catch((cause: unknown) => {
+      const why = cause instanceof Error ? cause.message : String(cause);
+      this.#notify("error", `The run may not have stopped: ${why}`);
+    });
     return { steering, followUp };
   }
 
@@ -356,17 +369,31 @@ export class CodingSession {
       await this.#open();
     } catch (cause) {
       const why = this.#problem ?? (cause instanceof Error ? cause.message : String(cause));
-      if (this.#problem === undefined) this.#set({ kind: "failed", why });
+      this.#startFailed(why);
       await this.#closeProcess();
       throw new Error(this.#problem ?? why, { cause });
     }
+  }
+
+  #startFailed(why: string): void {
+    const { kind } = this.#status;
+    if (kind === "stopping") this.#set({ kind: "stopped" });
+    else if (kind !== "stopped" && this.#problem === undefined) this.#set({ kind: "failed", why });
+  }
+
+  #cancelStart(): void {
+    if (this.#status.kind !== "starting") return;
+    this.#set({ kind: "stopping" });
+    if (this.#process !== undefined) this.#report(this.#process.close(0));
   }
 
   async #open(): Promise<void> {
     const { sessionFile, hasHistory } = this.#link;
     if (sessionFile !== null && hasHistory && (await isMissing(sessionFile)))
       throw new Error(`the choco-pi session file is gone: ${sessionFile}`);
-    this.#process = new RpcProcess(await this.#options.launch(this.#link), {
+    const launch = await this.#options.launch(this.#link);
+    if (this.#status.kind !== "starting") throw new Error("the start was stopped");
+    const process = new RpcProcess(launch, {
       event: (event) => {
         this.#event(event);
       },
@@ -374,7 +401,16 @@ export class CodingSession {
         this.#exited(exit);
       },
     });
-    await this.#refresh();
+    this.#process = process;
+    const late = setTimeout(() => {
+      this.#set({ kind: "failed", why: "choco-pi did not start within 2 minutes" });
+      this.#report(process.close(0));
+    }, START_MS);
+    try {
+      await this.#refresh();
+    } finally {
+      clearTimeout(late);
+    }
     if (this.#status.kind === "starting") this.#set({ kind: "ready" });
   }
 
@@ -401,12 +437,20 @@ export class CodingSession {
     this.#compacting = false;
     this.#transcript.settle();
     this.#transcribed();
+    this.#unsent = [...this.#unsent, ...this.#queue.steering, ...this.#queue.followUp];
     this.#queue = NO_QUEUE;
     for (const { id } of this.#dialogs) this.#forget(id);
     if (this.#refusal !== undefined) this.#set({ kind: "refused", why: this.#refusal });
     else if (isWanted) this.#set({ kind: "stopped" });
     else if (this.#problem === undefined) this.#set({ kind: "failed", why: exitReason(exit) });
     else this.#tell();
+  }
+
+  takeUnsent(): readonly string[] {
+    const unsent = this.#unsent;
+    this.#unsent = [];
+    this.#tell();
+    return unsent;
   }
 
   #event(event: RpcEvent): void {
@@ -446,6 +490,7 @@ export class CodingSession {
       for (const entry of knownEntries([event.entry])) this.#facts.entry(entry);
       this.#tell();
     } else if (event.type === "queue_update") {
+      if (this.#status.kind === "stopping") return;
       this.#queue = { steering: event.steering, followUp: event.followUp };
       this.#tell();
     } else if (event.method === "notify") {

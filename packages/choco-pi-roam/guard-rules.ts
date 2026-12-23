@@ -1,5 +1,8 @@
 type Risk = { readonly pattern: RegExp; readonly because: string };
 
+const DELETES_A_FILE =
+  /(?:^|[\n;&|({`]|\$\(|\b(?:then|do|else|if|while|command|exec|time|nohup)\s|\b(?:xargs|env|find)\b[^;&|\n]*?\s|\s-c\s+["'])\s*(?:\w+=\S*\s+)*\\?(?:[\w./~-]*\/)?(?:rm|unlink)(?=\s|$)/;
+
 const RISKS: readonly Risk[] = [
   { pattern: /\bgit(\s+-\S+(\s+[^\s-]\S*)?)*\s+push\b/, because: "it publishes commits" },
   {
@@ -19,6 +22,7 @@ const RISKS: readonly Risk[] = [
     pattern: /\brm\b[^;&|\n]*\s(-\w*[rRf]\w*|--recursive|--force)(\s|$)/,
     because: "it deletes files for good",
   },
+  { pattern: DELETES_A_FILE, because: "it deletes files for good" },
   { pattern: /\bfind\b[^;\n]*\s-delete\b/, because: "it deletes files for good" },
   { pattern: /\b(sudo|doas)\b/, because: "it runs with administrator rights" },
   {

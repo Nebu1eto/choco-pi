@@ -20,9 +20,11 @@ Under a new session's composer, press **Code with choco-pi** and pick a folder. 
 
 choco-pi uses its own logins, so you need no model login in Pi Roam for this. If the pane says choco-pi has no model, run `choco-pi` in a terminal on that machine, use `/login`, and press **Restart** in the pane. Signing out of one does not sign you out of the other.
 
-While choco-pi works, Enter sends a message it takes up right away, and **Send when it finishes** queues it. **Stop** puts queued messages back into the field.
+While choco-pi works, Enter sends a message it takes up right away, and **Send when it finishes** queues it. **Stop** puts queued messages back into the field. If choco-pi stops before it took a queued message, by a restart or a crash, the pane lists it as not sent, and **Put back** returns it to the field.
 
 Type `/` for commands, prompt templates and skills. Below the field are the model, the effort, the context used, and a menu with reports, summarizing, a new conversation, a restart, and **Continue in a terminal**. That last one stops choco-pi in Pi Roam and gives you the command that opens the same conversation in a terminal. Close it there before you send a message in the pane again.
+
+A conversation stays in the folder it began in. If you move the Pi Roam session to another folder, choco-pi takes no more messages until you start a new conversation there or move the session back.
 
 A folder choco-pi does not trust says so. **Trust and restart** applies to this Pi Roam session only. To trust a folder everywhere, use `/trust` in a terminal.
 

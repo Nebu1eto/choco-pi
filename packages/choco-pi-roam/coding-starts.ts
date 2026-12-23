@@ -1,22 +1,17 @@
 import path from "node:path";
-import { type FacetHost, idOf, type PiRoamPrincipal, sessionOf } from "@earendil-works/pi-roam/v1";
-import { Machine, ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { admitOwner, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import { type FacetHost, type PiRoamPrincipal, sessionOf } from "@earendil-works/pi-roam/v1";
+import { admitOwner, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { CodingStarts } from "./contract.ts";
 import { refusal } from "./messages.ts";
+import { thisDevice } from "./this-device.ts";
 
 export function serveCodingStarts(host: FacetHost<PiRoamPrincipal>): void {
   host.serve(
     CodingStarts,
     (_params, principal, _admitted, self) => {
       const things = self.get(Things, {});
-      const one = self.get(OneThing, { kind: ThisDevice.name });
-      const device = self.derive(
-        [one.thing],
-        ([thing]) =>
-          idOf(Machine, { thing, kind: ThisDevice.name, implements: Machine.name }) ?? null,
-      );
+      const device = thisDevice(self);
       return {
         device,
         make: async ({ place, folder }, ctx) => {

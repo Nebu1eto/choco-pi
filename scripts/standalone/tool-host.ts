@@ -40,7 +40,23 @@ const GROUPS = {
 } as const;
 type Group = keyof typeof GROUPS;
 
-const WRITING_OPERATIONS = new Set(["code_action", "rename", "rename_file", "execute_command"]);
+const READING_OPERATIONS: ReadonlySet<string> = new Set([
+  "definition",
+  "type_definition",
+  "declaration",
+  "references",
+  "hover",
+  "signature_help",
+  "document_symbol",
+  "find_symbol",
+  "workspace_symbol",
+  "implementation",
+  "prepare_call_hierarchy",
+  "incoming_calls",
+  "outgoing_calls",
+  "workspace_diagnostics",
+  "capabilities",
+]);
 
 const RequestSchema = union([
   obj({ type: lit("call"), id: str(), tool: str(), arguments: obj({}, { open: true }) }),
@@ -97,7 +113,7 @@ async function openSession(group: Group): Promise<AgentSession> {
 function refusal(call: Call): string | undefined {
   if (call.tool !== "lsp_navigation" || !Navigation.check(call.arguments)) return undefined;
   const { operation } = call.arguments;
-  return WRITING_OPERATIONS.has(operation) ? `${operation} is not offered here` : undefined;
+  return READING_OPERATIONS.has(operation) ? undefined : `${operation} is not offered here`;
 }
 
 async function run(session: AgentSession, call: Call, signal: AbortSignal): Promise<void> {

@@ -1,4 +1,5 @@
 import {
+  arr,
   bool,
   listOf,
   method,
@@ -34,6 +35,7 @@ export const Coding = roamPlugin.remote("coding", {
     more: method(obj({})),
     send: method(obj({ text: str({ min: 1, max: MESSAGE_MAX }), timing: MessageTiming })),
     interrupt: method(obj({}), CodingQueue),
+    takeUnsent: method(obj({}), arr(str())),
     answer: method(obj({ dialog: str(), answer: DialogAnswer }), bool()),
     stop: method(obj({})),
     setModel: method(obj({ provider: str(), id: str() })),

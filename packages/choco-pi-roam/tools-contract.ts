@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { MANAGE, toolSwitches } from "@earendil-works/pi-roam/v1/harness";
 import { messages } from "./messages.ts";
+import { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { roamPlugin } from "./plugin.ts";
 
 export const TOOL_SWITCHES = [
@@ -54,7 +55,7 @@ export const Launcher = roamPlugin.remote("launcher", {
   params: {},
   hostAddress: () => Server(),
   admission: obj({}),
-  state: { command: nullable(str()) },
+  state: { command: nullable(str()), device: nullable(MachineId) },
   methods: { skill: method(obj({ name: oneOf(...SKILLS) }), obj({ text: str() })) },
 });
 

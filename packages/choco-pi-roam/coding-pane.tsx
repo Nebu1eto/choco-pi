@@ -98,10 +98,14 @@ function Pane({
   readonly menu: CodingMenu;
 }) {
   const action = useAction(coding);
-  const [handedOff, setHandedOff] = useState<string>();
+  const [handedOff, setHandedOff] = useState<{
+    readonly command: string;
+    readonly conversation: string | null;
+  }>();
   const handOff = async (): Promise<void> => {
+    const { conversation } = view;
     const result = await action.run((ctx) => coding.handOff({}, ctx));
-    if (result.kind === "done") setHandedOff(result.value.command);
+    if (result.kind === "done") setHandedOff({ command: result.value.command, conversation });
   };
   const actions: SessionActions = {
     setModel: (provider, id) => void action.run((ctx) => coding.setModel({ provider, id }, ctx)),
@@ -126,9 +130,10 @@ function Pane({
           <ReportCard report={view.report} />
           <WorkList coding={coding} work={view.work} />
           <GoalLine goal={view.goal} />
-          {handedOff === undefined || view.status.kind !== "stopped" ? null : (
+          {handedOff?.conversation !== view.conversation ||
+          view.status.kind !== "stopped" ? null : (
             <HandOffCard
-              command={handedOff}
+              command={handedOff.command}
               onClose={() => {
                 setHandedOff(undefined);
               }}

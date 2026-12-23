@@ -3,29 +3,28 @@ import type { SessionId } from "@earendil-works/pi-roam/v1";
 import type { CodingSession } from "./coding-session.ts";
 import type { DelegationState } from "./tools-contract.ts";
 
-export const HANDED_OVER = "Pi Roam's agent proposed this task and the owner allowed it:\n\n";
+function heading(id: string): string {
+  return `Pi Roam's agent proposed this task (${id.slice(0, 8)}) and the owner allowed it:`;
+}
+
+export function handover(id: string, task: string): string {
+  return `${heading(id)}\n\n${task}`;
+}
 
 type Proposal = {
   readonly id: string;
   readonly task: string;
   state: "waiting" | "declined" | "sending" | "sent" | "failed";
-  rowsBefore: number;
 };
 
-function progressOf(
-  { view: { status }, rows }: CodingSession,
-  rowsBefore: number,
-): DelegationState {
+function progressOf({ view: { status }, rows }: CodingSession, id: string): DelegationState {
   if (status.kind === "failed" || status.kind === "refused")
     return { state: "failed", answer: status.why };
   if (status.kind === "running" || status.kind === "starting")
     return { state: "working", answer: "" };
-  const later = rows.slice(rowsBefore);
-  const start = later.findIndex(
-    ({ kind, text }) => kind === "user" && text.startsWith(HANDED_OVER),
-  );
+  const start = rows.findIndex(({ kind, text }) => kind === "user" && text.startsWith(heading(id)));
   if (start === -1) return { state: "failed", answer: "the task is gone from the conversation" };
-  const after = later.slice(start + 1);
+  const after = rows.slice(start + 1);
   const end = after.findIndex(({ kind }) => kind === "user");
   const own = end === -1 ? after : after.slice(0, end);
   return { state: "done", answer: own.findLast(({ kind }) => kind === "answer")?.text ?? "" };
@@ -43,15 +42,14 @@ export class Proposals {
   propose(session: SessionId, task: string): void {
     if (this.waiting(session) !== null)
       throw new Error("an earlier task still waits for the owner");
-    this.#bySession.set(session, { id: randomUUID(), task, state: "waiting", rowsBefore: 0 });
+    this.#bySession.set(session, { id: randomUUID(), task, state: "waiting" });
   }
 
-  settle(session: SessionId, id: string, sentAfterRows: number | null): string {
+  settle(session: SessionId, id: string, allow: boolean): string {
     const proposal = this.#bySession.get(session);
     if (proposal?.id !== id || proposal.state !== "waiting")
       throw new Error("this task was already decided");
-    proposal.state = sentAfterRows === null ? "declined" : "sending";
-    proposal.rowsBefore = sentAfterRows ?? 0;
+    proposal.state = allow ? "sending" : "declined";
     return proposal.task;
   }
 
@@ -69,6 +67,6 @@ export class Proposals {
     if (proposal.state !== "sent") return { state: proposal.state, answer: "" };
     return coding === undefined
       ? { state: "failed", answer: "choco-pi is gone from this session" }
-      : progressOf(coding, proposal.rowsBefore);
+      : progressOf(coding, proposal.id);
   }
 }

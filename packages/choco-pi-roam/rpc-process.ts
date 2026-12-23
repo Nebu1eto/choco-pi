@@ -95,14 +95,14 @@ export class RpcProcess {
     if (!this.#ended) this.#write(response);
   }
 
-  close(): Promise<void> {
-    this.#closing ??= this.#close();
+  close(graceMs = GRACE_MS): Promise<void> {
+    this.#closing ??= this.#close(graceMs);
     return this.#closing;
   }
 
-  async #close(): Promise<void> {
+  async #close(graceMs: number): Promise<void> {
     this.#child.stdin?.end();
-    if (await this.#exitsWithin(GRACE_MS)) return;
+    if (await this.#exitsWithin(graceMs)) return;
     this.#child.kill("SIGTERM");
     if (await this.#exitsWithin(TERMINATE_MS)) return;
     this.#child.kill("SIGKILL");

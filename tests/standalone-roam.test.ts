@@ -72,8 +72,9 @@ test("self roam install refuses an unsupported Pi Roam, and remove still works o
 });
 
 test("self roam status reports whether the plugin is a source", async (t) => {
-  const label = JSON.stringify({ v: 1, sources: [{ label: PLUGIN }] });
-  const installed = await (await fakeRoam(t, "1.11.0", label)).run("status");
+  const listed = { source: `dir:${PLUGIN}`, label: "~/choco-pi/packages/choco-pi-roam" };
+  const sources = JSON.stringify({ v: 1, sources: [listed] });
+  const installed = await (await fakeRoam(t, "1.11.0", sources)).run("status");
   assert.match(installed.stdout, /^installed=yes$/m);
   const absent = await (await fakeRoam(t, "1.11.0", '{"v":1,"sources":[]}')).run("status");
   assert.match(absent.stdout, /^installed=no$/m);

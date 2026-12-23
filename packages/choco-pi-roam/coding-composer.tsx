@@ -54,6 +54,7 @@ export function CodingComposer({
     >
       <Queued label={t("queuedNow")} texts={view.queue.steering} />
       <Queued label={t("queuedAfter")} texts={view.queue.followUp} />
+      <Unsent coding={coding} onPutBack={putBack} texts={view.unsent} />
       <ErrorLine text={failed ? undefined : (sending.error ?? stopping.error)} />
       <CommandSuggestions commands={commands} />
       <Composer.Panel>
@@ -95,5 +96,32 @@ function Queued({ label, texts }: { readonly label: string; readonly texts: read
     <Text className={styles.note} data-choco-pi-queued="">
       {label}: {texts.join(" · ")}
     </Text>
+  );
+}
+
+function Unsent({
+  coding,
+  texts,
+  onPutBack,
+}: {
+  readonly coding: CodingAccess;
+  readonly texts: readonly string[];
+  readonly onPutBack: (texts: readonly string[]) => void;
+}) {
+  const { t } = useMessages(messages);
+  const action = useAction(coding);
+  if (texts.length === 0) return null;
+  const take = async (): Promise<void> => {
+    const result = await action.run((ctx) => coding.takeUnsent({}, ctx));
+    if (result.kind === "done") onPutBack(result.value);
+  };
+  return (
+    <div className={styles.workRow} data-choco-pi-unsent="">
+      <Queued label={t("unsent")} texts={texts} />
+      <Button hierarchy="tertiary" onClick={() => void take()} pending={action.pending}>
+        {t("putBack")}
+      </Button>
+      <ErrorLine text={action.error} />
+    </div>
   );
 }
