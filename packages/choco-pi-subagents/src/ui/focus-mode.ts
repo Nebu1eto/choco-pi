@@ -212,7 +212,7 @@ function hostObject(value: HostBoundaryValue): HostProbe | undefined {
   return value;
 }
 
-function isEditorLike(value: HostBoundaryValue): value is EditorLike {
+export function isEditorLike(value: HostBoundaryValue): value is EditorLike {
   const host = hostObject(value);
   return (
     host !== undefined &&
@@ -252,9 +252,13 @@ function findPendingMessages(tui: TUI, document: RenderTarget): RenderTarget | u
   return candidate;
 }
 
-function findEditor(tui: TUI): EditorLike | undefined {
+export function focusedComponentOf(tui: TUI): HostBoundaryValue {
   const getFocused = hostObject(tui)?.getFocusedComponent;
-  const focused = isFunction(getFocused) ? getFocused.call(tui) : undefined;
+  return isFunction(getFocused) ? getFocused.call(tui) : undefined;
+}
+
+function findEditor(tui: TUI): EditorLike | undefined {
+  const focused = focusedComponentOf(tui);
   if (isEditorLike(focused)) return focused;
 
   for (const root of tui.children) {

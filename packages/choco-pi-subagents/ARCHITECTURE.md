@@ -440,7 +440,7 @@ and its consumed marker together.
 ## Seam D — unified fleet panel
 
 FleetPanel owns the single `aboveEditor` widget, timer, and terminal-input
-listener. The root `Symbol.for("pi-subagents:manager")` entry exposes
+listener. It takes keys only while Pi's editor has focus and is empty. The root `Symbol.for("pi-subagents:manager")` entry exposes
 `registerShellSection(provider)`, buffering a provider registered before panel
 construction and applying it when FleetPanel becomes live. Superseding a provider
 unsubscribes the old one; each registration's `unregister()` is idempotent and a

@@ -34,6 +34,7 @@ import type {
   ShellViewerHost,
 } from "./shell-section-contract.ts";
 import type { ViewerKeybindings } from "./viewer-keys.ts";
+import { focusedComponentOf, isEditorLike } from "./focus-mode.ts";
 
 export const MAX_PANEL_LINES = 12;
 const MAX_AGENT_ROWS = 5;
@@ -93,36 +94,11 @@ type AgentEntry = {
 };
 type ShellEntry = { kind: "shell"; key: `shell:${string}`; shell: ShellSectionRow };
 type FleetEntry = MainEntry | AgentEntry | ShellEntry;
-type FocusedComponentBoundary = {} | null | undefined;
-
-interface FocusedEditorProbe {
-  getText?: FocusedComponentBoundary;
-  setText?: FocusedComponentBoundary;
-  handleInput?: FocusedComponentBoundary;
-}
 
 interface WindowedRows<T> {
   rows: readonly T[];
   start: number;
   hiddenBelow: number;
-}
-
-function tuiFocusedComponent(tui: TUI | undefined): FocusedComponentBoundary {
-  if (tui === undefined) return undefined;
-  const focused: unknown = Object.getOwnPropertyDescriptor(tui, "focusedComponent")?.value;
-  return focused;
-}
-
-function focusedEditorProbe(value: FocusedComponentBoundary): FocusedEditorProbe | undefined {
-  if (
-    value === null ||
-    Object(value) !== value ||
-    Array.isArray(value) ||
-    value instanceof Function
-  ) {
-    return undefined;
-  }
-  return value;
 }
 
 export function formatFleetElapsed(ms: number): string {
@@ -507,20 +483,20 @@ export class FleetPanel {
       return undefined;
     }
     const roster = this.roster();
-    if (roster.length === 1) {
+    if (roster.length === 1 || this.ui.getEditorText() !== "") {
       this.deactivate();
       return undefined;
     }
     this.clampSelection(roster);
-    if (!this.active) return this.tryActivate(data, roster, this.ui);
+    if (!this.active) return this.tryActivate(data, roster);
     return this.handleActiveKey(data, roster);
   }
 
-  private tryActivate(data: string, roster: FleetEntry[], ui: FleetPanelUICtx): KeyHandling {
+  private tryActivate(data: string, roster: FleetEntry[]): KeyHandling {
     const down = matchesKey(data, "down");
     const left = matchesKey(data, "left");
     const canActivate = down || (left && roster.some((entry) => entry.kind === "agent"));
-    if (!canActivate || ui.getEditorText() !== "") return undefined;
+    if (!canActivate) return undefined;
     this.active = true;
     if (!this.focusOptions.focusedAgentId?.()) {
       this.selectedKey = "main";
@@ -602,15 +578,8 @@ export class FleetPanel {
 
   private editorHasFocus(): boolean {
     if (this.tui?.hasOverlay?.() === true) return false;
-    const focused = tuiFocusedComponent(this.tui);
-    if (focused == null) return true;
-    const candidate = focusedEditorProbe(focused);
-    return (
-      candidate !== undefined &&
-      candidate.getText instanceof Function &&
-      candidate.setText instanceof Function &&
-      candidate.handleInput instanceof Function
-    );
+    const focused = this.tui === undefined ? undefined : focusedComponentOf(this.tui);
+    return focused == null || isEditorLike(focused);
   }
 
   private deactivate(): void {

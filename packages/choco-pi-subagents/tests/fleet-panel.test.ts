@@ -3,6 +3,7 @@ import test, { after } from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { createInteractiveTuiReference } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/tui-renderer.js";
 import { AgentManager } from "../src/agent-manager.ts";
 import type { AgentRecord, WidgetMode } from "../src/types.ts";
 import type { AgentActivity, Theme } from "../src/ui/agent-widget.ts";
@@ -166,12 +167,13 @@ function surfaceUi(options: MountOptions, surface: PanelSurface): FleetPanelUICt
     makeTerminal({ columns: options.width ?? 120 }),
   );
   tui.hasOverlay = () => options.overlay === true;
+  const reference = createInteractiveTuiReference(() => tui);
   return {
     setStatus(_key, value) {
       surface.statuses.push(value);
     },
     setWidget(_key, factory) {
-      surface.component = factory?.(tui, options.renderTheme ?? theme);
+      surface.component = factory?.(reference, options.renderTheme ?? theme);
     },
     onTerminalInput(next) {
       surface.handler = next;
@@ -320,6 +322,22 @@ test("non-editor overlays retain arrow keys", () => {
   try {
     assert.equal(view.press(DOWN), undefined);
     assert.equal(view.panel.isActive(), false);
+  } finally {
+    view.panel.dispose();
+  }
+});
+
+test("a menu in place of the editor keeps every key through Pi's TUI reference", () => {
+  const view = mount({
+    records: [agent("a1")],
+    shells: [shell("s")],
+    focusedComponent: { handleInput() {}, render: () => [], invalidate() {} },
+  });
+  try {
+    for (const key of [DOWN, RIGHT, "x", LEFT, UP, "\r", ESC])
+      assert.equal(view.press(key), undefined);
+    assert.equal(view.panel.isActive(), false);
+    assert.equal(view.focused(), undefined);
   } finally {
     view.panel.dispose();
   }
