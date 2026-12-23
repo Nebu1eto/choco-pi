@@ -175,7 +175,7 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
 
 ## choco-pi extension settings
 
-choco-pi extensions keep their settings in the global `settings.json`, under one top-level `chocoPi` key with one object per extension. Pi carries this key through unchanged when it saves its own settings.
+choco-pi extensions keep their settings in the global `settings.json`, under one top-level `chocoPi` key with one object per extension. Pi carries this key through unchanged when it saves its own settings. The small `settings.json.choco-lock` folder next to the file keeps choco-pi sessions from overwriting each other's changes; leave it in place.
 
 | Key                            | Extension             | Former file in the agent directory                                                     |
 | ------------------------------ | --------------------- | -------------------------------------------------------------------------------------- |

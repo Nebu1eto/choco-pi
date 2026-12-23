@@ -95,7 +95,11 @@ describe("agent settings section writes", () => {
       `${JSON.stringify({ chocoPi: { advisor: { enabled: true } } }, null, 2)}\n`,
     );
     assert.equal(await fileMode(filePath), 0o600);
-    assert.deepEqual(await readdir(path.dirname(filePath)), ["settings.json"]);
+    assert.deepEqual((await readdir(path.dirname(filePath))).sort(), [
+      "settings.json",
+      "settings.json.choco-lock",
+    ]);
+    assert.equal(await fileMode(`${filePath}.choco-lock`), 0o700);
   });
 
   test("keeps unknown top-level keys, sibling sections and key order", async () => {
@@ -165,7 +169,10 @@ describe("agent settings file identity", () => {
     assert.equal(await fileMode(target), 0o640);
     assert.deepEqual(await readDocument(), { theme: "light", chocoPi: { codex: { fast: true } } });
     assert.deepEqual((await readdir(dotfiles)).sort(), ["pi-settings.json"]);
-    assert.deepEqual((await readdir(agentDir)).sort(), ["settings.json"]);
+    assert.deepEqual((await readdir(agentDir)).sort(), [
+      "settings.json",
+      "settings.json.choco-lock",
+    ]);
   });
 
   test("keeps concurrent writes made through two aliases of one settings file", async () => {
@@ -205,7 +212,10 @@ describe("agent settings invalid documents", () => {
     );
     assert.equal(await readFile(settingsPath, "utf8"), broken);
     assert.equal(await readSection(agentDir, "advisor"), undefined);
-    assert.deepEqual((await readdir(agentDir)).sort(), ["settings.json"]);
+    assert.deepEqual((await readdir(agentDir)).sort(), [
+      "settings.json",
+      "settings.json.choco-lock",
+    ]);
   });
 
   test("reports invalid JSON without quoting file content", async () => {

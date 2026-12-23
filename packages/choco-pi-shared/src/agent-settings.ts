@@ -21,6 +21,7 @@ import {
   type JsonData,
   type JsonObject,
 } from "./json.ts";
+import { acquireRegisterLock } from "./register-lock.ts";
 import { errorCode, errorMessage, isString } from "./value-guards.ts";
 
 /** Top-level key in `<agentDir>/settings.json` that holds every choco-pi extension section. */
@@ -166,11 +167,9 @@ const KNOWN_JSON_FAILURE_DETAILS: ReadonlySet<string> = new Set([
   "No number after minus sign",
   "Unterminated fractional number",
 ]);
-const LOCK_OPTIONS = {
-  realpath: false,
-  stale: 10_000,
-  retries: { retries: 40, minTimeout: 20, maxTimeout: 250 },
-};
+const LOCK_RETRIES = { retries: 40, minTimeout: 20, maxTimeout: 250 };
+const LOCK_OPTIONS = { realpath: false, stale: 10_000, retries: LOCK_RETRIES };
+const WRITER_LOCK_SUFFIX = ".choco-lock";
 
 type ParsedSettings =
   | { kind: "ok"; value: SettingsValue }
@@ -517,8 +516,10 @@ async function changeAgentSettings<Result>(
   const onCompromised = (error: Error): void => {
     lockLost = error;
   };
-  const releases = [await acquireSettingsLock(settingsPath, onCompromised)];
+  const releases: ReleaseLock[] = [];
   try {
+    releases.push(await acquireWriterLock(settingsPath));
+    releases.push(await acquireSettingsLock(settingsPath, onCompromised));
     const target = await resolveWriteTarget(settingsPath);
     const canonicalTarget = await canonicalFilePath(target);
     if (canonicalTarget !== (await canonicalFilePath(settingsPath))) {
@@ -540,7 +541,7 @@ async function changeAgentSettings<Result>(
     }
     return result;
   } finally {
-    for (const release of releases.toReversed()) await releaseSettingsLock(release);
+    await releaseSettingsLocks(releases);
   }
 }
 
@@ -555,20 +556,38 @@ async function acquireSettingsLock(
   try {
     return await lock(settingsPath, { ...LOCK_OPTIONS, onCompromised });
   } catch (error) {
-    throw new AgentSettingsLockError(
-      `${settingsPath}: cannot acquire settings lock: ${errorMessage(error)}`,
-      {
-        cause: error,
-      },
-    );
+    throw settingsLockUnavailable(settingsPath, errorMessage(error), { cause: error });
   }
 }
 
-async function releaseSettingsLock(release: ReleaseLock): Promise<void> {
+async function acquireWriterLock(settingsPath: string): Promise<ReleaseLock> {
+  try {
+    return await acquireRegisterLock(`${settingsPath}${WRITER_LOCK_SUFFIX}`, LOCK_RETRIES);
+  } catch (error) {
+    throw settingsLockUnavailable(settingsPath, errorMessage(error), { cause: error });
+  }
+}
+
+function settingsLockUnavailable(
+  settingsPath: string,
+  reason: string,
+  options: ErrorOptions,
+): AgentSettingsLockError {
+  return new AgentSettingsLockError(
+    `${settingsPath}: cannot acquire settings lock: ${reason}`,
+    options,
+  );
+}
+
+async function releaseSettingsLocks(releases: ReleaseLock[]): Promise<void> {
+  const release = releases.pop();
+  if (release === undefined) return;
   try {
     await release();
   } catch (error) {
     if (errorCode(error) !== "ERELEASED") throw error;
+  } finally {
+    await releaseSettingsLocks(releases);
   }
 }
 

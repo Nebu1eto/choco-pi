@@ -329,7 +329,9 @@ choco-pi records each process that has a session file open in
 one writer: any other choco-pi process refuses to open or switch to it, and a
 `roam` process refuses a session that is open anywhere else. Without `roam` on
 either side, processes share a session as before. A process that ended, also by a
-crash, holds nothing. A session whose holders cannot be checked is not opened.
+crash, holds nothing. When two processes that exclude each other claim a session at
+the same moment, both can be refused; try again. A session whose holders cannot be
+checked is not opened.
 
 A refused RPC process sends the status key `choco-pi.session-lock` and exits. Its
 JSON text is `{"schema":1,"holder":{"schema":1,"pid":1,"started":"...","host":"roam"},"message":"..."}`. `holder` is `null` when the holders could not be checked.

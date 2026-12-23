@@ -327,7 +327,7 @@ test(
       await readFile(path.join(agent, "settings.json"), "utf8"),
       `${JSON.stringify({ theme: "nord-dark", agentOnUsageLimit: "fallback" }, null, 2)}\n`,
     );
-    assert.deepEqual(await readdir(agent), ["settings.json"]);
+    assert.deepEqual((await readdir(agent)).sort(), ["settings.json", "settings.json.choco-lock"]);
 
     const concurrent = [
       writeAgentPreference("agentLanguage", "Korean", agent),
@@ -345,7 +345,7 @@ test(
       agentStyle: "concise",
       sessionAutoName: false,
     });
-    assert.deepEqual(await readdir(agent), ["settings.json"]);
+    assert.deepEqual((await readdir(agent)).sort(), ["settings.json", "settings.json.choco-lock"]);
   }),
 );
 

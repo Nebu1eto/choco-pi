@@ -124,7 +124,11 @@ test("the Preferences switch writes chocoPi.backgroundCompaction and a project f
       chocoPi: { backgroundCompaction: { enabled: true, text: true } },
     });
     assert.equal((await stat(settingsPath)).mode & 0o777, 0o600);
-    assert.deepEqual(await readdir(location.agentDir), ["settings.json"], "no temp file");
+    assert.deepEqual(
+      (await readdir(location.agentDir)).sort(),
+      ["settings.json", "settings.json.choco-lock"],
+      "no temp file",
+    );
     const sectionLocation = backgroundSettingsSectionLocation(location.agentDir);
     assert.equal((await loadAgentBackgroundSettings(location.agentDir)).source, sectionLocation);
     const project = projectBackgroundSettingsPath(location.cwd);
@@ -397,7 +401,11 @@ test("the derived writer keeps other keys, skips unchanged files and refuses mal
         (error) => error instanceof SidecarRefusedError,
       );
       assert.equal(await readFile(settingsPath, "utf8"), text, "file untouched");
-      assert.deepEqual(await readdir(agentDir), ["settings.json"], "no temp file");
+      assert.deepEqual(
+        (await readdir(agentDir)).sort(),
+        ["settings.json", "settings.json.choco-lock"],
+        "no temp file",
+      );
     }
   });
 });

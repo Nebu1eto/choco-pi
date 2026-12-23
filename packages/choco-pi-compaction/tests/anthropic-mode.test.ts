@@ -73,7 +73,11 @@ test("the writer preserves Pi keys and the chocoPi sections and replaces the fil
     });
     assert.equal(await readAnthropicCompactionMode(dir), "choco-pi");
     assert.equal((await stat(path)).mode & 0o777, 0o640, "file mode kept");
-    assert.deepEqual(await readdir(dir), ["settings.json"], "no temporary file left");
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      ["settings.json", "settings.json.choco-lock"],
+      "no temporary file left",
+    );
   });
 });
 
