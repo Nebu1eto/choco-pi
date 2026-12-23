@@ -47,6 +47,9 @@ Set `CHOCO_PI_HOST=waku` when starting Pi in RPC mode:
 CHOCO_PI_HOST=waku /absolute/path/to/pi --mode rpc --approve
 ```
 
+The Pi Roam plugin (`packages/choco-pi-roam`) sets `CHOCO_PI_HOST=roam` and gets the same
+progress frames and structured reports.
+
 Do not substitute an older `pi` found on `PATH`. Keep credentials and
 machine-local configuration outside Git.
 
@@ -313,3 +316,15 @@ Installed protocol references:
 [RPC](../node_modules/@earendil-works/pi-coding-agent/docs/rpc.md),
 [commands](../node_modules/@earendil-works/pi-coding-agent/docs/rpc-commands.md),
 and [extension UI](../node_modules/@earendil-works/pi-coding-agent/docs/rpc-extension-ui.md).
+
+## Session lock
+
+choco-pi records each process that has a session file open in
+`<agentDir>/choco-pi/session-locks`. A session open with `CHOCO_PI_HOST=roam` has
+one writer: any other choco-pi process refuses to open or switch to it, and a
+`roam` process refuses a session that is open anywhere else. Without `roam` on
+either side, processes share a session as before. A process that ended, also by a
+crash, holds nothing.
+
+A refused RPC process sends the status key `choco-pi.session-lock` and exits. Its
+JSON text is `{"schema":1,"holder":{"schema":1,"pid":1,"started":"...","host":"roam"},"message":"..."}`.

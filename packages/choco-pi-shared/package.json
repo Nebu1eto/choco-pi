@@ -23,6 +23,7 @@
     "./proxy-env": "./src/proxy-env.ts",
     "./runtime-values": "./src/runtime-values.ts",
     "./scratch-path": "./src/scratch-path.ts",
+    "./session-lock": "./src/session-lock.ts",
     "./stop-control": "./src/stop-control.ts",
     "./symbols": "./src/symbols.ts",
     "./tool-search-index": "./src/tool-search-index.ts",

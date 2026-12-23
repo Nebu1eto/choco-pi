@@ -49,7 +49,7 @@ interface HostBridgeEnvironment {
 }
 
 export function hostFramesEnabled(mode: string, host: string | undefined): boolean {
-  return mode === "rpc" && host === "waku";
+  return mode === "rpc" && (host === "waku" || host === "roam");
 }
 
 interface HostBridgeClock {
