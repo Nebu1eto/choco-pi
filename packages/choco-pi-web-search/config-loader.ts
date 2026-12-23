@@ -47,7 +47,8 @@ async function readConfigSection(agentDir: string): Promise<ConfigReadResult> {
 const INITIAL_AGENT_DIR = getWebSearchAgentDir();
 let cachedAgentDir = INITIAL_AGENT_DIR;
 let cachedResult: ConfigReadResult = await readConfigSection(INITIAL_AGENT_DIR);
-let inflightLoad: Promise<ConfigReadResult> | null = null;
+let lastSequence = 0;
+let cachedSequence = 0;
 
 export function getCachedWebSearchConfig(): ConfigObject {
   if (cachedResult.error) throw cachedResult.error;
@@ -62,17 +63,13 @@ export async function loadWebSearchConfig(options?: {
   if (!options?.fresh && targetAgentDir === cachedAgentDir) {
     return getCachedWebSearchConfig();
   }
-  if (options?.fresh || targetAgentDir !== cachedAgentDir || !inflightLoad) {
-    inflightLoad = readConfigSection(targetAgentDir).then((result) => {
-      if (targetAgentDir === getWebSearchAgentDir()) {
-        cachedAgentDir = targetAgentDir;
-        cachedResult = result;
-      }
-      inflightLoad = null;
-      return result;
-    });
+  const sequence = ++lastSequence;
+  const result = await readConfigSection(targetAgentDir);
+  if (sequence > cachedSequence && targetAgentDir === getWebSearchAgentDir()) {
+    cachedAgentDir = targetAgentDir;
+    cachedResult = result;
+    if (!result.error) cachedSequence = sequence;
   }
-  const result = await inflightLoad;
   if (result.error) throw result.error;
   return result.config;
 }
@@ -124,6 +121,7 @@ async function persistConfigPatch(
     settingsPatchOf(patch, removeKeys),
   );
   if (agentDir === getWebSearchAgentDir()) {
+    cachedSequence = ++lastSequence;
     cachedAgentDir = agentDir;
     cachedResult = { config: next };
   }

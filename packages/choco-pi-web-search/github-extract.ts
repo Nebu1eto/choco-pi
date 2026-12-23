@@ -132,6 +132,7 @@ interface CachedClone {
   destination: CloneDestination;
   controller: AbortController;
   clonePromise: Promise<string | null>;
+  waiters: number;
 }
 
 interface CloneDestination {
@@ -783,13 +784,14 @@ async function clonedContent(
 }
 
 async function awaitCachedClone(
+  store: CloneStore,
   cached: CachedClone,
   url: string,
   info: GitHubUrlInfo,
   signal?: AbortSignal,
 ): Promise<ExtractedContent | null> {
   if (signal?.aborted) return null;
-  const result = await cached.clonePromise;
+  const result = await joinClone(store, cached, info, signal);
   if (signal?.aborted) return null;
   if (result && !cached.controller.signal.aborted) return clonedContent(url, result, info);
   return fetchViaApi(url, info.owner, info.repo, info);
@@ -842,13 +844,14 @@ async function repoSizeGate(
 }
 
 async function awaitCachedCloneWithActivity(
+  store: CloneStore,
   cached: CachedClone,
   url: string,
   info: GitHubUrlInfo,
   activityId: string,
   signal: AbortSignal | undefined,
 ): Promise<ExtractedContent | null> {
-  const cachedResult = await awaitCachedClone(cached, url, info, signal);
+  const cachedResult = await awaitCachedClone(store, cached, url, info, signal);
   if (signal?.aborted) activityMonitor.logComplete(activityId, 0);
   else if (cachedResult) activityMonitor.logComplete(activityId, 200);
   else activityMonitor.logError(activityId, "clone failed");
@@ -873,23 +876,24 @@ async function cloneAndRender(
     return settleWithApiFallback(url, info, activityId, "session changed before cloning");
   }
   const key = cacheKey(info.owner, info.repo, info.ref);
+  if (signal?.aborted) return abortedExtraction(activityId);
   const concurrent = store.clones.get(key);
   if (concurrent) {
-    return awaitCachedCloneWithActivity(concurrent, url, info, activityId, signal);
+    return awaitCachedCloneWithActivity(store, concurrent, url, info, activityId, signal);
   }
   const controller = new AbortController();
-  const cloneSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  const clonePromise = cloneRepo(info.owner, info.repo, info.ref, config, destination, cloneSignal);
-  const clone: CachedClone = { destination, controller, clonePromise };
+  const clonePromise = store.removals
+    .then(() => cloneRepo(info.owner, info.repo, info.ref, config, destination, controller.signal))
+    .then((localPath) => {
+      if (!localPath) forgetClone(store, key, clone);
+      return localPath;
+    });
+  const clone: CachedClone = { destination, controller, clonePromise, waiters: 0 };
   store.clones.set(key, clone);
 
-  const result = await clonePromise;
-  if (signal?.aborted) {
-    if (!result) forgetClone(store, key, clone);
-    return abortedExtraction(activityId);
-  }
+  const result = await joinClone(store, clone, info, signal);
+  if (signal?.aborted) return abortedExtraction(activityId);
   if (!result || controller.signal.aborted) {
-    forgetClone(store, key, clone);
     return settleWithApiFallback(url, info, activityId, "clone and API fallback failed");
   }
   activityMonitor.logComplete(activityId, 200);
@@ -898,6 +902,31 @@ async function cloneAndRender(
 
 function forgetClone(store: CloneStore, key: string, clone: CachedClone): void {
   if (store.clones.get(key) === clone) store.clones.delete(key);
+}
+
+function joinClone(
+  store: CloneStore,
+  clone: CachedClone,
+  info: GitHubUrlInfo,
+  signal: AbortSignal | undefined,
+): Promise<string | null> {
+  clone.waiters += 1;
+  if (!signal) return clone.clonePromise;
+  const left = Promise.withResolvers<null>();
+  const leave = () => {
+    clone.waiters -= 1;
+    if (clone.waiters > 0) {
+      left.resolve(null);
+      return;
+    }
+    if (clone.controller.signal.aborted) return;
+    forgetClone(store, cacheKey(info.owner, info.repo, info.ref), clone);
+    store.removals = Promise.all([store.removals, stopAndRemoveClone(clone)]).then(() => undefined);
+  };
+  signal.addEventListener("abort", leave, { once: true });
+  return Promise.race([clone.clonePromise, left.promise]).finally(() => {
+    signal.removeEventListener("abort", leave);
+  });
 }
 
 async function extractClonedRepository(
@@ -920,7 +949,7 @@ async function extractClonedRepository(
   if (signal?.aborted) return abortedExtraction(activityId);
   const cachedAfterSizeCheck = store.clones.get(cacheKey(info.owner, info.repo, info.ref));
   if (cachedAfterSizeCheck) {
-    return awaitCachedCloneWithActivity(cachedAfterSizeCheck, url, info, activityId, signal);
+    return awaitCachedCloneWithActivity(store, cachedAfterSizeCheck, url, info, activityId, signal);
   }
   return cloneAndRender(url, info, config, store, epoch, activityId, signal);
 }
@@ -938,7 +967,7 @@ export async function extractGitHub(
   if (!config.enabled) return null;
 
   const cached = store.clones.get(cacheKey(info.owner, info.repo, info.ref));
-  if (cached) return awaitCachedClone(cached, url, info, signal);
+  if (cached) return awaitCachedClone(store, cached, url, info, signal);
 
   if (info.refIsFullSha) {
     const sizeNote = `Note: Commit SHA URLs use the GitHub API instead of cloning.`;
