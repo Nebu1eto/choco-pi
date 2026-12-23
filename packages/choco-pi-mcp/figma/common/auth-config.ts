@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
+import { withAuthFileLock } from "@choco-pi/shared/auth-file-lock";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -151,10 +152,13 @@ export async function writeAuthToken(options: {
   await mkdir(dirname(authFile), { recursive: true });
   await safeChmod(dirname(authFile), 0o700);
 
-  const next = await readExistingAuth(authFile);
-  setPath(next, options.authPath, options.token);
-  await writeFile(authFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  await safeChmod(authFile, 0o600);
+  await withAuthFileLock(authFile, async (assertLockHeld) => {
+    const next = await readExistingAuth(authFile);
+    setPath(next, options.authPath, options.token);
+    assertLockHeld();
+    await writeFile(authFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    await safeChmod(authFile, 0o600);
+  });
 }
 
 function isAuthError(cause: unknown): boolean {
