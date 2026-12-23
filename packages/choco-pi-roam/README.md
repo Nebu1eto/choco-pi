@@ -3,77 +3,13 @@
 Runs choco-pi coding sessions in Pi Roam. The plugin is optional and in development: it is not part of the choco-pi
 profile, and nothing installs it for you.
 
-## Use
-
-Under a new session's composer, press **Code with choco-pi** and pick a folder. Pi Roam makes a session there and opens
-the choco-pi pane beside its chat. In any other session, open the pane from **+**. Only owners see it work.
-
-You do not need a model login in Pi Roam for this: choco-pi uses its own. If the pane says choco-pi has no model, run
-`choco-pi` in a terminal on that machine, use `/login`, and press **Restart** in the pane.
-
-While choco-pi works, Enter sends a message it takes up right away, and **Send when it finishes** queues it. **Stop**
-puts queued messages back into the field.
-
-Type `/` for commands, prompt templates and skills. Below the field are the model, the effort, the context used, and a
-menu with reports, summarizing, a new conversation, a restart, and **Continue in a terminal**. That last one stops
-choco-pi here and gives you the command that opens the same conversation in a terminal. Close it there before you send
-a message in the pane again.
-
-A folder choco-pi does not trust says so. **Trust and restart** applies to this Pi Roam session only; it is
-`choco-pi --approve`. To trust a folder everywhere, use `/trust` in a terminal.
-
-### What differs from the terminal
-
-| In the terminal                                        | In Pi Roam                                                         |
-| ------------------------------------------------------ | ------------------------------------------------------------------ |
-| `/status`, `/context`, `/usage`                        | The same reports, as cards.                                        |
-| `/compact`, `/name`, `/clear`, `/exit`, `/delete`      | Work. After `/delete`, start a new conversation.                   |
-| Subagents, background shells, goals                    | Listed above the field, with **Stop** for subagents and shells.    |
-| `/btw`                                                 | Answers in a notice; the side conversation cannot be opened.       |
-| `/agents`                                              | The menus and forms work; lists and conversations need a terminal. |
-| `/diff`                                                | A list of changed files. Pi Roam's Changes pane shows the content. |
-| `/review-assist`                                       | Read-only; comments, decisions and submitting need a terminal.     |
-| `/preferences`                                         | Shows the settings; changing them needs a terminal.                |
-| `/login`, `/trust`, `/settings`, `/tree`, `/resume`    | Only in a terminal.                                                |
-| Images in messages, themes, footer, keyboard shortcuts | Not available.                                                     |
-
-## Pi Roam's own agent
-
-The plugin can also give Pi Roam's own agent some of choco-pi's rules and tools. Open **Settings**, **Agent tools**,
-**choco-pi**. Everything there is off until you turn it on, and the choco-pi pane needs none of it.
-
-| Switch                    | What it does                                                                            |
-| ------------------------- | --------------------------------------------------------------------------------------- |
-| Working rules             | Adds rules on scope, approval, evidence and commits to the agent's instructions.        |
-| Ask before risky commands | Pushing, publishing, deploying and deleting for good wait for a person.                 |
-| Code tools                | Finds symbols, references, structure and diagnostics on This device. They only read.    |
-| Web tools                 | Searches the web and reads pages with your choco-pi settings and logins.                |
-| Skills                    | choco-pi's writing and commit skills.                                                   |
-| Hand work to choco-pi     | The agent proposes a task. It starts only when an owner allows it in the choco-pi pane. |
-
-**Ask before risky commands** recognizes a command by its text. A script or an unusual spelling gets past it: it is a
-safety net, not a sandbox.
-
-Files Pi Roam's agent edits are not formatted or checked automatically, as choco-pi does for its own edits.
-
-## Install
-
-Start your Pi, then run one of these:
-
-```sh
-choco-pi self roam install
-pi-roam plugin install <checkout>/packages/choco-pi-roam
-```
-
-`choco-pi self roam status` says whether the plugin is installed, and `choco-pi self roam remove` removes it.
+[Use choco-pi in Pi Roam](../../docs/en/pi-roam.md) ([한국어](../../docs/ko/pi-roam.md)) covers installing and using it. From a checkout,
+`pi-roam plugin install <checkout>/packages/choco-pi-roam` installs it too.
 
 ## Versions
 
 Pi and Pi Roam share one version, and minor releases can break plugins. The plugin supports the same range as
 choco-pi's Pi and refuses to load on any other Pi Roam; the reason is in Pi Roam's server log (`pi-roam paths` names it).
-
-Pi Roam 1.11.0 installs `marked-cjk-friendly` 0.1.4, which makes Elanor's Markdown show `**bold**` with its asterisks,
-here and in Pi Roam's own chat. 0.1.3 does not.
 
 ## How it works
 

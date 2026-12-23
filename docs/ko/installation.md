@@ -100,16 +100,16 @@ choco-pi self uninstall
 
 `self uninstall`은 `install.json`에 기록된 항목, 즉 `choco-pi` 링크(아직 이 실행기를 가리킬 때만), `app/`, `runtime/`, `install.json`을 제거합니다. `agent/`(로그인, 세션, 설정)와 `lsp/`는 남기며, `choco-pi self uninstall --purge`를 쓰면 이 둘도 제거합니다. `~/.pi`는 건드리지 않습니다.
 
-| 명령                                       | 용도                                                                                                                     |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `choco-pi self setup`                      | 프로필을 `~/.choco-pi/agent`에 다시 설치(idempotent)                                                                     |
-| `choco-pi self setup --import-pi-settings` | `~/.pi/agent/settings.json`의 환경설정을 한 번 가져오기(선택)                                                            |
-| `choco-pi self runtime [node\|bun]`        | Pi를 실행할 런타임 확인 또는 변경                                                                                        |
-| `choco-pi self env`                        | 실행기가 설정하는 환경 변수 출력                                                                                         |
-| `choco-pi self exec <cmd> [args...]`       | 그 환경 변수를 적용해 명령 실행                                                                                          |
-| `choco-pi self acp [args...]`              | 에디터용 ACP 어댑터 실행([Zed](zed-setup.md))                                                                            |
-| `choco-pi self roam <action>`              | 선택 사항인 [Pi Roam 플러그인](../../packages/choco-pi-roam/README.md)을 추가(`install`), 확인(`status`), 제거(`remove`) |
-| `choco-pi self help`                       | `self` 명령 목록 출력                                                                                                    |
+| 명령                                       | 용도                                                                                         |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `choco-pi self setup`                      | 프로필을 `~/.choco-pi/agent`에 다시 설치(idempotent)                                         |
+| `choco-pi self setup --import-pi-settings` | `~/.pi/agent/settings.json`의 환경설정을 한 번 가져오기(선택)                                |
+| `choco-pi self runtime [node\|bun]`        | Pi를 실행할 런타임 확인 또는 변경                                                            |
+| `choco-pi self env`                        | 실행기가 설정하는 환경 변수 출력                                                             |
+| `choco-pi self exec <cmd> [args...]`       | 그 환경 변수를 적용해 명령 실행                                                              |
+| `choco-pi self acp [args...]`              | 에디터용 ACP 어댑터 실행([Zed](zed-setup.md))                                                |
+| `choco-pi self roam <action>`              | 선택 사항인 [Pi Roam 플러그인](pi-roam.md)을 추가(`install`), 확인(`status`), 제거(`remove`) |
+| `choco-pi self help`                       | `self` 명령 목록 출력                                                                        |
 
 실행기는 처음 두 인자가 `self`와 표에 있는 동사일 때만 명령을 직접 처리합니다. 그 밖의 인자는 `choco-pi --version`, `choco-pi --mode rpc`처럼 Pi에 그대로 전달됩니다.
 

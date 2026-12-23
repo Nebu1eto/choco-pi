@@ -134,6 +134,7 @@ node packages/choco-pi-roam/tests/live/bridge.ts anthropic <model>
 ```
 
 - The profile installer links single files, such as `models.json`, into the checkout. `create` replaces those links with copies, because writing through one changes the tracked file.
+- Pi Roam's own agent has no script. Sign in to the test Pi Roam, turn on every choco-pi switch, and check in a session on a throwaway repository with a local bare remote: a code search, a web search, a skill, a push answered No and then Yes, and a handed-over task declined and then allowed.
 - Real-model checks need a person to sign in. Never copy `auth.json` into this environment: two copies of one OAuth login can sign each other out.
 - `pi-roam stop` leaves terminals running by design. End them in Pi Roam before `stop`.
 

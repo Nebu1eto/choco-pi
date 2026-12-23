@@ -52,18 +52,19 @@ pi
 
 ## 문서
 
-| 문서                                                     | 내용                                                                     |
-| -------------------------------------------------------- | ------------------------------------------------------------------------ |
-| [설치와 업데이트](docs/ko/installation.md)               | 요구 사항, 두 가지 설치 방법, 업데이트와 다시 불러오기                   |
-| [인증](docs/ko/authentication.md)                        | `/login`으로 로그인하는 공급자와 인증 정보 관리                          |
-| [computer use 설정하기 (macOS)](docs/ko/computer-use.md) | helper 설치, 권한 부여, 설정, 제거                                       |
-| [기능](docs/ko/features.md)                              | 기능 영역별로 하는 일                                                    |
-| [주요 명령](docs/ko/commands.md)                         | 주요 슬래시 명령과 하는 일                                               |
-| [설치된 패키지](docs/ko/packages.md)                     | 번들 패키지와 패키지별 기능                                              |
-| [설정과 사용자화](docs/ko/configuration.md)              | 프로필 파일, 전역 설정, advisor 설정, 내장 확장, MCP 설정                |
-| [Zed에서 choco-pi 사용하기](docs/ko/zed-setup.md)        | 체크아웃이나 독립 실행형 설치에서 choco-pi를 Zed ACP 에이전트로 실행하기 |
-| [웹 검색](docs/ko/web-search.md)                         | `web_search` 라우팅, 검색 백엔드, 개인정보 보호, 요금                    |
-| [개발](docs/ko/development.md)                           | 고정된 툴체인과 검증 단계                                                |
+| 문서                                                     | 내용                                                                                         |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| [설치와 업데이트](docs/ko/installation.md)               | 요구 사항, 두 가지 설치 방법, 업데이트와 다시 불러오기                                       |
+| [인증](docs/ko/authentication.md)                        | `/login`으로 로그인하는 공급자와 인증 정보 관리                                              |
+| [computer use 설정하기 (macOS)](docs/ko/computer-use.md) | helper 설치, 권한 부여, 설정, 제거                                                           |
+| [기능](docs/ko/features.md)                              | 기능 영역별로 하는 일                                                                        |
+| [주요 명령](docs/ko/commands.md)                         | 주요 슬래시 명령과 하는 일                                                                   |
+| [설치된 패키지](docs/ko/packages.md)                     | 번들 패키지와 패키지별 기능                                                                  |
+| [설정과 사용자화](docs/ko/configuration.md)              | 프로필 파일, 전역 설정, advisor 설정, 내장 확장, MCP 설정                                    |
+| [Zed에서 choco-pi 사용하기](docs/ko/zed-setup.md)        | 체크아웃이나 독립 실행형 설치에서 choco-pi를 Zed ACP 에이전트로 실행하기                     |
+| [Pi Roam에서 choco-pi 사용하기](docs/ko/pi-roam.md)      | 선택 사항인 Pi Roam 플러그인으로 choco-pi 세션을 실행하고 Pi Roam 에이전트에 도구를 제공하기 |
+| [웹 검색](docs/ko/web-search.md)                         | `web_search` 라우팅, 검색 백엔드, 개인정보 보호, 요금                                        |
+| [개발](docs/ko/development.md)                           | 고정된 툴체인과 검증 단계                                                                    |
 
 RPC 호스트 브리지 규약, 검증 안내 같은 기여자용 기록은 영문으로만 작성되어 있으며, 목록은 [docs/README.md](docs/README.md)에 있습니다.
 

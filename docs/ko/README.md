@@ -14,6 +14,7 @@ choco-pi를 설치하고, 설정하고, 사용하는 방법을 안내합니다. 
 - [설치된 패키지](packages.md): 번들 패키지와 패키지별 기능
 - [설정과 사용자화](configuration.md): 프로필 파일, 전역 설정, advisor 설정, 훅과 프로젝트 신뢰, 자동 코드 검사, 내장 확장, MCP 설정
 - [Zed에서 choco-pi 사용하기](zed-setup.md): 체크아웃이나 독립 실행형 설치에서 choco-pi를 Zed ACP 에이전트로 실행하기
+- [Pi Roam에서 choco-pi 사용하기](pi-roam.md): 선택 사항인 Pi Roam 플러그인으로 choco-pi 세션을 실행하고 Pi Roam 에이전트에 도구를 제공하기
 - [웹 검색](web-search.md): `web_search` 라우팅, 검색 백엔드, 개인정보 보호, 요금
 - [개발](development.md): 고정된 툴체인, 검증 단계, 고정된 코드 검사 도구
 

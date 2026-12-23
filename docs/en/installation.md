@@ -104,16 +104,16 @@ Running `install.sh` again over an existing install follows the same steps: it m
 
 `self uninstall` removes what `install.json` records: the `choco-pi` link (only while it still points to this launcher), `app/`, `runtime/`, and `install.json`. It keeps `agent/` (login, sessions, settings) and `lsp/`; `choco-pi self uninstall --purge` removes them too. It never touches `~/.pi`.
 
-| Command                                    | Purpose                                                                                                             |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `choco-pi self setup`                      | Reinstall the profile into `~/.choco-pi/agent` (idempotent)                                                         |
-| `choco-pi self setup --import-pi-settings` | Optionally copy preferences once from `~/.pi/agent/settings.json`                                                   |
-| `choco-pi self runtime [node\|bun]`        | Show or set the runtime that Pi runs on                                                                             |
-| `choco-pi self env`                        | Print the launcher's environment contract                                                                           |
-| `choco-pi self exec <cmd> [args...]`       | Run a command in that environment                                                                                   |
-| `choco-pi self acp [args...]`              | Run the ACP adapter for editors ([Zed](zed-setup.md))                                                               |
-| `choco-pi self roam <action>`              | Add (`install`), show (`status`), or `remove` the optional [Pi Roam plugin](../../packages/choco-pi-roam/README.md) |
-| `choco-pi self help`                       | List the `self` commands                                                                                            |
+| Command                                    | Purpose                                                                                 |
+| ------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `choco-pi self setup`                      | Reinstall the profile into `~/.choco-pi/agent` (idempotent)                             |
+| `choco-pi self setup --import-pi-settings` | Optionally copy preferences once from `~/.pi/agent/settings.json`                       |
+| `choco-pi self runtime [node\|bun]`        | Show or set the runtime that Pi runs on                                                 |
+| `choco-pi self env`                        | Print the launcher's environment contract                                               |
+| `choco-pi self exec <cmd> [args...]`       | Run a command in that environment                                                       |
+| `choco-pi self acp [args...]`              | Run the ACP adapter for editors ([Zed](zed-setup.md))                                   |
+| `choco-pi self roam <action>`              | Add (`install`), show (`status`), or `remove` the optional [Pi Roam plugin](pi-roam.md) |
+| `choco-pi self help`                       | List the `self` commands                                                                |
 
 The launcher handles a command itself only when its first two arguments are `self` and one of these verbs. It passes everything else to Pi unchanged, for example `choco-pi --version` or `choco-pi --mode rpc`.
 

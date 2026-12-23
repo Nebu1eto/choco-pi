@@ -62,6 +62,7 @@ pi
 | [Installed packages](docs/en/packages.md)                   | The bundled packages and what each provides                                                  |
 | [Configuration and customization](docs/en/configuration.md) | Profile files, global settings, advisor settings, built-in extensions, and MCP configuration |
 | [Use choco-pi in Zed](docs/en/zed-setup.md)                 | Running choco-pi as a Zed ACP agent from a checkout or a standalone install                  |
+| [Use choco-pi in Pi Roam](docs/en/pi-roam.md)               | The optional Pi Roam plugin: choco-pi sessions in a pane, and tools for Pi Roam's own agent  |
 | [Web search](docs/en/web-search.md)                         | `web_search` routing, backends, privacy, and billing                                         |
 | [Development](docs/en/development.md)                       | The pinned toolchain and the verification gates                                              |
 
