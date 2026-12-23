@@ -655,6 +655,7 @@ async function writeToSession(
       : 0;
   await state.bridgeSessions.waitForStartup(session, signal);
   if (session.started) await state.bridgeSessions.poll(session, state.bridgeHooks, 0);
+  signal?.throwIfAborted();
   if (isEmptyPoll && isRunning(session))
     session.nextEmptyPollYieldMs = growEmptyPollYield(
       effectiveYieldMs,

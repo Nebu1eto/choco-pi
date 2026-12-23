@@ -67,13 +67,16 @@ export class CodeModeHostClient {
       },
       onFailure: () => {
         this.delegation.clear();
+        this.cells.clear();
         this.stagedStore.clear();
         this.exitFlushMarkers.clear();
         this.cellStoreOwners.clear();
       },
     });
     this.session = session;
-    this.cells = new CodeModeHostCellOperations(session, this.delegation);
+    this.cells = new CodeModeHostCellOperations(session, this.delegation, (response, context) =>
+      this.finalizeStoreForResponse(response, context),
+    );
   }
 
   async start(): Promise<void> {
@@ -175,8 +178,7 @@ export class CodeModeHostClient {
     context: ToolExecutionContext,
     signal?: AbortSignal,
   ): Promise<RuntimeResponse> {
-    const response = await this.cells.wait(cellId, yieldTimeMs, context, signal);
-    return this.finalizeStoreForResponse(response, context);
+    return this.cells.wait(cellId, yieldTimeMs, context, signal);
   }
 
   async terminate(
@@ -184,11 +186,11 @@ export class CodeModeHostClient {
     context: ToolExecutionContext,
     signal?: AbortSignal,
   ): Promise<RuntimeResponse> {
-    const response = await this.cells.terminate(cellId, context, signal);
-    return this.finalizeStoreForResponse(response, context);
+    return this.cells.terminate(cellId, context, signal);
   }
 
   async shutdown(): Promise<void> {
+    this.cells.clear();
     this.stagedStore.clear();
     this.exitFlushMarkers.clear();
     this.cellStoreOwners.clear();

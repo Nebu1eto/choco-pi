@@ -574,7 +574,7 @@ function createLimiter(limit: number): CellModelState["limit"] {
   };
 }
 
-function combineUsage(first: Usage, second: Usage): Usage {
+export function combineUsage(first: Usage, second: Usage): Usage {
   const combined: Usage = {
     input: first.input + second.input,
     output: first.output + second.output,

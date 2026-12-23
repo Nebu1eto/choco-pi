@@ -59,7 +59,7 @@ export class CodeModeDelegateRuntime {
   }
 
   updateCellContext(cellId: string, context: ToolExecutionContext): void {
-    this.cellContexts.set(cellId, context);
+    if (this.cellContexts.has(cellId)) this.cellContexts.set(cellId, context);
   }
 
   closeCell(cellId: string): void {

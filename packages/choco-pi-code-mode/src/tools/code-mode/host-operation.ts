@@ -3,18 +3,16 @@ import type { BoundaryValue } from "../boundary.ts";
 import type { CodeModeHostSession } from "./host-session.ts";
 
 export function cancelOperation(session: CodeModeHostSession, id: number): Error {
-  const error = abortError();
-  try {
-    session.send({ type: "operation/cancel", id });
-  } catch {}
+  const error = requestCancellation(session, id);
   session.rejectOperation(id, error);
   return error;
 }
 
-export function operationAbort(session: CodeModeHostSession, id: number): () => void {
-  return () => {
-    cancelOperation(session, id);
-  };
+export function requestCancellation(session: CodeModeHostSession, id: number): Error {
+  try {
+    session.send({ type: "operation/cancel", id });
+  } catch {}
+  return abortError();
 }
 
 export function abortError(): Error {
