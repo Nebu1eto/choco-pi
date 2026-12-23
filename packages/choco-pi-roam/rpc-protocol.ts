@@ -34,7 +34,7 @@ const Inbound = union([
   Response,
   obj({ type: lit("agent_start") }, open),
   obj({ type: lit("entry_appended"), entry: obj({}, open) }, open),
-  obj({ type: lit("agent_settled") }, open),
+  obj({ type: lit("agent_settled"), aborted: opt(bool()) }, open),
   obj({ type: lit("queue_update"), ...queue }, open),
   obj({ ...request, method: lit("select"), title: str(), options: arr(str()) }, open),
   obj({ ...request, method: lit("confirm"), title: str(), message: str() }, open),

@@ -17,13 +17,21 @@ type Proposal = {
   state: "waiting" | "declined" | "sending" | "sent" | "failed";
 };
 
-function progressOf({ view: { status }, rows }: CodingSession, id: string): DelegationState {
-  if (status.kind === "failed" || status.kind === "refused")
-    return { state: "failed", answer: status.why };
+function progressOf(coding: CodingSession, id: string): DelegationState {
+  const { rows } = coding;
+  const { status } = coding.view;
   if (status.kind === "running" || status.kind === "starting")
     return { state: "working", answer: "" };
   const start = rows.findIndex(({ kind, text }) => kind === "user" && text.startsWith(heading(id)));
-  if (start === -1) return { state: "failed", answer: "the task is gone from the conversation" };
+  const why = status.kind === "failed" || status.kind === "refused" ? status.why : undefined;
+  const task = rows[start];
+  if (task === undefined)
+    return { state: "failed", answer: why ?? "the task is gone from the conversation" };
+  if (!coding.answered(task.text)) {
+    if (status.kind === "stopping") return { state: "working", answer: "" };
+    const answer = ["the run was cut short", why].filter((part) => part !== undefined).join(": ");
+    return { state: "failed", answer };
+  }
   const after = rows.slice(start + 1);
   const end = after.findIndex(({ kind }) => kind === "user");
   const own = end === -1 ? after : after.slice(0, end);

@@ -138,6 +138,9 @@ export class CodingSession {
   #nextNotice = 1;
   #sending = 0;
   #settled = 0;
+  readonly #answered = new Set<string>();
+  #answeredRows = 0;
+  #concluded = false;
   #idle: NodeJS.Timeout | undefined;
   #turn: Promise<void> = Promise.resolve();
   #saved: Promise<void> = Promise.resolve();
@@ -173,6 +176,10 @@ export class CodingSession {
 
   get rows(): readonly TranscriptRow[] {
     return this.#transcript.rows;
+  }
+
+  answered(message: string): boolean {
+    return this.#answered.has(message);
   }
 
   async readHistory(): Promise<void> {
@@ -327,6 +334,8 @@ export class CodingSession {
 
   #load(entries: readonly RpcEntry[], leaf: string | null): void {
     this.#transcript.load(entries, leaf);
+    this.#answeredRows = this.#transcript.rows.length;
+    this.#concluded = false;
     this.#facts.load(entries);
     this.#options.transcribed();
   }
@@ -459,6 +468,10 @@ export class CodingSession {
   }
 
   #transcribe(event: TranscriptEvent): void {
+    if (event.type === "message_start" && event.message.role === "user" && this.#concluded)
+      this.#conclude(true);
+    if (event.type === "message_end" && event.message.role === "assistant")
+      this.#concluded = event.message.stopReason === "stop";
     this.#transcript.apply(event);
     if (event.type === "compaction_start" || event.type === "compaction_end") {
       this.#compacting = event.type === "compaction_start";
@@ -477,12 +490,22 @@ export class CodingSession {
     this.#options.transcribed();
   }
 
+  #conclude(isAnswered: boolean): void {
+    const { rows } = this.#transcript;
+    if (isAnswered)
+      for (const { kind, text } of rows.slice(this.#answeredRows))
+        if (kind === "user") this.#answered.add(text);
+    this.#answeredRows = rows.length;
+    this.#concluded = false;
+  }
+
   #sessionEvent(event: SessionEvent): void {
     if (event.type === "agent_start") {
       this.#runs();
     } else if (event.type === "agent_settled") {
       this.#settled += 1;
       this.#transcript.settle();
+      this.#conclude(event.aborted !== true);
       this.#transcribed();
       if (this.#status.kind !== "stopping") this.#keep({ running: false });
       this.#progress({ kind: "ready" });
