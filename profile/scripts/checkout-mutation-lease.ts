@@ -1,38 +1,26 @@
 #!/usr/bin/env node
 import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import {
-  isRuntimeRecord,
   isNumber,
   isObject,
   isString,
   type RuntimeValue,
 } from "../extensions/lib/runtime-values.ts";
+import {
+  CheckoutLease,
+  type LeaseMetadata,
+  type Liveness,
+  type RefusalReason,
+} from "./lib/checkout-lease.ts";
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  access,
-  mkdir,
-  readFile,
-  readdir,
-  realpath,
-  rmdir,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { readFile, readdir, realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
 type Action = "acquire" | "status" | "release";
-
-type LeaseMetadata = {
-  owner: string;
-  checkout: string;
-  pid: number;
-  acquiredAt: string;
-  hostPid?: number;
-};
 
 type LiveSession = {
   sessionId: string;
@@ -42,8 +30,12 @@ type LiveSession = {
 
 type OwnerSource = "flag" | "session-env" | "session-bridge" | "pid";
 
-type Liveness = "live" | "dead" | "unknown";
-
+const REFUSAL_MESSAGES = {
+  held: "checkout mutation lease is already held",
+  lost: "checkout mutation lease was acquired concurrently",
+  changing: "checkout mutation lease is changing, retry",
+  foreign: "cannot release a lease owned by another session",
+} as const satisfies Record<RefusalReason, string>;
 const HEARTBEAT_STALE_MS = 60_000;
 const MAX_ANCESTOR_DEPTH = 16;
 
@@ -65,18 +57,6 @@ function nonEmpty(value: string | undefined): string | undefined {
 
 function isAction(value: string | undefined): value is Action {
   return value === "acquire" || value === "status" || value === "release";
-}
-
-function isLeaseMetadata(value: RuntimeValue): value is LeaseMetadata {
-  return (
-    isRuntimeRecord(value) &&
-    isString(value.owner) &&
-    isString(value.checkout) &&
-    isNumber(value.pid) &&
-    isString(value.acquiredAt) &&
-    (value.hostPid === undefined ||
-      (Number.isInteger(value.hostPid) && isNumber(value.hostPid) && value.hostPid > 0))
-  );
 }
 
 function liveSessionDir(): string {
@@ -234,141 +214,66 @@ const baseDir = path.resolve(
   nonEmpty(process.env.CHOCO_PI_LEASE_DIR) ??
     path.join(tmpdir(), "choco-pi-checkout-mutation-leases"),
 );
-const leaseDir = path.join(baseDir, key);
-const metadataPath = path.join(leaseDir, "owner.json");
+const lease = new CheckoutLease({
+  baseDir,
+  key,
+  checkout,
+  caller: owner,
+  livenessOf: (metadata) => ownerLiveness(metadata, liveSessions),
+});
 
-async function exists(target: string): Promise<boolean> {
-  try {
-    await access(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function leaseStatus(metadata: LeaseMetadata | null, leaseExists: boolean): string {
-  if (metadata) return "held";
-  return leaseExists ? "invalid" : "available";
-}
-
-async function readMetadata(): Promise<LeaseMetadata | null> {
-  try {
-    const value: unknown = JSON.parse(await readFile(metadataPath, "utf8"));
-    return isLeaseMetadata(value) ? value : null;
-  } catch {
-    return null;
-  }
+function print(payload: Record<string, RuntimeValue>): void {
+  console.log(JSON.stringify(payload, null, 2));
 }
 
 if (action === "status") {
-  const metadata = await readMetadata();
-  const leaseExists = await exists(leaseDir);
-  console.log(
-    JSON.stringify(
-      {
-        status: leaseStatus(metadata, leaseExists),
-        checkout,
-        leaseDir,
-        owner: metadata?.owner,
-        acquiredAt: metadata?.acquiredAt,
-        ownerLiveness: metadata ? ownerLiveness(metadata, liveSessions) : undefined,
-        caller: owner,
-        callerSource: ownerSource,
-      },
-      null,
-      2,
-    ),
-  );
-  process.exit(0);
-}
-
-if (action === "acquire") {
-  await mkdir(baseDir, { recursive: true });
-  let reclaimedFrom: string | undefined;
-  if (await exists(leaseDir)) {
-    const metadata = await readMetadata();
-    if (metadata?.owner === owner && metadata.checkout === checkout) {
-      console.log(
-        JSON.stringify({ status: "held", checkout, leaseDir, owner, ownerSource }, null, 2),
-      );
-      process.exit(0);
-    }
-    const liveness: Liveness = metadata ? ownerLiveness(metadata, liveSessions) : "unknown";
-    if (liveness !== "dead") {
-      fail("checkout mutation lease is already held", {
-        checkout,
-        leaseDir,
-        owner: nonEmpty(metadata?.owner) ?? "unknown",
-        acquiredAt: metadata?.acquiredAt,
-        ownerLiveness: liveness,
-        caller: owner,
-      });
-    }
-    reclaimedFrom = nonEmpty(metadata?.owner) ?? "unknown";
-    await unlink(metadataPath).catch(() => undefined);
-    await rmdir(leaseDir).catch(() => undefined);
-  }
-
-  const hostPid = await resolveHostPid(owner, ownerSource, liveSessions);
-  try {
-    await mkdir(leaseDir);
-  } catch (error: unknown) {
-    if (error && isObject(error) && "code" in error && error.code === "EEXIST") {
-      const metadata = await readMetadata();
-      fail("checkout mutation lease was acquired concurrently", {
-        checkout,
-        leaseDir,
-        owner: nonEmpty(metadata?.owner) ?? "unknown",
-        acquiredAt: metadata?.acquiredAt,
-      });
-    }
-    throw error;
-  }
-
-  try {
-    const metadata: LeaseMetadata = {
-      owner,
-      checkout,
-      pid: process.pid,
-      acquiredAt: new Date().toISOString(),
-    };
-    if (hostPid !== undefined) metadata.hostPid = hostPid;
-    await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-    });
-    console.log(
-      JSON.stringify(
-        { status: "acquired", checkout, leaseDir, owner, ownerSource, reclaimedFrom },
-        null,
-        2,
-      ),
-    );
-  } catch (error: unknown) {
-    await rmdir(leaseDir);
-    throw error;
-  }
-  process.exit(0);
-}
-
-if (!(await exists(leaseDir))) {
-  console.log(JSON.stringify({ status: "available", checkout, leaseDir }, null, 2));
-  process.exit(0);
-}
-
-const metadata = await readMetadata();
-if (!metadata || metadata.owner !== owner || metadata.checkout !== checkout) {
-  fail("cannot release a lease owned by another session", {
+  const { status, leaseDir, metadata } = await lease.status();
+  print({
+    status,
     checkout,
     leaseDir,
-    owner: nonEmpty(metadata?.owner) ?? "unknown",
+    owner: metadata?.owner,
+    acquiredAt: metadata?.acquiredAt,
+    ownerLiveness: metadata ? ownerLiveness(metadata, liveSessions) : undefined,
     caller: owner,
     callerSource: ownerSource,
   });
+} else if (action === "acquire") {
+  const result = await lease.acquire(() => resolveHostPid(owner, ownerSource, liveSessions));
+  if (result.status === "refused") {
+    fail(REFUSAL_MESSAGES[result.reason], {
+      checkout,
+      leaseDir: result.leaseDir,
+      owner: nonEmpty(result.metadata?.owner) ?? "unknown",
+      acquiredAt: result.metadata?.acquiredAt,
+      ...(result.reason === "held" && {
+        ownerLiveness: result.metadata ? ownerLiveness(result.metadata, liveSessions) : "unknown",
+        caller: owner,
+      }),
+    });
+  }
+  print({
+    status: result.status,
+    checkout,
+    leaseDir: result.leaseDir,
+    owner,
+    ownerSource,
+    reclaimedFrom: result.status === "acquired" ? result.reclaimedFrom : undefined,
+  });
+} else {
+  const result = await lease.release();
+  if (result.status === "refused") {
+    fail(REFUSAL_MESSAGES[result.reason], {
+      checkout,
+      leaseDir: result.leaseDir,
+      owner: nonEmpty(result.metadata?.owner) ?? "unknown",
+      caller: owner,
+      callerSource: ownerSource,
+    });
+  }
+  print(
+    result.status === "available"
+      ? { status: result.status, checkout, leaseDir: result.leaseDir }
+      : { status: result.status, checkout, leaseDir: result.leaseDir, owner, ownerSource },
+  );
 }
-
-await unlink(metadataPath);
-await rmdir(leaseDir);
-console.log(
-  JSON.stringify({ status: "released", checkout, leaseDir, owner, ownerSource }, null, 2),
-);
