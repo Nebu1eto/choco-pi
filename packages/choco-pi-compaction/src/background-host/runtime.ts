@@ -90,6 +90,7 @@ export interface HostRuntime {
   unwatchCodexEligibility: (() => void) | undefined;
   modes(): CompactionModes;
   lifecycle: number;
+  settingsReloadPending: boolean;
   main: MainOwner | undefined;
   loaded: LoadedBackgroundSettings;
   unpublishProvider: (() => void) | undefined;

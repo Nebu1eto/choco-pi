@@ -102,6 +102,14 @@ function compactionBlocksPrompt(session: AgentSession): boolean {
   return session.isCompacting && !session.isStreaming;
 }
 
+function steerIfOvertaken(
+  session: AgentSession,
+  options: PromptOptions | undefined,
+): PromptOptions | undefined {
+  if (session.isStreaming || options?.streamingBehavior !== undefined) return options;
+  return { ...options, streamingBehavior: "steer" };
+}
+
 async function promptWhenCompacted(
   session: AgentSession,
   original: PromptMethod,
@@ -128,10 +136,11 @@ function installPromptPatch(): PromptPatch | undefined {
     text: string,
     options?: PromptOptions,
   ): Promise<void> {
+    const delivery = steerIfOvertaken(this, options);
     if (isCommandFirst(text, options) || !compactionBlocksPrompt(this)) {
-      return original.call(this, text, options);
+      return original.call(this, text, delivery);
     }
-    return promptWhenCompacted(this, original, text, options);
+    return promptWhenCompacted(this, original, text, delivery);
   };
   Object.defineProperty(prototype, PROMPT_METHOD, {
     value: patched,

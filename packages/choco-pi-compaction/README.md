@@ -415,7 +415,13 @@ host event.
   compaction runs go to the host at once. Automatic compaction runs only
   inside an active run, where Pi queues a prompt instead of rejecting it, so
   the wrapper leaves it alone; a branch summary running while idle is waited
-  for like a compaction. The wrapper is validated as a configurable method,
+  for like a compaction. The wrapper also covers a run that starts while a
+  prompt submitted to an idle session is still in its `input` hooks (a goal
+  continuation during a slow `UserPromptSubmit` hook, for example): unless the
+  caller chose a `streamingBehavior`, the prompt is steered into that run
+  instead of being rejected. A prompt submitted while a run is already
+  streaming still needs an explicit `streamingBehavior`.
+  The wrapper is validated as a configurable method,
   installed and restored with the `compact` patch, and
   `tests/background-session-compact-bridge.test.ts` fails when the installed
   Pi stops rejecting such a prompt (the wrapper is then redundant). A

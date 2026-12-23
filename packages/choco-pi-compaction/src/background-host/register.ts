@@ -495,6 +495,7 @@ function createRuntime(
       opaqueHistory: rt.opaqueHistory,
     }),
     lifecycle: 0,
+    settingsReloadPending: false,
     main: undefined,
     loaded: {
       settings: { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS },

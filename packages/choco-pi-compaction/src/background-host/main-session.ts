@@ -104,6 +104,7 @@ async function reloadMainSettings(
     readOpaqueHistory(session.location.agentDir),
   ]);
   if (generation !== rt.lifecycle) return false;
+  rt.settingsReloadPending = false;
   rt.loaded = withDerivedDefaultLanes(
     loaded,
     deriveBackgroundLanes({
@@ -128,7 +129,8 @@ export async function startMainSession(
   teardownMain(rt);
   detachReplayUnbinds(rt);
   const session = snapshotSession(ctx, generation);
-  if (start.reloadSettings && !(await reloadMainSettings(rt, ctx, session))) return;
+  if (start.reloadSettings) rt.settingsReloadPending = true;
+  if (rt.settingsReloadPending && !(await reloadMainSettings(rt, ctx, session))) return;
   const settings = rt.loaded.settings;
   rt.foregroundGate.setCooldownMs(settings.cooldownMs);
   rt.xaiGate.setCooldownMs(settings.cooldownMs);

@@ -344,6 +344,115 @@ test("an extension command issued during a manual compaction runs at once", asyn
   }
 });
 
+interface InputGate {
+  entered: boolean;
+  readonly behaviors: (string | undefined)[];
+  readonly extension: ExtensionFactory;
+  startRun(): void;
+  release(): void;
+}
+
+function inputGate(heldText: string): InputGate {
+  const released = Promise.withResolvers<void>();
+  let api: ExtensionAPI | undefined;
+  const gate: InputGate = {
+    entered: false,
+    behaviors: [],
+    extension: (pi) => {
+      api = pi;
+      pi.on("input", async (event) => {
+        if (event.text !== heldText) return undefined;
+        gate.behaviors.push(event.streamingBehavior);
+        gate.entered = true;
+        await released.promise;
+        return undefined;
+      });
+    },
+    startRun: () => {
+      assert.ok(api);
+      api.sendMessage(
+        { customType: "overtaking-run", content: "OVERTAKING-RUN", display: false },
+        { triggerTurn: true },
+      );
+    },
+    release: () => {
+      released.resolve();
+    },
+  };
+  return gate;
+}
+
+async function startOvertakenHost(
+  dir: string,
+  gate: InputGate,
+  firstReply: Promise<void>,
+): Promise<Host> {
+  return createHost({
+    extensions: [gate.extension, compactionWithSidecar(await sidecarOff(dir))],
+    respond: async (index) => {
+      if (index === 0) await firstReply;
+      return reply(`R${index}`);
+    },
+  });
+}
+
+for (const [name, options, queue] of [
+  ["is steered into it", undefined, "steering"],
+  ["keeps the delivery its caller chose", { streamingBehavior: "followUp" }, "followUp"],
+] as const) {
+  test(`a prompt overtaken by another run during its input hooks ${name}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "choco-pi-session-prompt-overtaken-"));
+    const gate = inputGate("USER-PROMPT");
+    const firstReply = Promise.withResolvers<void>();
+    let host: Host | undefined;
+    try {
+      host = await startOvertakenHost(dir, gate, firstReply.promise);
+      const { session, calls } = host;
+      const prompted = session.prompt("USER-PROMPT", options);
+      await waitFor(() => gate.entered, "the slow input hook");
+      gate.startRun();
+      await waitFor(() => calls.length === 1, "the overtaking run");
+      gate.release();
+      await prompted;
+      assert.deepEqual(gate.behaviors, [undefined], "input hooks still see an idle submission");
+      const queued =
+        queue === "steering" ? session.getSteeringMessages() : session.getFollowUpMessages();
+      assert.deepEqual(queued, ["USER-PROMPT"]);
+      firstReply.resolve();
+      await session.waitForIdle();
+      assert.ok(
+        calls.some((call) => mentions(call, "USER-PROMPT")),
+        "the prompt reached the provider",
+      );
+    } finally {
+      gate.release();
+      firstReply.resolve();
+      if (host !== undefined) await shutDown(host);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a prompt submitted while a run streams still needs an explicit delivery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "choco-pi-session-prompt-streaming-"));
+  const gate = inputGate("UNUSED");
+  const firstReply = Promise.withResolvers<void>();
+  let host: Host | undefined;
+  try {
+    host = await startOvertakenHost(dir, gate, firstReply.promise);
+    const { session, calls } = host;
+    const running = session.prompt("GO");
+    await waitFor(() => calls.length === 1, "the first run");
+    await assert.rejects(session.prompt("NO-DELIVERY"), /Agent is already processing/);
+    firstReply.resolve();
+    await running;
+  } finally {
+    firstReply.resolve();
+    if (host !== undefined) await shutDown(host);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 function restoreHostMethods(): void {
   AgentSession.prototype.compact = STOCK_COMPACT;
   AgentSession.prototype.prompt = STOCK_PROMPT;

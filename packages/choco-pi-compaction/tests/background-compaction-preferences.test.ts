@@ -173,14 +173,16 @@ function recordSession(probe: Probe): ExtensionFactory {
   };
 }
 
-function compactionExtension(probe: Probe, realMode: boolean): ExtensionFactory {
+type ModeReader = (agentDir: string) => Promise<AnthropicCompactionMode>;
+
+function compactionExtension(probe: Probe, readMode: ModeReader): ExtensionFactory {
   return (pi) => {
     registerCompaction(pi, {
       retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 0 }),
       background: {
         createTextSummarizer: (model) => textSummarizer(model, probe),
-        anthropic: { readMode: realMode ? readAnthropicCompactionMode : localMode },
+        anthropic: { readMode },
       },
     });
   };
@@ -191,6 +193,7 @@ async function withSession(
   run: (rig: Rig) => Promise<void>,
   options: {
     readonly realMode?: boolean;
+    readonly readMode?: ModeReader;
     readonly projectTrusted?: boolean;
     readonly interactive?: boolean;
   } = {},
@@ -206,7 +209,13 @@ async function withSession(
     contextWindow: 100_000,
     respond: (index) =>
       Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 })),
-    extensions: [recordSession(probe), compactionExtension(probe, options.realMode === true)],
+    extensions: [
+      recordSession(probe),
+      compactionExtension(
+        probe,
+        options.readMode ?? (options.realMode === true ? readAnthropicCompactionMode : localMode),
+      ),
+    ],
     projectTrusted: options.projectTrusted,
     interactive: options.interactive,
   });
@@ -323,6 +332,43 @@ test(
         assert.equal(rig.probe.backgroundCalls, 1);
         assert.deepEqual(rig.probe.notices, []);
       });
+    });
+  },
+);
+
+test(
+  "a model change during the reload keeps the switched-off setting",
+  { timeout: 20_000 },
+  async () => {
+    await withFreshDirs(async ({ project }) => {
+      const held = closedGate();
+      const reads = { count: 0, hold: false };
+      const readMode: ModeReader = async () => {
+        const hold = reads.hold;
+        reads.hold = false;
+        reads.count += 1;
+        if (hold) await held.opened;
+        return "choco-pi";
+      };
+      await withSession(
+        project,
+        async (rig) => {
+          assert.ok(getCoordinator(rig.ownerKey), "on at start");
+          const section = sectionOf(rig);
+          const before = reads.count;
+          reads.hold = true;
+          assert.deepEqual(section.handleChange(ROW_ID, "off"), { kind: "rebuild" });
+          await waitFor(() => reads.count > before, "the settings reload");
+          const { session } = rig.host;
+          assert.ok(session.model);
+          await session.setModel({ ...session.model, id: "fake-model-2" });
+          held.open();
+          await waitForBackgroundCompactionPreferenceChanges();
+          assert.equal(getCoordinator(rig.ownerKey), undefined, "no coordinator after the switch");
+          assert.equal(rowValue(sectionOf(rig)), "off");
+        },
+        { readMode },
+      );
     });
   },
 );
