@@ -32,9 +32,9 @@ test("the tool host reads code, refuses to change it, and ends with its input", 
     return next();
   };
   assert.match(await next(), /"type":"ready","protocol":1,"tools":\[.*"symbol_search"/);
-  const outline = await call("ast_grep_outline", '{"paths":["calc.ts"]}');
-  assert.match(outline, /add/);
-  assert.match(outline, /"is_error":false/);
+  const source = await call("read_symbol", '{"path":"calc.ts","symbol":"add"}');
+  assert.match(source, /a: number/);
+  assert.match(source, /"is_error":false/);
   const rename = await call("lsp_navigation", '{"operation":"rename","path":"calc.ts"}');
   assert.match(rename, /rename is not offered here","is_error":true/);
   assert.match(await call("write", '{"path":"x","content":"x"}'), /no tool named write/);

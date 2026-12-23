@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,6 +14,7 @@ import {
   Validator,
 } from "@earendil-works/pi-roam/v1";
 import type { CodingView, MessageTiming } from "../../coding-view.ts";
+import { withOwnNode } from "../../launcher.ts";
 import { asPerson, type RoamWorld, roamWorld } from "../roam-world.ts";
 import { scriptedModel } from "./scripted-model.ts";
 
@@ -86,21 +87,24 @@ async function settled(world: RoamWorld): Promise<void> {
   assert.deepEqual(status, { kind: "ready" });
 }
 
+async function folderOf(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") return readlink(`/proc/${pid}/cwd`).catch(() => undefined);
+  const { stdout } = await runFile("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]).catch(
+    () => ({ stdout: "" }),
+  );
+  return stdout
+    .split("\n")
+    .find((line) => line.startsWith("n"))
+    ?.slice(1);
+}
+
 async function processes(): Promise<number[]> {
   const { stdout } = await runFile("ps", ["-A", "-o", "pid=,command="]);
   const lines = stdout.split("\n").filter((line) => /\bpi(\s*$|\s.*--mode rpc)/.test(line));
   const pids: number[] = [];
   for (const line of lines) {
     const pid = Number(line.trim().split(/\s+/)[0]);
-    const { stdout: files } = await runFile("lsof", [
-      "-a",
-      "-p",
-      String(pid),
-      "-d",
-      "cwd",
-      "-Fn",
-    ]).catch(() => ({ stdout: "" }));
-    if (files.includes(`n${WORK}`)) pids.push(pid);
+    if ((await folderOf(pid)) === WORK) pids.push(pid);
   }
   return pids;
 }
@@ -116,6 +120,14 @@ async function sessionFile(): Promise<string> {
   const files = stdout.split("\n").filter(Boolean);
   assert.equal(files.length, 1, `one session file, not ${files.length}`);
   return files[0] ?? "";
+}
+
+async function saved(text: string): Promise<void> {
+  const end = Date.now() + TURN_MS;
+  while (!(await readFile(await sessionFile(), "utf8")).includes(text)) {
+    if (Date.now() > end) assert.fail(`choco-pi did not save: ${text}`);
+    await delay(20);
+  }
 }
 
 const count = (text: string, part: string): number => text.split(part).length - 1;
@@ -207,7 +219,10 @@ try {
   const file = await sessionFile();
   const refusal = async (): Promise<string> => {
     try {
-      const opening = runFile(LAUNCHER, ["-p", "--session", file, "hello"], { cwd: WORK });
+      const opening = runFile(LAUNCHER, ["-p", "--session", file, "hello"], {
+        cwd: WORK,
+        env: { ...process.env, PATH: withOwnNode(process.env.PATH ?? "") },
+      });
       opening.child.stdin?.end();
       await opening;
       return "accepted";
@@ -229,6 +244,7 @@ try {
 
   await send(world, "SLOW: count from 1 to 400 in words again, one per line, without any tools.");
   await when(world, "the run", ({ status }) => status.kind === "running");
+  await saved("in words again");
   for (const pid of await processes()) process.kill(pid, "SIGKILL");
   const crashed = await when(world, "the crash", ({ status }) => status.kind === "failed");
   assert.equal(crashed.interrupted, true);

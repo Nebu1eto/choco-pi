@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type CodingLink, CodingSession } from "../coding-session.ts";
 import type { CodingView } from "../coding-view.ts";
+import { codingLaunch } from "../launcher.ts";
 
 const FAKE = fileURLToPath(new URL("fake-choco-pi.ts", import.meta.url));
 
@@ -182,4 +183,17 @@ test("a deleted conversation can be left behind for a new one", async (t) => {
   await session.startNew();
   assert.equal(session.view.status.kind, "ready");
   assert.deepEqual(await lines(), ["start new"]);
+});
+
+test("choco-pi can fall back to the Node.js Pi Roam runs on", async () => {
+  const pluginFolder = fileURLToPath(new URL("..", import.meta.url));
+  const link: CodingLink = {
+    folder: tmpdir(),
+    sessionFile: null,
+    trusted: false,
+    hasHistory: false,
+    running: false,
+  };
+  const { env } = await codingLaunch(pluginFolder, link, { PATH: "/usr/bin" });
+  assert.deepEqual(env.PATH?.split(path.delimiter), ["/usr/bin", path.dirname(process.execPath)]);
 });

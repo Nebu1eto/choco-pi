@@ -6,6 +6,10 @@ import type { RpcLaunch } from "./rpc-process.ts";
 
 const FOREIGN_VARIABLES = /^(PI_ROAM_|PI_SESSION|PI_CODING_AGENT)/;
 
+export function withOwnNode(searchPath: string): string {
+  return [searchPath, path.dirname(process.execPath)].filter(Boolean).join(path.delimiter);
+}
+
 async function isExecutable(file: string): Promise<boolean> {
   try {
     await access(file, constants.X_OK);
@@ -37,7 +41,11 @@ export async function codingLaunch(
   });
   const command = await findLauncher(pluginFolder, environment.PATH ?? "");
   const own = Object.entries(environment).filter(([name]) => !FOREIGN_VARIABLES.test(name));
-  const env = { ...Object.fromEntries(own), CHOCO_PI_HOST: "roam" };
+  const env = {
+    ...Object.fromEntries(own),
+    PATH: withOwnNode(environment.PATH ?? ""),
+    CHOCO_PI_HOST: "roam",
+  };
   const args = ["--mode", "rpc"];
   if (trusted) args.push("--approve");
   if (sessionFile !== null) args.push("--session", sessionFile);

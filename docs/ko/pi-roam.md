@@ -6,7 +6,7 @@
 
 ## 설치
 
-터미널에서 정상적으로 동작하는 choco-pi와, choco-pi가 쓰는 Pi와 같은 버전의 Pi Roam이 필요합니다. Pi Roam을 켠 다음 아래 명령을 실행합니다.
+터미널에서 정상적으로 동작하는 choco-pi와, choco-pi가 쓰는 Pi와 같은 버전의 Pi Roam이 필요합니다. Pi Roam을 실행하려면 Node.js 26.15.1 이상이 있어야 합니다. Pi Roam을 켠 다음 아래 명령을 실행합니다.
 
 ```sh
 choco-pi self roam install
@@ -53,6 +53,8 @@ Pi Roam에는 자체 에이전트가 있으며, 이 에이전트는 Pi Roam에�
 | Web tools                 | choco-pi의 설정과 로그인으로 웹을 검색하고 페이지를 읽습니다.                  |
 | Skills                    | choco-pi의 글쓰기 스킬과 커밋 스킬을 제공합니다.                               |
 | Hand work to choco-pi     | 에이전트가 작업을 제안하면, 소유자가 choco-pi 창에서 허용한 뒤에만 시작합니다. |
+
+코드 도구 가운데 구문 검색과 개요 보기는 해당 컴퓨터에 [ast-grep](https://ast-grep.github.io/)이 설치되어 있어야 합니다. 설치되어 있지 않으면 도구가 그 사실을 알려 줍니다.
 
 **Ask before risky commands**는 명령의 문구를 보고 위험한지 판단합니다. 스크립트로 감싸거나 특이하게 쓴 명령은 걸러내지 못하므로, 샌드박스가 아니라 실수를 줄이는 안전장치로 봐야 합니다.
 

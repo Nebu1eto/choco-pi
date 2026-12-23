@@ -6,7 +6,7 @@
 
 ## Install
 
-You need a choco-pi installation that works in a terminal, and Pi Roam at the same version as choco-pi's Pi. Start Pi Roam, then run:
+You need a choco-pi installation that works in a terminal, and Pi Roam at the same version as choco-pi's Pi. Pi Roam itself needs Node.js 26.15.1 or newer. Start Pi Roam, then run:
 
 ```sh
 choco-pi self roam install
@@ -53,6 +53,8 @@ Pi Roam has an agent of its own, which uses the models you signed in to in Pi Ro
 | Web tools                 | Searches the web and reads pages with your choco-pi settings and logins.                |
 | Skills                    | choco-pi's writing and commit skills.                                                   |
 | Hand work to choco-pi     | The agent proposes a task. It starts only when an owner allows it in the choco-pi pane. |
+
+Two of the code tools, for syntax search and outlines, need [ast-grep](https://ast-grep.github.io/) installed on that machine; without it they say so.
 
 **Ask before risky commands** recognizes a command by its text. A script or an unusual spelling gets past it: it is a safety net, not a sandbox.
 

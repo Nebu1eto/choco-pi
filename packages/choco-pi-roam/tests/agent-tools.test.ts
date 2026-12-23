@@ -160,7 +160,7 @@ test("a risky command waits for a person, and runs only after a yes", async (t) 
 
 test("the agent's script reads code through choco-pi", async (t) => {
   const code =
-    'return (await tools.chocopi__roam__tools__ast_grep_outline({ paths: ["calc.ts"] })).text;';
+    'return (await tools.chocopi__roam__tools__read_symbol({ path: "calc.ts", symbol: "add" })).text;';
   const agent = await agentCalling(t, ["code_tools"], "codemode", { code });
   assert.match(await agent.send(), /export const add/);
 });

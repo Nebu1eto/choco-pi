@@ -19,6 +19,7 @@ import { AGENT_RULES } from "./agent-rules.ts";
 import { type CallTool, codeTools } from "./code-tools.ts";
 import { delegationTools, SKILLS_PROMPT, skillTool } from "./choco-tools.ts";
 import { commandGate } from "./command-gate.ts";
+import { withOwnNode } from "./launcher.ts";
 import { roamPlugin } from "./plugin.ts";
 import { ToolHostClient } from "./tool-host-client.ts";
 import { ChocoToolsKind, Launcher, TOOL_SWITCHES, type ToolSwitch } from "./tools-contract.ts";
@@ -55,7 +56,8 @@ function toolHosts(self: StoreSelf<PiRoamPrincipal>): (group: Group) => CallTool
         const command = await until(launcher.command, (value) => value !== undefined, context);
         if (command === null) throw new Error("choco-pi was not found on this machine");
         const argv = [command, "self", "tool-host", "--group", group];
-        return processes.value.start(env, { argv, ...output }, context);
+        const own = { PATH: withOwnNode(process.env.PATH ?? "") };
+        return processes.value.start(env, { argv, env: own, ...output }, context);
       });
     clients.set(key, client);
     return client.call(tool, input, context.abortSignal);
