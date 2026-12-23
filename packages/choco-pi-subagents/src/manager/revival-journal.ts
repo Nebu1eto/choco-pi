@@ -146,6 +146,25 @@ export function isRevivalPending(mgr: ManagerState, id: string): boolean {
   return mgr.revivalReservations.has(id);
 }
 
+export function moveDormantStop(
+  mgr: ManagerState,
+  snapshots: Iterable<SubagentJournalData>,
+  toEpoch: number,
+): void {
+  const sink = mgr.journalSink;
+  if (sink === undefined || mgr.disposed) return;
+  for (const { rootSessionId, suspended, agent } of snapshots) {
+    if (rootSessionId !== sink.rootSessionId || mgr.agents.has(agent.id)) continue;
+    const moved: JournalAgentSnapshot = { ...agent, stoppedEpoch: toEpoch };
+    if (mgr.dormant.has(agent.id)) putDormant(mgr, moved);
+    try {
+      sink.append(buildJournalData({ rootSessionId, suspended, agent: moved }));
+    } catch (err) {
+      noteJournalFailure(mgr, sink, agent.id, err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
 export function scheduleJournal(mgr: ManagerState, record: AgentRecord): void {
   if (mgr.journalSink === undefined || mgr.disposed) return;
   mgr.pendingJournal.set(record.id, record);

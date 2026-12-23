@@ -62,6 +62,16 @@ function notifiableRecord(rt: SubagentsRuntime, key: string): AgentRecord | unde
   return isDormantRunUnfinished(dormant.status) ? undefined : dormantNotificationRecord(dormant);
 }
 
+export function heldNotificationKeys(rt: SubagentsRuntime): string[] {
+  const batched = rt.state.currentBatchAgents.flatMap(({ id }) => {
+    const record = rt.core.manager.getRecord(id);
+    return record?.completedAt == null ? [] : [record];
+  });
+  return [...rt.notifications.groupJoin.heldRecords(), ...batched]
+    .filter((record) => !record.resultConsumed && notifiableRecord(rt, record.id) !== undefined)
+    .map((record) => record.id);
+}
+
 function completionMayTriggerTurn(rt: SubagentsRuntime, records: readonly AgentRecord[]): boolean {
   return records.every((record) =>
     mayTriggerTurn(record.admissionRoot ?? rt.state.activeRootSessionId, record.admissionEpoch),

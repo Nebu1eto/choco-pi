@@ -136,8 +136,8 @@ export class ScheduleStore {
     } catch {}
   }
 
-  private async save(): Promise<void> {
-    const data: ScheduleStoreData = { version: 1, jobs: [...this.jobs.values()] };
+  private async save(jobs: ScheduledSubagent[] = [...this.jobs.values()]): Promise<void> {
+    const data: ScheduleStoreData = { version: 1, jobs };
     const tmp = `${this.filePath}.tmp`;
     await writeFile(tmp, JSON.stringify(data, null, 2));
     await rename(tmp, this.filePath);
@@ -152,18 +152,24 @@ export class ScheduleStore {
     return run;
   }
 
-  private withLock<T>(fn: () => T): Promise<T> {
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
     return this.serialize(async () => {
       await this.ensureDir();
       await acquireScheduleLock(this.lockPath);
       try {
         await this.load();
-        const result = fn();
-        await this.save();
-        return result;
+        return await fn();
       } finally {
         await releaseScheduleLock(this.lockPath);
       }
+    });
+  }
+
+  private mutate<T>(fn: () => T): Promise<T> {
+    return this.withLock(async () => {
+      const result = fn();
+      await this.save();
+      return result;
     });
   }
 
@@ -183,7 +189,7 @@ export class ScheduleStore {
   }
 
   add(job: ScheduledSubagent): Promise<boolean> {
-    return this.withLock(() => {
+    return this.mutate(() => {
       if (this.hasName(job.name, job.id)) return false;
       this.jobs.set(job.id, job);
       return true;
@@ -192,7 +198,7 @@ export class ScheduleStore {
 
   update(id: string, patch: Partial<ScheduledSubagent>): Promise<ScheduledSubagent | undefined> {
     if (!this.jobs.has(id)) return Promise.resolve(undefined);
-    return this.withLock(() => {
+    return this.mutate(() => {
       const existing = this.jobs.get(id);
       if (!existing) return undefined;
       const updated = { ...existing, ...patch };
@@ -203,7 +209,11 @@ export class ScheduleStore {
 
   remove(id: string): Promise<boolean> {
     if (!this.jobs.has(id)) return Promise.resolve(false);
-    return this.withLock(() => this.jobs.delete(id));
+    return this.withLock(async () => {
+      if (!this.jobs.has(id)) return false;
+      await this.save(this.list().filter((job) => job.id !== id));
+      return this.jobs.delete(id);
+    });
   }
 
   deleteFileIfEmpty(): Promise<void> {

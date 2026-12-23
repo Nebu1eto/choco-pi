@@ -61,6 +61,7 @@ import {
   markDormantResultConsumed,
   stopDormant,
   isRevivalPending,
+  moveDormantStop,
   flushJournal,
 } from "./manager/revival-journal.ts";
 import { spawn, spawnAndWait, startAgent } from "./manager/spawn-execution.ts";
@@ -80,9 +81,16 @@ import {
   hasRunning,
   unsettledForRoot,
 } from "./manager/tree-status.ts";
-import { resume, canResumeDormant, resumeDormant } from "./manager/resume-execution.ts";
+import {
+  resume,
+  canResumeDormant,
+  resumeDormant,
+  resumeCurrent,
+  resumeStopped,
+} from "./manager/resume-execution.ts";
 import {
   abort,
+  moveUnresumedStop,
   stopAllForRoot,
   stopTreeForUser,
   findRecordForStop,
@@ -92,6 +100,7 @@ import {
   dispose,
   cleanup,
 } from "./manager/stop-cancellation.ts";
+import type { SubagentJournalData } from "./revival-journal.ts";
 import { reviveFromJournal } from "./manager/journal-revival.ts";
 import { suspendAll } from "./manager/suspend-revival.ts";
 import { awaitReply, tryResolvePendingReply } from "./manager/reply-wait.ts";
@@ -378,6 +387,32 @@ export class AgentManager {
     return stopAllForRoot(this.state, rootSessionId, workflows, stoppedEpoch);
   }
 
+  moveUnresumedStop(rootSessionId: string, fromEpoch: number, toEpoch: number): void {
+    moveUnresumedStop(this.state, rootSessionId, fromEpoch, toEpoch);
+  }
+
+  moveDormantStop(snapshots: Iterable<SubagentJournalData>, toEpoch: number): void {
+    moveDormantStop(this.state, snapshots, toEpoch);
+  }
+
+  resumeStopped(
+    record: AgentRecord,
+    stoppedEpoch: number,
+    prompt: string,
+    reviewTicket: ReviewTicket | undefined,
+  ): Promise<AgentRecord | undefined> {
+    return resumeStopped(this.state, record, stoppedEpoch, prompt, reviewTicket);
+  }
+
+  resumeCurrent(
+    record: AgentRecord,
+    isCurrent: () => boolean,
+    prompt: string,
+    reviewTicket: ReviewTicket | undefined,
+  ): Promise<AgentRecord | undefined> {
+    return resumeCurrent(this.state, record, isCurrent, prompt, reviewTicket);
+  }
+
   stopTreeForUser(record: AgentRecord, workflows?: StopWorkflowPort): UserStopResult {
     return stopTreeForUser(this.state, record, workflows);
   }
@@ -426,7 +461,7 @@ export class AgentManager {
     id: string,
     prompt: string,
     context: RevivalContext,
-    options?: { model?: string; reviewTicket?: ReviewTicket },
+    options?: { model?: string; reviewTicket?: ReviewTicket; signal?: AbortSignal },
   ): Promise<AgentRecord> {
     return resumeDormant(this.state, id, prompt, context, options);
   }

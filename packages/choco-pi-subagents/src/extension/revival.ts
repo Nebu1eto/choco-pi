@@ -2,7 +2,7 @@ import { ensureEnabledModels } from "../enabled-models.ts";
 import { nonEmptyText } from "../non-empty-text.ts";
 import { type AgentActivity, getDisplayName } from "../ui/agent-widget.ts";
 import type { ExtensionContext, AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isAdmissionOpen } from "@choco-pi/shared/stop-control";
+import { isAdmissionOpen, readStopState } from "@choco-pi/shared/stop-control";
 import {
   type JournalAgentSnapshot,
   type JournalSnapshotWithMeta,
@@ -45,6 +45,7 @@ class RevivalController {
   private readonly pi: ExtensionAPI;
   private readonly rt: SubagentsRuntime;
   readonly revivalTrackers = new Map<string, AgentActivity>();
+  private readonly stoppedResumes = new Map<string, Promise<string | undefined>>();
 
   constructor(pi: ExtensionAPI, rt: SubagentsRuntime) {
     this.pi = pi;
@@ -139,9 +140,13 @@ class RevivalController {
       report.parentAgentId === undefined
         ? dormantResumeHint({ id: report.agentId, handle: report.handle })
         : `It belongs to agent ${report.parentAgentId}; continue that agent instead.`;
-    const content =
+    this.sendRevivalMessage(
       `Subagent ${label} "${report.description}" was not revived after the restart ` +
-      `(${report.kind}): ${report.message}\n${howToContinue}`;
+        `(${report.kind}): ${report.message}\n${howToContinue}`,
+    );
+  }
+
+  private sendRevivalMessage(content: string): void {
     this.pi.sendMessage(
       { customType: "subagent-revival", content, display: true },
       { deliverAs: "steer", triggerTurn: false },
@@ -182,13 +187,15 @@ class RevivalController {
         if (!(await this.refreshAgentsForSession())) return;
         if (generation !== this.rt.state.revivalGeneration || !isAdmissionOpen(rootSessionId))
           return;
-        this.rt.workflowResume.resumeAfterStart(ctx, rootSessionId);
+        const reopenedEpoch = readStopState(rootSessionId).epoch - 1;
+        this.rt.workflowResume.resumeAfterStart(ctx, rootSessionId, reopenedEpoch);
         const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
         await this.rt.core.manager.reviveFromJournal(
           [...snapshots.values()].filter(
             (snapshot) => !this.isWorkflowOwned(snapshot.agent, snapshots),
           ),
           this.revivalContext(ctx, generation),
+          { stoppedEpoch: reopenedEpoch },
         );
       })().catch((cause: unknown) => {
         if (generation !== this.rt.state.revivalGeneration) return;
@@ -232,35 +239,106 @@ class RevivalController {
     return false;
   }
 
-  async resumeLiveRecord(
+  moveUnresumedStop(rootSessionId: string, fromEpoch: number, toEpoch: number): void {
+    const manager = this.rt.core.manager;
+    manager.moveUnresumedStop(rootSessionId, fromEpoch, toEpoch);
+    const ctx = this.rt.state.currentCtx;
+    if (!this.rt.state.journalActive || !ctx) return;
+    const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
+    manager.moveDormantStop(
+      [...snapshots.values()].filter(
+        ({ agent }) => agent.stoppedEpoch === fromEpoch && isResumableAfterStop(agent),
+      ),
+      toEpoch,
+    );
+  }
+
+  private awaitsResume(record: AgentRecord, stoppedEpoch: number): boolean {
+    const current = this.rt.core.manager.getRecord(record.id);
+    if (current !== undefined && current !== record) return false;
+    return record.status === "stopped" && record.stoppedEpoch === stoppedEpoch;
+  }
+
+  private async resumeLiveRecord(
     ctx: ExtensionContext,
     record: AgentRecord,
     prompt: string,
-  ): Promise<boolean> {
+    stoppedEpoch: number,
+  ): Promise<string | undefined> {
+    const previous = this.stoppedResumes.get(record.id);
+    const attempt = (async () => {
+      await previous?.catch(() => undefined);
+      if (!this.awaitsResume(record, stoppedEpoch)) return undefined;
+      const failure = await this.startStoppedRecord(ctx, record, prompt, stoppedEpoch);
+      return this.awaitsResume(record, stoppedEpoch) ? failure : undefined;
+    })();
+    this.stoppedResumes.set(record.id, attempt);
+    try {
+      return await attempt;
+    } finally {
+      if (this.stoppedResumes.get(record.id) === attempt) this.stoppedResumes.delete(record.id);
+    }
+  }
+
+  private async startStoppedRecord(
+    ctx: ExtensionContext,
+    record: AgentRecord,
+    prompt: string,
+    stoppedEpoch: number,
+  ): Promise<string | undefined> {
     const admission = await this.rt.registry.admitReviewRound(
       ctx,
       record.type,
       record.verdictTask?.workTask,
       "agent-resume",
     );
-    if (admission.kind === "refused") return false;
+    if (admission.kind === "refused") return admission.message;
     const reviewTicket = this.rt.registry.ticketOf(admission);
     let resumed: AgentRecord | undefined;
+    let failure =
+      record.session === undefined
+        ? "It was stopped before its session started."
+        : "Its stopped run has not finished winding down.";
     try {
-      resumed = await this.rt.core.manager.resume(record.id, prompt, undefined, {
-        isBackground: true,
+      resumed = await this.rt.core.manager.resumeStopped(
+        record,
+        stoppedEpoch,
+        prompt,
         reviewTicket,
-      });
-    } catch {
-      resumed = undefined;
+      );
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
     }
     if (resumed === undefined) {
       if (reviewTicket !== undefined) await this.rt.registry.reviewRounds.release(reviewTicket);
-      return false;
+      return failure;
     }
     this.rt.views.fleet.markRunning(record.id);
     this.rt.views.fleet.update();
-    return true;
+    return undefined;
+  }
+
+  private async resumeStoppedRecord(
+    ctx: ExtensionContext,
+    record: AgentRecord,
+    prompt: string,
+    stoppedEpoch: number,
+  ): Promise<void> {
+    const generation = this.rt.state.revivalGeneration;
+    const failure = await this.resumeLiveRecord(ctx, record, prompt, stoppedEpoch);
+    if (failure === undefined || generation !== this.rt.state.revivalGeneration) return;
+    record.stoppedEpoch = undefined;
+    this.rt.core.manager.journalRecord(record.id);
+    const name = record.alias ?? record.handle;
+    const label = name === undefined ? record.id : `${record.id} (@${name})`;
+    let howToContinue = dormantResumeHint(record);
+    if (record.session === undefined) howToContinue = "Start it again if it is still needed.";
+    if (record.parentAgentId !== undefined) {
+      howToContinue = `It belongs to agent ${record.parentAgentId}; continue that agent instead.`;
+    }
+    this.sendRevivalMessage(
+      `Subagent ${label} "${record.description}" could not be resumed after /resume-work: ${failure}\n${howToContinue}`,
+    );
   }
 
   reviveDescendants(
@@ -277,7 +355,7 @@ class RevivalController {
       for (const record of this.rt.core.manager.listAgents()) {
         if (record.stoppedEpoch !== stoppedEpoch || record.status !== "stopped") continue;
         if (!this.isDescendantOf(record, parentId, snapshots)) continue;
-        void this.resumeLiveRecord(ctx, record, prompt);
+        void this.resumeLiveRecord(ctx, record, prompt, stoppedEpoch);
       }
     }
     const saved = [...snapshots.values()].filter(
@@ -319,20 +397,23 @@ class RevivalController {
 
   async resumeAfterReopen(
     ctx: ExtensionContext,
-    targets: ResumeTargets,
+    rootSessionId: string,
+    acknowledged: ReadonlySet<string>,
     stoppedEpoch: number,
   ): Promise<void> {
     const generation = this.rt.state.revivalGeneration;
+    const targets = this.resumeTargets(ctx, rootSessionId, stoppedEpoch);
+    const live = targets.live.filter((record) => acknowledged.has(record.id));
+    const saved = targets.saved.filter((snapshot) => acknowledged.has(snapshot.agent.id));
     const prompt = buildInterruptionPrompt({ unclean: false, steers: [], cause: "stop" });
-    await Promise.all(targets.live.map((record) => this.resumeLiveRecord(ctx, record, prompt)));
-    if (generation !== this.rt.state.revivalGeneration || targets.saved.length === 0) return;
-    await this.rt.core.manager.reviveFromJournal(
-      targets.saved,
-      this.revivalContext(ctx, generation),
-      {
-        stoppedEpoch,
-      },
+    await Promise.all(
+      live.map((record) => this.resumeStoppedRecord(ctx, record, prompt, stoppedEpoch)),
     );
+    if (generation !== this.rt.state.revivalGeneration || saved.length === 0) return;
+    if (!isAdmissionOpen(rootSessionId)) return;
+    await this.rt.core.manager.reviveFromJournal(saved, this.revivalContext(ctx, generation), {
+      stoppedEpoch,
+    });
   }
 
   async resumeDormantFromTool(
@@ -459,6 +540,7 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     scheduleRevival: revival.scheduleRevival.bind(revival),
     revivalContext: revival.revivalContext.bind(revival),
     reviveDescendants: revival.reviveDescendants.bind(revival),
+    moveUnresumedStop: revival.moveUnresumedStop.bind(revival),
     resumeTargets: revival.resumeTargets.bind(revival),
     resumeAfterReopen: revival.resumeAfterReopen.bind(revival),
     refreshAgentsForSession: revival.refreshAgentsForSession.bind(revival),

@@ -504,8 +504,14 @@ session-wide `/stop` records its epoch on every stopped agent and workflow.
 `/resume-work` emits `choco-pi:stop-control/v1/resume` with that epoch; this
 package answers with the counts it will resume and then continues exactly
 those agents and workflows, plus any restart-interrupted work the stop held
-back, with a prompt that names the stop. A single-agent stop, `stop_subagent`
-and `workflow_cancel` stay final.
+back, with a prompt that names the stop. It first waits for the stopped runs to
+wind down, at most `USER_STOP_SETTLE_TIMEOUT_MS`; anything it announced but
+cannot resume is reported by name. Another `/stop` during that wait moves the
+unresumed agents and workflows to its own epoch, so the next `/resume-work`
+continues them. If the session reloads during the wait, startup revival continues
+the work stopped at the epoch that was just reopened. A single-agent stop,
+`stop_subagent` and `workflow_cancel` stay final; `workflow_cancel` on a workflow
+that `/stop` stopped journals an abandon event that clears its epoch.
 
 `tests/e2e-revival/run.ts` drives a real Pi 1.0.4 in RPC mode with a scripted
 faux provider through reload, SIGTERM restart, `kill -9` restart, a parked wait

@@ -8,7 +8,7 @@
     {
       "file": "packages/choco-pi-subagents/src/workflow.ts",
       "symbol": "WorkflowController",
-      "hash": "sha256:847d2263cda7e747cf418772fdd96292c2fb9dc00e62f4d0dd94c9ec52f71918"
+      "hash": "sha256:3787d3e97645e25857cbe9fff5e75b63c61ff0d0b661012929511d8846bdb6fd"
     },
     {
       "file": "packages/choco-pi-subagents/src/workflow.ts",
@@ -46,6 +46,6 @@
     }
   ],
   "checkedAt": {
-    "commit": "5f0aae438563a24c20921d289353563ad26e6418"
+    "commit": "e659170288321ee59b007190c02099aa5343ff51"
   }
 }

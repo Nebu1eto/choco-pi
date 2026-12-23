@@ -21,7 +21,7 @@ import {
   requestCancellation,
 } from "./state.ts";
 import { finishDeferredWorktree, finishDeferredWorktreeThen } from "./worktree-lifecycle.ts";
-import { putDormant, retireJournal } from "./revival-journal.ts";
+import { putDormant, retireJournal, scheduleJournal } from "./revival-journal.ts";
 import { settleParked, cancelUsageLimitWaits } from "./usage-limit-park.ts";
 import { stopQueuedRecord, publishStoppedQueued, drainQueue } from "./admission-queue.ts";
 import { suspendNow } from "./suspend-revival.ts";
@@ -60,6 +60,20 @@ function isStoppable(record: AgentRecord): boolean {
     record.status === "running" ||
     record.status === "waiting_for_reply"
   );
+}
+
+export function moveUnresumedStop(
+  mgr: ManagerState,
+  rootSessionId: string,
+  fromEpoch: number,
+  toEpoch: number,
+): void {
+  for (const record of mgr.agents.values()) {
+    if (record.stoppedEpoch !== fromEpoch || record.status !== "stopped") continue;
+    if (recordRoot(mgr, record) !== rootSessionId) continue;
+    record.stoppedEpoch = toEpoch;
+    scheduleJournal(mgr, record);
+  }
 }
 
 export function stopTreeForUser(

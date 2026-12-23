@@ -20,6 +20,7 @@ import {
   waitForBackgroundSettle,
 } from "@choco-pi/shared/print-settle-wait";
 import { readStopState } from "@choco-pi/shared/stop-control";
+import { heldNotificationKeys } from "./notifications.ts";
 import { publishedManagerEntry, unpublishManagerEntry } from "./registry.ts";
 import type { LegacyProjectNoticeDelivery } from "@choco-pi/shared/agent-settings";
 import { createMainCompactionActivity } from "../compaction-activity.ts";
@@ -353,7 +354,9 @@ async function shutdownSession(
   quiesceSession(rt, mainCompaction);
   const suspend = rt.state.journalActive;
   rt.state.journalActive = false;
-  const pendingKeys = rt.notifications.notificationGate.shutdown();
+  const pendingKeys = [
+    ...new Set([...rt.notifications.notificationGate.shutdown(), ...heldNotificationKeys(rt)]),
+  ];
   if (pendingKeys.length > 0) {
     pi.appendEntry("subagent-notification-pending", { keys: pendingKeys });
   }
@@ -365,7 +368,6 @@ export function installSessionLifecycle(pi: ExtensionAPI, rt: SubagentsRuntime) 
   pi.on("session_before_switch", () => {
     rt.views.sideConversations.dismiss();
     rt.views.focus.unfocus();
-    rt.scheduling.stopScheduler();
   });
 
   pi.on("agent_start", () => {

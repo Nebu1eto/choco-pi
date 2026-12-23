@@ -76,6 +76,7 @@ function initialSubagentsState(initialSettings: SubagentsSettings): SubagentsSta
     fleetViewEnabled: true,
     unsubscribeRevoke: undefined,
     unsubscribeResume: undefined,
+    stopSettlements: new Map(),
     agentMentionMode: "model",
     defaultJoinMode: "smart",
     schedulingEnabled: true,

@@ -9,6 +9,7 @@ import { ProviderUnavailableError } from "../src/provider-health.ts";
 import {
   cleanupProviders,
   createUsageLimitEnv,
+  deferred,
   flush,
   harness,
   installPolicyObject,
@@ -223,6 +224,39 @@ test("a nested spawn re-checks the closure under its parent's root owner", async
     await manager.refreshSpawnProvider(childContext, nested);
     manager.spawn(env.pi, childContext, "implementer", "nested", nested);
     assert.equal(runs.length, 2);
+  } finally {
+    manager.dispose();
+    installed.remove();
+  }
+});
+
+test("a stopped agent moved to a newer stop during the closure re-check is not resumed", async (t) => {
+  const env = await setup(t);
+  const session = await env.childSession();
+  const gate = deferred<void>();
+  const { policy, reads } = realPolicy(env.owner, async () => {
+    await gate.promise;
+    return capacity();
+  });
+  const installed = installPolicyObject(policy, env.owner);
+  const { manager, runs, resumes } = harness();
+  try {
+    const id = manager.spawn(env.pi, env.context(), "implementer", "task", background);
+    const stop = manager.stopAllForRoot(env.owner, undefined, 1);
+    runs[0].resolve({ responseText: "", session, aborted: true, steered: false });
+    await stop.settled;
+    const record = manager.getRecord(id);
+    assert.ok(record);
+    policy.closeProvider("anthropic", "default", Date.now() + 24 * HOUR);
+    const obsolete = manager.resumeStopped(record, 1, "continue", undefined);
+    await flush();
+    assert.equal(reads(), 1);
+    manager.moveUnresumedStop(env.owner, 1, 3);
+    gate.resolve();
+    assert.equal((await obsolete)?.id, undefined);
+    assert.equal(resumes.length, 0);
+    assert.equal((await manager.resumeStopped(record, 3, "continue", undefined))?.id, id);
+    assert.equal(resumes.length, 1);
   } finally {
     manager.dispose();
     installed.remove();

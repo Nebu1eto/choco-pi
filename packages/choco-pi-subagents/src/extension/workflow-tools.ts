@@ -129,6 +129,8 @@ function stepInvocation(
   };
 }
 
+const STEP_CANCELLED_TEXT = "The workflow step was cancelled before its agent started.";
+
 class WorkflowStepLaunch {
   private readonly pi: ExtensionAPI;
   private readonly rt: SubagentsRuntime;
@@ -241,7 +243,11 @@ class WorkflowStepLaunch {
     if (scopeVerdict.kind === "warn") this.ctx.ui.notify(scopeVerdict.message, "warning");
   }
 
-  private async admitStep(step: WorkflowStepDefinition): Promise<ReviewTicket | undefined> {
+  private async admitStep(
+    step: WorkflowStepDefinition,
+    signal: AbortSignal,
+  ): Promise<ReviewTicket | undefined> {
+    if (signal.aborted) throw new Error(STEP_CANCELLED_TEXT);
     const admission = await this.rt.registry.admitReviewRound(
       this.ctx,
       step.subagent_type,
@@ -250,7 +256,12 @@ class WorkflowStepLaunch {
       this.owner,
     );
     if (admission.kind === "refused") throw new Error(admission.message);
-    return this.rt.registry.ticketOf(admission);
+    const reviewTicket = this.rt.registry.ticketOf(admission);
+    if (signal.aborted) {
+      await this.releaseTicket(reviewTicket);
+      throw new Error(STEP_CANCELLED_TEXT);
+    }
+    return reviewTicket;
   }
 
   private async releaseTicket(reviewTicket: ReviewTicket | undefined): Promise<void> {
@@ -332,7 +343,7 @@ class WorkflowStepLaunch {
       }
     };
 
-    const reviewTicket = await this.admitStep(step);
+    const reviewTicket = await this.admitStep(step, workflowContext.signal);
     id = await this.spawnStep({
       step,
       prompt,
@@ -362,6 +373,7 @@ class WorkflowStepLaunch {
     agentId: string,
     live: AgentRecord | undefined,
     reviewTicket: ReviewTicket | undefined,
+    signal: AbortSignal,
   ): Promise<AgentRecord | undefined> {
     const manager = this.rt.core.manager;
     const continuation = buildInterruptionPrompt({
@@ -371,16 +383,13 @@ class WorkflowStepLaunch {
     });
     try {
       if (live !== undefined) {
-        return await manager.resume(agentId, continuation, undefined, {
-          isBackground: true,
-          reviewTicket,
-        });
+        return await manager.resumeCurrent(live, () => !signal.aborted, continuation, reviewTicket);
       }
       return await manager.resumeDormant(
         agentId,
         continuation,
         this.rt.revival.revivalContext(this.ctx, this.rt.state.revivalGeneration),
-        { reviewTicket },
+        { reviewTicket, signal },
       );
     } catch (error) {
       await this.releaseTicket(reviewTicket);
@@ -403,8 +412,8 @@ class WorkflowStepLaunch {
     const resumable =
       live !== undefined ? live.session !== undefined : manager.canResumeDormant(agentId);
     if (!resumable) return this.run(step, prompt, workflowContext);
-    const reviewTicket = await this.admitStep(step);
-    const record = await this.resumeAdopted(agentId, live, reviewTicket);
+    const reviewTicket = await this.admitStep(step, workflowContext.signal);
+    const record = await this.resumeAdopted(agentId, live, reviewTicket, workflowContext.signal);
     if (record === undefined) {
       await this.releaseTicket(reviewTicket);
       return this.run(step, prompt, workflowContext);
@@ -605,6 +614,7 @@ function workflowCancelTool(rt: SubagentsRuntime) {
     parameters: hostParams(obj({ workflow_id: str() })),
     execute: (_toolCallId, params) =>
       promiseFrom(() => {
+        rt.workflowResume.abandonStopped(params.workflow_id);
         try {
           return textResult(
             JSON.stringify(

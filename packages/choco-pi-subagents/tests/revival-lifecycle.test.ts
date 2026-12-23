@@ -47,6 +47,9 @@ import { promiseFrom } from "../src/promise-from.ts";
 import { compile, obj, str } from "@earendil-works/pi-schema";
 import { isString } from "@choco-pi/shared/runtime-values";
 import { ownMethod } from "./fixtures/own-method.ts";
+import { resolveStorePath, ScheduleStore } from "../src/schedule-store.ts";
+import { SubagentScheduler } from "../src/schedule.ts";
+import { waitFor } from "./wait-for.ts";
 
 const REVIVAL_WAIT_MS = 600;
 const MARKER = "Your last tool call may have run partly or fully.";
@@ -104,6 +107,7 @@ interface Env {
   childFile(name: string): Promise<string>;
   ready(id: string, run?: number): Promise<void>;
   finishAll(): void;
+  finish(id: string): void;
 }
 
 function snap(id: string, overrides: Partial<JournalAgentSnapshot> = {}): JournalAgentSnapshot {
@@ -199,7 +203,7 @@ class LifecycleHarness {
   readonly runs: RunCall[] = [];
   readonly aborted: string[] = [];
   readonly atAbort = new Map<string, SubagentJournalData | undefined>();
-  readonly pending: Array<() => void> = [];
+  readonly pending: Array<{ id: string; settle: () => void }> = [];
   private readonly readiness = new Map<string, Deferred<void>[]>();
   private readonly started = new Map<string, number>();
   private readonly managers: AgentManager[] = [];
@@ -235,7 +239,14 @@ class LifecycleHarness {
   }
 
   finishAll(): void {
-    for (const settle of this.pending.splice(0)) settle();
+    for (const run of this.pending.splice(0)) run.settle();
+  }
+
+  finish(id: string): void {
+    const run = this.pending.findLast((entry) => entry.id === id);
+    assert.ok(run, `pending run ${id}`);
+    this.pending.splice(this.pending.indexOf(run), 1);
+    run.settle();
   }
 
   private async childSessionFor(file: string): Promise<AgentSession> {
@@ -265,8 +276,11 @@ class LifecycleHarness {
       };
       if (signal?.aborted === true) onAbort();
       else signal?.addEventListener("abort", onAbort, { once: true });
-      this.pending.push(() => {
-        settle(false);
+      this.pending.push({
+        id,
+        settle: () => {
+          settle(false);
+        },
       });
       this.readySlot(id, ordinal).resolve();
     });
@@ -394,6 +408,9 @@ async function setup(t: TestContext): Promise<Env> {
     ready: (id, run = 1) => harness.readySlot(id, run).promise,
     finishAll: () => {
       harness.finishAll();
+    },
+    finish: (id) => {
+      harness.finish(id);
     },
   };
 }
@@ -626,6 +643,87 @@ test("a pending notification for a dormant unread result survives a restart", as
     "delivery does not consume the result",
   );
   await a.shutdown("quit");
+});
+
+const BATCH_WINDOW_MS = 100;
+
+function noticesFor(a: Activation, id: string): number {
+  return a.sent.filter(
+    (message) =>
+      message.customType === "subagent-notification" &&
+      message.content.includes(`<task-id>${id}</task-id>`),
+  ).length;
+}
+
+for (const { moment, grouped, read, expected } of [
+  { moment: "before its launch batch forms a group", grouped: false, read: false, expected: 1 },
+  { moment: "while its launch group is incomplete", grouped: true, read: false, expected: 1 },
+  { moment: "and its result was already read", grouped: true, read: true, expected: 0 },
+]) {
+  test(`an agent that finished ${moment} gets ${expected} notices after a reload`, async (t) => {
+    const s = await setup(t);
+    const first = await s.activate();
+    await first.start();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const done = await spawnBackground(first);
+    const running = await spawnBackground(first);
+    await Promise.all([s.ready(done), s.ready(running)]);
+    if (grouped) t.mock.timers.tick(BATCH_WINDOW_MS);
+    s.finish(done);
+    await waitFor(() => s.journal(done).at(-1)?.agent.status === "completed", "the first result");
+    if (read) await first.tool("get_subagent_result", { agent_id: done });
+    await first.shutdown("reload");
+    assert.equal(noticesFor(first, done), 0);
+    t.mock.timers.reset();
+
+    const second = await s.activate();
+    await second.start("reload");
+    await s.ready(running, 2);
+    await sleep(NUDGE_HOLD_MS * 3);
+    assert.deepEqual([noticesFor(second, done), noticesFor(second, running)], [expected, 0]);
+    s.finish(running);
+    await waitFor(() => noticesFor(second, running) === 1, "the other agent's notice");
+    assert.equal(noticesFor(second, done), expected);
+    await second.shutdown("reload");
+
+    const third = await s.activate();
+    await third.start("reload");
+    await sleep(NUDGE_HOLD_MS * 3);
+    assert.deepEqual([noticesFor(third, done), noticesFor(third, running)], [0, 0]);
+    await third.shutdown("quit");
+  });
+}
+
+test("schedules survive a refused session switch and stop with the session", async (t) => {
+  const s = await setup(t);
+  const a = await s.activate();
+  const store = await ScheduleStore.open(resolveStorePath(a.ctx.cwd, s.sm.getSessionId()));
+  await store.add(
+    new SubagentScheduler().buildJob({
+      name: "tick",
+      description: "tick",
+      schedule: "1s",
+      subagent_type: "general-purpose",
+      prompt: "p",
+    }),
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  await a.start();
+  await waitFor(() => {
+    t.mock.timers.tick(1000);
+    return s.runs.length > 0;
+  }, "the first scheduled run");
+
+  const beforeSwitch = s.runs.length;
+  await a.handlers.get("session_before_switch")?.({ type: "session_before_switch", reason: "new" });
+  t.mock.timers.tick(1000);
+  assert.equal(s.runs.length, beforeSwitch + 1);
+
+  await a.shutdown("new");
+  const afterShutdown = s.runs.length;
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.equal(s.runs.length, afterShutdown);
 });
 
 test("Agent resume of a dormant agent with model: switches and journals, or refuses a closed provider", async (t) => {

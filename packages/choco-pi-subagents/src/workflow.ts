@@ -552,11 +552,7 @@ class WorkflowController {
       .filter((step) => !replacements.has(step.id))
       .concat(steps);
     const validated = validateWorkflowDefinition(
-      {
-        name: this.definition.name,
-        dynamic: this.definition.dynamic,
-        steps: combined,
-      },
+      { ...this.definition, steps: combined },
       resolveType,
     );
 

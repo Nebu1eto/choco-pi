@@ -176,9 +176,10 @@ export class SubagentScheduler {
   async removeJob(id: string): Promise<boolean> {
     const store = this.requireStore();
     if (!store.get(id)) return false;
-    this.unscheduleJob(id);
     const ok = await store.remove(id);
-    if (ok && this.store === store) this.emit({ type: "removed", jobId: id });
+    if (this.store !== store) return ok;
+    this.unscheduleJob(id);
+    if (ok) this.emit({ type: "removed", jobId: id });
     return ok;
   }
 

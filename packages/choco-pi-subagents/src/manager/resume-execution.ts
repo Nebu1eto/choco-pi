@@ -74,6 +74,32 @@ export async function resume(
   return startForegroundResume(mgr, id, record, prompt, signal, options);
 }
 
+export function resumeStopped(
+  mgr: ManagerState,
+  record: AgentRecord,
+  stoppedEpoch: number,
+  prompt: string,
+  reviewTicket: ReviewTicket | undefined,
+): Promise<AgentRecord | undefined> {
+  const isCurrent = () => record.status === "stopped" && record.stoppedEpoch === stoppedEpoch;
+  return resumeCurrent(mgr, record, isCurrent, prompt, reviewTicket);
+}
+
+export async function resumeCurrent(
+  mgr: ManagerState,
+  record: AgentRecord,
+  isCurrent: () => boolean,
+  prompt: string,
+  reviewTicket: ReviewTicket | undefined,
+): Promise<AgentRecord | undefined> {
+  const recheck = resumeRecheck(mgr, record.id, undefined, undefined);
+  if (recheck !== undefined) await recheck;
+  if (mgr.agents.get(record.id) !== record || !hasSession(record)) return undefined;
+  if (!isCurrent()) return undefined;
+  assertResumeProviderOpen(mgr, record.id, record.session);
+  return resume(mgr, record.id, prompt, undefined, { isBackground: true, reviewTicket });
+}
+
 function modelSwitchTarget(session: AgentSession, model: string | undefined): string | undefined {
   if (model === undefined) return undefined;
   const current = session.model;
@@ -183,7 +209,7 @@ export async function resumeDormant(
   id: string,
   prompt: string,
   context: RevivalContext,
-  options?: { model?: string; reviewTicket?: ReviewTicket },
+  options?: { model?: string; reviewTicket?: ReviewTicket; signal?: AbortSignal },
 ): Promise<AgentRecord> {
   const recheck = resumeRecheck(mgr, id, options?.model, context.ctx);
   if (recheck !== undefined) await recheck;
@@ -197,7 +223,7 @@ export async function resumeDormant(
   try {
     const outcome = await prepareRevival(mgr, snapshot, "resume", undefined, 0, context, isCurrent);
     const item = preparedRevivalOf(outcome);
-    requireStillDormant(mgr, id, item, dormantRoot);
+    requireStillDormant(mgr, id, item, dormantRoot, options?.signal);
     return startDormantResume(
       mgr,
       item,
@@ -255,7 +281,12 @@ function requireStillDormant(
   id: string,
   item: PreparedRevival,
   dormantRoot: string | undefined,
+  signal: AbortSignal | undefined,
 ): void {
+  if (signal?.aborted === true) {
+    releasePreparedClaim(item);
+    throw new Error("Resume cancelled before it started.");
+  }
   if (mgr.agents.has(id)) {
     releasePreparedClaim(item);
     throw new Error(`Agent ${id} became live while resuming.`);

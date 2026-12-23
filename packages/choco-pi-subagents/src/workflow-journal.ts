@@ -44,6 +44,7 @@ const EventSchema = union([
   obj({ kind: lit("definition"), definition: WorkflowDefinitionSchema, sealed: bool() }),
   obj({ kind: lit("step"), step: StepResultSchema }),
   obj({ kind: lit("cancel") }),
+  obj({ kind: lit("abandon") }),
   obj({ kind: lit("settle"), status: SettledStatusSchema, completedAt: timestamp() }),
   obj({ kind: lit("stop"), epoch: timestamp() }),
   obj({ kind: lit("resume"), cause: oneOf(["restart", "stop"]) }),
@@ -180,11 +181,17 @@ function applyWorkflowEvent(state: WorkflowJournalState, event: ProgressEvent): 
     case "cancel":
       state.cancelled = true;
       break;
+    case "abandon":
+      state.cancelled = true;
+      state.stoppedEpoch = undefined;
+      break;
     case "settle":
       state.settled = { status: event.status, completedAt: event.completedAt };
       break;
     case "stop":
-      if (state.settled === undefined) state.stoppedEpoch = event.epoch;
+      if (state.settled === undefined || state.stoppedEpoch !== undefined) {
+        state.stoppedEpoch = event.epoch;
+      }
       break;
     case "resume":
       state.settled = undefined;

@@ -6,6 +6,7 @@ import {
   STOP_CONTROL_REPORT_CHANNEL,
   STOP_CONTROL_REVOKE_CHANNEL,
   STOP_CONTROL_RESUME_CHANNEL,
+  isAdmissionOpen,
   isResumeRequest,
   isRevokeRequest,
 } from "@choco-pi/shared/stop-control";
@@ -107,6 +108,14 @@ function agentStopResult(
   return known ? NOTHING_STOPPED : undefined;
 }
 
+function trackSettlement(rt: SubagentsRuntime, epoch: number, stop: UserStopResult): void {
+  const finish = (): void => {
+    if (rt.state.stopSettlements.get(epoch) === settlement) rt.state.stopSettlements.delete(epoch);
+  };
+  const settlement: Promise<void> = stop.settled.then(finish, finish);
+  rt.state.stopSettlements.set(epoch, settlement);
+}
+
 function handleRevoke(
   pi: ExtensionAPI,
   rt: SubagentsRuntime,
@@ -117,7 +126,13 @@ function handleRevoke(
   if (rootSessionId === undefined || payload.rootSessionId !== rootSessionId) return;
   const request = { requestId: payload.requestId, rootSessionId };
   if (payload.scope === "all") {
-    applyStop(pi, rt, request, rt.core.manager.stopAllForRoot(rootSessionId, port, payload.epoch));
+    const epoch = payload.epoch;
+    const previousStop = epoch - 2;
+    const stop = rt.core.manager.stopAllForRoot(rootSessionId, port, epoch);
+    rt.revival.moveUnresumedStop(rootSessionId, previousStop, epoch);
+    rt.workflowResume.moveUnresumedStop(rootSessionId, previousStop, epoch);
+    trackSettlement(rt, epoch, stop);
+    applyStop(pi, rt, request, stop);
     return;
   }
   const ref = payload.agentRef ?? "";
@@ -143,19 +158,33 @@ function handleResume(pi: ExtensionAPI, rt: SubagentsRuntime, payload: ResumeReq
     ? rt.workflowResume.resumeTargets(ctx, rootSessionId, stoppedEpoch)
     : [];
   const agents = rt.revival.resumeTargets(ctx, rootSessionId, stoppedEpoch);
+  const workflowIds = new Set(workflows.map((state) => state.workflowId));
+  const agentIds = new Set([
+    ...agents.live.map((record) => record.id),
+    ...agents.saved.map((snapshot) => snapshot.agent.id),
+  ]);
   emitStopReport(pi, {
     requestId: payload.requestId,
     participant: "subagents",
     phase: "acknowledged",
-    counts: { agents: agents.live.length + agents.saved.length, workflows: workflows.length },
+    counts: { agents: agentIds.size, workflows: workflowIds.size },
   });
-  if (workflows.length === 0 && agents.live.length === 0 && agents.saved.length === 0) return;
+  if (workflowIds.size === 0 && agentIds.size === 0) return;
   const generation = rt.state.revivalGeneration;
+  const mayResume = (): boolean =>
+    generation === rt.state.revivalGeneration && isAdmissionOpen(rootSessionId);
   void (async () => {
-    if (!(await rt.revival.refreshAgentsForSession())) return;
-    if (generation !== rt.state.revivalGeneration) return;
-    rt.workflowResume.resumeAfterReopen(ctx, workflows, stoppedEpoch);
-    await rt.revival.resumeAfterReopen(ctx, agents, stoppedEpoch);
+    await Promise.all([
+      rt.state.stopSettlements.get(stoppedEpoch),
+      rt.workflowResume.settleStopped(workflowIds),
+    ]);
+    if (!mayResume()) return;
+    await rt.revival.refreshAgentsForSession().catch((cause: unknown) => {
+      console.error("[choco-pi-subagents] Reloading agent definitions failed", cause);
+    });
+    if (!mayResume()) return;
+    rt.workflowResume.resumeAfterReopen(ctx, rootSessionId, workflowIds, stoppedEpoch);
+    await rt.revival.resumeAfterReopen(ctx, rootSessionId, agentIds, stoppedEpoch);
   })().catch((cause: unknown) => {
     if (generation !== rt.state.revivalGeneration) return;
     console.error("[choco-pi-subagents] Resuming stopped work failed", cause);

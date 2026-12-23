@@ -1,6 +1,7 @@
 import type { ExtensionContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readStopState } from "@choco-pi/shared/stop-control";
-import { keepsOnRestore } from "../workflow.ts";
+import { USER_STOP_SETTLE_TIMEOUT_MS } from "../manager/state.ts";
+import { keepsOnRestore, type WorkflowResult } from "../workflow.ts";
 import {
   reduceWorkflowJournal,
   workflowResultOf,
@@ -88,15 +89,22 @@ function resumeWorkflow(
   ctx: ExtensionContext,
   state: WorkflowJournalState,
   cause: WorkflowResumeCause,
-): boolean {
+): void {
   const workflows = rt.workflowRuntime;
-  if (workflows.workflowManager.isLive(state.workflowId)) return false;
+  const live = workflows.workflowManager.isLive(state.workflowId);
+  if (live && cause.cause === "restart") return;
   const name = state.definition.name;
-  const failure = restoreWorkflow(rt, ctx, state, cause);
+  const failure = live
+    ? "its stopped steps have not finished winding down. Run it again if it is still needed."
+    : restoreWorkflow(rt, ctx, state, cause);
   if (failure !== undefined) {
+    if (cause.cause === "stop") {
+      workflows.writeWorkflowJournal(state.workflowId, { kind: "abandon" });
+    }
     announceRevival(pi, `Workflow ${state.workflowId} "${name}" could not be resumed: ${failure}`);
-    return false;
+    return;
   }
+  rt.notifications.cancelNudge(`workflow:${state.workflowId}`);
   workflows.writeWorkflowJournal(state.workflowId, { kind: "resume", cause: cause.cause });
   admitResumedWorkflow(rt, state);
   const how =
@@ -108,7 +116,22 @@ function resumeWorkflow(
     `Workflow ${state.workflowId} "${name}" ${how} under the same id: ${describeRestoredSteps(state)}. ` +
       "Do not start it again; you will be notified when it completes.",
   );
-  return true;
+}
+
+function resumeCauseOf(state: WorkflowJournalState, stoppedEpoch: number): WorkflowResumeCause {
+  return state.stoppedEpoch === stoppedEpoch
+    ? { cause: "stop", stoppedEpoch }
+    : { cause: "restart" };
+}
+
+async function settledInTime(work: Promise<WorkflowResult[]>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, USER_STOP_SETTLE_TIMEOUT_MS);
+    timer.unref();
+  });
+  await Promise.race([work, limit]);
+  clearTimeout(timer);
 }
 
 export function installWorkflowResume(pi: ExtensionAPI, rt: SubagentsRuntime) {
@@ -119,10 +142,15 @@ export function installWorkflowResume(pi: ExtensionAPI, rt: SubagentsRuntime) {
     }
   }
 
-  function resumeAfterStart(ctx: ExtensionContext, rootSessionId: string): void {
+  function resumeAfterStart(
+    ctx: ExtensionContext,
+    rootSessionId: string,
+    reopenedEpoch: number,
+  ): void {
     for (const state of savedWorkflows(ctx, rootSessionId).values()) {
-      if (isInterrupted(state)) {
-        resumeWorkflow(pi, rt, ctx, state, { cause: "restart" });
+      if (rt.workflowRuntime.workflowManager.isLive(state.workflowId)) continue;
+      if (isInterrupted(state) || state.stoppedEpoch === reopenedEpoch) {
+        resumeWorkflow(pi, rt, ctx, state, resumeCauseOf(state, reopenedEpoch));
       } else if (state.settled !== undefined && !state.notified) {
         rt.workflowRuntime.scheduleCompletionNotice(workflowResultOf(state));
       }
@@ -137,28 +165,59 @@ export function installWorkflowResume(pi: ExtensionAPI, rt: SubagentsRuntime) {
     const manager = rt.workflowRuntime.workflowManager;
     return [...savedWorkflows(ctx, rootSessionId).values()].filter(
       (state) =>
-        !manager.isLive(state.workflowId) &&
-        (state.stoppedEpoch === stoppedEpoch || isInterrupted(state)),
+        state.stoppedEpoch === stoppedEpoch ||
+        (isInterrupted(state) && !manager.isLive(state.workflowId)),
     );
+  }
+
+  async function settleStopped(workflowIds: ReadonlySet<string>): Promise<void> {
+    const manager = rt.workflowRuntime.workflowManager;
+    const settling: Promise<WorkflowResult>[] = [];
+    for (const id of workflowIds) {
+      const completion = manager.isLive(id) ? manager.wait(id) : undefined;
+      if (completion !== undefined) settling.push(completion);
+    }
+    if (settling.length > 0) await settledInTime(Promise.all(settling));
+  }
+
+  function moveUnresumedStop(rootSessionId: string, fromEpoch: number, toEpoch: number): void {
+    const ctx = rt.state.currentCtx;
+    if (!rt.state.journalActive || !ctx) return;
+    for (const state of savedWorkflows(ctx, rootSessionId).values()) {
+      if (state.stoppedEpoch !== fromEpoch) continue;
+      rt.workflowRuntime.writeWorkflowJournal(state.workflowId, { kind: "stop", epoch: toEpoch });
+    }
+  }
+
+  function abandonStopped(workflowId: string): void {
+    const ctx = rt.state.currentCtx;
+    const rootSessionId = rt.state.activeRootSessionId;
+    if (!rt.state.journalActive || !ctx || rootSessionId === undefined) return;
+    const state = savedWorkflows(ctx, rootSessionId).get(workflowId);
+    if (state?.stoppedEpoch === undefined) return;
+    rt.workflowRuntime.writeWorkflowJournal(workflowId, { kind: "abandon" });
   }
 
   function resumeAfterReopen(
     ctx: ExtensionContext,
-    targets: readonly WorkflowJournalState[],
+    rootSessionId: string,
+    acknowledged: ReadonlySet<string>,
     stoppedEpoch: number,
   ): void {
-    for (const state of targets) {
-      resumeWorkflow(
-        pi,
-        rt,
-        ctx,
-        state,
-        state.stoppedEpoch === stoppedEpoch
-          ? { cause: "stop", stoppedEpoch }
-          : { cause: "restart" },
-      );
+    if (!rt.state.journalActive) return;
+    for (const state of resumeTargets(ctx, rootSessionId, stoppedEpoch)) {
+      if (!acknowledged.has(state.workflowId)) continue;
+      resumeWorkflow(pi, rt, ctx, state, resumeCauseOf(state, stoppedEpoch));
     }
   }
 
-  return { hydrate, resumeAfterStart, resumeTargets, resumeAfterReopen };
+  return {
+    hydrate,
+    resumeAfterStart,
+    resumeTargets,
+    settleStopped,
+    moveUnresumedStop,
+    abandonStopped,
+    resumeAfterReopen,
+  };
 }

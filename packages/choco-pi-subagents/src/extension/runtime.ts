@@ -51,6 +51,7 @@ export interface SubagentsState {
   fleetViewEnabled: boolean;
   unsubscribeRevoke: (() => void) | undefined;
   unsubscribeResume: (() => void) | undefined;
+  stopSettlements: Map<number, Promise<void>>;
   agentMentionMode: AgentMentionMode;
   defaultJoinMode: JoinMode;
   schedulingEnabled: boolean;

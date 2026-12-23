@@ -1,3 +1,4 @@
+import { isAdmissionOpen } from "@choco-pi/shared/stop-control";
 import {
   buildInterruptionPrompt,
   CAPPED_REVIVAL_ERROR,
@@ -68,6 +69,10 @@ export async function reviveFromJournal(
     await prepareCandidates(pass, candidates);
     if (!pass.isCurrent()) {
       cancelPreparedRevivals(pass);
+      return pass.reports;
+    }
+    if (!isAdmissionOpen(sink.rootSessionId)) {
+      for (const item of pass.prepared.values()) releasePrepared(pass, item);
       return pass.reports;
     }
     startPreparedRevivals(pass);
