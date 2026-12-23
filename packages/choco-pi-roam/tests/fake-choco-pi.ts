@@ -32,6 +32,15 @@ const status = (statusKey: string, value: JsonValue): void => {
   });
 };
 
+function talk(message: string): void {
+  const text = message === "talk" ? "Hi." : "Task done.";
+  say({ type: "agent_start" });
+  say({ type: "message_start", message: { role: "user", content: message } });
+  say({ type: "message_start", message: { role: "assistant", content: [] } });
+  say({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
+  say({ type: "agent_settled" });
+}
+
 async function prompt(id: string, message = "", streamingBehavior?: string): Promise<void> {
   await note(`prompt ${message}${streamingBehavior === undefined ? "" : ` ${streamingBehavior}`}`);
   if (message === "die") process.exit(7);
@@ -43,14 +52,9 @@ async function prompt(id: string, message = "", streamingBehavior?: string): Pro
     success: true,
     data: { disposition },
   };
-  if (message === "talk") {
+  if (message.endsWith("talk")) {
     say(answer);
-    say({ type: "agent_start" });
-    say({ type: "message_start", message: { role: "user", content: "talk" } });
-    const reply = { role: "assistant", content: [{ type: "text", text: "Hi." }] };
-    say({ type: "message_start", message: { role: "assistant", content: [] } });
-    say({ type: "message_end", message: reply });
-    say({ type: "agent_settled" });
+    talk(message);
     return;
   }
   if (message === "/status" || message === "report by itself") {

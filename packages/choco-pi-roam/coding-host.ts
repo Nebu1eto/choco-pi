@@ -152,6 +152,17 @@ export class CodingHost {
     return task;
   }
 
+  async trackHandover<T>(session: SessionId, id: string, sent: Promise<T>): Promise<T> {
+    let arrived = false;
+    try {
+      const receipt = await sent;
+      arrived = true;
+      return receipt;
+    } finally {
+      this.#proposals.delivered(session, id, arrived);
+    }
+  }
+
   delegation(session: SessionId): DelegationState {
     return this.#proposals.state(session, this.coding(session));
   }

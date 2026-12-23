@@ -14,7 +14,6 @@ import { validator } from "./validation.ts";
 
 const SHELL_TOOL = "bash";
 const TERMINAL_TOOL = "pi__terminals__tools__send";
-const WHY = "The agent wants to run a command that choco-pi's guard asks about.";
 const ASKED = roamPlugin.id("asked");
 
 type Asked = { readonly request: RequestId; readonly command: string };
@@ -62,7 +61,7 @@ export function commandGate() {
       const gated = { conversationId: api.conversationId, callId: call.id, taskId: api.taskId };
       const receipt = await raiseAsAgents(
         CommandApproval,
-        { input: { command, because }, why: WHY },
+        { input: { command, because }, why: `choco-pi's guard asks first: ${because}.` },
         withRequestInvocation(gated, context),
       ).catch((cause: unknown) => {
         if (asked === undefined) throw cause;

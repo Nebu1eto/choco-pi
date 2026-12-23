@@ -20,9 +20,9 @@ import { type CodingMenu, type CodingView, TranscriptRow } from "./coding-view.t
 import { Coding } from "./contract.ts";
 import { refusal } from "./messages.ts";
 import { roamPlugin } from "./plugin.ts";
+import { HANDED_OVER } from "./proposals.ts";
 
 const ROWS_PAGE = 60;
-const HANDED_OVER = "Pi Roam's agent proposed this task and the owner allowed it:\n\n";
 const DOCS_REFERENCE = /\s+See:\s+\/.*$/s;
 
 async function sessionFolder(session: SessionId, key: CallerKey, ctx: Ctx): Promise<string> {
@@ -161,7 +161,9 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
         decide: async ({ id, allow }, ctx) => {
           if (allow) await start(ctx);
           const task = live().settleProposal(session, id, allow);
-          if (allow) await refusable(linked().send(HANDED_OVER + task, "after"));
+          if (!allow) return null;
+          const sent = linked().send(HANDED_OVER + task, "after");
+          await refusable(live().trackHandover(session, id, sent));
           return null;
         },
         startNew: () => act(linked().startNew()),

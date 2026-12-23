@@ -65,15 +65,17 @@ function Unstarted({ coding, view }: { readonly coding: CodingAccess; readonly v
             <EmptyState.Title level={3}>{t("emptyTitle")}</EmptyState.Title>
             <EmptyState.Description>{t("emptyText")}</EmptyState.Description>
           </EmptyState.Copy>
-          <EmptyState.Actions>
-            <Button
-              hierarchy="primary"
-              onClick={() => void action.run((ctx) => coding.start({}, ctx))}
-              pending={action.pending || view.status.kind === "starting"}
-            >
-              {t("start")}
-            </Button>
-          </EmptyState.Actions>
+          {view.proposal === null && (
+            <EmptyState.Actions>
+              <Button
+                hierarchy="primary"
+                onClick={() => void action.run((ctx) => coding.start({}, ctx))}
+                pending={action.pending || view.status.kind === "starting"}
+              >
+                {t("start")}
+              </Button>
+            </EmptyState.Actions>
+          )}
         </EmptyState.Body>
       </EmptyState.Root>
       <ProposalCard coding={coding} proposal={view.proposal} />

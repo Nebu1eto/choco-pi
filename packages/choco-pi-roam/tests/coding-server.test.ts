@@ -191,5 +191,12 @@ test("a task from Pi Roam's agent reaches choco-pi only after an owner allows it
     const { state } = await asAgents(w.session, (tasks, ctx) => tasks.progress({}, ctx));
     assert.ok(allow ? state === "working" || state === "done" : state === "declined");
   }
+  const outcome = async () => {
+    await viewWhen(w, ({ status }) => status.kind === "ready");
+    return asAgents(w.session, (tasks, ctx) => tasks.progress({}, ctx));
+  };
+  assert.deepEqual(await outcome(), { state: "done", answer: "Task done." });
+  await asPerson(w, w.owner, (coding, ctx) => coding.send({ text: "talk", timing: "now" }, ctx));
+  assert.deepEqual(await outcome(), { state: "done", answer: "Task done." });
   assert.ok((await w.lines()).some((line) => line.includes("the owner allowed it")));
 });
