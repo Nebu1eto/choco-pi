@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "chocopi.roam",
+  "version": "1.0.0-alpha.1",
+  "title": "choco-pi",
+  "description": "Runs choco-pi coding sessions in Pi Roam. Owners only, on This device.",
+  "icon": "terminal"
+}

@@ -104,15 +104,16 @@ Running `install.sh` again over an existing install follows the same steps: it m
 
 `self uninstall` removes what `install.json` records: the `choco-pi` link (only while it still points to this launcher), `app/`, `runtime/`, and `install.json`. It keeps `agent/` (login, sessions, settings) and `lsp/`; `choco-pi self uninstall --purge` removes them too. It never touches `~/.pi`.
 
-| Command                                    | Purpose                                                           |
-| ------------------------------------------ | ----------------------------------------------------------------- |
-| `choco-pi self setup`                      | Reinstall the profile into `~/.choco-pi/agent` (idempotent)       |
-| `choco-pi self setup --import-pi-settings` | Optionally copy preferences once from `~/.pi/agent/settings.json` |
-| `choco-pi self runtime [node\|bun]`        | Show or set the runtime that Pi runs on                           |
-| `choco-pi self env`                        | Print the launcher's environment contract                         |
-| `choco-pi self exec <cmd> [args...]`       | Run a command in that environment                                 |
-| `choco-pi self acp [args...]`              | Run the ACP adapter for editors ([Zed](zed-setup.md))             |
-| `choco-pi self help`                       | List the `self` commands                                          |
+| Command                                    | Purpose                                                                                                             |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `choco-pi self setup`                      | Reinstall the profile into `~/.choco-pi/agent` (idempotent)                                                         |
+| `choco-pi self setup --import-pi-settings` | Optionally copy preferences once from `~/.pi/agent/settings.json`                                                   |
+| `choco-pi self runtime [node\|bun]`        | Show or set the runtime that Pi runs on                                                                             |
+| `choco-pi self env`                        | Print the launcher's environment contract                                                                           |
+| `choco-pi self exec <cmd> [args...]`       | Run a command in that environment                                                                                   |
+| `choco-pi self acp [args...]`              | Run the ACP adapter for editors ([Zed](zed-setup.md))                                                               |
+| `choco-pi self roam <action>`              | Add (`install`), show (`status`), or `remove` the optional [Pi Roam plugin](../../packages/choco-pi-roam/README.md) |
+| `choco-pi self help`                       | List the `self` commands                                                                                            |
 
 The launcher handles a command itself only when its first two arguments are `self` and one of these verbs. It passes everything else to Pi unchanged, for example `choco-pi --version` or `choco-pi --mode rpc`.
 
@@ -158,7 +159,7 @@ cd choco-pi
 mise install
 pnpm --version
 
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 pi
 ```
@@ -188,7 +189,7 @@ Pi's `cli.js` launcher turns on Node's compile cache. If you are diagnosing unus
 
 When Pi opens, run `/login` and select a provider. The installation scripts do not authenticate, open a login flow, or copy credentials into the repository.
 
-The repository is one pnpm workspace: `pnpm install --frozen-lockfile` installs the root and all 20 packages under `packages/` from the single root `pnpm-lock.yaml`. Dependency build scripts never run, because `pnpm-workspace.yaml` sets each one to `false` under `allowBuilds`.
+The repository is one pnpm workspace: `pnpm install --frozen-lockfile` installs the root and all 21 packages under `packages/` from the single root `pnpm-lock.yaml`. The commands on this page leave out `@choco-pi/roam`, the optional Pi Roam plugin, because its development dependency is Pi Roam itself; contributors install without the filter. Dependency build scripts never run, because `pnpm-workspace.yaml` sets each one to `false` under `allowBuilds`.
 
 A checkout installed before the profile moved from `.pi/` to `profile/` and `packages/` upgrades in place: after pulling, rerun `pnpm install --frozen-lockfile` and `npm run install:profile`. The profile installer rewrites this checkout's old paths in your settings without changing their order, keeps your own entries, and relinks the profile files. A profile file you replaced yourself still needs `--backup`. Git leaves the old, ignored `node_modules` directories under `.pi/` in place; delete them once the new install works.
 
@@ -201,7 +202,7 @@ After a successful install, it atomically writes `choco-pi/profile.json` in that
 Stop running Pi sessions before you replace their dependency trees. To update the standalone command, run `choco-pi self update` (see [Update and uninstall](#update-and-uninstall)). To update the profile installed into Pi, pull the repository changes, keep the same Node.js and pnpm versions, and rerun the frozen install and the profile install:
 
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 ```
 

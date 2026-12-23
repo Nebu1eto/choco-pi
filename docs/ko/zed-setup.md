@@ -14,7 +14,7 @@
 레거시 설치에서는 저장소 루트에서 [Pi에 프로필 설치](installation.md#pi에-프로필-설치)에 나온 대로 의존성과 choco-pi 프로필을 설치합니다.
 
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 ```
 

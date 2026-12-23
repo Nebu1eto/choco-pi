@@ -40,8 +40,12 @@ export const MANAGEMENT_VERBS = [
   "exec",
   "acp",
   "runtime",
+  "roam",
   "help",
 ] as const;
+
+export const ROAM_ACTIONS = ["install", "status", "remove"] as const;
+export type RoamAction = (typeof ROAM_ACTIONS)[number];
 
 export const PI_SUBCOMMANDS = [
   "install",

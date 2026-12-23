@@ -2,7 +2,7 @@
 
 [한국어](../ko/packages.md)
 
-The profile loads the 17 local packages in this table. The agent directory's `settings.json` lists them by absolute path under `packages`. Two more packages are not loaded by Pi. [`@choco-pi/acp`](../../packages/choco-pi-acp) 1.0.0-alpha.1 runs as a separate ACP process for editors (see [Use choco-pi in Zed](zed-setup.md)). [`@choco-pi/provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity) 1.0.0-alpha.1 is disabled: installs no longer include it, and reinstalling removes it from `packages` (see [Google Antigravity (disabled)](authentication.md#google-antigravity-disabled)).
+The profile loads the 17 local packages in this table. The agent directory's `settings.json` lists them by absolute path under `packages`. Three more packages are not loaded by Pi. [`@choco-pi/roam`](../../packages/choco-pi-roam) 1.0.0-alpha.1 is an optional plugin for Pi Roam, in development; nothing installs it for you. [`@choco-pi/acp`](../../packages/choco-pi-acp) 1.0.0-alpha.1 runs as a separate ACP process for editors (see [Use choco-pi in Zed](zed-setup.md)). [`@choco-pi/provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity) 1.0.0-alpha.1 is disabled: installs no longer include it, and reinstalling removes it from `packages` (see [Google Antigravity (disabled)](authentication.md#google-antigravity-disabled)).
 
 | Package                                                                      |       Version | Purpose                                                                        |
 | ---------------------------------------------------------------------------- | ------------: | ------------------------------------------------------------------------------ |

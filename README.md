@@ -41,7 +41,7 @@ cd choco-pi
 mise install
 pnpm --version
 
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 pi
 ```

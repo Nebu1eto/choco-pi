@@ -4,13 +4,16 @@ import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { bool, compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 
+import { ROAM_RANGE } from "../packages/choco-pi-roam/roam-target.ts";
+import { PI_SDK_RANGE } from "../profile/extensions/lib/pi-target.ts";
+import { DEFAULT_PROFILE_PACKAGE_NAMES } from "../scripts/install-profile/constants.ts";
 import { compareVersions } from "../scripts/standalone/provision.ts";
 
 const run = promisify(execFile);
 const ROOT = new URL("../", import.meta.url);
-const MEMBER_COUNT = 20;
+const MEMBER_COUNT = 21;
 
 const ManifestSchema = obj(
   { packageManager: opt(str()), scripts: opt(map(str())) },
@@ -25,6 +28,8 @@ const DependencyManifestSchema = obj(
     dependencies: opt(map(str())),
     devDependencies: opt(map(str())),
     optionalDependencies: opt(map(str())),
+    peerDependencies: opt(map(str())),
+    peerDependenciesMeta: opt(map(obj({ optional: opt(bool()) }))),
   },
   { open: true },
 );
@@ -424,4 +429,16 @@ test("every direct undici dependency matches the pin of the Pi coding agent", as
       if (group?.undici !== undefined) assert.equal(group.undici, pinned, name);
     }
   }
+});
+
+test("the Pi Roam plugin stays optional and follows the supported Pi range", async () => {
+  const manifest = await readDependencyManifest("packages/choco-pi-roam/package.json");
+  const name = "@earendil-works/pi-roam";
+  assert.equal(ROAM_RANGE, PI_SDK_RANGE);
+  assert.deepEqual(manifest.peerDependencies, { [name]: PI_SDK_RANGE });
+  assert.deepEqual(manifest.devDependencies, { [name]: PI_SDK_RANGE });
+  assert.deepEqual(manifest.peerDependenciesMeta, { [name]: { optional: true } });
+  assert.equal(manifest.dependencies, undefined);
+  assert.equal(manifest.optionalDependencies, undefined);
+  assert.ok(!DEFAULT_PROFILE_PACKAGE_NAMES.includes("choco-pi-roam"));
 });

@@ -29,6 +29,7 @@ import {
   DEFAULT_RUNTIME,
   installedPiVersion,
   requireContract,
+  ROAM_ACTIONS,
   RUNTIME_REPORT_VARIABLES,
   RUNTIMES,
   type Runtime,
@@ -142,11 +143,30 @@ const runtimeParser = command(
 
 const helpParser = command("help", object({ verb: constant("help") }));
 
+const roamParser = command(
+  "roam",
+  object({
+    verb: constant("roam"),
+    action: argument(choice(ROAM_ACTIONS, { metavar: "ACTION" })),
+    command: optional(option("--command", nonEmpty("FILE"))),
+    pi: optional(option("--pi", nonEmpty("NAME"))),
+    dir: optional(option("--dir", nonEmpty("DIR"))),
+  }),
+);
+
 export const commandLine = or(
   installParser,
   command(
     "self",
-    or(setupParser, updateParser, uninstallParser, envParser, runtimeParser, helpParser),
+    or(
+      setupParser,
+      updateParser,
+      uninstallParser,
+      envParser,
+      runtimeParser,
+      roamParser,
+      helpParser,
+    ),
   ),
 );
 
@@ -860,6 +880,9 @@ Management commands:
                              (bun: uses a bun >= the pinned minimum or downloads the pinned Bun)
   self exec <cmd> [args...]  Run a command under the launcher environment
   self acp [args...]         Run the choco-pi ACP adapter under the launcher environment
+  self roam install|status|remove [--pi NAME | --dir DIR] [--command FILE]
+                             Add the optional choco-pi plugin to a running Pi Roam, show it, or
+                             remove it; Pi Roam itself is never installed or started
   self help                  Show this help; add --help after a command for its options
 
 Everything else is passed to Pi unchanged, e.g. choco-pi --version, choco-pi --mode rpc.
@@ -908,6 +931,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     else if (parsed.verb === "uninstall") await uninstallCommand(parsed);
     else if (parsed.verb === "env") envCommand(parsed);
     else if (parsed.verb === "runtime") await runtimeCommand(parsed);
+    else if (parsed.verb === "roam") await (await import("./roam.ts")).roamCommand(parsed);
     else process.stdout.write(USAGE);
     return 0;
   } catch (error) {

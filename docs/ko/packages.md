@@ -2,7 +2,7 @@
 
 [English](../en/packages.md)
 
-프로필은 아래의 로컬 패키지 17개를 불러옵니다. 각 패키지는 에이전트 디렉터리 `settings.json`의 `packages`에 절대 경로로 등록되어 있습니다. Pi가 불러오지 않는 패키지가 두 개 더 있습니다. [`@choco-pi/acp`](../../packages/choco-pi-acp) 1.0.0-alpha.1은 에디터와 연결되는 별도 ACP 프로세스로 실행됩니다([Zed에서 choco-pi 사용하기](zed-setup.md) 참고). [`@choco-pi/provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity) 1.0.0-alpha.1은 비활성화되어 새로 설치할 때 포함되지 않으며, 다시 설치하면 `packages`에서 제거됩니다([Google Antigravity (비활성화됨)](authentication.md#google-antigravity-비활성화됨) 참고).
+프로필은 아래의 로컬 패키지 17개를 불러옵니다. 각 패키지는 에이전트 디렉터리 `settings.json`의 `packages`에 절대 경로로 등록되어 있습니다. Pi가 불러오지 않는 패키지가 세 개 더 있습니다. [`@choco-pi/roam`](../../packages/choco-pi-roam) 1.0.0-alpha.1은 개발 중인 Pi Roam용 선택 플러그인이며, 자동으로 설치되지 않습니다. [`@choco-pi/acp`](../../packages/choco-pi-acp) 1.0.0-alpha.1은 에디터와 연결되는 별도 ACP 프로세스로 실행됩니다([Zed에서 choco-pi 사용하기](zed-setup.md) 참고). [`@choco-pi/provider-google-antigravity`](../../packages/choco-pi-provider-google-antigravity) 1.0.0-alpha.1은 비활성화되어 새로 설치할 때 포함되지 않으며, 다시 설치하면 `packages`에서 제거됩니다([Google Antigravity (비활성화됨)](authentication.md#google-antigravity-비활성화됨) 참고).
 
 | 패키지                                                                       |          버전 | 용도                                                      |
 | ---------------------------------------------------------------------------- | ------------: | --------------------------------------------------------- |

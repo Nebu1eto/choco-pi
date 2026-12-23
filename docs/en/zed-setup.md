@@ -14,7 +14,7 @@ This guide sets up choco-pi as a custom ACP agent in Zed. It works with both ins
 For the legacy install, install the dependencies and the choco-pi profile from the repository root, as [Install the profile into Pi](installation.md#install-the-profile-into-pi) describes:
 
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 ```
 

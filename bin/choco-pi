@@ -170,7 +170,7 @@ if [ "$#" -ge 2 ] && [ "$1" = self ]; then
     acp)
       shift 2
       exec "$NODE" "$APP/packages/choco-pi-acp/bin/choco-pi-acp.ts" "$@" ;;
-    setup | update | uninstall | env | runtime | help)
+    setup | update | uninstall | env | runtime | roam | help)
       CHOCO_PI_RUNTIME=$runtime
       CHOCO_PI_RUNTIME_SOURCE=$runtime_source
       CHOCO_PI_BUN=$BUN

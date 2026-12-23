@@ -100,15 +100,16 @@ choco-pi self uninstall
 
 `self uninstall`은 `install.json`에 기록된 항목, 즉 `choco-pi` 링크(아직 이 실행기를 가리킬 때만), `app/`, `runtime/`, `install.json`을 제거합니다. `agent/`(로그인, 세션, 설정)와 `lsp/`는 남기며, `choco-pi self uninstall --purge`를 쓰면 이 둘도 제거합니다. `~/.pi`는 건드리지 않습니다.
 
-| 명령                                       | 용도                                                          |
-| ------------------------------------------ | ------------------------------------------------------------- |
-| `choco-pi self setup`                      | 프로필을 `~/.choco-pi/agent`에 다시 설치(idempotent)          |
-| `choco-pi self setup --import-pi-settings` | `~/.pi/agent/settings.json`의 환경설정을 한 번 가져오기(선택) |
-| `choco-pi self runtime [node\|bun]`        | Pi를 실행할 런타임 확인 또는 변경                             |
-| `choco-pi self env`                        | 실행기가 설정하는 환경 변수 출력                              |
-| `choco-pi self exec <cmd> [args...]`       | 그 환경 변수를 적용해 명령 실행                               |
-| `choco-pi self acp [args...]`              | 에디터용 ACP 어댑터 실행([Zed](zed-setup.md))                 |
-| `choco-pi self help`                       | `self` 명령 목록 출력                                         |
+| 명령                                       | 용도                                                                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `choco-pi self setup`                      | 프로필을 `~/.choco-pi/agent`에 다시 설치(idempotent)                                                                     |
+| `choco-pi self setup --import-pi-settings` | `~/.pi/agent/settings.json`의 환경설정을 한 번 가져오기(선택)                                                            |
+| `choco-pi self runtime [node\|bun]`        | Pi를 실행할 런타임 확인 또는 변경                                                                                        |
+| `choco-pi self env`                        | 실행기가 설정하는 환경 변수 출력                                                                                         |
+| `choco-pi self exec <cmd> [args...]`       | 그 환경 변수를 적용해 명령 실행                                                                                          |
+| `choco-pi self acp [args...]`              | 에디터용 ACP 어댑터 실행([Zed](zed-setup.md))                                                                            |
+| `choco-pi self roam <action>`              | 선택 사항인 [Pi Roam 플러그인](../../packages/choco-pi-roam/README.md)을 추가(`install`), 확인(`status`), 제거(`remove`) |
+| `choco-pi self help`                       | `self` 명령 목록 출력                                                                                                    |
 
 실행기는 처음 두 인자가 `self`와 표에 있는 동사일 때만 명령을 직접 처리합니다. 그 밖의 인자는 `choco-pi --version`, `choco-pi --mode rpc`처럼 Pi에 그대로 전달됩니다.
 
@@ -154,7 +155,7 @@ cd choco-pi
 mise install
 pnpm --version
 
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 pi
 ```
@@ -184,7 +185,7 @@ Pi의 `cli.js` 실행기는 Node 컴파일 캐시를 켭니다. 원인을 알 �
 
 Pi가 실행되면 `/login`을 실행하고 공급자를 고르세요. 설치 스크립트는 인증을 진행하거나 로그인 화면을 열지 않으며, 인증 정보를 저장소에 복사하지도 않습니다.
 
-저장소 전체가 하나의 pnpm workspace입니다. `pnpm install --frozen-lockfile`은 루트에 하나뿐인 `pnpm-lock.yaml`로 루트와 `packages/` 아래 패키지 20개를 모두 설치합니다. `pnpm-workspace.yaml`의 `allowBuilds`가 빌드 스크립트가 있는 의존성을 모두 `false`로 지정하므로, 의존성의 빌드 스크립트는 실행되지 않습니다.
+저장소 전체가 하나의 pnpm workspace입니다. `pnpm install --frozen-lockfile`은 루트에 하나뿐인 `pnpm-lock.yaml`로 루트와 `packages/` 아래 패키지 21개를 모두 설치합니다. 이 문서의 명령은 선택 사항인 Pi Roam 플러그인 `@choco-pi/roam`을 제외합니다. 이 패키지의 개발 의존성이 Pi Roam 자체이기 때문입니다. 기여자는 필터 없이 설치합니다. `pnpm-workspace.yaml`의 `allowBuilds`가 빌드 스크립트가 있는 의존성을 모두 `false`로 지정하므로, 의존성의 빌드 스크립트는 실행되지 않습니다.
 
 프로필이 `.pi/`에서 `profile/`과 `packages/`로 옮겨지기 전에 설치한 체크아웃도 그 자리에서 업그레이드할 수 있습니다. pull한 뒤 `pnpm install --frozen-lockfile`과 `npm run install:profile`을 다시 실행하세요. 프로필 설치 프로그램은 설정에 남아 있는 이 체크아웃의 예전 경로를 순서를 유지한 채 새 경로로 바꾸고, 사용자가 추가한 항목은 그대로 두며, 프로필 파일을 다시 연결합니다. 직접 교체한 프로필 파일이 있다면 여전히 `--backup`이 필요합니다. Git은 `.pi/` 아래에 무시되던 예전 `node_modules` 디렉터리를 지우지 않으므로, 새 설치가 제대로 동작하면 직접 지우세요.
 
@@ -197,7 +198,7 @@ Pi가 실행되면 `/login`을 실행하고 공급자를 고르세요. 설치 �
 의존성 트리를 교체하기 전에 실행 중인 Pi 세션을 종료하세요. 독립 실행형 명령은 `choco-pi self update`로 업데이트합니다([업데이트와 제거](#업데이트와-제거) 참고). Pi에 설치한 프로필은 저장소 변경을 pull한 뒤, Node.js와 pnpm 버전은 그대로 둔 채 frozen 설치와 프로필 설치를 다시 실행합니다.
 
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --filter '!@choco-pi/roam'
 npm run install:profile
 ```
 

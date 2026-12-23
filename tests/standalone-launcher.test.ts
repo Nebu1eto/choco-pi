@@ -223,7 +223,9 @@ test("Pi dispatch refuses to start without a profile marker", async (t) => {
 
 test("launcher, contract module and Pi's manifest agree", async () => {
   const script = await readFile(LAUNCHER, "utf8");
-  const verbs = /\n {4}setup \| update \| uninstall \| env \| runtime \| help\)/.test(script);
+  const verbs = /\n {4}setup \| update \| uninstall \| env \| runtime \| roam \| help\)/.test(
+    script,
+  );
   assert.ok(verbs, "management verbs case arm");
   assert.match(script, /\n {4}exec\)/);
   assert.match(script, /\n {4}acp\)/);
@@ -232,6 +234,7 @@ test("launcher, contract module and Pi's manifest agree", async () => {
     "env",
     "exec",
     "help",
+    "roam",
     "runtime",
     "setup",
     "uninstall",

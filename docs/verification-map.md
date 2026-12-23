@@ -50,6 +50,7 @@ Unit tests cover logic. They cannot show that an extension loads in a real Pi, t
 | ACP adapter (`packages/choco-pi-acp`)                                                                             | `pnpm --dir packages/choco-pi-acp test`                                                                              | The [real-Pi suites](#acp-real-pi-suites).                                                                                                                                                                           |
 | Workflow skills, review policy, agent roles (`profile/skills`, `profile/review-policy.md`, `profile/agents`)      | `tests/workflow-policy.test.ts` (frontmatter rules and the example `choco-pi-review` and `choco-pi-verdict` blocks)  | None beyond the tests.                                                                                                                                                                                               |
 | Code covered by a `formal/**/coverage.json`                                                                       | The model or property test the record names                                                                          | The [drift check](#formal-model-and-drift-check).                                                                                                                                                                    |
+| Pi Roam plugin (`packages/choco-pi-roam`, `scripts/standalone/roam.ts`)                                           | `tests/standalone-roam.test.ts`, the package's `tests/`                                                              | The plugin in a real Pi Roam ([below](#pi-roam-plugin)).                                                                                                                                                             |
 | The formal-verify scripts, the models, or their tests (`profile/skills/formal-verify`, `formal/`, `tests/formal`) | `pnpm test --formal`                                                                                                 | For a model, `check-all.ts --only <name>` with real TLC (see [below](#formal-model-and-drift-check)).                                                                                                                |
 
 ## Running a test Pi without credentials
@@ -112,6 +113,35 @@ node profile/skills/formal-verify/scripts/check-all.ts --only subagent-run --too
 ```
 
 `formal/.tools/` is ignored by Git. `check-all.ts` runs the base model and every mutation and exits 0 only when each expectation holds. A pass covers the model within its bounds, not the code. `pnpm test` does not run `tests/formal/tlc-run.test.ts`, and under `pnpm test --formal` that file skips its real-TLC cases when the jar or Java is missing, so a green test run does not prove the model was checked.
+
+## Pi Roam plugin
+
+`packages/choco-pi-roam` runs inside Pi Roam, never inside Pi. Its live checks use a private environment, separate from every installed profile, that `tests/live/roam-e2e.ts` owns: a choco-pi home, a home folder, the pinned Pi Roam, and its data, in `~/.choco-pi-roam-e2e` (mode `0700`; `CHOCO_PI_ROAM_E2E_ROOT` names another place).
+
+```sh
+node tests/live/roam-e2e.ts create    # make it, or refresh it from this checkout; keeps logins and sessions
+node tests/live/roam-e2e.ts start     # start Pi Roam on 127.0.0.1:18899 with the plugin, and print the owner link
+node tests/live/roam-e2e.ts choco-pi  # run choco-pi in it; arguments go to choco-pi
+node tests/live/roam-e2e.ts stop
+node tests/live/roam-e2e.ts delete    # stop it and delete everything, logins included
+```
+
+- The profile installer links single files, such as `models.json`, into the checkout. `create` replaces those links with copies, because writing through one changes the tracked file.
+- Real-model checks need a person to sign in. Never copy `auth.json` into this environment: two copies of one OAuth login can sign each other out.
+- `pi-roam stop` leaves terminals running by design. End them in Pi Roam before `stop`.
+
+## Upgrading Pi
+
+Pi and Pi Roam share one version, and a minor release can break either. `tests/workspace-policy.test.ts` fails while the plugin's range differs from `profile/extensions/lib/pi-target.ts`. With each Pi upgrade:
+
+1. Confirm that `@earendil-works/pi-roam` is on npm at the new version.
+2. Compare the two release tags in the Pi repository. Pi Roam has no changelog of its own: `git diff <old>..<new> -- apps/roam/src/api apps/roam/plugins/*/contract*.ts apps/roam/docs`.
+3. Check every Pi Roam import of the plugin, Pi's RPC commands and events, and the Node.js version Pi Roam needs.
+4. Move `packages/choco-pi-roam/roam-target.ts` and both ranges in its `package.json` together with Pi's.
+5. Run the plugin's tests, then start a Pi Roam that has bridge sessions from the old version.
+6. Run the real-model checks and record the result in the upgrade commit.
+
+When Pi Roam breaks the plugin, hold back the plugin, not Pi: leave its supported range on the old version, where it refuses to load, and relax the policy test in the same commit with the reason.
 
 ## Hazards
 

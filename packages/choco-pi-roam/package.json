@@ -1,0 +1,22 @@
+{
+  "name": "@choco-pi/roam",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "description": "Optional Pi Roam plugin that runs choco-pi coding sessions.",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "@earendil-works/pi-roam": "~1.11.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "~1.11.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-roam": {
+      "optional": true
+    }
+  }
+}
