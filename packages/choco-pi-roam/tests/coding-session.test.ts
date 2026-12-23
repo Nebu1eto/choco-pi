@@ -148,3 +148,12 @@ test("interrupting gives the queued messages back", async (t) => {
   assert.deepEqual(await session.interrupt(), { steering: ["later"], followUp: [] });
   await reaches(({ status }) => status.kind === "ready");
 });
+
+test("an accepted message counts as running before choco-pi announces the run", async (t) => {
+  const { session, reaches } = await fixture(t);
+  await session.send("start late", "now");
+  assert.equal(session.view.status.kind, "running");
+  await reaches(({ status }) => status.kind === "ready");
+  await session.send("hello", "now");
+  await reaches(({ status }) => status.kind === "ready");
+});

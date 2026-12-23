@@ -11,6 +11,7 @@ import type {
 import { type RpcExit, type RpcLaunch, RpcProcess } from "./rpc-process.ts";
 import {
   extensionStatus,
+  PromptAnswer,
   QueueAnswer,
   type RpcCommand,
   type RpcEvent,
@@ -90,6 +91,7 @@ export class CodingSession {
   #notices: readonly CodingNotice[] = [];
   #nextNotice = 1;
   #sending = 0;
+  #settled = 0;
   #idle: NodeJS.Timeout | undefined;
   #turn: Promise<void> = Promise.resolve();
   #saved: Promise<void> = Promise.resolve();
@@ -138,7 +140,9 @@ export class CodingSession {
     this.#armIdle();
     try {
       await this.start();
-      await this.#running().send(promptOf(text, timing));
+      const settledBefore = this.#settled;
+      const { disposition } = await this.#running().request(promptOf(text, timing), PromptAnswer);
+      if (disposition === "started" && this.#settled === settledBefore) this.#runs();
     } finally {
       this.#sending -= 1;
       this.#armIdle();
@@ -235,9 +239,9 @@ export class CodingSession {
 
   #event(event: RpcEvent): void {
     if (event.type === "agent_start") {
-      this.#keep({ running: true, hasHistory: true });
-      this.#progress({ kind: "running" });
+      this.#runs();
     } else if (event.type === "agent_settled") {
+      this.#settled += 1;
       if (this.#status.kind !== "stopping") this.#keep({ running: false });
       this.#progress({ kind: "ready" });
     } else if (event.type === "queue_update") {
@@ -250,6 +254,12 @@ export class CodingSession {
     } else {
       this.#ask(event);
     }
+  }
+
+  #runs(): void {
+    if (this.#process === undefined || this.#status.kind === "running") return;
+    this.#keep({ running: true, hasHistory: true });
+    this.#progress({ kind: "running" });
   }
 
   #progress(status: CodingStatus): void {

@@ -84,6 +84,9 @@ export type RpcUiResponse = { readonly type: "extension_ui_response"; readonly i
 
 export type RpcAnswer<T> = Validator<{ data: T }>;
 export const StateAnswer = validator(obj({ data: obj({ sessionFile: opt(str()) }, open) }, open));
+export const PromptAnswer = validator(
+  obj({ data: obj({ disposition: oneOf("started", "queued", "handled") }, open) }, open),
+);
 export const QueueAnswer = validator(obj({ data: obj(queue, open) }, open));
 
 const LockStatus = validator(obj({ message: str() }, open));

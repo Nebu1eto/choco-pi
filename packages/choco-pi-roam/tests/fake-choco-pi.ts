@@ -35,7 +35,21 @@ const status = (statusKey: string, value: JsonValue): void => {
 async function prompt(id: string, message = "", streamingBehavior?: string): Promise<void> {
   await note(`prompt ${message}${streamingBehavior === undefined ? "" : ` ${streamingBehavior}`}`);
   if (message === "die") process.exit(7);
-  const answer = { type: "response", id, command: "prompt", success: true };
+  const disposition = /^(ask|background)/.test(message) ? "handled" : "started";
+  const answer = {
+    type: "response",
+    id,
+    command: "prompt",
+    success: true,
+    data: { disposition },
+  };
+  if (message === "start late") {
+    say(answer);
+    await delay(150);
+    say({ type: "agent_start" });
+    say({ type: "agent_settled" });
+    return;
+  }
   if (message.startsWith("ask")) {
     const timeout = message === "ask briefly" ? { timeout: 50 } : {};
     say({
