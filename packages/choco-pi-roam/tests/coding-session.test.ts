@@ -20,7 +20,14 @@ async function fixture(
   await writeFile(log, "");
   const saved: CodingLink[] = [];
   const session = new CodingSession({
-    link: { folder, sessionFile: null, hasHistory: false, running: false, ...options.link },
+    link: {
+      folder,
+      sessionFile: null,
+      hasHistory: false,
+      running: false,
+      trusted: false,
+      ...options.link,
+    },
     idleMs: options.idleMs ?? 60_000,
     launch: ({ sessionFile: resumed }) =>
       Promise.resolve({
@@ -157,4 +164,22 @@ test("an accepted message counts as running before choco-pi announces the run", 
   await reaches(({ status }) => status.kind === "ready");
   await session.send("hello", "now");
   await reaches(({ status }) => status.kind === "ready");
+});
+
+test("a report shows only when asked for, in place of its notice", async (t) => {
+  const { session } = await fixture(t);
+  await session.send("report by itself", "now");
+  assert.equal(session.view.report, null);
+  await session.send("/status", "now");
+  assert.deepEqual(session.view.report, { at: "/status", title: "Status", sections: [] });
+  assert.deepEqual(session.view.notices, []);
+});
+
+test("a deleted conversation can be left behind for a new one", async (t) => {
+  const gone = path.join(tmpdir(), "no-such-session.jsonl");
+  const { session, lines } = await fixture(t, { link: { sessionFile: gone, hasHistory: true } });
+  await assert.rejects(session.send("hello", "now"), /session file is gone/);
+  await session.startNew();
+  assert.equal(session.view.status.kind, "ready");
+  assert.deepEqual(await lines(), ["start new"]);
 });

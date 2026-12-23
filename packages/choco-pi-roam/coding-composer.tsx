@@ -2,7 +2,8 @@ import { Button, Composer, Text } from "@earendil-works/elanor-react";
 import { ErrorLine, useAction, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { useState } from "react";
 import type { CodingAccess } from "./coding-pane.tsx";
-import type { CodingView, MessageTiming } from "./coding-view.ts";
+import { CommandSuggestions } from "./command-suggestions.tsx";
+import type { CodingMenu, CodingView, MessageTiming } from "./coding-view.ts";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
 
@@ -15,15 +16,18 @@ function plainText(value: readonly (string | { readonly label: string })[]): str
 export function CodingComposer({
   coding,
   view,
+  commands,
 }: {
   readonly coding: CodingAccess;
   readonly view: CodingView;
+  readonly commands: CodingMenu["commands"];
 }) {
   const { t } = useMessages(messages);
   const sending = useAction(coding);
   const stopping = useAction(coding);
   const [text, setText] = useState("");
   const running = view.status.kind === "running";
+  const failed = view.status.kind === "failed" || view.status.kind === "refused";
   const putBack = (parts: readonly string[]): void => {
     setText((now) => [...parts, now].filter((part) => part !== "").join("\n\n"));
   };
@@ -50,7 +54,8 @@ export function CodingComposer({
     >
       <Queued label={t("queuedNow")} texts={view.queue.steering} />
       <Queued label={t("queuedAfter")} texts={view.queue.followUp} />
-      <ErrorLine text={sending.error ?? stopping.error} />
+      <ErrorLine text={failed ? undefined : (sending.error ?? stopping.error)} />
+      <CommandSuggestions commands={commands} />
       <Composer.Panel>
         <Composer.InputGroup>
           <Composer.Prompt

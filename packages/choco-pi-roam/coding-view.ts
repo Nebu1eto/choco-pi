@@ -9,6 +9,7 @@ import {
   type Static,
   str,
   union,
+  num,
 } from "@earendil-works/pi-roam/v1";
 
 export const CodingDialog = union([
@@ -65,10 +66,49 @@ export const TranscriptRow = obj({
 });
 export type TranscriptRow = Static<typeof TranscriptRow>;
 
+export const CodingModel = obj({ provider: str(), id: str(), name: str() });
+export type CodingModel = Static<typeof CodingModel>;
+
+export const CodingWork = obj({
+  kind: oneOf("subagent", "shell"),
+  id: str(),
+  label: str(),
+  activity: nullable(str()),
+});
+export type CodingWork = Static<typeof CodingWork>;
+
+export const CodingGoal = obj({ objective: str(), status: oneOf("active", "paused", "complete") });
+export type CodingGoal = Static<typeof CodingGoal>;
+
+export const CodingReport = obj({
+  at: str(),
+  title: str(),
+  sections: arr(
+    obj({
+      title: str(),
+      rows: arr(obj({ label: str(), value: str(), hint: nullable(str()) })),
+    }),
+  ),
+});
+export type CodingReport = Static<typeof CodingReport>;
+
+export const CodingMenu = obj({
+  models: arr(CodingModel),
+  efforts: arr(str()),
+  commands: arr(obj({ name: str(), description: str() })),
+});
+export type CodingMenu = Static<typeof CodingMenu>;
+
 export const CodingView = obj({
   folder: nullable(str()),
-  model: nullable(str()),
+  model: nullable(CodingModel),
+  effort: str(),
   compacting: bool(),
+  untrusted: bool(),
+  work: arr(CodingWork),
+  goal: nullable(CodingGoal),
+  context: nullable(obj({ tokens: num(), window: num() })),
+  report: nullable(CodingReport),
   status: CodingStatus,
   interrupted: bool(),
   background: int(),

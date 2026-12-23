@@ -14,6 +14,29 @@ You do not need a model login in Pi Roam for this: choco-pi uses its own. If the
 While choco-pi works, Enter sends a message it takes up right away, and **Send when it finishes** queues it. **Stop**
 puts queued messages back into the field.
 
+Type `/` for commands, prompt templates and skills. Below the field are the model, the effort, the context used, and a
+menu with reports, summarizing, a new conversation, a restart, and **Continue in a terminal**. That last one stops
+choco-pi here and gives you the command that opens the same conversation in a terminal. Close it there before you send
+a message in the pane again.
+
+A folder choco-pi does not trust says so. **Trust and restart** applies to this Pi Roam session only; it is
+`choco-pi --approve`. To trust a folder everywhere, use `/trust` in a terminal.
+
+### What differs from the terminal
+
+| In the terminal                                        | In Pi Roam                                                         |
+| ------------------------------------------------------ | ------------------------------------------------------------------ |
+| `/status`, `/context`, `/usage`                        | The same reports, as cards.                                        |
+| `/compact`, `/name`, `/clear`, `/exit`, `/delete`      | Work. After `/delete`, start a new conversation.                   |
+| Subagents, background shells, goals                    | Listed above the field, with **Stop** for subagents and shells.    |
+| `/btw`                                                 | Answers in a notice; the side conversation cannot be opened.       |
+| `/agents`                                              | The menus and forms work; lists and conversations need a terminal. |
+| `/diff`                                                | A list of changed files. Pi Roam's Changes pane shows the content. |
+| `/review-assist`                                       | Read-only; comments, decisions and submitting need a terminal.     |
+| `/preferences`                                         | Shows the settings; changing them needs a terminal.                |
+| `/login`, `/trust`, `/settings`, `/tree`, `/resume`    | Only in a terminal.                                                |
+| Images in messages, themes, footer, keyboard shortcuts | Not available.                                                     |
+
 ## Install
 
 Start your Pi, then run one of these:

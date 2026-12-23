@@ -317,6 +317,11 @@ Installed protocol references:
 [commands](../node_modules/@earendil-works/pi-coding-agent/docs/rpc-commands.md),
 and [extension UI](../node_modules/@earendil-works/pi-coding-agent/docs/rpc-extension-ui.md).
 
+## Project trust
+
+With `CHOCO_PI_HOST=roam` in RPC mode, choco-pi sends the status key `choco-pi.project-trust` when a session starts:
+`{"schema":1,"trusted":false}`. A host that lets the person trust the folder starts choco-pi again with `--approve`.
+
 ## Session lock
 
 choco-pi records each process that has a session file open in

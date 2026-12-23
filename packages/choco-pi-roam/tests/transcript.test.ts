@@ -128,3 +128,26 @@ test("a script's row says what the script does", () => {
   });
   assert.deepEqual(summaries, ["Run the tests", "Fix the bug", "return 1;"]);
 });
+
+test("a completion notice is one row that says what ended", () => {
+  const transcript = new Transcript();
+  const notice = (customType: string, content: string) => ({
+    type: "message_start",
+    message: { role: "custom", customType, content, display: true },
+  });
+  apply(
+    transcript,
+    notice(
+      "shell-completion-notification",
+      '<shell-completion>{"shells":[{"shell_id":"1","name":"napper","state":"stopped"}]}</shell-completion>',
+    ),
+    notice("subagent-notification", "<task-notification>\n<summary>Agent done</summary>"),
+  );
+  assert.deepEqual(
+    transcript.rows.map(({ tool }) => [tool?.name, tool?.summary]),
+    [
+      ["shell completion", "napper stopped"],
+      ["subagent", "Agent done"],
+    ],
+  );
+});

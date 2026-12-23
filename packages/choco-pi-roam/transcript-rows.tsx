@@ -96,8 +96,12 @@ function ToolRow({ tool }: { readonly tool: ToolCall }) {
         </span>
       </Collapsible.Trigger>
       <Collapsible.Panel className={styles.toolBody}>
-        <Text className={styles.note}>{t("input")}</Text>
-        <pre className={styles.code}>{tool.input}</pre>
+        {tool.input === "" ? null : (
+          <>
+            <Text className={styles.note}>{t("input")}</Text>
+            <pre className={styles.code}>{tool.input}</pre>
+          </>
+        )}
         <Text className={styles.note}>{t("output")}</Text>
         <pre className={styles.code}>{tool.output === "" ? t("noOutput") : tool.output}</pre>
       </Collapsible.Panel>

@@ -14,8 +14,8 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { callerKey, ServerRuntime, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
 import { controlPluginName } from "./built-ins.ts";
-import { type CodingLink, CodingSession } from "./coding-session.ts";
-import type { CodingView, TranscriptRow } from "./coding-view.ts";
+import { NO_MENU, type CodingLink, CodingSession } from "./coding-session.ts";
+import type { CodingMenu, CodingView, TranscriptRow } from "./coding-view.ts";
 import { codingLaunch } from "./launcher.ts";
 import { roamPlugin } from "./plugin.ts";
 import { roamVersionProblem } from "./roam-target.ts";
@@ -27,7 +27,13 @@ const CLOSE_MS = 30_000;
 const UNLINKED: CodingView = {
   folder: null,
   model: null,
+  effort: "",
   compacting: false,
+  untrusted: false,
+  work: [],
+  goal: null,
+  context: null,
+  report: null,
   status: { kind: "stopped" },
   interrupted: false,
   background: 0,
@@ -127,6 +133,10 @@ export class CodingHost {
     return this.#held.get(session)?.coding.view ?? UNLINKED;
   }
 
+  menu(session: SessionId): CodingMenu {
+    return this.#held.get(session)?.coding.menu ?? NO_MENU;
+  }
+
   watch(session: SessionId, changed: () => void): () => void {
     return this.#watchers.add(session, changed);
   }
@@ -150,7 +160,7 @@ export class CodingHost {
   }
 
   link(session: SessionId, folder: string): CodingSession {
-    const link = { folder, sessionFile: null, hasHistory: false, running: false };
+    const link = { folder, sessionFile: null, hasHistory: false, running: false, trusted: false };
     return this.coding(session) ?? this.#hold(session, link);
   }
 

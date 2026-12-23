@@ -21,6 +21,7 @@ const StoredLink = obj({
   sessionFile: nullable(str()),
   hasHistory: bool(),
   running: bool(),
+  trusted: bool(),
 });
 type StoredLink = Static<typeof StoredLink>;
 
@@ -42,6 +43,7 @@ const Links = roamPlugin.table("links", {
     sessionFile: opt(str()),
     hasHistory: bool(),
     running: bool(),
+    trusted: bool(),
   },
   key: ["session"],
 });
@@ -53,14 +55,15 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
       links: self.queries(
         links,
         {
-          map: ({ session, folder, sessionFile, hasHistory, running }): StoredLink => ({
+          map: ({ session, folder, sessionFile, hasHistory, running, trusted }): StoredLink => ({
             session,
             folder,
             sessionFile: sessionFile ?? null,
             hasHistory,
             running,
+            trusted,
           }),
-          reads: ["session", "folder", "sessionFile", "hasHistory", "running"],
+          reads: ["session", "folder", "sessionFile", "hasHistory", "running", "trusted"],
         },
         {
           all: (_args: Record<string, never>) => query(Links),

@@ -1,41 +1,58 @@
 import { access, readFile } from "node:fs/promises";
 import type {
   CodingDialog,
+  CodingMenu,
+  CodingModel,
   CodingNotice,
   CodingQueue,
   CodingStatus,
   CodingView,
+  CodingWork,
   DialogAnswer,
   MessageTiming,
   TranscriptRow,
 } from "./coding-view.ts";
 import { type RpcExit, type RpcLaunch, RpcProcess } from "./rpc-process.ts";
 import {
+  CommandsAnswer,
+  EffortsAnswer,
   EntriesAnswer,
+  ModelsAnswer,
+  PromptAnswer,
+  QueueAnswer,
+  StateAnswer,
   extensionStatus,
   isTranscriptEvent,
   knownEntries,
-  ModelsAnswer,
   parseEntries,
-  PromptAnswer,
-  QueueAnswer,
   type RpcCommand,
+  type RpcEntry,
   type RpcEvent,
+  type RpcModel,
   type RpcUiResponse,
-  StateAnswer,
   type TranscriptEvent,
 } from "./rpc-protocol.ts";
+import { SessionFacts } from "./session-facts.ts";
 import { Transcript } from "./transcript.ts";
 
 const NOTICES_KEPT = 20;
 const STREAM_MS = 100;
 const NO_QUEUE: CodingQueue = { steering: [], followUp: [] };
+export const NO_MENU: CodingMenu = { models: [], efforts: [], commands: [] };
+const BUILTIN_COMMAND = /^\/(compact|name)(?:\s+(.*))?$/s;
+const REPORT_COMMAND = /^\/(status|context|usage|quota)\b/;
+const BUILTIN_COMMANDS: CodingMenu["commands"] = [
+  { name: "compact", description: "Summarize earlier messages to free up context" },
+  { name: "name", description: "Name this conversation" },
+];
+const HIDDEN_COMMANDS = new Set(["host-bridge", ...BUILTIN_COMMANDS.map(({ name }) => name)]);
 
 export type CodingLink = {
   readonly folder: string;
   readonly sessionFile: string | null;
   readonly hasHistory: boolean;
   readonly running: boolean;
+  readonly trusted: boolean;
 };
 
 export type CodingSessionOptions = {
@@ -80,6 +97,14 @@ function exitReason({ code, signal, stderr }: RpcExit): string {
   return last === "" ? `choco-pi ended (${how})` : `choco-pi ended (${how}): ${last}`;
 }
 
+function modelOf({ provider, id, name }: RpcModel): CodingModel {
+  return { provider, id, name: name ?? id };
+}
+
+function quoted(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
 async function isMissing(file: string): Promise<boolean> {
   try {
     await access(file);
@@ -98,9 +123,13 @@ export class CodingSession {
   #refusal: string | undefined;
   readonly #transcript = new Transcript();
   #streamed: NodeJS.Timeout | undefined;
-  #model: string | null = null;
+  readonly #facts = new SessionFacts();
+  #model: CodingModel | null = null;
+  #effort = "";
+  #menu = NO_MENU;
+  #asking = false;
+  #reported = false;
   #compacting = false;
-  #background = 0;
   #queue = NO_QUEUE;
   #dialogs: readonly CodingDialog[] = [];
   #notices: readonly CodingNotice[] = [];
@@ -120,15 +149,21 @@ export class CodingSession {
   get view(): CodingView {
     return {
       folder: this.#link.folder,
+      ...this.#facts.view,
       model: this.#model,
+      effort: this.#effort,
       compacting: this.#compacting,
       status: this.#status,
       interrupted: this.#link.running && this.#status.kind !== "running",
-      background: this.#background,
+      background: this.#facts.working,
       queue: this.#queue,
       dialogs: [...this.#dialogs],
       notices: [...this.#notices],
     };
+  }
+
+  get menu(): CodingMenu {
+    return this.#menu;
   }
 
   get rows(): readonly TranscriptRow[] {
@@ -141,8 +176,8 @@ export class CodingSession {
     const text = await readFile(sessionFile, "utf8").catch(() => "");
     if (this.#process !== undefined || this.#transcript.rows.length > 0) return;
     const entries = parseEntries(text);
-    this.#transcript.load(entries, entries.at(-1)?.id ?? null);
-    this.#options.transcribed();
+    this.#load(entries, entries.at(-1)?.id ?? null);
+    this.#tell();
   }
 
   start(): Promise<void> {
@@ -171,13 +206,118 @@ export class CodingSession {
     this.#armIdle();
     try {
       await this.start();
-      const settledBefore = this.#settled;
-      const { disposition } = await this.#running().request(promptOf(text, timing), PromptAnswer);
-      if (disposition === "started" && this.#settled === settledBefore) this.#runs();
+      await (this.#builtin(text) ?? this.#prompt(text, timing));
     } finally {
       this.#sending -= 1;
       this.#armIdle();
     }
+  }
+
+  async setModel(provider: string, modelId: string): Promise<void> {
+    await this.#running().send({ type: "set_model", provider, modelId });
+    await this.#refresh();
+  }
+
+  async setEffort(level: string): Promise<void> {
+    await this.#running().send({ type: "set_thinking_level", level });
+    await this.#refresh();
+  }
+
+  async stopWork(kind: CodingWork["kind"], id: string): Promise<void> {
+    if (!this.#facts.view.work.some((item) => item.kind === kind && item.id === id)) return;
+    await this.#prompt(`/host-bridge stop ${kind} ${id}`, "now");
+  }
+
+  async trust(): Promise<void> {
+    await this.#save({ trusted: true });
+    await this.restart();
+  }
+
+  startNew(): Promise<void> {
+    return this.#inTurn(async () => {
+      await this.#stop();
+      await this.#save({ sessionFile: null, hasHistory: false, running: false });
+      this.#load([], null);
+      await this.#start();
+    });
+  }
+
+  async handOff(): Promise<string> {
+    if (this.#status.kind === "running") throw new Error("stop the run first");
+    if (this.#facts.working > 0) throw new Error("background work is still running");
+    await this.stop();
+    const { command } = await this.#options.launch(this.#link);
+    const { folder, sessionFile } = this.#link;
+    const resume = sessionFile === null ? [] : ["--session", sessionFile];
+    return `cd ${quoted(folder)} && ${[command, ...resume].map(quoted).join(" ")}`;
+  }
+
+  #builtin(text: string): Promise<void> | undefined {
+    const [, name, rest = ""] = BUILTIN_COMMAND.exec(text.trim()) ?? [];
+    if (name === "name" && rest !== "")
+      return this.#command({ type: "set_session_name", name: rest });
+    if (name !== "compact") return undefined;
+    return this.#command(
+      rest === "" ? { type: "compact" } : { type: "compact", customInstructions: rest },
+    );
+  }
+
+  async #command(command: RpcCommand): Promise<void> {
+    await this.#running().send(command);
+  }
+
+  async #prompt(text: string, timing: MessageTiming): Promise<void> {
+    const settledBefore = this.#settled;
+    this.#asking = REPORT_COMMAND.test(text);
+    try {
+      const { disposition } = await this.#running().request(promptOf(text, timing), PromptAnswer);
+      if (disposition === "started" && this.#settled === settledBefore) this.#runs();
+      if (disposition === "handled" && this.#process !== undefined) await this.#refresh();
+    } finally {
+      this.#asking = false;
+      this.#reported = false;
+    }
+  }
+
+  async #refresh(): Promise<void> {
+    const process = this.#running();
+    const state = await process.request({ type: "get_state" }, StateAnswer);
+    if (this.#refusal !== undefined) throw new Error(this.#refusal);
+    if (state.sessionFile === undefined) throw new Error("choco-pi did not name its session file");
+    const [{ models }, { levels }, { commands }] = await Promise.all([
+      process.request({ type: "get_available_models" }, ModelsAnswer),
+      process.request({ type: "get_available_thinking_levels" }, EffortsAnswer),
+      process.request({ type: "get_commands" }, CommandsAnswer),
+    ]);
+    this.#menu = {
+      models: models.map(modelOf),
+      efforts: levels,
+      commands: [
+        ...BUILTIN_COMMANDS,
+        ...commands
+          .filter(({ name }) => !HIDDEN_COMMANDS.has(name))
+          .map(({ name, description }) => ({ name, description: description ?? "" })),
+      ],
+    };
+    const { provider, id } = state.model ?? {};
+    this.#model =
+      this.#menu.models.find((model) => model.provider === provider && model.id === id) ?? null;
+    this.#effort = state.thinkingLevel ?? "";
+    if (state.sessionFile !== this.#link.sessionFile || this.#status.kind === "starting") {
+      const { entries, leafId } = await process.request({ type: "get_entries" }, EntriesAnswer);
+      this.#load(knownEntries(entries), leafId);
+      const { sessionFile } = state;
+      const isSwitch = this.#link.sessionFile !== null && sessionFile !== this.#link.sessionFile;
+      const hasHistory = isSwitch ? this.#transcript.rows.length > 0 : this.#link.hasHistory;
+      await this.#save({ sessionFile, hasHistory });
+    }
+    this.#tell();
+  }
+
+  #load(entries: readonly RpcEntry[], leaf: string | null): void {
+    this.#transcript.load(entries, leaf);
+    this.#facts.load(entries);
+    this.#options.transcribed();
   }
 
   async interrupt(): Promise<CodingQueue> {
@@ -225,7 +365,7 @@ export class CodingSession {
     const { sessionFile, hasHistory } = this.#link;
     if (sessionFile !== null && hasHistory && (await isMissing(sessionFile)))
       throw new Error(`the choco-pi session file is gone: ${sessionFile}`);
-    const process = new RpcProcess(await this.#options.launch(this.#link), {
+    this.#process = new RpcProcess(await this.#options.launch(this.#link), {
       event: (event) => {
         this.#event(event);
       },
@@ -233,19 +373,7 @@ export class CodingSession {
         this.#exited(exit);
       },
     });
-    this.#process = process;
-    const state = await process.request({ type: "get_state" }, StateAnswer);
-    if (this.#refusal !== undefined) throw new Error(this.#refusal);
-    if (state.sessionFile === undefined) throw new Error("choco-pi did not name its session file");
-    const { models } = await process.request({ type: "get_available_models" }, ModelsAnswer);
-    const usable = models.find(
-      ({ provider, id }) => provider === state.model?.provider && id === state.model.id,
-    );
-    this.#model = usable === undefined ? null : (usable.name ?? usable.id);
-    const { entries, leafId } = await process.request({ type: "get_entries" }, EntriesAnswer);
-    this.#transcript.load(knownEntries(entries), leafId);
-    this.#options.transcribed();
-    await this.#save({ sessionFile: state.sessionFile });
+    await this.#refresh();
     if (this.#status.kind === "starting") this.#set({ kind: "ready" });
   }
 
@@ -265,16 +393,17 @@ export class CodingSession {
   }
 
   #exited(exit: RpcExit): void {
-    const stopping = this.#status.kind === "stopping";
+    const isWanted =
+      this.#status.kind === "stopping" || (exit.code === 0 && this.#status.kind !== "starting");
     this.#process = undefined;
-    this.#background = 0;
+    this.#facts.stopped();
     this.#compacting = false;
     this.#transcript.settle();
     this.#transcribed();
     this.#queue = NO_QUEUE;
     for (const { id } of this.#dialogs) this.#forget(id);
     if (this.#refusal !== undefined) this.#set({ kind: "refused", why: this.#refusal });
-    else if (stopping) this.#set({ kind: "stopped" });
+    else if (isWanted) this.#set({ kind: "stopped" });
     else if (this.#problem === undefined) this.#set({ kind: "failed", why: exitReason(exit) });
     else this.#tell();
   }
@@ -312,11 +441,15 @@ export class CodingSession {
       this.#transcribed();
       if (this.#status.kind !== "stopping") this.#keep({ running: false });
       this.#progress({ kind: "ready" });
+    } else if (event.type === "entry_appended") {
+      for (const entry of knownEntries([event.entry])) this.#facts.entry(entry);
+      this.#tell();
     } else if (event.type === "queue_update") {
       this.#queue = { steering: event.steering, followUp: event.followUp };
       this.#tell();
     } else if (event.method === "notify") {
-      this.#notify(event.notifyType ?? "info", event.message);
+      if (this.#reported) this.#reported = false;
+      else this.#notify(event.notifyType ?? "info", event.message);
     } else if (event.method === "setStatus") {
       this.#extensionStatus(event.statusKey, event.statusText);
     } else {
@@ -355,8 +488,7 @@ export class CodingSession {
   #extensionStatus(key: string, text: string | undefined): void {
     const status = extensionStatus(key, text);
     if (status.kind === "locked") this.#refusal = status.why;
-    if (status.kind !== "background") return;
-    this.#background = status.count;
+    this.#reported = this.#facts.status(status, this.#asking);
     this.#tell();
   }
 
@@ -398,7 +530,8 @@ export class CodingSession {
     return (
       this.#status.kind === "ready" &&
       this.#sending === 0 &&
-      this.#background === 0 &&
+      !this.#compacting &&
+      this.#facts.working === 0 &&
       this.#dialogs.length === 0
     );
   }

@@ -115,13 +115,29 @@
   flex: none;
   flex-direction: column;
   gap: var(--semantic-dimension-space-gap-small);
-  max-block-size: 70%;
+  max-block-size: 75%;
   padding: var(--semantic-dimension-space-gap-medium);
   padding-block-end: calc(
     var(--semantic-dimension-space-gap-medium) +
       var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))
   );
+}
+
+.cards {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  min-block-size: 0;
   overflow-y: auto;
+}
+
+.cards > * {
+  flex: none;
+}
+
+.cards:empty {
+  display: none;
 }
 
 .dock .faded {
@@ -166,4 +182,113 @@
   flex: 1;
   justify-content: center;
   padding: var(--semantic-dimension-space-gap-large);
+}
+
+.footer {
+  display: flex;
+  flex: none;
+  gap: var(--semantic-dimension-space-gap-small);
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.context {
+  flex: 1 1 auto;
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+  text-align: end;
+  white-space: nowrap;
+}
+
+.menu {
+  max-block-size: 60vh;
+  overflow-y: auto;
+}
+
+.choiceMark {
+  display: inline-flex;
+  inline-size: var(--semantic-dimension-size-small);
+}
+
+.command {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.commandText,
+.hint {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+}
+
+.work {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workRow {
+  display: flex;
+  gap: var(--semantic-dimension-space-gap-small);
+  align-items: center;
+  min-inline-size: 0;
+  font: var(--semantic-typography-ui-secondary);
+}
+
+.report {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  padding: var(--semantic-dimension-space-gap-medium);
+  border: var(--semantic-dimension-border-width-default) solid
+    var(--semantic-color-border-secondary);
+  border-radius: var(--semantic-dimension-radius-small);
+  overflow-y: auto;
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  margin: 0;
+  font: var(--semantic-typography-ui-secondary);
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: minmax(6rem, 1fr) 2fr;
+  gap: var(--semantic-dimension-space-gap-small);
+}
+
+.fact dt {
+  color: var(--semantic-color-text-secondary);
+}
+
+.fact dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.hint {
+  display: block;
+  white-space: pre-wrap;
+}
+
+.output {
+  max-block-size: 40vh;
+  margin: 0;
+  overflow: auto;
+  font: var(--semantic-typography-ui-secondary);
+  font-family: var(--semantic-font-family-code, monospace);
+  white-space: pre;
 }

@@ -29,7 +29,7 @@ async function findLauncher(pluginFolder: string, searchPath: string): Promise<s
 
 export async function codingLaunch(
   pluginFolder: string,
-  { folder, sessionFile }: CodingLink,
+  { folder, sessionFile, trusted }: CodingLink,
   environment: NodeJS.ProcessEnv,
 ): Promise<RpcLaunch> {
   await access(folder).catch((cause: unknown) => {
@@ -39,6 +39,7 @@ export async function codingLaunch(
   const own = Object.entries(environment).filter(([name]) => !FOREIGN_VARIABLES.test(name));
   const env = { ...Object.fromEntries(own), CHOCO_PI_HOST: "roam" };
   const args = ["--mode", "rpc"];
+  if (trusted) args.push("--approve");
   if (sessionFile !== null) args.push("--session", sessionFile);
   return { command, args, folder, env };
 }

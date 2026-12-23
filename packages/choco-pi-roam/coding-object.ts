@@ -3,6 +3,7 @@ import {
   type Context,
   type Ctx,
   type FacetHost,
+  type FollowObserver,
   ordered,
   type PiRoamPrincipal,
   type RegistryValue,
@@ -15,7 +16,7 @@ import { admitOwner, callerKey, SessionAccess, Things } from "@earendil-works/pi
 import { AgentKind } from "@earendil-works/pi-roam/v1/sessions";
 import { type CodingHost, RunningCodingHost, type RunningHost } from "./coding-host.ts";
 import type { CodingSession } from "./coding-session.ts";
-import { TranscriptRow } from "./coding-view.ts";
+import { type CodingMenu, type CodingView, TranscriptRow } from "./coding-view.ts";
 import { Coding } from "./contract.ts";
 import { refusal } from "./messages.ts";
 import { roamPlugin } from "./plugin.ts";
@@ -124,35 +125,42 @@ export function serveCoding(host: FacetHost<PiRoamPrincipal>): void {
       const rows = self.list("rows", self.get(CodingRows, { session }).newestFirst, {
         first: ROWS_PAGE,
       });
+      const followed = <T extends CodingView | CodingMenu>(read: (codingHost: CodingHost) => T) =>
+        self.follow(async (observer: FollowObserver<T>, ctx) => {
+          const codingHost = await liveHost(running, ctx);
+          let shown = read(codingHost);
+          const detach = codingHost.watch(session, () => {
+            const value = read(codingHost);
+            if (value === shown) return;
+            shown = value;
+            observer.advance({ kind: "value", value, ops: [["r", value]], retired: false }, ctx);
+          });
+          return { value: shown, detach };
+        });
+      const act = async (work: Promise<void>): Promise<null> => {
+        await refusable(work);
+        return null;
+      };
       return {
         rows: rows.value,
         more: async (_args, ctx) => {
           await rows.more(ctx);
           return null;
         },
-        view: self.follow(async (observer, ctx) => {
-          const codingHost = await liveHost(running, ctx);
-          const detach = codingHost.watch(session, () => {
-            const value = codingHost.view(session);
-            observer.advance({ kind: "value", value, ops: [["r", value]], retired: false }, ctx);
-          });
-          return { value: codingHost.view(session), detach };
-        }),
+        view: followed((codingHost) => codingHost.view(session)),
+        menu: followed((codingHost) => codingHost.menu(session)),
         start: (_args, ctx) => start(ctx),
-        send: async ({ text, timing }) => {
-          await refusable(linked().send(text, timing));
-          return null;
-        },
+        send: ({ text, timing }) => act(linked().send(text, timing)),
         interrupt: () => refusable(linked().interrupt()),
         answer: ({ dialog, answer }) => Promise.resolve(linked().answer(dialog, answer)),
-        stop: async () => {
-          await refusable(linked().stop());
-          return null;
-        },
-        restart: async () => {
-          await refusable(linked().restart());
-          return null;
-        },
+        setModel: ({ provider, id }) => act(linked().setModel(provider, id)),
+        setEffort: ({ level }) => act(linked().setEffort(level)),
+        stopWork: ({ kind, id }) => act(linked().stopWork(kind, id)),
+        trust: () => act(linked().trust()),
+        startNew: () => act(linked().startNew()),
+        handOff: async () => ({ command: await refusable(linked().handOff()) }),
+        stop: () => act(linked().stop()),
+        restart: () => act(linked().restart()),
       };
     },
     { admit: admitOwner },

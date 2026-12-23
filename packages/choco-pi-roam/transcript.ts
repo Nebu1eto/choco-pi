@@ -22,6 +22,7 @@ const SUMMARY_FIELDS = [
   "url",
   "prompt",
 ];
+const NOTIFICATION = "-notification";
 const CODE_DESCRIPTION = /^\/\/ @description: (.+)$|\bdescription: ?"([^"]+)"/m;
 
 type Draft = { readonly start: number; readonly blocks: Map<number, number> };
@@ -53,6 +54,14 @@ function firstLine(text: string | undefined): string | undefined {
 function codeSummary(code: string | undefined): string | undefined {
   const [, directive, field] = CODE_DESCRIPTION.exec(code ?? "") ?? [];
   return directive ?? field ?? firstLine(code);
+}
+
+function notificationSummary(text: string): string {
+  const summary = /<summary>(.*?)<\/summary>/s.exec(text)?.[1];
+  if (summary !== undefined) return summary;
+  const shells = [...text.matchAll(/"(?:name|shell_id)":"([^"]+)","state":"([^"]+)"/g)];
+  if (shells.length > 0) return shells.map(([, name, state]) => `${name} ${state}`).join(", ");
+  return firstLine(text) ?? "";
 }
 
 function summaryOf(input: RpcBlock["arguments"]): string {
@@ -122,8 +131,7 @@ export class Transcript {
 
   #entry(entry: RpcEntry): void {
     if (entry.type === "message" && entry.message !== undefined) this.#message(entry.message);
-    else if (entry.type === "custom_message")
-      this.#message({ role: "custom", content: entry.content, display: entry.display });
+    else if (entry.type === "custom_message") this.#message({ ...entry, role: "custom" });
     else if (entry.type === "compaction") this.#compacted(undefined);
     else if (entry.type === "branch_summary")
       this.#add("note", "The conversation continued from an earlier point.");
@@ -174,8 +182,22 @@ export class Transcript {
         textOf(message.content),
         message.isError === true ? "failed" : "done",
       );
-    else if (message.role === "custom" && message.display === true)
-      this.#add("note", textOf(message.content));
+    else if (message.role === "custom" && message.display === true) this.#custom(message);
+  }
+
+  #custom({ customType = "", content }: RpcMessage): void {
+    const text = textOf(content);
+    if (!customType.endsWith(NOTIFICATION)) {
+      this.#add("note", text);
+      return;
+    }
+    this.#add("tool", "", {
+      name: customType.slice(0, -NOTIFICATION.length).replaceAll("-", " "),
+      summary: head(notificationSummary(text), SUMMARY_MAX),
+      input: "",
+      output: tail(text, OUTPUT_MAX),
+      state: "done",
+    });
   }
 
   #assistant(message: RpcMessage): void {

@@ -11,11 +11,13 @@ import {
 import type { SidePartProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useState } from "react";
 import { CodingComposer } from "./coding-composer.tsx";
-import type { CodingView, TranscriptRow } from "./coding-view.ts";
+import type { CodingMenu, CodingView, TranscriptRow } from "./coding-view.ts";
 import { Coding } from "./contract.ts";
 import { DialogCard } from "./dialog-card.tsx";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
+import { GoalLine, HandOffCard, ReportCard, WorkList } from "./session-cards.tsx";
+import { type SessionActions, SessionControls } from "./session-controls.tsx";
 import { TranscriptRows } from "./transcript-rows.tsx";
 
 export type CodingAccess = PlainAccess<typeof Coding>;
@@ -26,7 +28,7 @@ export function CodingPaneView({ session }: SidePartProps<undefined>) {
 
 function HeldPane({ session }: { readonly session: SessionId }) {
   const { t } = useMessages(messages);
-  const hold = useHeld(Coding, { session }, ["view", "rows"]);
+  const hold = useHeld(Coding, { session }, ["view", "menu", "rows"]);
   if (hold.kind === "loading") return <Text className={styles.faded}>{t("loading")}</Text>;
   if (hold.kind === "unavailable")
     return (
@@ -37,7 +39,15 @@ function HeldPane({ session }: { readonly session: SessionId }) {
   if (hold.kind === "failed") return <ErrorLine text={hold.error} />;
   const { data, plain } = hold.held;
   if (data.view.folder === null) return <Unstarted coding={plain} status={data.view.status} />;
-  return <Pane coding={plain} more={data.rows.moreAfter} rows={data.rows.rows} view={data.view} />;
+  return (
+    <Pane
+      coding={plain}
+      more={data.rows.moreAfter}
+      rows={data.rows.rows}
+      view={data.view}
+      menu={data.menu}
+    />
+  );
 }
 
 function Unstarted({
@@ -81,23 +91,54 @@ function Pane({
   view,
   rows,
   more,
+  menu,
 }: {
   readonly coding: CodingAccess;
   readonly view: CodingView;
   readonly rows: readonly TranscriptRow[];
   readonly more: boolean;
+  readonly menu: CodingMenu;
 }) {
+  const action = useAction(coding);
+  const [handedOff, setHandedOff] = useState<string>();
+  const handOff = async (): Promise<void> => {
+    const result = await action.run((ctx) => coding.handOff({}, ctx));
+    if (result.kind === "done") setHandedOff(result.value.command);
+  };
+  const actions: SessionActions = {
+    setModel: (provider, id) => void action.run((ctx) => coding.setModel({ provider, id }, ctx)),
+    setEffort: (level) => void action.run((ctx) => coding.setEffort({ level }, ctx)),
+    run: (command) => void action.run((ctx) => coding.send({ text: command, timing: "now" }, ctx)),
+    startNew: () => void action.run((ctx) => coding.startNew({}, ctx)),
+    restart: () => void action.run((ctx) => coding.restart({}, ctx)),
+    handOff: () => void handOff(),
+  };
   return (
     <section className={styles.pane} data-choco-pi-pane={view.status.kind}>
       <StatusLine view={view} />
       <TranscriptRows coding={coding} more={more} newestFirst={rows} />
       <div className={styles.dock}>
-        <Problems coding={coding} view={view} />
-        <Notices notices={view.notices} />
-        {view.dialogs.map((dialog) => (
-          <DialogCard coding={coding} dialog={dialog} key={dialog.id} />
-        ))}
-        <CodingComposer coding={coding} view={view} />
+        <div className={styles.cards}>
+          <Problems coding={coding} view={view} />
+          <Notices notices={view.notices} />
+          {view.dialogs.map((dialog) => (
+            <DialogCard coding={coding} dialog={dialog} key={dialog.id} />
+          ))}
+          <ReportCard report={view.report} />
+          <WorkList coding={coding} work={view.work} />
+          <GoalLine goal={view.goal} />
+          {handedOff === undefined || view.status.kind !== "stopped" ? null : (
+            <HandOffCard
+              command={handedOff}
+              onClose={() => {
+                setHandedOff(undefined);
+              }}
+            />
+          )}
+        </div>
+        <ErrorLine text={action.error} />
+        <CodingComposer coding={coding} commands={menu.commands} view={view} />
+        <SessionControls actions={actions} menu={menu} view={view} />
       </div>
     </section>
   );
@@ -105,7 +146,7 @@ function Pane({
 
 function StatusLine({ view }: { readonly view: CodingView }) {
   const { t } = useMessages(messages);
-  const { status, background, model, compacting } = view;
+  const { status, background, compacting } = view;
   const label = compacting
     ? t("statusCompacting")
     : {
@@ -117,7 +158,7 @@ function StatusLine({ view }: { readonly view: CodingView }) {
         refused: "",
         failed: "",
       }[status.kind];
-  const parts = [label, background === 0 ? "" : t("background", background), model ?? ""];
+  const parts = [label, background === 0 ? "" : t("background", background)];
   return (
     <div className={styles.status} data-choco-pi-status="" role="status">
       {parts.filter((part) => part !== "").join(" · ")}
@@ -128,6 +169,7 @@ function StatusLine({ view }: { readonly view: CodingView }) {
 function Problems({ coding, view }: { readonly coding: CodingAccess; readonly view: CodingView }) {
   const { t } = useMessages(messages);
   const action = useAction(coding);
+  const [skipsTrust, setSkipsTrust] = useState(false);
   const { status } = view;
   const stopped = status.kind === "refused" || status.kind === "failed" ? status.why : undefined;
   const signedOut = status.kind === "ready" && view.model === null;
@@ -142,6 +184,11 @@ function Problems({ coding, view }: { readonly coding: CodingAccess; readonly vi
             <Notice.Action onClick={() => void action.run((ctx) => coding.start({}, ctx))}>
               {t("tryAgain")}
             </Notice.Action>
+            {status.kind === "failed" ? (
+              <Notice.Action onClick={() => void action.run((ctx) => coding.startNew({}, ctx))}>
+                {t("startNew")}
+              </Notice.Action>
+            ) : null}
           </Notice.Actions>
         </Notice.Root>
       )}
@@ -157,6 +204,25 @@ function Problems({ coding, view }: { readonly coding: CodingAccess; readonly vi
           <Notice.Detail>{t("signedOutText")}</Notice.Detail>
         </Notice.Root>
       ) : null}
+      {view.untrusted && !skipsTrust ? (
+        <Notice.Root
+          data-choco-pi-untrusted=""
+          onClose={() => {
+            setSkipsTrust(true);
+          }}
+          semantic="information"
+        >
+          <Notice.Icon />
+          <Notice.Trigger>{t("untrustedTitle")}</Notice.Trigger>
+          <Notice.Actions>
+            <Notice.Action onClick={() => void action.run((ctx) => coding.trust({}, ctx))}>
+              {t("trust")}
+            </Notice.Action>
+          </Notice.Actions>
+          <Notice.Close />
+          <Notice.Detail>{t("untrustedText")}</Notice.Detail>
+        </Notice.Root>
+      ) : null}
     </>
   );
 }
@@ -167,9 +233,12 @@ function Notices({ notices }: { readonly notices: CodingView["notices"] }) {
   const [closed, setClosed] = useState<ReadonlySet<number>>(new Set());
   const newest = notices.findLast(({ id }) => !closed.has(id));
   if (newest === undefined) return null;
+  const [first = "", ...lines] = newest.text.trim().split("\n");
+  const rest = lines.join("\n").trim();
   return (
     <Notice.Root
       data-choco-pi-notice={newest.level}
+      defaultOpen
       key={newest.id}
       onClose={() => {
         setClosed((before) => new Set([...before, newest.id]));
@@ -177,8 +246,13 @@ function Notices({ notices }: { readonly notices: CodingView["notices"] }) {
       semantic={SEMANTICS[newest.level]}
     >
       <Notice.Icon />
-      <Notice.Title>{newest.text}</Notice.Title>
+      <Notice.Title>{first}</Notice.Title>
       <Notice.Close />
+      {rest === "" ? null : (
+        <Notice.Detail>
+          <pre className={styles.output}>{rest}</pre>
+        </Notice.Detail>
+      )}
     </Notice.Root>
   );
 }

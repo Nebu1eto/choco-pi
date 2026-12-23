@@ -53,6 +53,13 @@ async function prompt(id: string, message = "", streamingBehavior?: string): Pro
     say({ type: "agent_settled" });
     return;
   }
+  if (message === "/status" || message === "report by itself") {
+    const report = { kind: "status", at: message, title: "Status", sections: [] };
+    status("choco-pi.report", report);
+    if (message === "/status") {
+      say({ type: "extension_ui_request", id: "n", method: "notify", message: "Status text" });
+    }
+  }
   if (message === "start late") {
     say(answer);
     await delay(150);
@@ -73,7 +80,7 @@ async function prompt(id: string, message = "", streamingBehavior?: string): Pro
   } else if (message.startsWith("background")) {
     status("choco-pi.host-bridge", {
       subagents: [],
-      shells: [{ status: message.endsWith("done") ? "exited" : "running" }],
+      shells: [{ id: "s1", status: message.endsWith("done") ? "exited" : "running" }],
     });
   } else {
     await writeFile(sessionFile, "history");
@@ -98,6 +105,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     say({ type: "response", id, command: type, success: true, data: { sessionFile } });
   else if (type === "get_available_models")
     say({ type: "response", id, command: type, success: true, data: { models: [] } });
+  else if (type === "get_available_thinking_levels")
+    say({ type: "response", id, command: type, success: true, data: { levels: ["low"] } });
+  else if (type === "get_commands")
+    say({ type: "response", id, command: type, success: true, data: { commands: [] } });
   else if (type === "get_entries")
     say({
       type: "response",

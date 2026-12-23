@@ -4,6 +4,7 @@ import {
   method,
   nullable,
   obj,
+  oneOf,
   Server,
   SessionId,
   str,
@@ -11,6 +12,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import {
+  CodingMenu,
   CodingQueue,
   CodingView,
   DialogAnswer,
@@ -26,7 +28,7 @@ export const Coding = roamPlugin.remote("coding", {
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
-  state: { view: CodingView, rows: listOf(TranscriptRow) },
+  state: { view: CodingView, menu: CodingMenu, rows: listOf(TranscriptRow) },
   methods: {
     start: method(obj({})),
     more: method(obj({})),
@@ -34,6 +36,12 @@ export const Coding = roamPlugin.remote("coding", {
     interrupt: method(obj({}), CodingQueue),
     answer: method(obj({ dialog: str(), answer: DialogAnswer }), bool()),
     stop: method(obj({})),
+    setModel: method(obj({ provider: str(), id: str() })),
+    setEffort: method(obj({ level: str() })),
+    stopWork: method(obj({ kind: oneOf("subagent", "shell"), id: str() })),
+    trust: method(obj({})),
+    startNew: method(obj({})),
+    handOff: method(obj({}), obj({ command: str() })),
     restart: method(obj({})),
   },
 });
