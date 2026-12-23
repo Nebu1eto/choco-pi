@@ -210,6 +210,46 @@ describe("tlc.ts against real TLC: errors and bounds", { skip: skipReason ?? fal
   });
 });
 
+describe("tlc.ts --checker tla-ts", () => {
+  const TLA_TS = ["--checker", "tla-ts"];
+  const NO_JAVA = { CHOCO_PI_JAVA: path.join(SPECS, "no-such-java") };
+
+  test("reaches the verdicts and traces of TLC without Java", async () => {
+    const pass = await runTlc([...spec("pass", "Turnstile"), ...TLA_TS], NO_JAVA);
+    assert.equal(pass.code, 0, pass.result.errors.join("\n"));
+    assert.equal(pass.result.stats.distinct, 7);
+    assert.deepEqual(pass.result.properties, [{ name: "LocksAgain", status: "holds" }]);
+    assert.match(pass.result.tool.tlcVersion ?? "", /tla-ts/);
+
+    const { code, result } = await runTlc([...spec("violated", "Transfer"), ...TLA_TS], NO_JAVA);
+    assert.equal(code, 3);
+    assert.equal(rule(result.invariants, "TypeOK").status, "holds");
+    assert.deepEqual(
+      rule(result.invariants, "NotDrained").trace?.map((s) => s.action),
+      ["Initial predicate", "Withdraw", "Deposit", "Withdraw"],
+    );
+    assert.deepEqual(rule(result.properties, "AllMoved").loop, { kind: "stuttering" });
+    assert.equal(result.deadlock.found, true);
+  });
+
+  test("never passes a spec it cannot read or finish", async () => {
+    const parse = await runTlc([...spec("broken", "Broken"), ...TLA_TS], NO_JAVA);
+    assert.equal(parse.code, 2);
+    assert.match(parse.result.errors.join("\n"), /Parse Error/);
+
+    const semantic = await runTlc([...spec("broken", "Undefined"), ...TLA_TS], NO_JAVA);
+    assert.equal(semantic.code, 2);
+    assert.match(semantic.result.errors.join("\n"), /Unknown operator/);
+
+    const cut = await runTlc(
+      [...spec("unbounded", "Unbounded"), ...TLA_TS, "--max-states", "500"],
+      NO_JAVA,
+    );
+    assert.equal(cut.code, 4);
+    assert.deepEqual(cut.result.invariants, [{ name: "NonNegative", status: "not_checked" }]);
+  });
+});
+
 const FAKE_JAVA_SOURCE = [
   `#!${process.execPath}`,
   'import { writeFile } from "node:fs/promises";',

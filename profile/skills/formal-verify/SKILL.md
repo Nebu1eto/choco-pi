@@ -34,7 +34,7 @@ Commit everything under `formal/tla/<name>/` and the reproducing tests. Never co
 
 - `<Name>.tla`, `<Name>.cfg`, `mutations/*.cfg`: the spec, its config and the mutation configs. Keep every module the spec extends in the same directory.
 - `README.md`: the claim; the correspondence table (model variable or action, file and symbol, the code step); the constants and why they suffice; the mutations (mutation, the code mistake it mirrors, the invariants it breaks); the fairness assumptions; what was left out.
-- `check.json`, read by `check-all.ts`: `{ "schema": 1, "name", "spec", "config", "expect": "pass", "bounds": { "maxStates", "timeoutMs" }, "mutations": [{ "name", "spec", "config", "expectViolated": [rules] }] }`, paths relative to the model directory. A mutation passes only if it violates exactly its `expectViolated` set. `"expect": "violated"` with `"expectViolated"` records a known defect in the base model.
+- `check.json`, read by `check-all.ts`: `{ "schema": 1, "name", "spec", "config", "expect": "pass", "bounds": { "maxStates", "timeoutMs" }, "mutations": [{ "name", "spec", "config", "expectViolated": [rules] }] }`, paths relative to the model directory. A mutation passes only if it violates exactly its `expectViolated` set. `"expect": "violated"` with `"expectViolated"` records a known defect in the base model. An optional `"checker": "tla-ts"` runs the model with TLA-ts instead of TLC (see [Commands](#commands)).
 - `coverage.json`, read by `drift.ts`: the code the model covers.
 
 ```json
@@ -69,6 +69,8 @@ node <formal-verify>/scripts/drift.ts update --file formal/tla/<name>/coverage.j
 ```
 
 Setup downloads the pinned `tla2tools.jar` (v1.7.4, about 2.2 MB) once per machine into `${XDG_CACHE_HOME:-~/.cache}/choco-pi/formal`, which every project then shares, verifies its SHA-256, and checks for Java 11 or newer. `--dir <dir>` puts the jar elsewhere; then pass `--tools-dir <dir>` to `tlc.ts` and `check-all.ts`, and add the directory to `.gitignore` if it is inside a repository.
+
+TLA-ts, the npm package `tla`, is a TypeScript port of TLC that needs neither Java nor the jar. Select it with `"checker": "tla-ts"` in `check.json` or `--checker tla-ts` for `tlc.ts`; the default is `tlc`. It must be installed in the project that holds the spec: pin an exact version in `devDependencies`, because it is young and its versions may differ. It reads the same `.tla` and `.cfg` files, so any result can be repeated with real TLC by passing `--checker tlc`.
 
 `tlc.ts check` prints one JSON document with a verdict per invariant and property, the deadlock result, and a trace for each violation. Exit codes: 0 pass, 3 violated, 4 inconclusive, 2 error (missing tools or Java, parse error, output it cannot read). Other options: `--jar <path>` (or `CHOCO_PI_TLA2TOOLS`), `CHOCO_PI_JAVA` for the Java binary, `--workers <n>` (default 1, which keeps traces shortest), `--heap-mb <n>` (TLC's JVM heap, default 2048; TLC runs with two garbage-collector threads), `--no-deadlock`. See `references/tlc-wrapper.md` for how verdicts are decided.
 

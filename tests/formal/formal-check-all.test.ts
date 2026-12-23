@@ -100,6 +100,7 @@ type Mutation = { name: string; spec: string; config: string; expectViolated: st
 type Manifest = {
   schema: number;
   name: string;
+  checker?: string;
   spec: string;
   config: string;
   expect: string;
@@ -146,6 +147,31 @@ function rootWith(check: Manifest): Promise<string> {
 function tlcArgs(root: string): string[] {
   return ["--root", root, "--jar", JAR];
 }
+
+describe("check-all.ts with TLA-ts", () => {
+  test("runs a manifest that names it with the project's own tla package", async () => {
+    const root = await rootWith(manifest({ checker: "tla-ts" }));
+    const args = ["--root", root, "--tools-dir", path.join(root, "no-tla2tools")];
+    const missingPackage = await run(args);
+    assert.equal(missingPackage.code, 3);
+    assert.match(
+      JSON.stringify(missingPackage.summary),
+      /npm package tla \(TLA-ts\) is not installed/,
+    );
+
+    await mkdir(path.join(root, "node_modules"));
+    await symlink(path.join(ROOT, "node_modules", "tla"), path.join(root, "node_modules", "tla"));
+    const { code, summary } = await run(args);
+    assert.equal(code, 0, JSON.stringify(summary));
+    assert.deepEqual(
+      summary.results?.map((r) => [r.name, r.status, r.ok, r.violated]),
+      [
+        ["counter", "pass", true, []],
+        ["broken", "violated", true, ["Bounded"]],
+      ],
+    );
+  });
+});
 
 describe("check-all.ts with TLC", () => {
   test("exits 0 when the base passes and each mutation violates exactly its set", async (t) => {

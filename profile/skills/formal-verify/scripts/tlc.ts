@@ -34,6 +34,7 @@ import {
   unexpectedStderr,
 } from "./tlc-output.ts";
 import { type CheckResult, EXIT, type RuleResult, checkResult } from "./tlc-result.ts";
+import { CHECKERS, type Checker, resolveTlaTsCli, tlaTsLauncher } from "./tla-ts.ts";
 import {
   JAR_NAME,
   MIN_JAVA_MAJOR,
@@ -65,6 +66,7 @@ class UsageError extends Error {}
 type Options = {
   spec: string;
   config: string;
+  checker: Checker;
   jar: string | undefined;
   toolsDir: string;
   maxStates: number;
@@ -93,6 +95,13 @@ function nonEmptyEnv(value: string | undefined): string | undefined {
   return value === "" ? undefined : value;
 }
 
+function readChecker(value: string | undefined): Checker {
+  if (value === undefined) return "tlc";
+  const checker = CHECKERS.find((name) => name === value);
+  if (!checker) throw new UsageError(`--checker must be ${CHECKERS.join(" or ")}, not "${value}"`);
+  return checker;
+}
+
 function readOptions(argv: string[]): Options {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -101,6 +110,7 @@ function readOptions(argv: string[]): Options {
     options: {
       spec: { type: "string" },
       config: { type: "string" },
+      checker: { type: "string" },
       jar: { type: "string" },
       "tools-dir": { type: "string" },
       "max-states": { type: "string" },
@@ -118,6 +128,7 @@ function readOptions(argv: string[]): Options {
   return {
     spec: path.resolve(values.spec),
     config: path.resolve(values.config),
+    checker: readChecker(values.checker),
     jar: values.jar ? path.resolve(values.jar) : nonEmptyEnv(process.env.CHOCO_PI_TLA2TOOLS),
     toolsDir: path.resolve(values["tools-dir"] ?? defaultToolsDir(process.env)),
     maxStates: positiveInt("max-states", values["max-states"], DEFAULT_MAX_STATES, 2_000_000_000),
@@ -222,6 +233,12 @@ function judgeRun(
     : judgeViolationExit(result.exitCode, parts, broke);
 }
 
+function failureMessage(message: string, parts: readonly TlcPart[]): string {
+  if (!hasMessage(parts, EC.TLC_PARSING_FAILED)) return message;
+  const lines = parts.flatMap((part) => (part.kind === "line" ? [part.text] : []));
+  return `${message}\n${tail(lines.join("\n"))}`;
+}
+
 function classifyRun(result: ProcessResult): ClassifiedRun {
   const startFailure = processStartFailure(result);
   if (startFailure) {
@@ -243,7 +260,7 @@ function classifyRun(result: ProcessResult): ClassifiedRun {
     return { ...extra, kind: "violation", broke: judgement.broke, trace: judgement.trace, stats };
   }
   if (judgement.kind === "failures")
-    return { ...extra, kind: "error", message: judgement.message, stats };
+    return { ...extra, kind: "error", message: failureMessage(judgement.message, parts), stats };
   return {
     ...extra,
     kind: "error",
@@ -314,9 +331,12 @@ type CheckRun = {
   cut: boolean;
 };
 
+type Engine = { command: string; sany: string[] | undefined; launcher: string[] };
+
+type OpenEngine = (workspace: Workspace) => Engine;
+
 type TlcSession = {
-  java: string;
-  jvm: string[];
+  engine: Engine;
   workspace: Workspace;
   readable: (text: string) => string;
 };
@@ -417,24 +437,50 @@ async function resolveJava(run: CheckRun): Promise<{ java: string; jarPath: stri
   return { java, jarPath: jar.path };
 }
 
-async function openSession(run: CheckRun): Promise<TlcSession> {
+async function javaEngine(run: CheckRun): Promise<OpenEngine> {
   const { java, jarPath } = await resolveJava(run);
+  return (workspace) => {
+    const jvm = [`-Djava.io.tmpdir=${path.join(workspace.dir, "tmp")}`, "-cp", jarPath];
+    return {
+      command: java,
+      sany: [...jvm, "tla2sany.SANY"],
+      launcher: [
+        "-XX:+UseParallelGC",
+        `-XX:ParallelGCThreads=${GC_THREADS}`,
+        `-Xmx${run.options.heapMb}m`,
+        ...jvm,
+      ],
+    };
+  };
+}
+
+async function tlaTsEngine(run: CheckRun): Promise<OpenEngine> {
+  const cli = await resolveTlaTsCli(run.options.spec);
+  return () => ({
+    command: process.execPath,
+    sany: undefined,
+    launcher: tlaTsLauncher(cli, run.options.heapMb),
+  });
+}
+
+async function openSession(run: CheckRun): Promise<TlcSession> {
+  const openEngine =
+    run.options.checker === "tla-ts" ? await tlaTsEngine(run) : await javaEngine(run);
   const workspace = await prepareWorkspace(run.options.spec);
   run.workspace = workspace;
   await writeFile(
     path.join(workspace.specDir, `${BOUND_MODULE}.tla`),
     boundModule(workspace.module, run.options.maxStates),
   );
-  const jvm = [`-Djava.io.tmpdir=${path.join(workspace.dir, "tmp")}`, "-cp", jarPath];
   const realSpecDir = await realpath(workspace.specDir);
   const specParent = path.dirname(run.options.spec);
   const readable = (text: string) =>
     text.replaceAll(realSpecDir, specParent).replaceAll(workspace.specDir, specParent);
-  return { java, jvm, workspace, readable };
+  return { engine: openEngine(workspace), workspace, readable };
 }
 
-function runJava(run: CheckRun, session: TlcSession, args: string[]): Promise<ProcessResult> {
-  return runProcess(session.java, args, {
+function runEngine(run: CheckRun, session: TlcSession, args: string[]): Promise<ProcessResult> {
+  return runProcess(session.engine.command, args, {
     cwd: session.workspace.specDir,
     env: process.env,
     deadline: run.deadline,
@@ -454,7 +500,8 @@ function sanyRejected(sany: ProcessResult, sanyText: string, module: string): bo
 
 async function parseSpec(run: CheckRun, session: TlcSession): Promise<"parsed" | "rejected"> {
   const { module } = session.workspace;
-  const sany = await runJava(run, session, [...session.jvm, "tla2sany.SANY", `${module}.tla`]);
+  if (!session.engine.sany) return "parsed";
+  const sany = await runEngine(run, session, [...session.engine.sany, `${module}.tla`]);
   const sanyText = session.readable(`${sany.stdout}${sany.stderr}`);
   run.artifacts.push({ name: "sany.out", text: sanyText });
   if (sany.timedOut) {
@@ -487,10 +534,7 @@ function checksNothing(group: Group): boolean {
 function tlcArgs(run: CheckRun, session: TlcSession, group: Group, runNumber: number): string[] {
   const { dir } = session.workspace;
   return [
-    "-XX:+UseParallelGC",
-    `-XX:ParallelGCThreads=${GC_THREADS}`,
-    `-Xmx${run.options.heapMb}m`,
-    ...session.jvm,
+    ...session.engine.launcher,
     "tlc2.TLC",
     "-tool",
     "-workers",
@@ -532,7 +576,7 @@ async function runGroup(
   const cfgName = `run-${runNumber}.cfg`;
   const cfgText = runConfig(schedule.config, group.invariants, group.properties, BOUND_OPERATOR);
   await writeFile(path.join(session.workspace.dir, cfgName), cfgText);
-  const output = await runJava(run, session, tlcArgs(run, session, group, runNumber));
+  const output = await runEngine(run, session, tlcArgs(run, session, group, runNumber));
   run.artifacts.push(
     { name: cfgName, text: cfgText },
     { name: `run-${runNumber}.out`, text: `${output.stdout}${output.stderr}` },

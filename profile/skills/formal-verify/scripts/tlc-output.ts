@@ -42,6 +42,7 @@ export const EC = {
   TLC_STATE_PRINT3: 2218,
   TLC_VERSION: 2262,
   TLC_COUNTER_EXAMPLE: 2264,
+  TLC_PARSING_FAILED: 3002,
 } as const;
 
 export const LEVEL = { NONE: 0, ERROR: 1, TLCBUG: 2, WARNING: 3, STATE: 4 } as const;

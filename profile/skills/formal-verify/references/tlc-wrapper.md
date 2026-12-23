@@ -8,6 +8,8 @@
 4. The state bound always applies. A generated module extends the spec and adds `CONSTRAINT TLCGet("distinct") < maxStates`. If a run ends with at least `maxStates` distinct states, the state space may have been cut, so its rules are `not_checked` and the status is `inconclusive`.
 5. The time bound covers the whole check. When it expires, the Java process is killed with SIGKILL and the wrapper waits for it to exit. Rules without a verdict are `not_checked`.
 
+With `--checker tla-ts`, step 2 only copies the files and step 3 starts TLA-ts with Node.js in its TLC 1.7.4 mode, with the same TLC options. There is no separate SANY run: TLA-ts parses the spec at the start of each run, and a parse or semantic error is still status `error`. Every rule below applies unchanged.
+
 ## Isolating violations
 
 TLC stops at the first violation. The first run checks every rule together. When a rule breaks, it is recorded with TLC's trace and the remaining rules run again. With one worker TLC searches breadth-first, so each violated invariant's trace is a shortest path to a state that breaks it.
@@ -43,3 +45,5 @@ A raw value is wrapped so it cannot be mistaken for a TLA+ string.
 ## Tools
 
 The pinned release is tla2tools v1.7.4 (TLC 2.19), the newest stable tlaplus release; v1.8.0 is still marked as a prerelease. Its classes target Java 8, and the tlaplus project supports it on Java 11 or newer. A jar given with `--jar` or `CHOCO_PI_TLA2TOOLS` may differ from the pin; the output then carries a note saying so. A jar found in the tools directory must match the pin.
+
+TLA-ts is resolved as the package `tla` from the spec's directory, so the project's lockfile pins it. The result then has `tool.tlcVersion` set to `TLC2 Version <package version> (rev: tla-ts)`, and `jarSha256` and `java` are `null`. `--heap-mb` sets Node's old-space limit, and `--jar` and `--tools-dir` have no effect.

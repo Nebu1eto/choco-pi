@@ -20,6 +20,7 @@ import {
 import { type CheckResult, checkResult } from "./tlc-result.ts";
 import { findFormalRoot } from "./formal-root.ts";
 import { killActive, runProcess } from "./tlc-tools.ts";
+import { CHECKERS, type Checker } from "./tla-ts.ts";
 
 const TLC_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "tlc.ts");
 const MAX_OUTPUT_BYTES = 256 << 20;
@@ -44,6 +45,7 @@ const MutationSchema = obj({
 const ManifestSchema = obj({
   schema: lit(1),
   name: str({ minLength: 1 }),
+  checker: opt(oneOf(CHECKERS)),
   spec: str({ minLength: 1 }),
   config: str({ minLength: 1 }),
   expect: oneOf(["pass", "violated"]),
@@ -69,6 +71,7 @@ type Options = {
 
 type Job = {
   model: string;
+  checker: Checker;
   kind: "base" | "mutation";
   name: string;
   spec: string;
@@ -236,6 +239,7 @@ async function jobsFor(file: string): Promise<Job[]> {
   const dir = path.dirname(file);
   const common = {
     model: manifest.name,
+    checker: manifest.checker ?? "tlc",
     maxStates: manifest.bounds.maxStates,
     timeoutMs: manifest.bounds.timeoutMs,
   };
@@ -312,6 +316,8 @@ async function runJob(job: Job, options: Options): Promise<JobResult> {
   const args = [
     TLC_SCRIPT,
     "check",
+    "--checker",
+    job.checker,
     "--spec",
     job.spec,
     "--config",
