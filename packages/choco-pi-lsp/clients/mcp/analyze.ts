@@ -10,7 +10,8 @@ const DEFAULT_WORD_INDEX_IDLE_EVICT_MS = 20 * 60_000;
 const DEFAULT_WORD_INDEX_MAX_WARM_ROOTS = 8;
 
 interface WarmWordIndexEntry {
-  index: WordIndex | undefined;
+  index: WordIndex;
+  refreshing: Promise<void> | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
   leases: number;
   lastUsedAt: number;
@@ -93,9 +94,10 @@ function warmIndexFromSnapshot(
   return index?.forward ? index : undefined;
 }
 
-function installWarmWordIndex(key: string, index: WordIndex | undefined): WarmWordIndexEntry {
+function installWarmWordIndex(key: string, index: WordIndex): WarmWordIndexEntry {
   const entry: WarmWordIndexEntry = {
     index,
+    refreshing: undefined,
     timer: undefined,
     leases: 0,
     lastUsedAt: Date.now(),
@@ -103,6 +105,37 @@ function installWarmWordIndex(key: string, index: WordIndex | undefined): WarmWo
   };
   warmWordIndexes.set(key, entry);
   return entry;
+}
+
+async function refreshWarmWordIndex(key: string, entry: WarmWordIndexEntry): Promise<void> {
+  const { buildWordIndexAsync, collectWordIndexDocs, refreshWordIndexIncrementally } =
+    await import("../word-index.ts");
+  const outcome = await refreshWordIndexIncrementally(entry.index, key);
+  if (outcome.mode === "incremental") return;
+  const docs = await collectWordIndexDocs(key, undefined, outcome.preflightFiles);
+  entry.index = await buildWordIndexAsync(docs);
+}
+
+async function leaseCurrentWordIndex(
+  key: string,
+  entry: WarmWordIndexEntry,
+): Promise<WarmWordIndexLease> {
+  const held = leaseWarmWordIndex(key, entry);
+  entry.refreshing ??= refreshWarmWordIndex(key, entry).finally(() => {
+    entry.refreshing = undefined;
+  });
+  try {
+    await entry.refreshing;
+  } catch (cause) {
+    held.release();
+    throw cause;
+  }
+  return {
+    index: entry.index,
+    release: () => {
+      held.release();
+    },
+  };
 }
 
 function leaseWarmWordIndex(key: string, entry: WarmWordIndexEntry): WarmWordIndexLease {
@@ -141,10 +174,12 @@ function loadWarmWordIndex(key: string): Promise<WordIndex | undefined> {
 export async function acquireWarmWordIndexAsync(cwd: string): Promise<WarmWordIndexLease> {
   const key = path.resolve(cwd);
   const existing = warmWordIndexes.get(key);
-  if (existing) return leaseWarmWordIndex(key, existing);
+  if (existing) return leaseCurrentWordIndex(key, existing);
   const index = await loadWarmWordIndex(key);
-  const entry = warmWordIndexes.get(key) ?? installWarmWordIndex(key, index);
-  return leaseWarmWordIndex(key, entry);
+  const loadedMeanwhile = warmWordIndexes.get(key);
+  if (loadedMeanwhile) return leaseCurrentWordIndex(key, loadedMeanwhile);
+  if (index === undefined) return { index, release: () => {} };
+  return leaseCurrentWordIndex(key, installWarmWordIndex(key, index));
 }
 
 export interface McpAnalyzeDiagnostic {
