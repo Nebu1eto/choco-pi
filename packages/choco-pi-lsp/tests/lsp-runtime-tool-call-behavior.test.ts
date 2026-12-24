@@ -147,7 +147,8 @@ test("tool_call reports LSP warm-up skips and initializes LSP config when LSP is
   });
 });
 
-test("tool_call expands a narrow read to the enclosing symbol", async () => {
+test("tool_call expands a narrow read to the enclosing symbol", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   await withToolCallHarness(async (harness) => {
     await mkdir(join(harness.cwd, ".harness"));
     await harness.file(

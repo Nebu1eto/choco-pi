@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { BehaviorWarning } from "../clients/agent-behavior-client.ts";
 import { BiomeClient } from "../clients/biome-client.ts";
 import { readyClient } from "../clients/bootstrap.ts";
@@ -290,26 +291,42 @@ test("tool_result skips a concurrent duplicate of an in-flight file state", asyn
   });
 });
 
-test("tool_result coalesces debounced writes of one file into one analysis", async () => {
-  process.env.CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS = "20";
-  try {
-    await withToolResultHarness(async (harness) => {
-      await harness.file("f.txt", "f\n");
-      const outcomes = await Promise.all([
-        harness.run({ toolName: "write", input: { path: "f.txt" } }),
-        harness.run({ toolName: "write", input: { path: "f.txt" } }),
-      ]);
-      assert.deepEqual(
-        outcomes.map((outcome) => texts(outcome, harness.cwd)),
-        [["✓ <n>ms"], ["✓ <n>ms"]],
-      );
-      assert.deepEqual(harness.ownDbg(), [
-        "tool_result: coalesced into pending debounce for <cwd>/f.txt (count=2)",
-        "tool_result: debounce fired after 2 coalesced calls for <cwd>/f.txt",
-        ...ANALYZED_WRITE_DBG("f.txt"),
-      ]);
-    });
-  } finally {
-    delete process.env.CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS;
-  }
-});
+test(
+  "tool_result coalesces debounced writes of one file into one analysis",
+  { timeout: 30_000 },
+  async (t) => {
+    process.env.CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS = "20";
+    try {
+      await withToolResultHarness(async (harness) => {
+        await harness.file("f.txt", "f\n");
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const pending = Promise.all([
+          harness.run({ toolName: "write", input: { path: "f.txt" } }),
+          harness.run({ toolName: "write", input: { path: "f.txt" } }),
+        ]);
+        const whileDebouncing: string[] = [];
+        while (!whileDebouncing.some((line) => line.includes("(count=2)"))) {
+          await setImmediate(undefined, { signal: t.signal });
+          whileDebouncing.push(...harness.ownDbg());
+        }
+        t.mock.timers.tick(20);
+        t.mock.timers.reset();
+        const outcomes = await pending;
+        assert.deepEqual(
+          outcomes.map((outcome) => texts(outcome, harness.cwd)),
+          [["✓ <n>ms"], ["✓ <n>ms"]],
+        );
+        assert.deepEqual(
+          [...whileDebouncing, ...harness.ownDbg()],
+          [
+            "tool_result: coalesced into pending debounce for <cwd>/f.txt (count=2)",
+            "tool_result: debounce fired after 2 coalesced calls for <cwd>/f.txt",
+            ...ANALYZED_WRITE_DBG("f.txt"),
+          ],
+        );
+      });
+    } finally {
+      delete process.env.CHOCO_PI_LSP_TOOL_RESULT_DEBOUNCE_MS;
+    }
+  },
+);
