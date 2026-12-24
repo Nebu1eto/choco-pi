@@ -33,6 +33,8 @@ import {
 } from "./dispatch/runners/utils/runner-helpers.ts";
 import { findDetektConfigAsync } from "./dispatch/runners/detekt.ts";
 import type { Diagnostic, PiAgentAPI } from "./dispatch/types.ts";
+import { advisoryFileHashAsync } from "./advisory-provenance.ts";
+import { blockerSources } from "./dispatch/utils/format-utils.ts";
 import { detectFileKind, getFileKindLabel } from "./file-kinds.ts";
 import {
   detectFileChangedAfterCommand,
@@ -234,6 +236,8 @@ export interface PipelineResult {
   inlineBlockerSummary?: string;
   inlineBlockerSources?: string[];
   inlineBlockerLines?: number[];
+  inlineBlockerDiagnostics?: Diagnostic[];
+  analyzedContentHash?: string;
   actionableWarnings?: ActionableWarningRecord[];
   codeQualityWarnings?: CodeQualityWarningRecord[];
   diagnostics?: Diagnostic[];
@@ -1318,17 +1322,17 @@ function inlineBlockerFields(dispatchResult: DispatchResult, filePath: string) {
       inlineBlockerSummary: undefined,
       inlineBlockerSources: undefined,
       inlineBlockerLines: undefined,
+      inlineBlockerDiagnostics: undefined,
     };
   }
   return {
     inlineBlockerSummary: dispatchResult.blockerOutput.trim() || undefined,
-    inlineBlockerSources: [
-      ...new Set(dispatchResult.blockers.map((d) => d.tool?.trim() || "unknown")),
-    ],
+    inlineBlockerSources: blockerSources(dispatchResult.blockers),
     inlineBlockerLines: dispatchResult.blockers
       .filter((d) => normalizeEphemeralMapKey(d.filePath) === normalizeEphemeralMapKey(filePath))
       .map((d) => d.line)
       .filter((line): line is number => isFiniteNumber(line)),
+    inlineBlockerDiagnostics: dispatchResult.blockers,
   };
 }
 
@@ -1409,6 +1413,7 @@ export async function runPipeline(
 
   const format = await formatPipelinePhase(run);
   const autofix = await autofixPipelinePhase(run);
+  const analyzedContentHash = await advisoryFileHashAsync(filePath);
   await lspSyncPipelinePhase(run);
   const report = await lintPipelinePhase(run, format, autofix);
   const { dispatchResult } = report;
@@ -1444,6 +1449,7 @@ export async function runPipeline(
     fileModified,
     changedFiles,
     ...inlineBlockerFields(dispatchResult, filePath),
+    analyzedContentHash,
     actionableWarnings: report.actionableWarnings,
     codeQualityWarnings: report.codeQualityWarnings,
     diagnostics: dispatchResult.diagnostics,

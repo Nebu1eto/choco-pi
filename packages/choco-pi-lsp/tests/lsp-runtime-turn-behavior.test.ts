@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,11 +8,11 @@ import { CacheManager } from "../clients/cache-manager.ts";
 import { readyClient } from "../clients/bootstrap.ts";
 import type { CascadeRun } from "../clients/cascade-types.ts";
 import { assertDbgIncludes } from "./dbg-assertions.ts";
-import {
-  isPartialTurnEndFindingsCache,
-  isTestRunnerFindingsCache,
-} from "../clients/cache-record-schemas.ts";
+import { isTestRunnerFindingsCache, isTurnEndMessage } from "../clients/cache-record-schemas.ts";
 import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
+import { advisoryFileHashAsync } from "../clients/advisory-provenance.ts";
+import { evaluateGitGuard, isTurnEndFindingsCache } from "../clients/git-guard.ts";
+import { consumeTurnEndFindingsAsync } from "../clients/runtime-context.ts";
 import { getEffectiveLspIdleResetMs, handleTurnEnd } from "../clients/runtime-turn.ts";
 import { RUNNERS, TestRunnerClient, type TestResult } from "../clients/test-runner-client.ts";
 import { setProjectTrustState } from "../clients/project-trust.ts";
@@ -54,15 +54,26 @@ class ScriptedTestRunner extends TestRunnerClient {
   }
 }
 
+class FailingCacheManager extends CacheManager {
+  failWrites = false;
+
+  override writeCacheAsync(...args: Parameters<CacheManager["writeCacheAsync"]>) {
+    if (this.failWrites) return Promise.reject(new Error("disk full"));
+    return super.writeCacheAsync(...args);
+  }
+}
+
 interface TurnHarness {
   cwd: string;
   runtime: RuntimeCoordinator;
-  cacheManager: CacheManager;
+  cacheManager: FailingCacheManager;
   dbg: string[];
   formatResets: () => number;
   modify(name?: string): Promise<string>;
   run(flags?: Record<string, boolean>): Promise<void>;
   findings(): ReturnType<typeof readFindings>;
+  guardRecord(): ReturnType<typeof readGuardRecord>;
+  consume(): Promise<string | undefined>;
   testFindings(): Promise<string | undefined>;
   turnFiles(): Promise<string[]>;
   takeDbg(): string[];
@@ -70,9 +81,16 @@ interface TurnHarness {
 }
 
 async function readFindings(cacheManager: CacheManager, cwd: string) {
-  return (
-    await cacheManager.readCacheAsync("turn-end-findings", cwd, isPartialTurnEndFindingsCache)
-  )?.data;
+  return (await cacheManager.readCacheAsync("turn-end-findings", cwd, isTurnEndMessage))?.data;
+}
+
+async function readGuardRecord(cacheManager: CacheManager, cwd: string) {
+  return (await cacheManager.readCacheAsync("git-guard-findings", cwd, isTurnEndFindingsCache))
+    ?.data;
+}
+
+function citedPaths(message: Awaited<ReturnType<typeof readFindings>>) {
+  return message?.provenance?.files.map((file) => file.path);
 }
 
 async function waitForLine(lines: string[], line: string, deadline: number): Promise<void> {
@@ -85,7 +103,7 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
   const cwd = await mkdtemp(join(tmpdir(), "lsp-runtime-turn-"));
   const runtime = new RuntimeCoordinator();
   runtime.projectRoot = cwd;
-  const cacheManager = new CacheManager();
+  const cacheManager = new FailingCacheManager();
   const dbg: string[] = [];
   let resets = 0;
   const harness: TurnHarness = {
@@ -123,6 +141,9 @@ async function withTurnHarness(body: (harness: TurnHarness) => Promise<void>) {
       await new Promise((resolve) => setTimeout(resolve, 30));
     },
     findings: () => readFindings(cacheManager, cwd),
+    guardRecord: () => readGuardRecord(cacheManager, cwd),
+    consume: async () =>
+      (await consumeTurnEndFindingsAsync(cacheManager, cwd, runtime))?.messages[0]?.content,
     testFindings: async () =>
       (await cacheManager.readCacheAsync("test-runner-findings", cwd, isTestRunnerFindingsCache))
         ?.data?.content,
@@ -193,13 +214,12 @@ test("turn_end persists unresolved blockers, runs tests and suppresses a duplica
   await withTurnHarness(async (harness) => {
     const filePath = await harness.modify();
     const { runtime } = harness;
-    runtime.recordInlineBlockers(
+    runtime.recordInlineBlockers({
       filePath,
-      "🔴 type error at line 1",
-      runtime.nextWriteIndex(),
-      ["tsc"],
-      [1],
-    );
+      summary: "🔴 type error at line 1",
+      sources: ["tsc"],
+      lines: [1],
+    });
     await harness.run();
     await harness.waitForDbg(TEST_RESULT_DBG[1]);
     assertDbgIncludes(harness.takeDbg(), [
@@ -210,9 +230,10 @@ test("turn_end persists unresolved blockers, runs tests and suppresses a duplica
     ]);
     const findings = await harness.findings();
     assert.equal(findings?.content, "Unresolved from this turn — a.ts:\n🔴 type error at line 1");
-    assert.deepEqual(findings?.affectedFiles, [filePath]);
+    assert.deepEqual(citedPaths(findings), [filePath]);
     assert.equal(await harness.testFindings(), FAILED_TESTS);
     assert.deepEqual(await harness.turnFiles(), ["a.ts"]);
+    assert.ok(await harness.consume());
     await harness.run();
     assert.ok(harness.takeDbg().includes(DUPLICATE_DBG));
     assert.deepEqual(await harness.turnFiles(), []);
@@ -224,7 +245,7 @@ test("turn_end demotes a blocker past the end of file to an advisory", async () 
   await withTurnHarness(async (harness) => {
     const filePath = await harness.modify();
     const { runtime } = harness;
-    runtime.recordInlineBlockers(filePath, "🔴 gone", runtime.nextWriteIndex(), ["tsc"], [99]);
+    runtime.recordInlineBlockers({ filePath, summary: "🔴 gone", sources: ["tsc"], lines: [99] });
     await harness.run();
     const content = (await harness.findings())?.content ?? "";
     assert.ok(content.startsWith("ℹ️ Advisory — no action required this turn:\n"), content);
@@ -312,7 +333,7 @@ test("turn_end merges cascade results and reports indeterminate cascade advisori
       "turn_end: 1 blocker section(s), 3 advisory section(s) found, persisting for next context",
     );
     const findings = await harness.findings();
-    assert.deepEqual(findings?.affectedFiles, [filePath, neighbor]);
+    assert.deepEqual(citedPaths(findings), [filePath, neighbor]);
     const sections = (findings?.content ?? "").split(
       "\n\nℹ️ Advisory — no action required this turn:\n",
     );
@@ -334,18 +355,21 @@ test("turn_end records the git guard with blocker and test failure content", asy
   await withTurnHarness(async (harness) => {
     const filePath = await harness.modify();
     const { runtime } = harness;
-    runtime.recordInlineBlockers(filePath, "🔴 type error", runtime.nextWriteIndex(), ["tsc"], [1]);
+    runtime.recordInlineBlockers({
+      filePath,
+      summary: "🔴 type error",
+      sources: ["tsc"],
+      lines: [1],
+    });
     await harness.run({ "lens-guard": true });
     await harness.waitForDbg(TEST_RESULT_DBG[1]);
-    const findings = await harness.findings();
-    assert.equal(findings?.blockerContent, "Unresolved from this turn — a.ts:\n🔴 type error");
-    assert.equal(
-      findings?.content,
-      `Unresolved from this turn — a.ts:\n🔴 type error\n\n${FAILED_TESTS}`,
-    );
-    assert.equal(findings?.hasBlockers, true);
-    assert.deepEqual(findings?.blockingFiles, [filePath]);
-    assert.equal(findings?.testFailures, true);
+    const record = await harness.guardRecord();
+    assert.equal(record?.blockerContent, "Unresolved — a.ts:\n🔴 type error");
+    assert.equal(record?.content, `Unresolved — a.ts:\n🔴 type error\n\n${FAILED_TESTS}`);
+    assert.equal(record?.hasBlockers, true);
+    assert.deepEqual(record?.blockingFiles, [filePath]);
+    assert.equal(record?.testFailures, true);
+    assert.ok(await harness.consume());
     await harness.run({ "lens-guard": true });
     assert.ok(harness.takeDbg().includes(DUPLICATE_DBG));
   });
@@ -367,6 +391,254 @@ test("turn_end reports incomplete call-graph coverage as an advisory", async () 
     assert.equal(
       (await harness.findings())?.content,
       "ℹ️ Advisory — no action required this turn:\nCall-graph impact was not emitted because call-graph extraction coverage is incomplete; the affected files may have unreported callers.",
+    );
+  });
+});
+
+async function recordBlocker(
+  harness: TurnHarness,
+  name: string,
+  summary: string,
+  sources: readonly string[] = ["lsp"],
+): Promise<string> {
+  const filePath = await harness.modify(name);
+  const contentHash = await advisoryFileHashAsync(filePath);
+  harness.runtime.recordInlineBlockers({ filePath, summary, sources, lines: [1], contentHash });
+  return filePath;
+}
+
+function assertMentions(reported: string | undefined, present: string[], absent: string[] = []) {
+  for (const text of present) assert.ok(reported?.includes(text), `missing ${text}: ${reported}`);
+  for (const text of absent) assert.ok(!reported?.includes(text), `has ${text}: ${reported}`);
+}
+
+function startSessions({ runtime }: TurnHarness) {
+  runtime.adoptPrimarySession("root");
+  runtime.setSessionLifecycle({ sessionId: "root" });
+  runtime.adoptSecondarySession("helper");
+  return <T>(fn: () => T): T => runtime.runInSession("helper", fn);
+}
+
+const GUARD = { "lens-guard": true };
+
+test("a finding is reported only to the session whose edit caused it", async () => {
+  await withTurnHarness(async (harness) => {
+    const { runtime } = harness;
+    const inHelper = startSessions(harness);
+    await inHelper(() => recordBlocker(harness, "b.ts", "🔴 bad"));
+    await harness.modify("c.ts");
+    await harness.run();
+    assert.equal(await harness.consume(), undefined);
+
+    await inHelper(() => harness.run());
+    assert.equal(await harness.consume(), undefined);
+    assertMentions(await inHelper(() => harness.consume()), [
+      "Unresolved from this turn — b.ts:\n🔴 bad",
+    ]);
+    assert.equal(await inHelper(() => harness.consume()), undefined);
+
+    await runtime.endSession("helper");
+    await runtime.updateGitGuardStatusAsync(false, "");
+    assert.equal(runtime.gitGuardHasBlockers, true);
+  });
+});
+
+test("a replaced session's unread findings are not given to the next session", async () => {
+  await withTurnHarness(async (harness) => {
+    startSessions(harness);
+    harness.runtime.appendCascadeRun(
+      cascadeRun(join(harness.cwd, "b.ts"), {
+        skipReason: "indeterminate",
+        indeterminate: { reason: "graph_degraded" },
+      }),
+    );
+    await harness.run();
+    assert.equal((await harness.findings())?.provenance, undefined);
+    harness.runtime.adoptPrimarySession("next");
+    harness.runtime.setSessionLifecycle({ sessionId: "next" });
+    assert.equal(await harness.consume(), undefined);
+    harness.runtime.adoptPrimarySession("root");
+    harness.runtime.setSessionLifecycle({ sessionId: "root" });
+    assertMentions(await harness.consume(), ["review graph unavailable"]);
+  });
+});
+
+test("the commit guard covers every session without mixing up their messages", async () => {
+  await withTurnHarness(async (harness) => {
+    const inHelper = startSessions(harness);
+    await inHelper(() => recordBlocker(harness, "c.ts", "🔴 helper"));
+    await harness.run();
+    assert.equal(await harness.consume(), undefined);
+    await harness.run(GUARD);
+    assertMentions(await harness.consume(), ["Unresolved from another agent's edit — c.ts"]);
+    harness.takeDbg();
+    await harness.run(GUARD);
+    assert.ok(harness.takeDbg().some((line) => line.includes("no modified files")));
+  });
+  await withTurnHarness(async (harness) => {
+    const inHelper = startSessions(harness);
+    await inHelper(async () => {
+      await recordBlocker(harness, "c.ts", "🔴 helper");
+      await harness.run(GUARD);
+      assertMentions(await harness.consume(), ["🔴 helper"]);
+    });
+    await recordBlocker(harness, "b.ts", "🔴 root");
+    await harness.run(GUARD);
+    await inHelper(async () => {
+      await harness.modify("d.ts");
+      await harness.run(GUARD);
+      assert.equal(await harness.consume(), undefined);
+    });
+    assertMentions((await harness.guardRecord())?.blockerContent, ["🔴 helper", "🔴 root"]);
+    await rm(join(harness.cwd, "c.ts"));
+    assertMentions(await harness.consume(), [
+      "Unresolved from this turn — b.ts:\n🔴 root",
+      "Unresolved from another agent's edit — c.ts:\n🔴 helper",
+    ]);
+  });
+});
+
+test("a finding that no later check cleared blocks commits after a reload", async () => {
+  for (const source of ["fact-rules", "lsp"]) {
+    await withTurnHarness(async (harness) => {
+      const filePath = await recordBlocker(harness, "b.ts", "🔴 bad", [source]);
+      await writeFile(filePath, "export const b = 9;\n");
+      await harness.run(GUARD);
+      assertMentions(await harness.consume(), ["[stale"]);
+      const reloaded = new RuntimeCoordinator();
+      reloaded.projectRoot = harness.cwd;
+      const decision = await evaluateGitGuard(reloaded, harness.cacheManager, harness.cwd);
+      assert.equal(decision.block, true, source);
+    });
+  }
+});
+
+test("a finding is stale once its file's content changed, whichever checker found it", async () => {
+  await withTurnHarness(async (harness) => {
+    const { runtime } = harness;
+    const filePath = await recordBlocker(harness, "b.ts", "🔴 old", ["lsp", "oxlint"]);
+    const later = new Date(Date.now() + 5000);
+    await utimes(filePath, later, later);
+    await harness.run();
+    assertMentions(await harness.consume(), ["Unresolved from this turn — b.ts:\n🔴 old"]);
+
+    await writeFile(filePath, "export const b = 9;\n");
+    await harness.modify("c.ts");
+    await harness.run();
+    assertMentions(
+      await harness.consume(),
+      ["[stale — re-run to confirm] b.ts:\n🔴 old"],
+      ["Unresolved"],
+    );
+    runtime.beginTurn();
+    await recordBlocker(harness, "c.ts", "🔴 new");
+    await harness.run();
+    assertMentions(await harness.consume(), ["🔴 new"], ["🔴 old"]);
+  });
+});
+
+test("known findings are sent again only behind a new one", async () => {
+  await withTurnHarness(async (harness) => {
+    const { runtime } = harness;
+    await recordBlocker(harness, "b.ts", "🔴 first");
+    await harness.run();
+    assertMentions(await harness.consume(), ["🔴 first"]);
+
+    runtime.beginTurn();
+    await harness.modify("c.ts");
+    await harness.run();
+    assert.equal(await harness.consume(), undefined);
+
+    runtime.beginTurn();
+    await recordBlocker(harness, "c.ts", "🔴 second");
+    await harness.run();
+    assertMentions(await harness.consume(), [
+      "Unresolved from this turn — c.ts:\n🔴 second\n\nUnresolved from an earlier turn — b.ts:\n🔴 first",
+    ]);
+  });
+});
+
+test("a finding that was resolved and came back is sent again", async () => {
+  await withTurnHarness(async (harness) => {
+    const filePath = await recordBlocker(harness, "b.ts", "🔴 bad");
+    await harness.run();
+    assertMentions(await harness.consume(), ["🔴 bad"]);
+    harness.runtime.clearInlineBlockers(filePath);
+    await recordBlocker(harness, "b.ts", "🔴 bad");
+    await harness.run();
+    assertMentions(await harness.consume(), ["🔴 bad"]);
+  });
+});
+
+test("findings stay due until a message that contains them was read", async () => {
+  await withTurnHarness(async (harness) => {
+    await recordBlocker(harness, "b.ts", `🔴 first ${"x".repeat(600)}`);
+    await recordBlocker(harness, "c.ts", `🔴 second ${"y".repeat(600)}`);
+    await harness.run();
+    await recordBlocker(harness, "d.ts", "🔴 third");
+    await harness.run();
+    assertMentions(await harness.consume(), ["🔴 first", "(truncated)"], ["🔴 third"]);
+    await harness.modify("e.ts");
+    await harness.run();
+    assertMentions(await harness.consume(), ["y".repeat(600), "🔴 third"]);
+    await harness.modify("e.ts");
+    await harness.run();
+    assert.equal(await harness.consume(), undefined);
+  });
+});
+
+test("a message that could not be saved is sent after the next turn", async () => {
+  await withTurnHarness(async (harness) => {
+    await recordBlocker(harness, "b.ts", "🔴 bad");
+    harness.cacheManager.failWrites = true;
+    await assert.rejects(harness.run(GUARD), /disk full/);
+    harness.cacheManager.failWrites = false;
+    await harness.run(GUARD);
+    assertMentions(await harness.consume(), ["🔴 bad"]);
+    assert.equal((await harness.guardRecord())?.hasBlockers, true);
+  });
+});
+
+test("an unread message is withdrawn once its findings are resolved", async () => {
+  await withTurnHarness(async (harness) => {
+    const filePath = await recordBlocker(harness, "b.ts", "🔴 bad");
+    await harness.run();
+    harness.runtime.clearInlineBlockers(filePath);
+    await harness.modify("b.ts");
+    await harness.run();
+    assert.equal(await harness.consume(), undefined);
+  });
+});
+
+test("a turn without edits still compares its findings with their files", async () => {
+  const report = (changeFile: boolean) =>
+    withTurnHarness(async (harness) => {
+      const { cwd, runtime } = harness;
+      const filePath = join(cwd, "b.ts");
+      await writeFile(filePath, "export const b = 1;\n");
+      runtime.recordInlineBlockers({ filePath, summary: "🔴 bad", sources: ["lsp"], lines: [1] });
+      runtime.appendCascadeRun(cascadeRun(filePath, {}));
+      await harness.run();
+      if (changeFile) await writeFile(filePath, "export const b = 2;\n");
+      const reported = await harness.consume();
+      assertMentions(reported, ["🔴 bad"], ["unknown"]);
+      assert.equal(reported?.includes("changed since"), changeFile, reported);
+    });
+  await report(false);
+  await report(true);
+});
+
+test("findings that cannot be compared do not claim that files changed", async () => {
+  await withTurnHarness(async (harness) => {
+    await harness.cacheManager.writeCacheAsync(
+      "turn-end-findings",
+      { content: "🔴 legacy" },
+      harness.cwd,
+    );
+    assertMentions(
+      await harness.consume(),
+      ["🔴 legacy", "re-run to confirm"],
+      ["changed since", "unknown"],
     );
   });
 });

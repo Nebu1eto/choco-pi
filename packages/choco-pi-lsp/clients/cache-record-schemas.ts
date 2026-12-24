@@ -2,16 +2,12 @@ import { arr, bool, compile, lit, map, num, obj, oneOf, opt, str } from "@earend
 import type { ActionableWarningsReport } from "./actionable-warnings.ts";
 import { CachedAdvisoryProvenanceSchema } from "./advisory-provenance.ts";
 import type { CodeQualityWarningsReport } from "./code-quality-warnings.ts";
+import type { TurnEndMessage } from "./finding-delivery.ts";
 import { finite } from "./runtime-guards.ts";
 import type { TurnEndFindingsCache } from "./git-guard.ts";
 import type { OpengrepResult } from "./opengrep-client.ts";
 import type { TestRunnerFindingsCache } from "./project-diagnostics/runner-adapters/runner-findings.ts";
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
-
-export interface TurnEndFindingsSignature {
-  signature: string;
-  sessionId: string;
-}
 
 export interface SessionStartGuidance {
   content: string;
@@ -66,7 +62,6 @@ export const isPartialTurnEndFindingsCache: RuntimeGuard<Partial<TurnEndFindings
       fileContentHashes: opt(map(str())),
       affectedFilesTruncated: opt(bool()),
       blockingFiles: opt(arr(str())),
-      consumed: opt(bool()),
       testFailures: opt(bool()),
       testFailureContent: opt(str()),
       testFailureFiles: opt(arr(str())),
@@ -77,8 +72,11 @@ export const isPartialTurnEndFindingsCache: RuntimeGuard<Partial<TurnEndFindings
   ),
 ).check;
 
-export const isTurnEndFindingsSignature: RuntimeGuard<TurnEndFindingsSignature> = compile(
-  obj({ signature: str(), sessionId: str() }, { open: true }),
+export const isTurnEndMessage: RuntimeGuard<TurnEndMessage> = compile(
+  obj(
+    { content: str(), sessionId: opt(str()), provenance: opt(CachedAdvisoryProvenanceSchema) },
+    { open: true },
+  ),
 ).check;
 
 export const isSessionStartGuidance: RuntimeGuard<SessionStartGuidance> = compile(

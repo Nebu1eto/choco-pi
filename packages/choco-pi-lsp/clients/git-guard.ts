@@ -54,7 +54,6 @@ export interface TurnEndFindingsCache {
   fileContentHashes: Record<string, string>;
   affectedFilesTruncated?: boolean;
   blockingFiles?: string[];
-  consumed?: boolean;
   testFailures?: boolean;
   testFailureContent?: string;
   testFailureFiles?: string[];
@@ -446,7 +445,7 @@ export function isGitCommitOrPushAttempt(toolName: string, input: LspBoundaryVal
   return tokenizeShellCommand(canonical).some((segment) => containsCommitOrPush(segment.tokens, 0));
 }
 
-const TURN_END_FINDINGS = "turn-end-findings";
+export const GIT_GUARD_FINDINGS = "git-guard-findings";
 
 const findingsCacheChains = new Map<string, Promise<void>>();
 
@@ -471,7 +470,7 @@ async function cacheRecordAsync(
   cacheManager: CacheManager,
   cwd: string,
 ): Promise<TurnEndFindingsCache | undefined> {
-  return (await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache))?.data;
+  return (await cacheManager.readCacheAsync(GIT_GUARD_FINDINGS, cwd, isTurnEndFindingsCache))?.data;
 }
 
 function markCacheUnknown(runtime: RuntimeCoordinator, reason: string): void {
@@ -547,7 +546,7 @@ async function writeHeldGuardRecord(
   if (!runtime.isCurrentSession(generation)) return false;
   const data = guardRecordData(record, cwd, prepared, provenance);
   try {
-    await cacheManager.writeCacheAsync(TURN_END_FINDINGS, data, cwd);
+    await cacheManager.writeCacheAsync(GIT_GUARD_FINDINGS, data, cwd);
   } catch {
     if (runtime.isCurrentSession(generation)) markCacheUnknown(runtime, "cache_write_failed");
     return false;
@@ -566,8 +565,8 @@ export function updateGitGuardRecordAsync<T extends RuntimeValue>(args: {
 }): Promise<boolean> {
   const { cacheManager, runtime, cwd } = args;
   const generation = runtime.sessionGeneration;
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
-    const existing = (await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, args.isRecord))
+  return withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, async () => {
+    const existing = (await cacheManager.readCacheAsync(GIT_GUARD_FINDINGS, cwd, args.isRecord))
       ?.data;
     if (!runtime.isCurrentSession(generation)) return false;
     const record = args.build(existing);
@@ -723,7 +722,6 @@ function syncedGuardRecord(
     projectSeqEnd: runtime.projectSeq,
     fileSeqByPath,
     fileContentHashes: {},
-    consumed: false,
     testFailures: existing?.testFailures,
     testFailureContent: existing?.testFailureContent,
     testFailureFiles: existing?.testFailureFiles,
@@ -778,7 +776,7 @@ async function syncHeldGuardRecord(
   generation: number,
 ): Promise<void> {
   const inlineBlockers = (await runtime.getInlineBlockersSnapshotAsync?.()) ?? [];
-  const inspection = await cacheManager.inspectCacheAsync(TURN_END_FINDINGS, cwd);
+  const inspection = await cacheManager.inspectCacheAsync(GIT_GUARD_FINDINGS, cwd);
   const existing = await cacheRecordAsync(cacheManager, cwd);
   if (!runtime.isCurrentSession(generation)) return;
   const plan = planGuardRecordSync(runtime, {
@@ -793,7 +791,7 @@ async function syncHeldGuardRecord(
     return;
   }
   if (!plan.record) {
-    await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+    await cacheManager.clearCacheAsync(GIT_GUARD_FINDINGS, cwd);
     return;
   }
   await writeHeldGuardRecord(cacheManager, runtime, cwd, plan.record, generation);
@@ -806,7 +804,7 @@ export function syncGitGuardRecordAsync(
   editedFilePath?: string,
 ): Promise<void> {
   const generation = runtime.sessionGeneration;
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
+  return withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, () =>
     syncHeldGuardRecord(runtime, cacheManager, cwd, editedFilePath, generation),
   );
 }
@@ -839,7 +837,6 @@ function mergedTestFailureRecord(
     projectSeqEnd: runtime.projectSeq,
     fileSeqByPath,
     fileContentHashes: {},
-    consumed: false,
     testFailures: true,
   };
 }
@@ -852,7 +849,7 @@ export function mergeGitGuardTestFailure(
   files: string[],
 ): Promise<void> {
   const generation = runtime.sessionGeneration;
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+  return withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, async () => {
     const existing = await cacheRecordAsync(cacheManager, cwd);
     if (!runtime.isCurrentSession(generation)) return;
     const record = mergedTestFailureRecord(existing, cwd, runtime, content, files);
@@ -915,13 +912,13 @@ export function clearGitGuardTestFailure(
   passedFiles: string[] = [],
 ): Promise<void> {
   const generation = runtime.sessionGeneration;
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+  return withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, async () => {
     const existing = await cacheRecordAsync(cacheManager, cwd);
     if (!runtime.isCurrentSession(generation)) return;
     const cleared = clearedTestFailureRecord(existing, cwd, runtime, passedFiles);
     if (!cleared) return;
     if ("clear" in cleared) {
-      await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+      await cacheManager.clearCacheAsync(GIT_GUARD_FINDINGS, cwd);
       return;
     }
     await writeHeldGuardRecord(cacheManager, runtime, cwd, cleared.record, generation);
@@ -953,13 +950,17 @@ async function readBlockingRecord(
   cacheManager: CacheManager,
   cwd: string,
 ): Promise<GuardRecordRead> {
-  const inspection = await cacheManager.inspectCacheAsync(TURN_END_FINDINGS, cwd);
+  const inspection = await cacheManager.inspectCacheAsync(GIT_GUARD_FINDINGS, cwd);
   if (inspection === "missing") {
     logDecision(cwd, "allowed", "no_record");
     return { decision: { block: false } };
   }
   if (inspection !== "fresh") return { decision: unknown(cwd, `cache_${inspection}`) };
-  const pending = await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isTurnEndFindingsCache);
+  const pending = await cacheManager.readCacheAsync(
+    GIT_GUARD_FINDINGS,
+    cwd,
+    isTurnEndFindingsCache,
+  );
   if (!pending) return { decision: unknown(cwd, "cache_malformed") };
   if (!pending.data.hasBlockers) {
     logDecision(cwd, "allowed", "advisory_only");
@@ -1081,7 +1082,7 @@ export async function evaluateGitGuard(
 ): Promise<GuardDecision> {
   const runtimeDecision = runtimeBlockerDecision(runtime, cwd);
   if (runtimeDecision) return runtimeDecision;
-  const read = await withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
+  const read = await withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, () =>
     readBlockingRecord(cacheManager, cwd),
   );
   if ("decision" in read) return read.decision;

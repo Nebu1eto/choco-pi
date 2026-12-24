@@ -13,6 +13,14 @@ export const EMOJI: EmojiMap = {
   none: "",
 };
 
+export function blockerSource(d: Diagnostic): string {
+  return d.tool?.trim() || "unknown";
+}
+
+export function blockerSources(diagnostics: readonly Diagnostic[]): string[] {
+  return [...new Set(diagnostics.map(blockerSource))];
+}
+
 export function formatDiagnostic(d: Diagnostic): string {
   const line = d.line ? `L${d.line}: ` : "";
   const indented = d.message.split("\n").join("\n  ");

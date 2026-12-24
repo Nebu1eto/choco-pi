@@ -1377,19 +1377,20 @@ function recordTurnSummary(run: MutationRun, result: PipelineResult): void {
   }
 }
 
-function syncInlineBlockers(run: MutationRun, analysis: MutationAnalysis, result: PipelineResult) {
+function syncInlineBlockers(run: MutationRun, result: PipelineResult) {
   const { runtime } = run.deps;
   if (!result.inlineBlockerSummary) {
     runtime.clearInlineBlockers(run.filePath);
     return;
   }
-  runtime.recordInlineBlockers(
-    run.filePath,
-    result.inlineBlockerSummary,
-    analysis.writeIndex,
-    result.inlineBlockerSources,
-    result.inlineBlockerLines,
-  );
+  runtime.recordInlineBlockers({
+    filePath: run.filePath,
+    summary: result.inlineBlockerSummary,
+    sources: result.inlineBlockerSources,
+    lines: result.inlineBlockerLines,
+    diagnostics: result.inlineBlockerDiagnostics,
+    contentHash: result.analyzedContentHash,
+  });
 }
 
 async function syncGitGuard(
@@ -1494,7 +1495,7 @@ async function settleAnalysis(
   if (!isCurrentMutation(run)) return undefined;
   recordPipelineWarnings(deps.runtime, result);
   if (deps.getFlag("lens-turn-summary")) recordTurnSummary(run, result);
-  syncInlineBlockers(run, analysis, result);
+  syncInlineBlockers(run, result);
   await syncGitGuard(run, analysis, result);
   if (!isCurrentMutation(run)) return undefined;
   if (result.isError) {

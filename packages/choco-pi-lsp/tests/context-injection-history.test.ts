@@ -181,6 +181,7 @@ function createContextHarness(options: {
   });
 
   const sessionId = options.sessionId ?? "owner";
+  runtime.adoptPrimarySession(sessionId);
   const makeCtx = (): ContextHookContext => ({
     cwd: options.cwd,
     isProjectTrusted: () => true,

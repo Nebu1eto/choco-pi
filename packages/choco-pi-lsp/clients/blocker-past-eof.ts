@@ -34,10 +34,10 @@ function pastEofProbes(entry: InlineBlockerRecord) {
 function recordTransition(
   runtime: RuntimeCoordinator,
   counts: BlockerPastEofCounts,
-  filePath: string,
+  entry: InlineBlockerRecord,
   isPastEof: boolean,
 ): void {
-  if (!runtime.setInlineBlockerPastEofStale(filePath, isPastEof)) return;
+  if (!runtime.setInlineBlockerPastEofStale(entry, isPastEof)) return;
   if (isPastEof) counts.demoted += 1;
   else counts.healed += 1;
 }
@@ -75,7 +75,7 @@ export async function sweepInlineBlockerPastEofAsync(
       recordTransition(
         runtime,
         counts,
-        entry.filePath,
+        entry,
         diagnostics.some((d) => d.stale),
       );
     } catch {}

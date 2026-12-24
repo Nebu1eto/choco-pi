@@ -21,6 +21,7 @@ const PATCH_RESULT = {
   fuzz: 0,
 };
 const PATCH_DETAILS = { status: "success", result: PATCH_RESULT };
+const PARTIAL_PATCH_DETAILS = { status: "partial_failure", result: PATCH_RESULT };
 const CONTENT = [{ type: "text", text: PATCH_OUTPUT }];
 
 class ObservedRuntime extends RuntimeCoordinator {
@@ -73,6 +74,30 @@ async function openToolHooks(t: TestContext) {
 }
 
 const PATCH_EVENTS = {
+  "a partly failed top-level apply_patch": {
+    toolName: "apply_patch",
+    input: { input: "*** Begin Patch" },
+    content: CONTENT,
+    details: PARTIAL_PATCH_DETAILS,
+    isError: true,
+  },
+  "a partly failed apply_patch nested in exec": {
+    toolName: "exec",
+    input: { code: "" },
+    content: CONTENT,
+    details: {
+      codeMode: true,
+      traces: [
+        {
+          name: "apply_patch",
+          status: "error",
+          error: "apply_patch partially failed",
+          input: "*** Begin Patch",
+          result: { content: CONTENT, details: PARTIAL_PATCH_DETAILS },
+        },
+      ],
+    },
+  },
   "a top-level apply_patch": {
     toolName: "apply_patch",
     input: { input: "*** Begin Patch" },
@@ -115,7 +140,6 @@ for (const [name, event] of Object.entries(PATCH_EVENTS))
   });
 
 const UNCHANGED_PATCH_EVENTS = {
-  "partly failed": { details: { ...PATCH_DETAILS, status: "partial_failure" }, isError: true },
   failed: { details: {}, isError: true },
   "marked as an error": { details: PATCH_DETAILS, isError: true },
   "without file lists": { details: { status: "success", result: {} } },

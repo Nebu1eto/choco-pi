@@ -58,10 +58,12 @@ function parseCodeModeDetails(value: HostBoundaryValue): CodeModeDetails | undef
 }
 
 function parseCompletedTrace(value: HostBoundaryValue): CompletedTrace | undefined {
-  if (!isHostObject(value) || value.status !== "done" || !isString(value.name)) {
-    return undefined;
-  }
+  if (!isHostObject(value) || !isString(value.name)) return undefined;
   if (!isHostObject(value.result) || !Array.isArray(value.result.content)) return undefined;
+  const hasChanges =
+    value.status === "done" ||
+    (value.name === "apply_patch" && isPartlyAppliedPatch(value.result.details));
+  if (!hasChanges) return undefined;
   return {
     name: value.name,
     status: "done",
@@ -108,13 +110,18 @@ function editOrWriteResult(
   };
 }
 
+function isPartlyAppliedPatch(details: HostBoundaryValue): boolean {
+  return isHostObject(details) && details.status === "partial_failure";
+}
+
 function applyPatchResults(
   trace: CompletedTrace,
   content: ContentItem[],
   cwd: string,
 ): DispatchableToolResult[] {
   const patchDetails = trace.result.details;
-  if (!isHostObject(patchDetails) || patchDetails.status !== "success") return [];
+  if (!isHostObject(patchDetails)) return [];
+  if (patchDetails.status !== "success" && !isPartlyAppliedPatch(patchDetails)) return [];
   const patchResult = patchDetails.result;
   if (!isHostObject(patchResult)) return [];
   const created = new Set(stringItems(patchResult.createdFiles));
@@ -137,7 +144,7 @@ interface MutationSourceEvent {
 
 function toolTraces(event: MutationSourceEvent): HostBoundaryValue[] {
   if (event.toolName !== "apply_patch") return parseCodeModeDetails(event.details)?.traces ?? [];
-  if (event.isError === true) return [];
+  if (event.isError === true && !isPartlyAppliedPatch(event.details)) return [];
   return [{ name: event.toolName, status: "done", input: event.input, result: event }];
 }
 

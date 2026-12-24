@@ -9,6 +9,9 @@ import type { CascadeRun } from "./cascade-types.ts";
 import { logCascade } from "./cascade-logger.ts";
 import type { CodeQualityWarningRecord } from "./code-quality-warnings.ts";
 import type { FileComplexity } from "./complexity-client.ts";
+import type { Diagnostic } from "./dispatch/types.ts";
+import { blockerSource, blockerSources, formatDiagnostics } from "./dispatch/utils/format-utils.ts";
+import { currentFindingKey, FindingDelivery } from "./finding-delivery.ts";
 import { normalizeEphemeralMapKey, normalizeMapKey, pathsEqual } from "./path-utils.ts";
 import { FS_FAN_OUT_LIMIT, mapBounded } from "./bounded-map.ts";
 import { pathExists } from "./path-exists.ts";
@@ -69,15 +72,25 @@ export interface DeferredMutationRecord {
 
 export type DeferredFormatRecord = DeferredMutationRecord;
 
-export interface InlineBlockerRecord {
+export interface InlineBlocker {
   filePath: string;
   summary: string;
-  writeIndex?: number;
   sources?: readonly string[];
-  recordedAtMs?: number;
-  stale?: boolean;
-  staleReason?: "dependency-drift" | "past-eof";
   lines?: readonly number[];
+  diagnostics?: readonly Diagnostic[];
+  contentHash?: string;
+}
+
+type InlineBlockerStaleReason = "content-changed" | "dependency-drift" | "past-eof";
+
+export interface InlineBlockerRecord extends InlineBlocker {
+  writeIndex: number;
+  occurrence: number;
+  sessionId: string;
+  turnIndex: number;
+  recordedAtMs: number;
+  stale: boolean;
+  staleReason?: InlineBlockerStaleReason | undefined;
 }
 
 export interface ToolCallAttribution {
@@ -99,7 +112,6 @@ export interface AnalyzedFileState {
 class TurnState {
   readonly spawnOwner = Symbol("choco-pi-lsp session");
   turnIndex = 0;
-  writeIndex = 0;
   turnStartProjectSeq: number;
   cascadeRuns: CascadeRun[] = [];
   pendingCascadeRuns: Promise<CascadeRun>[] = [];
@@ -112,6 +124,7 @@ class TurnState {
   readonly codeQualityWarnings = new Map<string, CodeQualityWarningRecord>();
   readonly analyzedFiles = new PathKeyedMap<AnalyzedFileState>(normalizeEphemeralMapKey);
   readonly summary = new TurnSummaryCollector();
+  findingDelivery = new FindingDelivery();
 
   readonly sessionId: string | undefined;
 
@@ -127,6 +140,7 @@ class TurnState {
     this.turnEndCascadeSettleStarts.clear();
     this.fixed.clear();
     this.summary.clear();
+    this.findingDelivery = new FindingDelivery();
     this.clearTurnCollections(projectSeq);
   }
 
@@ -151,7 +165,6 @@ class TurnState {
 
   private clearTurnCollections(projectSeq: number): void {
     this.turnStartProjectSeq = projectSeq;
-    this.writeIndex = 0;
     this.actionableWarnings.clear();
     this.codeQualityWarnings.clear();
     this.reported.clear();
@@ -195,6 +208,7 @@ export class RuntimeCoordinator {
   private _telemetryProvider = "";
   private _telemetryProviderIsExplicit = false;
   private _projectSeq = 0;
+  private _writeIndex = 0;
   private readonly _fileSeq = new Map<string, number>();
   private readonly _fileLastProjectSeq = new Map<string, number>();
   private _gitGuardHasBlockers = false;
@@ -401,13 +415,26 @@ export class RuntimeCoordinator {
   }
 
   nextWriteIndex(): number {
-    const { turn } = this;
-    turn.writeIndex += 1;
-    return turn.writeIndex;
+    this._writeIndex += 1;
+    return this._writeIndex;
   }
 
   peekWriteIndex(): number {
-    return this.turn.writeIndex;
+    return this._writeIndex;
+  }
+
+  get findingDelivery(): FindingDelivery {
+    return this.turn.findingDelivery;
+  }
+
+  get hasUndeliveredCheckoutBlockers(): boolean {
+    const { findingDelivery, turnSessionId } = this;
+    return [...this._pendingInlineBlockers.values()].some(
+      (blocker) =>
+        !blocker.stale &&
+        blocker.sessionId !== turnSessionId &&
+        !findingDelivery.isDelivered(currentFindingKey(blocker)),
+    );
   }
 
   setTelemetryIdentity(identity: { sessionId?: string; model?: string; provider?: string }): void {
@@ -670,19 +697,16 @@ export class RuntimeCoordinator {
     return this.turn.cascadeRuns.length > 0;
   }
 
-  recordInlineBlockers(
-    filePath: string,
-    summary: string,
-    writeIndex?: number,
-    sources?: readonly string[],
-    lines?: readonly number[],
-  ): void {
-    this._pendingInlineBlockers.set(path.resolve(filePath), {
-      filePath,
-      summary,
+  recordInlineBlockers(blocker: InlineBlocker): void {
+    const key = path.resolve(blocker.filePath);
+    const existing = this._pendingInlineBlockers.get(key);
+    const writeIndex = this.nextWriteIndex();
+    this._pendingInlineBlockers.set(key, {
+      ...blocker,
       writeIndex,
-      sources,
-      lines,
+      occurrence: existing?.summary === blocker.summary ? existing.occurrence : writeIndex,
+      sessionId: this.turnSessionId,
+      turnIndex: this.turnIndex,
       recordedAtMs: Date.now(),
       stale: false,
     });
@@ -692,30 +716,25 @@ export class RuntimeCoordinator {
     this._pendingInlineBlockers.delete(path.resolve(filePath));
   }
 
-  markInlineBlockerStale(
-    filePath: string,
-    reason: "dependency-drift" | "past-eof" = "dependency-drift",
-  ): boolean {
-    const key = path.resolve(filePath);
-    const existing = this._pendingInlineBlockers.get(key);
-    if (!existing || existing.stale) return false;
+  markInlineBlockerStale(entry: InlineBlockerRecord, reason: InlineBlockerStaleReason): boolean {
+    const key = path.resolve(entry.filePath);
+    if (entry.stale || this._pendingInlineBlockers.get(key) !== entry) return false;
     this._pendingInlineBlockers.set(key, {
-      ...existing,
+      ...entry,
       stale: true,
       staleReason: reason,
     });
     return true;
   }
 
-  setInlineBlockerPastEofStale(filePath: string, isPastEof: boolean): boolean {
-    const key = path.resolve(filePath);
-    const existing = this._pendingInlineBlockers.get(key);
-    if (!existing) return false;
-    if (existing.stale && existing.staleReason !== "past-eof") return false;
-    const currentlyPastEof = !!existing.stale && existing.staleReason === "past-eof";
+  setInlineBlockerPastEofStale(entry: InlineBlockerRecord, isPastEof: boolean): boolean {
+    const key = path.resolve(entry.filePath);
+    if (this._pendingInlineBlockers.get(key) !== entry) return false;
+    if (entry.stale && entry.staleReason !== "past-eof") return false;
+    const currentlyPastEof = entry.stale && entry.staleReason === "past-eof";
     if (currentlyPastEof === isPastEof) return false;
     this._pendingInlineBlockers.set(key, {
-      ...existing,
+      ...entry,
       stale: isPastEof,
       staleReason: isPastEof ? "past-eof" : undefined,
     });
@@ -730,17 +749,30 @@ export class RuntimeCoordinator {
     const key = path.resolve(filePath);
     const existing = this._pendingInlineBlockers.get(key);
     if (!existing) return false;
-    if (
-      existing.writeIndex !== undefined &&
-      confirmedAtWriteIndex !== undefined &&
-      confirmedAtWriteIndex <= existing.writeIndex
-    ) {
+    if (confirmedAtWriteIndex !== undefined && confirmedAtWriteIndex <= existing.writeIndex) {
       return false;
     }
-    if (!existing.sources || existing.sources.length === 0) return false;
     const covered = new Set(coveredSources ?? []);
-    if (!existing.sources.every((source) => covered.has(source))) return false;
-    this._pendingInlineBlockers.delete(key);
+    const sources = existing.sources ?? [];
+    if (!sources.some((source) => covered.has(source))) return false;
+    if (sources.every((source) => covered.has(source))) {
+      this._pendingInlineBlockers.delete(key);
+      return true;
+    }
+    const uncovered = (existing.diagnostics ?? []).filter((d) => !covered.has(blockerSource(d)));
+    if (uncovered.length === 0) return false;
+    const wasPastEof = existing.staleReason === "past-eof";
+    this._pendingInlineBlockers.set(key, {
+      ...existing,
+      stale: existing.stale && !wasPastEof,
+      staleReason: wasPastEof ? undefined : existing.staleReason,
+      summary: formatDiagnostics(uncovered, "blocking").trim(),
+      sources: blockerSources(uncovered),
+      lines: uncovered.flatMap((d) =>
+        d.line !== undefined && pathsEqual(d.filePath, filePath) ? [d.line] : [],
+      ),
+      diagnostics: uncovered,
+    });
     return true;
   }
 

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { advisoryFileHashAsync } from "../clients/advisory-provenance.ts";
 import { BiomeClient } from "../clients/biome-client.ts";
 import { readyClient } from "../clients/bootstrap.ts";
 import { FormatService, type FormatSummary } from "../clients/format-service.ts";
@@ -188,8 +189,9 @@ test("immediate autofix makes the target content authoritative", async () => {
 test("immediate formatting reports changes and formatter failures", async () => {
   await withProject(async (root) => {
     const filePath = path.join(root, "notes.txt");
-    const changed = formatServiceReturning(() =>
-      Promise.resolve({
+    const changed = formatServiceReturning(async () => {
+      await writeFile(filePath, "formatted\n");
+      return {
         filePath,
         formatters: [
           { name: "oxfmt", changed: true, success: true },
@@ -198,8 +200,8 @@ test("immediate formatting reports changes and formatter failures", async () => 
         ],
         anyChanged: true,
         allSucceeded: false,
-      }),
-    );
+      };
+    });
     const context = {
       filePath,
       cwd: root,
@@ -215,6 +217,7 @@ test("immediate formatting reports changes and formatter failures", async () => 
     );
     assert.deepEqual(formatted.formattersUsed, ["oxfmt", "biome", "x"]);
     assert.deepEqual(formatted.changedFiles, [filePath]);
+    assert.equal(formatted.analyzedContentHash, await advisoryFileHashAsync(filePath));
     const exploded = formatServiceReturning(() => Promise.reject(new Error("format exploded")));
     const failed = await runPipeline(context, pipelineDeps([], exploded));
     assert.equal(failed.output, "\n\n⚠️ Auto-format failed: format exploded");

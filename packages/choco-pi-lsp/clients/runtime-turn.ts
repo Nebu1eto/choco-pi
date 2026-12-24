@@ -18,7 +18,7 @@ import type { CascadeResult, CascadeRun, CascadeSkipReason } from "./cascade-typ
 import {
   clearGitGuardTestFailure,
   mergeGitGuardTestFailure,
-  isTurnEndFindingsCache,
+  GIT_GUARD_FINDINGS,
   updateGitGuardRecordAsync,
   withFindingsCacheLock,
 } from "./git-guard.ts";
@@ -46,7 +46,7 @@ import { emitLensTurnFindings } from "./lsp-events.ts";
 import { RUNTIME_CONFIG } from "./runtime-config.ts";
 import { isProjectExecutionAllowed } from "./project-trust.ts";
 import { isSubagentSession } from "./subagent-mode.ts";
-import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
+import type { InlineBlockerRecord, RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { formatRunDurationMs } from "./run-duration.ts";
 import type { TestResult, TestRunnerClient, TestRunTarget } from "./test-runner-client.ts";
 import { callClient, type ClientSlot } from "./bootstrap.ts";
@@ -58,10 +58,10 @@ import {
 import { sweepInlineBlockerFreshness } from "./blocker-freshness.ts";
 import { sweepInlineBlockerPastEofAsync } from "./blocker-past-eof.ts";
 import { STALE_LINE_MARKER } from "./stale-marker.ts";
+import { currentFindingKey } from "./finding-delivery.ts";
 import {
   isPartialTurnEndFindingsCache,
   isTestRunnerFindingsCache,
-  isTurnEndFindingsSignature,
 } from "./cache-record-schemas.ts";
 import type { TestRunnerFindingsCache } from "./project-diagnostics/runner-adapters/runner-findings.ts";
 
@@ -357,9 +357,19 @@ type CallGraphImpactResults = ReturnType<CallGraphModule["impact"]>;
 type FunctionCallGraph = NonNullable<RuntimeCoordinator["callGraph"]>;
 type ModifiedRangesByFile = Map<string, TurnState["files"][string]["modifiedRanges"]>;
 
+interface ReportableFinding {
+  key: string;
+  text: string;
+}
+
 interface TurnEndFindings {
-  blockerParts: string[];
+  inlineBlockers: ReportableFinding[];
+  staleBlockers: ReportableFinding[];
+  checkoutBlockerParts: string[];
+  checkoutBlockerFiles: string[];
+  cascadeParts: string[];
   advisoryParts: string[];
+  blockerFiles: string[];
   projectDiagnosticsDelta: ProjectDiagnostic[];
   projectDiagnosticsSources: Set<string>;
 }
@@ -425,13 +435,13 @@ const ADVISORY_LABEL = "ℹ️ Advisory — no action required this turn:";
 function clearOwnGuardRecord(deps: TurnEndDeps, cwd: string): Promise<void> {
   const { cacheManager, runtime } = deps;
   const sessionId = runtime.telemetrySessionId;
-  return withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+  return withFindingsCacheLock(cwd, GIT_GUARD_FINDINGS, async () => {
     const guardRecord = (
-      await cacheManager.readCacheAsync(TURN_END_FINDINGS, cwd, isPartialTurnEndFindingsCache)
+      await cacheManager.readCacheAsync(GIT_GUARD_FINDINGS, cwd, isPartialTurnEndFindingsCache)
     )?.data;
     if (guardRecord?.sessionId !== sessionId) return;
     if (guardRecord.testFailures === true) return;
-    await cacheManager.clearCacheAsync(TURN_END_FINDINGS, cwd);
+    await cacheManager.clearCacheAsync(GIT_GUARD_FINDINGS, cwd);
   });
 }
 
@@ -517,19 +527,37 @@ async function sweepInlineBlockers(run: TurnEndRun): Promise<void> {
   });
 }
 
+function unresolvedLabel(runtime: RuntimeCoordinator, blocker: InlineBlockerRecord): string {
+  if (blocker.sessionId !== runtime.turnSessionId) return "Unresolved from another agent's edit";
+  return blocker.turnIndex === runtime.turnIndex
+    ? "Unresolved from this turn"
+    : "Unresolved from an earlier turn";
+}
+
 async function collectUnresolvedBlockers(run: TurnEndRun): Promise<void> {
-  const { blockerParts, advisoryParts } = run.findings;
-  const blockers = await run.deps.runtime.getInlineBlockersSnapshotAsync();
+  const { findings } = run;
+  const { runtime, getFlag } = run.deps;
+  const guardsCheckout = Boolean(getFlag("lens-guard"));
+  const reportsCheckout = guardsCheckout && runtime.isPrimarySession;
+  const blockers = await runtime.getInlineBlockersSnapshotAsync();
   const displayed = await mapBounded(blockers, FS_FAN_OUT_LIMIT, async (blocker) => ({
     displayPath: await toRunnerDisplayPathAsync(run.cwd, blocker.filePath),
-    summary: blocker.summary,
-    stale: blocker.stale,
+    blocker,
   }));
-  for (const { displayPath, summary, stale } of displayed) {
+  for (const { displayPath, blocker } of displayed) {
+    const { filePath, summary, stale, staleReason, occurrence } = blocker;
+    if (guardsCheckout && (!stale || staleReason === "content-changed")) {
+      findings.checkoutBlockerParts.push(`Unresolved — ${displayPath}:\n${summary}`);
+      findings.checkoutBlockerFiles.push(filePath);
+    }
+    if (!reportsCheckout && blocker.sessionId !== runtime.turnSessionId) continue;
+    findings.blockerFiles.push(filePath);
     if (stale) {
-      advisoryParts.push(`${STALE_LINE_MARKER} ${displayPath}:\n${summary}`);
+      const text = `${STALE_LINE_MARKER} ${displayPath}:\n${summary}`;
+      findings.staleBlockers.push({ key: `stale:${occurrence}`, text });
     } else {
-      blockerParts.push(`Unresolved from this turn — ${displayPath}:\n${summary}`);
+      const text = `${unresolvedLabel(runtime, blocker)} — ${displayPath}:\n${summary}`;
+      findings.inlineBlockers.push({ key: currentFindingKey(blocker), text });
     }
   }
 }
@@ -695,7 +723,7 @@ async function injectCascadeResults(
   if (tests.section) sections.parts.push(tests.section);
   if (sections.parts.length > 0) {
     const section = sections.parts.join("\n\n");
-    run.findings.blockerParts.push(section);
+    run.findings.cascadeParts.push(section);
     logCascade({
       phase: "cascade_injected",
       filePath: logFilePath,
@@ -1332,45 +1360,13 @@ function normalizedFileSeqRecord(runtime: RuntimeCoordinator): Record<string, nu
   );
 }
 
-function blockerContentOf(run: TurnEndRun): string | undefined {
-  const { blockerParts } = run.findings;
-  return blockerParts.length > 0 ? capTurnEndMessage(blockerParts.join("\n\n")) : undefined;
+function reportedBlockerCount({ findings }: TurnEndRun): number {
+  return findings.inlineBlockers.length + findings.cascadeParts.length;
 }
 
-function refreshDuplicateGuardRecord(run: TurnEndRun, content: string): Promise<boolean> {
-  const { cwd } = run;
-  const { cacheManager, runtime } = run.deps;
-  return updateGitGuardRecordAsync({
-    cacheManager,
-    runtime,
-    cwd,
-    isRecord: isTurnEndFindingsCache,
-    build: (existingGuard) => {
-      if (!existingGuard) return undefined;
-      const hasBlockerParts = run.findings.blockerParts.length > 0;
-      return {
-        ...existingGuard,
-        content,
-        blockerContent: blockerContentOf(run),
-        hasBlockers: hasBlockerParts || existingGuard.testFailures === true,
-        blockingFiles: hasBlockerParts ? existingGuard.affectedFiles : undefined,
-        projectSeqStart: runtime.turnStartProjectSeq,
-        projectSeqEnd: runtime.projectSeq,
-        fileSeqByPath: normalizedFileSeqRecord(runtime),
-        fileContentHashes: {},
-        consumed: false,
-      };
-    },
-  });
-}
-
-async function suppressDuplicateFindings(run: TurnEndRun, content: string): Promise<void> {
+async function clearTurnAfterDuplicate(run: TurnEndRun): Promise<void> {
   const { deps, cwd } = run;
   deps.dbg("turn_end: duplicate findings detected (same session), suppressing re-prompt");
-  if (deps.getFlag("lens-guard")) {
-    await refreshDuplicateGuardRecord(run, content);
-    if (!isCurrentRun(run)) return;
-  }
   await deps.cacheManager.clearTurnStateAsync(cwd, run.turnSessionId);
   if (!isCurrentRun(run)) return;
   deps.runtime.fixedThisTurn.clear();
@@ -1393,42 +1389,38 @@ function resolveTurnFiles(run: TurnEndRun): Promise<string[]> {
   return mapBounded(run.files, FS_FAN_OUT_LIMIT, (file) => resolveRunnerPathAsync(run.cwd, file));
 }
 
-async function writeGuardFindings(
-  run: TurnEndRun,
-  content: string,
-  cascadeResults: CascadeResult[],
-): Promise<void> {
-  const { cwd } = run;
+async function writeGuardFindings(run: TurnEndRun, cascadeResults: CascadeResult[]): Promise<void> {
+  const { cwd, findings } = run;
   const { cacheManager, runtime } = run.deps;
   const fileSeqByPath = normalizedFileSeqRecord(runtime);
-  const blockingContent = blockerContentOf(run);
-  const resolvedFiles = await resolveTurnFiles(run);
-  const neighborsWithErrors = await cascadeNeighborsWithErrors(run, cascadeResults);
+  const blockerParts = [...findings.checkoutBlockerParts, ...findings.cascadeParts];
+  const blockerContent =
+    blockerParts.length > 0 ? capTurnEndMessage(blockerParts.join("\n\n")) : undefined;
+  const files = [
+    ...findings.checkoutBlockerFiles,
+    ...(await resolveTurnFiles(run)),
+    ...(await cascadeNeighborsWithErrors(run, cascadeResults)),
+  ];
   await updateGitGuardRecordAsync({
     cacheManager,
     runtime,
     cwd,
     isRecord: isPartialTurnEndFindingsCache,
     build: (existingGuard) => {
-      const affectedFiles = [
-        ...(existingGuard?.affectedFiles ?? []),
-        ...resolvedFiles,
-        ...neighborsWithErrors,
-      ];
+      const affectedFiles = [...(existingGuard?.affectedFiles ?? []), ...files];
       return {
-        content: [content, existingGuard?.testFailureContent]
+        content: [blockerContent, existingGuard?.testFailureContent]
           .filter((value): value is string => !!value)
           .join("\n\n"),
-        blockerContent: blockingContent,
-        blockingFiles: run.findings.blockerParts.length > 0 ? affectedFiles : undefined,
-        hasBlockers: !!blockingContent || existingGuard?.testFailures === true,
+        blockerContent,
+        blockingFiles: blockerContent === undefined ? undefined : affectedFiles,
+        hasBlockers: blockerContent !== undefined || existingGuard?.testFailures === true,
         affectedFiles,
         sessionId: runtime.telemetrySessionId,
         projectSeqStart: runtime.turnStartProjectSeq,
         projectSeqEnd: runtime.projectSeq,
         fileSeqByPath,
         fileContentHashes: {},
-        consumed: false,
         testFailures: existingGuard?.testFailures,
         testFailureContent: existingGuard?.testFailureContent,
         testFailureFiles: existingGuard?.testFailureFiles,
@@ -1437,118 +1429,138 @@ async function writeGuardFindings(
   });
 }
 
-async function writeAdvisoryFindings(
+async function snapshotFindingProvenance(
   run: TurnEndRun,
-  content: string,
+  cascadeResults: CascadeResult[],
+): Promise<AdvisoryProvenance | undefined> {
+  const cited = new Set([
+    ...run.findings.blockerFiles,
+    ...(await resolveTurnFiles(run)),
+    ...(await cascadeNeighborsWithErrors(run, cascadeResults)),
+    ...cascadeResults.map((result) => result.filePath),
+  ]);
+  if (cited.size === 0) return undefined;
+  const files = [...cited].slice(0, MAX_ADVISORY_AFFECTED_FILES);
+  return snapshotAdvisoryProvenanceAsync({
+    cwd: run.cwd,
+    runtime: run.deps.runtime,
+    generation: 0,
+    files: files.map((file) => ({ path: file, role: "affected" as const })),
+    truncated: cited.size > files.length,
+  });
+}
+
+async function publishMessage(
+  run: TurnEndRun,
+  findings: readonly ReportableFinding[],
   cascadeResults: CascadeResult[],
 ): Promise<void> {
   const { cwd } = run;
   const { cacheManager, runtime } = run.deps;
-  const allAffectedFiles = [
-    ...(await resolveTurnFiles(run)),
-    ...(await cascadeNeighborsWithErrors(run, cascadeResults)),
-  ];
-  const affectedFiles = [...new Set(allAffectedFiles)].slice(0, MAX_ADVISORY_AFFECTED_FILES);
-  const affectedFilesTruncated = new Set(allAffectedFiles).size > affectedFiles.length;
-  const provenance = await snapshotAdvisoryProvenanceAsync({
-    cwd,
-    runtime,
-    generation: 0,
-    files: affectedFiles.map((file) => ({
-      path: file,
-      role: "affected" as const,
-    })),
-    truncated: affectedFilesTruncated,
-  });
-  if (!isCurrentRun(run)) return;
-  await withFindingsCacheLock(cwd, TURN_END_FINDINGS, () =>
-    cacheManager.writeCacheAsync(
-      TURN_END_FINDINGS,
-      { content, affectedFiles, affectedFilesTruncated, provenance },
-      cwd,
-    ),
-  );
-}
-
-async function recordFindings(
-  run: TurnEndRun,
-  content: string,
-  signature: string,
-  cascadeResults: CascadeResult[],
-): Promise<void> {
-  const { cwd } = run;
-  const { cacheManager, runtime, getFlag } = run.deps;
-  if (getFlag("lens-guard")) {
-    await writeGuardFindings(run, content, cascadeResults);
-  } else {
-    await writeAdvisoryFindings(run, content, cascadeResults);
-  }
-  if (!isCurrentRun(run)) return;
-  await cacheManager.writeCacheAsync(
-    "turn-end-findings-last",
-    {
-      signature,
-      sessionId: runtime.telemetrySessionId,
-      projectSeqStart: runtime.turnStartProjectSeq,
-      projectSeqEnd: runtime.projectSeq,
-    },
-    cwd,
-  );
+  const content = capTurnEndMessage(findings.map((finding) => finding.text).join("\n\n"));
+  const message = {
+    content,
+    sessionId: runtime.telemetrySessionId,
+    provenance: await snapshotFindingProvenance(run, cascadeResults),
+  };
   const filePaths = await resolveTurnFiles(run);
   if (!isCurrentRun(run)) return;
+  const { findingDelivery } = runtime;
+  const keys = findings
+    .filter((finding, index) => index === 0 || content.includes(finding.text))
+    .map((finding) => finding.key);
+  if (runtime.isPrimarySession) {
+    await withFindingsCacheLock(cwd, TURN_END_FINDINGS, async () => {
+      await cacheManager.writeCacheAsync(TURN_END_FINDINGS, message, cwd);
+      findingDelivery.expect(keys);
+    });
+    if (!isCurrentRun(run)) return;
+  } else {
+    findingDelivery.hold(message);
+    findingDelivery.expect(keys);
+  }
   emitLensTurnFindings({
     cwd,
     filePaths,
     sessionId: runtime.telemetrySessionId,
     turnIndex: runtime.turnIndex,
-    blockerSections: run.findings.blockerParts.length,
-    advisorySections: run.findings.advisoryParts.length,
+    blockerSections: reportedBlockerCount(run),
+    advisorySections: run.findings.staleBlockers.length + run.findings.advisoryParts.length,
     content,
   });
 }
 
-async function isDuplicateFindings(run: TurnEndRun, signature: string): Promise<boolean> {
+async function withdrawMessage(run: TurnEndRun): Promise<void> {
   const { cacheManager, runtime } = run.deps;
-  const last = await cacheManager.readCacheAsync(
-    "turn-end-findings-last",
-    run.cwd,
-    isTurnEndFindingsSignature,
-  );
-  return (
-    last?.data?.signature === signature && last?.data?.sessionId === runtime.telemetrySessionId
-  );
+  const { findingDelivery } = runtime;
+  if (!runtime.isPrimarySession) {
+    findingDelivery.hold(undefined);
+    findingDelivery.expect([]);
+    return;
+  }
+  await withFindingsCacheLock(run.cwd, TURN_END_FINDINGS, async () => {
+    if (!findingDelivery.isAwaited) return;
+    await cacheManager.clearCacheAsync(TURN_END_FINDINGS, run.cwd);
+    findingDelivery.expect([]);
+  });
+}
+
+function currentFindings({ findings }: TurnEndRun) {
+  const plain = (text: string): ReportableFinding => ({ key: text, text });
+  const advisory = ({ key, text }: ReportableFinding): ReportableFinding => ({
+    key,
+    text: `${ADVISORY_LABEL}\n${text}`,
+  });
+  return {
+    blockers: [...findings.inlineBlockers, ...findings.cascadeParts.map(plain)],
+    stale: findings.staleBlockers.map(advisory),
+    advisories: findings.advisoryParts.map(plain).map(advisory),
+  };
 }
 
 async function persistFindings(
   run: TurnEndRun,
   cascadeResults: CascadeResult[],
 ): Promise<"duplicate" | "done"> {
-  const { blockerParts, advisoryParts } = run.findings;
-  const labeledAdvisoryParts = advisoryParts.map((p) => `${ADVISORY_LABEL}\n${p}`);
-  const findingParts = [...blockerParts, ...labeledAdvisoryParts];
-  if (findingParts.length === 0) return "done";
-  run.deps.dbg(
-    `turn_end: ${blockerParts.length} blocker section(s), ${advisoryParts.length} advisory section(s) found, persisting for next context`,
+  const { runtime, dbg, getFlag } = run.deps;
+  const { findingDelivery } = runtime;
+  const { blockers, stale, advisories } = currentFindings(run);
+  const isNew = (finding: ReportableFinding) => !findingDelivery.isDelivered(finding.key);
+  findingDelivery.forgetResolved(
+    new Set([...blockers, ...stale, ...advisories].map((finding) => finding.key)),
   );
-  const content = capTurnEndMessage(findingParts.join("\n\n"));
-  const sortedFiles = run.files.slice().sort((a, b) => a.localeCompare(b));
-  const signature = `${sortedFiles.join("|")}::${content}`;
-  if (await isDuplicateFindings(run, signature)) {
-    if (isCurrentRun(run)) await suppressDuplicateFindings(run, content);
-    return "duplicate";
+  const reportable = [...blockers, ...stale.filter(isNew), ...advisories];
+  const hasFindings = reportable.length > 0;
+  if (hasFindings) {
+    dbg(
+      `turn_end: ${blockers.length} blocker section(s), ${reportable.length - blockers.length} advisory section(s) found, persisting for next context`,
+    );
   }
-  if (isCurrentRun(run)) await recordFindings(run, content, signature, cascadeResults);
-  return "done";
+  if (getFlag("lens-guard") && (hasFindings || run.findings.checkoutBlockerParts.length > 0)) {
+    await writeGuardFindings(run, cascadeResults);
+    if (!isCurrentRun(run)) return "done";
+  }
+  const newFindings = reportable.filter(isNew);
+  if (newFindings.length > 0) {
+    const known = reportable.filter((finding) => !isNew(finding));
+    await publishMessage(run, [...newFindings, ...known], cascadeResults);
+    return "done";
+  }
+  if (findingDelivery.isAwaited) await withdrawMessage(run);
+  if (!hasFindings || !isCurrentRun(run)) return "done";
+  await clearTurnAfterDuplicate(run);
+  return "duplicate";
 }
 
 async function finishTurnEnd(run: TurnEndRun): Promise<void> {
-  const { deps, cwd, files } = run;
+  const { deps, cwd, files, findings } = run;
   const { runtime, cacheManager, getFlag } = deps;
-  const { blockerParts, advisoryParts } = run.findings;
-  if (blockerParts.length === 0) {
+  const blockerCount = reportedBlockerCount(run);
+  const advisoryCount = findings.staleBlockers.length + findings.advisoryParts.length;
+  if (blockerCount === 0) {
     await cacheManager.clearTurnStateAsync(cwd, run.turnSessionId);
     if (!isCurrentRun(run)) return;
-    if (getFlag("lens-guard") && advisoryParts.length === 0 && !runtime.gitGuardHasBlockers) {
+    if (getFlag("lens-guard") && advisoryCount === 0 && !runtime.gitGuardHasBlockers) {
       await clearOwnGuardRecord(deps, cwd);
       if (!isCurrentRun(run)) return;
     }
@@ -1561,12 +1573,12 @@ async function finishTurnEnd(run: TurnEndRun): Promise<void> {
     toolName: "turn_end",
     filePath: cwd,
     durationMs: Date.now() - run.turnEndStart,
-    result: blockerParts.length > 0 ? "blockers_found" : "clean",
+    result: blockerCount > 0 ? "blockers_found" : "clean",
     metadata: {
       fileCount: files.length,
-      blockerSections: blockerParts.length,
+      blockerSections: blockerCount,
       staleSecretSections: 0,
-      advisorySections: advisoryParts.length,
+      advisorySections: advisoryCount,
     },
   });
   deps.resetFormatService();
@@ -1603,7 +1615,11 @@ export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
   const turnState = await deps.cacheManager.readTurnStateAsync(cwd, turnSessionId);
   if (!deps.runtime.isCurrentSession(sessionGeneration)) return;
   const files = Object.keys(turnState.files);
-  if (files.length === 0 && !deps.runtime.hasCascadeRuns()) {
+  const owesCheckoutReport =
+    Boolean(deps.getFlag("lens-guard")) &&
+    deps.runtime.isPrimarySession &&
+    deps.runtime.hasUndeliveredCheckoutBlockers;
+  if (files.length === 0 && !deps.runtime.hasCascadeRuns() && !owesCheckoutReport) {
     await endIdleTurn(deps, cwd, sessionGeneration);
     return;
   }
@@ -1630,8 +1646,13 @@ export async function handleTurnEnd(deps: TurnEndDeps): Promise<void> {
       files,
       turnEndStart: Date.now(),
       findings: {
-        blockerParts: [],
+        inlineBlockers: [],
+        staleBlockers: [],
+        checkoutBlockerParts: [],
+        checkoutBlockerFiles: [],
+        cascadeParts: [],
         advisoryParts: [],
+        blockerFiles: [],
         projectDiagnosticsDelta: [],
         projectDiagnosticsSources: new Set(),
       },

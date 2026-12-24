@@ -210,13 +210,9 @@ function unstattableFileCheck(
 function capturedContentCheck(
   captured: AdvisoryFileProvenance,
   key: string,
-  stat: fs.Stats,
   currentHash: string,
 ): CapturedFileCheck {
   const reasons: string[] = [];
-  if (stat.mtimeMs !== captured.mtimeMs || stat.size !== captured.size) {
-    reasons.push(`metadata-changed:${key}`);
-  }
   const unknown = currentHash.startsWith("unreadable:");
   if (unknown) reasons.push(`${currentHash}:${key}`);
   else if (currentHash !== captured.sha256) reasons.push(`content-changed:${key}`);
@@ -242,15 +238,14 @@ async function checkCapturedFileAsync(
 ): Promise<CapturedFileCheck> {
   const resolved = path.resolve(cwd, captured.path);
   const key = advisoryPathKey(resolved, cwd);
-  let stat: fs.Stats;
   try {
-    stat = await fsp.stat(resolved);
+    await fsp.stat(resolved);
   } catch (error) {
     return unstattableFileCheck(captured, key, errorCodeOf(error));
   }
   return (
     capturedMarkerCheck(captured, key) ??
-    capturedContentCheck(captured, key, stat, await advisoryFileHashAsync(resolved))
+    capturedContentCheck(captured, key, await advisoryFileHashAsync(resolved))
   );
 }
 
