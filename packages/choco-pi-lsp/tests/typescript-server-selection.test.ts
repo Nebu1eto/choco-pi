@@ -11,7 +11,7 @@ import {
   resolveTypeScriptProtocolLaunch,
 } from "../clients/lsp/typescript-launch.ts";
 
-const TSRS_VERSION = "7.1.0-beta.tsrs9";
+const TSRS_VERSION = "7.1.0";
 const EXE_NAME = process.platform === "win32" ? "tsrs.exe" : "tsrs";
 const GLIBC_REPORT: LibcDiagnosticReport = {
   header: { glibcVersionRuntime: "2.39" },
