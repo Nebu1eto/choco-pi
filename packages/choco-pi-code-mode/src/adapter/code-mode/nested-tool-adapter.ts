@@ -276,9 +276,9 @@ async function runDirectTool<TParams extends HostSchema, TDetails>(
     },
     extensionContext,
   );
+  context.captureResult?.(result);
   const resultError = direct?.resultError?.(result);
   if (resultError) throw new Error(resultError);
-  context.captureResult?.(result);
   const customValue = direct?.resultValue?.(result);
   return customValue !== undefined ? customValue : compactNestedResult(result);
 }

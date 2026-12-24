@@ -236,30 +236,46 @@ test("compacting large inputs preserves file and working directory context", () 
   for (const [field, value] of Object.entries(paths)) assert.equal(input[field], value);
 });
 
-test("compacted patch results retain only successful file mutations for LSP dispatch", () => {
-  const files = { changedFiles: ["src/example.ts"], createdFiles: ["src/new.ts"] };
-  const { traces } = budgetPersistedTraces([
-    {
-      id: "patch",
-      name: "apply_patch",
-      status: "done",
-      input: {},
-      result: {
-        content: [],
-        details: { status: "success", result: { ...files, extraBlob: "x".repeat(10_000) } },
+for (const [status, traceStatus] of [
+  ["success", "done"],
+  ["partial_failure", "error"],
+] as const)
+  test(`compacted ${status} patch results retain only file mutations for LSP dispatch`, () => {
+    const files = { changedFiles: ["src/example.ts"], createdFiles: ["src/new.ts"] };
+    const { traces } = budgetPersistedTraces([
+      {
+        id: "patch",
+        name: "apply_patch",
+        status: traceStatus,
+        input: {},
+        result: {
+          content: [],
+          details: { status, result: { ...files, extraBlob: "x".repeat(10_000) } },
+        },
       },
-    },
-    ...Array.from({ length: 11 }, (_, index): RuntimeToolTrace => ({
-      id: String(index),
-      name: "read",
-      status: "done",
-      input: {},
-      result: { content: [{ type: "text", text: "x".repeat(25_000) }] },
-    })),
-  ]);
-  assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
-  assert.equal(traces[0]?.name, "apply_patch");
-  assert.deepEqual(traces[0].result?.details, { status: "success", result: files });
+      ...Array.from({ length: 11 }, (_, index): RuntimeToolTrace => ({
+        id: String(index),
+        name: "read",
+        status: "done",
+        input: {},
+        result: { content: [{ type: "text", text: "x".repeat(25_000) }] },
+      })),
+    ]);
+    assert.ok(JSON.stringify(traces).length <= MAX_PERSISTED_TRACE_CHARS);
+    assert.equal(traces[0]?.name, "apply_patch");
+    assert.deepEqual(traces[0].result?.details, { status, result: files });
+  });
+
+test("a cell with many calls drops other calls before its file changes", () => {
+  const store = new CodeModeTraceStore();
+  store.start("cell", "patch", "apply_patch", {}).status = "done";
+  for (let index = 0; index < 60; index += 1)
+    store.start("cell", String(index), "read", {}).status = "done";
+  const attached = store.attach({ kind: "result", cellId: "cell", contentItems: [] });
+  const ids = (attached.traces ?? []).map((trace) => trace.id);
+  assert.equal(ids.length, 50);
+  assert.deepEqual(ids.slice(0, 2), ["patch", "11"]);
+  assert.equal(attached.droppedTraceCount, 11);
 });
 
 test("eviction discards non-mutations before older mutations", () => {

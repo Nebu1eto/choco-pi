@@ -51,12 +51,7 @@ export function budgetPersistedTraces(
   }
   let droppedTraceCount = 0;
   while (total > maxChars && compacted.length > 0) {
-    const index = Math.max(
-      0,
-      compacted.findIndex(
-        ({ name }) => name !== "apply_patch" && name !== "edit" && name !== "write",
-      ),
-    );
+    const index = leastNeededTraceIndex(compacted);
     compacted.splice(index, 1);
     const [removedSize = 0] = sizes.splice(index, 1);
     total -= removedSize + (compacted.length > 0 ? 1 : 0);
@@ -67,6 +62,13 @@ export function budgetPersistedTraces(
 
 function serializedLength(trace: RuntimeToolTrace): number {
   return stringifyJson(trace)?.length ?? 0;
+}
+
+export function leastNeededTraceIndex(traces: readonly RuntimeToolTrace[]): number {
+  return Math.max(
+    0,
+    traces.findIndex(({ name }) => name !== "apply_patch" && name !== "edit" && name !== "write"),
+  );
 }
 
 function serializedArrayLength(sizes: readonly number[]): number {
@@ -114,7 +116,7 @@ function omitDetails(trace: RuntimeToolTrace): RuntimeToolTrace {
   if (
     trace.name === "apply_patch" &&
     isObjectValue(details) &&
-    details.status === "success" &&
+    (details.status === "success" || details.status === "partial_failure") &&
     isObjectValue(details.result)
   ) {
     const files: Record<string, string[]> = {};
@@ -124,7 +126,8 @@ function omitDetails(trace: RuntimeToolTrace): RuntimeToolTrace {
       const paths = [...value].filter(isStringValue);
       if (paths.length > 0) files[key] = paths;
     }
-    return { ...trace, result: { ...result, details: { status: "success", result: files } } };
+    const { status } = details;
+    return { ...trace, result: { ...result, details: { status, result: files } } };
   }
   return {
     ...trace,
