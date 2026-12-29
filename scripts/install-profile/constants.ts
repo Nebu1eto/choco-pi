@@ -15,6 +15,7 @@ export const PROFILE_LINKS: readonly (readonly [string, string])[] = [
   ["profile/agents/verifier.md", "agents/verifier.md"],
   ["profile/agents/handoff.md", "agents/handoff.md"],
   ["profile/agents/explore.md", "agents/explore.md"],
+  ["profile/agents/side-chat.md", "agents/side-chat.md"],
   ["profile/extensions/apex-provider.json", "extensions/apex-provider.json"],
   ["profile/extensions/review.json", "extensions/review.json"],
 ];

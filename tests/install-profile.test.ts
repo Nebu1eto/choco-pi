@@ -1212,6 +1212,16 @@ test("every profile extension sidecar is linked or migrated by the installer", a
   }
 });
 
+test("every bundled agent definition is linked by the installer", async () => {
+  const agents = (await readdir("profile/agents")).filter((file) => file.endsWith(".md"));
+  const linked = new Map(PROFILE_LINKS.filter(([, target]) => target.startsWith("agents/")));
+  assert.deepEqual(
+    linked,
+    new Map(agents.map((file) => [`profile/agents/${file}`, `agents/${file}`])),
+    "a definition missing from PROFILE_LINKS never reaches an installed profile",
+  );
+});
+
 test("bundled packages and profile directories of any checkout layout dedupe to this checkout", () => {
   const root = "/repo";
   const settings = buildGlobalSettings(
