@@ -287,7 +287,11 @@ function childPromptComposer(
 ): (surface: ToolSurface) => string {
   const { options } = plan;
   if (options.mainSessionFork) {
-    return () => buildReadOnlySideConversationPrompt(options.mainSessionFork?.systemPrompt ?? "");
+    return () =>
+      buildReadOnlySideConversationPrompt(
+        options.mainSessionFork?.systemPrompt ?? "",
+        extras.identity,
+      );
   }
   const promptConfig = plan.agentConfig ?? fallbackAgentConfig(plan.type);
   return (surface) =>

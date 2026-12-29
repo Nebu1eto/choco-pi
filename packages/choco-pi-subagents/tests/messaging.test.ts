@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { STOP_CONTROL_PROTOCOL, STOP_CONTROL_REGISTRY_KEY } from "@choco-pi/shared/stop-control";
 import { AgentManager } from "../src/agent-manager.ts";
 import {
   type AgentMessageRecord,
@@ -582,6 +583,38 @@ test("a failing recipient steer reports the failure instead of silently queueing
   assert.equal(target.pendingSteers, undefined, "a failed steer must not fall back to a hold");
   assert.equal("isError" in result ? result.isError : undefined, true);
   assert.match(resultText(result), /Failed to deliver to target: session closed/);
+});
+
+test("a message to a stopped main agent is reported as saved, not as steered", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, STOP_CONTROL_REGISTRY_KEY);
+  Object.defineProperty(globalThis, STOP_CONTROL_REGISTRY_KEY, {
+    value: { protocol: STOP_CONTROL_PROTOCOL, state: () => ({ epoch: 1, closed: false }) },
+    configurable: true,
+    writable: true,
+  });
+  t.after(() => {
+    if (previous === undefined) Reflect.deleteProperty(globalThis, STOP_CONTROL_REGISTRY_KEY);
+    else Object.defineProperty(globalThis, STOP_CONTROL_REGISTRY_KEY, previous);
+  });
+  const sender: AgentMessageRecord = {
+    id: "early-id",
+    handle: "early",
+    status: "running",
+    admissionRoot: "root-session",
+    admissionEpoch: 0,
+  };
+  const sink = newSink();
+  const result = await deliverAgentMessage(
+    {
+      manager: { getRecord: () => sender, listAgents: () => [sender] },
+      pi: messageHost(sink),
+      senderAgentId: sender.id,
+    },
+    { to: "/root", message: "note" },
+  );
+  assert.equal(sink.sent.at(0)?.triggerTurn, false);
+  assert.match(resultText(result), /saved for \/root but did not wake it/);
+  assert.doesNotMatch(resultText(result), /steered/);
 });
 
 test("unknown recipients list nearby flat identities", () => {

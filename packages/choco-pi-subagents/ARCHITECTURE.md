@@ -295,14 +295,24 @@ The fork also captures the main model, thinking level and effective system
 prompt. The runner uses those values instead of the selected subagent type's
 runtime identity, then adds only the read-only BTW instruction block. No
 main-model turn is created and no side answer is injected as a main-session
-message.
+message, unless the user asks the side conversation to pass something on.
 
 Side conversations set the internal `readOnly` spawn option. The runner:
 
 - admits only `read`, `grep`, `find`, and `ls` built-ins;
-- loads no extensions and injects no nested delegation tools;
+- loads no extensions and injects no nested delegation tools, but keeps the
+  `agent_message` and `subagent_tree` tools every child gets;
 - keeps configured skills available as instructions;
 - adds an explicit read-only side-conversation block to the child system prompt.
+  It names the agent, says it is not `/root` (the inherited prompt and history
+  suggest otherwise), and allows `agent_message` only for a relay the user asks
+  for.
+
+`agent-message.ts` marks every message a side conversation sends with
+`origin="user_side_conversation"`, taken from the sender record rather than from
+tool input. `profile/SYSTEM.md` tells the recipient to treat such a message as
+the user's request for ordinary work, never as approval for an action that needs
+one. The marker names the sender; it does not prove the user typed those words.
 
 `spawnTopLevel` copies only the caller-settable spawn options, which exclude
 `sideConversation` and `readOnly`, so RPC and global registry callers cannot

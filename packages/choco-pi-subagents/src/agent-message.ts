@@ -10,6 +10,7 @@ import { assertNever } from "@choco-pi/shared/exhaustiveness";
 import { mayTriggerTurn } from "@choco-pi/shared/stop-control";
 import {
   AGENT_MESSAGE_TYPES,
+  type AgentMessageOrigin,
   type AgentMessageType,
   classifyMessageDelivery,
   DEFAULT_REPLY_TIMEOUT_MS,
@@ -25,6 +26,7 @@ import {
   type ReplyWaitResult,
   resolveMessageRecipient,
   ROOT_AGENT_PATH,
+  USER_SIDE_CONVERSATION_ORIGIN,
 } from "./messaging.ts";
 
 export const AGENT_MESSAGE_TOOL_NAME = "agent_message";
@@ -36,6 +38,7 @@ export interface SteerableAgentSession {
 }
 
 export interface AgentMessageRecord extends MessagingRecord {
+  sideConversation?: boolean;
   admissionRoot?: string;
   admissionEpoch?: number;
   session?: SteerableAgentSession;
@@ -73,6 +76,7 @@ export interface AgentMessageParams {
 
 interface SenderView {
   identity: string;
+  origin?: AgentMessageOrigin;
   root?: string;
   epoch?: number;
 }
@@ -150,6 +154,7 @@ async function deliverQuestion(
   const responderId = recipient.kind === "root" ? ROOT_AGENT_PATH : recipient.record.id;
   const deliver = async (requestId: string): Promise<string | undefined> => {
     const envelope = formatAgentMessage(sender.identity, params.message, "QUESTION", {
+      origin: sender.origin,
       requestId,
       expectsReply: true,
     });
@@ -214,6 +219,7 @@ function resolveSender(context: AgentMessageToolContext): SenderLookup {
   }
   try {
     sender.identity = getAgentIdentity(record);
+    if (record.sideConversation === true) sender.origin = USER_SIDE_CONVERSATION_ORIGIN;
     sender.root = record.admissionRoot;
     sender.epoch = record.admissionEpoch;
   } catch {
@@ -237,12 +243,10 @@ function sendToRoot(
   outgoing: OutgoingMessage,
 ): ToolResult {
   const { sender, type, envelope } = outgoing;
+  const triggerTurn = mayTriggerTurn(sender.root, sender.epoch);
   context.pi.sendMessage(
     { customType: "subagent-message", content: envelope, display: true },
-    {
-      deliverAs: "steer",
-      triggerTurn: mayTriggerTurn(sender.root, sender.epoch),
-    },
+    { deliverAs: "steer", triggerTurn },
   );
   context.pi.events.emit("subagents:message", {
     from: sender.identity,
@@ -251,7 +255,10 @@ function sendToRoot(
     type,
     queued: false,
   });
-  return steeredResult(recipient.address);
+  if (triggerTurn) return steeredResult(recipient.address);
+  return textResult(
+    `Message saved for ${recipient.address} but did not wake it, because the user stopped the main agent after this run started. ${recipient.address} reads it the next time the user starts a turn there.`,
+  );
 }
 
 function deliveryRefusal(
@@ -411,12 +418,10 @@ export async function deliverAgentMessage(
   if (params.wait_for_reply === true) return deliverQuestion(context, params, sender, recipient);
 
   const type = params.type ?? (params.reply_to === undefined ? "MESSAGE" : "REPLY");
-  const envelope = formatAgentMessage(
-    sender.identity,
-    params.message,
-    type,
-    params.reply_to === undefined ? {} : { replyTo: params.reply_to },
-  );
+  const envelope = formatAgentMessage(sender.identity, params.message, type, {
+    origin: sender.origin,
+    replyTo: params.reply_to,
+  });
   const outgoing: OutgoingMessage = { sender, type, envelope };
   if (recipient.kind === "root") return sendToRoot(context, recipient, outgoing);
   return deliverToAgent(context, params, recipient, outgoing);

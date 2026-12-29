@@ -3,6 +3,9 @@ export const ROOT_AGENT_PATH = "/root";
 export const AGENT_MESSAGE_TYPES = ["MESSAGE", "TASK", "FINAL", "QUESTION", "REPLY"] as const;
 export type AgentMessageType = (typeof AGENT_MESSAGE_TYPES)[number];
 
+export const USER_SIDE_CONVERSATION_ORIGIN = "user_side_conversation";
+export type AgentMessageOrigin = typeof USER_SIDE_CONVERSATION_ORIGIN;
+
 export const DEFAULT_REPLY_TIMEOUT_MS = 90_000;
 export const MIN_REPLY_TIMEOUT_MS = 1_000;
 export const MAX_REPLY_TIMEOUT_MS = 300_000;
@@ -13,6 +16,7 @@ export function isValidRequestId(value: string): boolean {
 }
 
 export interface AgentMessageMetadata {
+  origin?: AgentMessageOrigin;
   requestId?: string;
   replyTo?: string;
   expectsReply?: boolean;
@@ -118,9 +122,8 @@ export function resolveMessageRecipient<T extends MessagingRecord>(
 
   const candidates: Array<{ record: T; address: string }> = [];
   for (const record of records) {
-    try {
-      candidates.push({ record, address: getAgentIdentity(record) });
-    } catch {}
+    const address = record.alias ?? record.handle;
+    if (address) candidates.push({ record, address });
   }
   const target = to.split("/").filter(Boolean).at(-1) ?? to;
   const byId = candidates.find(({ record }) => record.id === target);
@@ -164,6 +167,7 @@ export function formatAgentMessage(
 ): string {
   const neutralizedText = text.replace(/<(\/?agent-message)/gi, "<\u200B$1");
   const attributes = [
+    metadata.origin === undefined ? "" : ` origin="${metadata.origin}"`,
     metadata.requestId === undefined
       ? ""
       : ` request_id="${sanitizeAttributeValue(metadata.requestId)}"`,

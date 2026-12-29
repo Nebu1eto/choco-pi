@@ -29,7 +29,14 @@ import {
   SIDE_CHAT_TYPE,
   SideConversationController,
 } from "../src/ui/side-conversation.ts";
-import { createSdkFixture, makeExtensionContext, modellessHost } from "./sdk-fixture.ts";
+import {
+  createSdkFixture,
+  makeExtensionAPI,
+  makeExtensionContext,
+  modellessHost,
+} from "./sdk-fixture.ts";
+import { toolContext } from "./fixtures/tool-context.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { promiseFrom } from "../src/promise-from.ts";
 import { makeTui, testModel } from "../../../tests/helpers/host-fixtures.ts";
 import type { TUI } from "@earendil-works/pi-tui";
@@ -535,6 +542,62 @@ test("a btw fork runs on the main model and thinking level, not side-chat defaul
       unregisterChildSessionId(session.sessionManager.getSessionId());
       session.dispose();
     }
+    fixture.session.dispose();
+    resetRegistry();
+  }
+});
+
+test("a btw fork knows its own identity and can relay to the main agent", async (t) => {
+  const fixture = await createSdkFixture(reasoningModel("main-relay-model"));
+  const sent: Array<{ content: RuntimeValue; triggerTurn: boolean | undefined }> = [];
+  const pi = makeExtensionAPI(fixture.pi, {
+    sendMessage: (message, options) => {
+      sent.push({ content: message.content, triggerTurn: options?.triggerTurn });
+    },
+  });
+  const manager = sideManager(t);
+  const record = makeRecord(fixture.session);
+  manager.getRecord = (id) => (id === record.id ? record : undefined);
+  agentTypes.registerAgents(new Map([[SIDE_CHAT_TYPE, sideChatConfig()]]));
+  const controller = new AbortController();
+  controller.abort();
+  const { session } = await runAgent(fixture.ctx, SIDE_CHAT_TYPE, "side question", {
+    pi,
+    signal: controller.signal,
+    readOnly: true,
+    mainSessionFork: captureMainSessionFork(fixture.ctx),
+    agentId: record.id,
+    nestedRuntime: { manager, parentAgentId: record.id, depth: 1 },
+    identity: { agentId: record.id, alias: "side-chat", type: SIDE_CHAT_TYPE, depth: 1 },
+  });
+  try {
+    const active = session.getActiveToolNames();
+    for (const name of ["agent_message", "subagent_tree"]) assert.ok(active.includes(name), name);
+    for (const name of ["edit", "write", "bash", "exec", "Agent"]) {
+      assert.ok(!active.includes(name), `${name} must stay out of a side conversation`);
+    }
+    assert.match(session.systemPrompt, /You are the side conversation @side-chat \(id=btw-1\)/);
+    assert.match(session.systemPrompt, /You are not \/root/);
+
+    const relay = session.getToolDefinition("agent_message");
+    assert.ok(relay);
+    await relay.execute(
+      "call",
+      { to: "/root", message: "Rename the flag to --strict." },
+      undefined,
+      undefined,
+      toolContext(fixture.ctx),
+    );
+    assert.deepEqual(sent, [
+      {
+        content:
+          '<agent-message from="side-chat" type="MESSAGE" origin="user_side_conversation">\nRename the flag to --strict.\n</agent-message>',
+        triggerTurn: true,
+      },
+    ]);
+  } finally {
+    unregisterChildSessionId(session.sessionManager.getSessionId());
+    session.dispose();
     fixture.session.dispose();
     resetRegistry();
   }
