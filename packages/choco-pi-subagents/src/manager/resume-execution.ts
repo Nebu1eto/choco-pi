@@ -12,6 +12,7 @@ import {
   buildInterruptionPrompt,
   CAPPED_REVIVAL_ERROR,
   type JournalAgentSnapshot,
+  type JournalRunOptions,
 } from "../revival-journal.ts";
 import { releaseSessionFile } from "../session-file-ownership.ts";
 import type { AgentRecord } from "../types.ts";
@@ -97,7 +98,11 @@ export async function resumeCurrent(
   if (mgr.agents.get(record.id) !== record || !hasSession(record)) return undefined;
   if (!isCurrent()) return undefined;
   assertResumeProviderOpen(mgr, record.id, record.session);
-  return resume(mgr, record.id, prompt, undefined, { isBackground: true, reviewTicket });
+  return resume(mgr, record.id, prompt, undefined, {
+    isBackground: true,
+    reviewTicket,
+    preserveWorkflow: true,
+  });
 }
 
 function modelSwitchTarget(session: AgentSession, model: string | undefined): string | undefined {
@@ -162,6 +167,7 @@ function applyResumeRequest(
   options: ResumeOptions | undefined,
   verdictTask: VerdictTask,
 ): void {
+  if (options?.preserveWorkflow !== true) detachWorkflowFromRecord(record);
   if (options?.name !== undefined) renameForResume(mgr, record, options.name);
   if (options?.fastModeRequested !== undefined) {
     requestResumeFastMode(record, options.fastModeRequested);
@@ -170,6 +176,19 @@ function applyResumeRequest(
     setDaybreak(mgr, id, options.daybreakRequested);
   }
   if (verdictTask !== undefined) record.verdictTask = verdictTask;
+}
+
+function detachWorkflowOptions(options: JournalRunOptions): JournalRunOptions {
+  if (options.workflowId === undefined && options.workflowStepId === undefined) return options;
+  return { ...options, workflowId: undefined, workflowStepId: undefined };
+}
+
+function detachWorkflowFromRecord(record: AgentRecord): void {
+  record.workflowId = undefined;
+  record.workflowStepId = undefined;
+  if (record.runOptions !== undefined) {
+    record.runOptions = detachWorkflowOptions(record.runOptions);
+  }
 }
 
 function renameForResume(mgr: ManagerState, record: AgentRecord, name: string): void {
@@ -209,7 +228,12 @@ export async function resumeDormant(
   id: string,
   prompt: string,
   context: RevivalContext,
-  options?: { model?: string; reviewTicket?: ReviewTicket; signal?: AbortSignal },
+  options?: {
+    model?: string;
+    reviewTicket?: ReviewTicket;
+    signal?: AbortSignal;
+    preserveWorkflow?: boolean;
+  },
 ): Promise<AgentRecord> {
   const recheck = resumeRecheck(mgr, id, options?.model, context.ctx);
   if (recheck !== undefined) await recheck;
@@ -217,7 +241,13 @@ export async function resumeDormant(
   const dormantRoot = mgr.journalSink?.rootSessionId ?? sessionRootOf(context.ctx);
   requireAdmissionOpen(dormantRoot);
   const verdictTask = requireReviewAdmission(saved.type, options?.reviewTicket);
-  const snapshot = dormantSnapshotFor(mgr, saved, options?.model, context);
+  const snapshot = dormantSnapshotFor(
+    mgr,
+    saved,
+    options?.model,
+    context,
+    options?.preserveWorkflow === true,
+  );
   const isCurrent = revivalCurrencyCheck(mgr);
   mgr.revivalReservations.add(id);
   try {
@@ -251,11 +281,15 @@ function dormantSnapshotFor(
   saved: JournalAgentSnapshot,
   model: string | undefined,
   context: RevivalContext,
+  preserveWorkflow: boolean,
 ): JournalAgentSnapshot {
-  if (model === undefined) return saved;
-  const switched = resolveDormantModel(mgr, saved, model, context.ctx);
-  if (switched === undefined) return saved;
-  return { ...saved, model: { provider: switched.provider, id: switched.id } };
+  const base = preserveWorkflow
+    ? saved
+    : { ...saved, options: detachWorkflowOptions(saved.options) };
+  if (model === undefined) return base;
+  const switched = resolveDormantModel(mgr, base, model, context.ctx);
+  if (switched === undefined) return base;
+  return { ...base, model: { provider: switched.provider, id: switched.id } };
 }
 
 function revivalCurrencyCheck(mgr: ManagerState): () => boolean {

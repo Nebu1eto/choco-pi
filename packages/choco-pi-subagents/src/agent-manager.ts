@@ -461,7 +461,12 @@ export class AgentManager {
     id: string,
     prompt: string,
     context: RevivalContext,
-    options?: { model?: string; reviewTicket?: ReviewTicket; signal?: AbortSignal },
+    options?: {
+      model?: string;
+      reviewTicket?: ReviewTicket;
+      signal?: AbortSignal;
+      preserveWorkflow?: boolean;
+    },
   ): Promise<AgentRecord> {
     return resumeDormant(this.state, id, prompt, context, options);
   }

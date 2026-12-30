@@ -281,6 +281,7 @@ export interface ResumeOptions {
   fastModeRequested?: boolean;
   daybreakRequested?: boolean;
   isBackground?: boolean;
+  preserveWorkflow?: boolean;
   budgets?: RunBudgetLimits;
   onToolActivity?: (activity: ToolActivity) => void;
   onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;

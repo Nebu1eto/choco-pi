@@ -389,7 +389,7 @@ class WorkflowStepLaunch {
         agentId,
         continuation,
         this.rt.revival.revivalContext(this.ctx, this.rt.state.revivalGeneration),
-        { reviewTicket, signal },
+        { reviewTicket, signal, preserveWorkflow: true },
       );
     } catch (error) {
       await this.releaseTicket(reviewTicket);
